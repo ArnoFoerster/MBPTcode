@@ -25,8 +25,10 @@ SCFs differ in their last bits, here far beyond them):
     bit;
   * the step the X2C operator runs in (`on_root_with_node_cpus`): rank 0
     alone runs it and gets its value, the other ranks get None, rank 0 runs
-    on at least its own CPUs meanwhile, and every rank has its own CPU mask
-    back after it.
+    on at least its own CPUs meanwhile, with its memory interleaved over
+    every memory node it may use under real ranks where the kernel has
+    policies and there is more than one, and every rank has its own CPU mask
+    and memory policy back after it.
 """
 import os
 import sys
@@ -44,6 +46,7 @@ from src.Base.utils.parallel.mpi_grid import (distributed, grid_comm,
                                              on_root_with_node_cpus)
 from src.Base.pyscf import spin_orbit_mean_field
 from src.Base.pyscf.spin_orbit_mean_field import _soc_jk_ri
+from src.Base.utils.parallel import mpi_grid, threads
 from src.properties.spin_orbit import soc_operator, soc_operator_mo
 from tests.test_distributed_fit_mpi import Gate, bitwise, serial
 
@@ -130,16 +133,25 @@ def main(comm):
                    "the serial operator of rank 0's density",
                    f'{abs(h - reference).max():.1e}')
         gate.section('one rank, on the CPUs of its node')
-        own = _mask()
-        out = on_root_with_node_cpus(lambda: (gate.rank, _mask()), comm)
+        own, policy = _mask(), threads.memory_policy()
+        nodes = threads._allowed_memory_nodes()
+        out = on_root_with_node_cpus(
+            lambda: (gate.rank, _mask(), threads.memory_policy()), comm)
         if gate.rank == 0:
             gate.check(out is not None and out[0] == 0, 'rank 0 runs the step')
             gate.check(own is None or own <= out[1],
                        'on at least its own CPUs',
                        f'{len(own or ())} own, {len(out[1] or ())} during')
+            dealt = (threads._MPOL_INTERLEAVE, frozenset(nodes))
+            gate.check(policy is None or len(nodes) < 2
+                       or not mpi_grid._genuine_mpi(comm) or out[2] == dealt,
+                       'its memory interleaved over every node',
+                       f'{len(nodes)} nodes, policy {out[2]}')
         else:
             gate.check(out is None, 'the other ranks get None')
         gate.check(_mask() == own, 'every rank has its own CPU mask back')
+        gate.check(threads.memory_policy() == policy,
+                   'every rank has its own memory policy back')
     return gate.finish()
 
 

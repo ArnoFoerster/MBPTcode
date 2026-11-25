@@ -186,14 +186,13 @@ def test_the_command_line_needs_every_policy(tmp_path, capsys):
     assert '--no-far-start' in REQUIRED
 
 
-def test_the_command_line_has_no_default_grid(tmp_path, capsys):
-    """No ISDF grid is a default: a run without --grid-accuracy is refused
-    and the refusal names the option."""
+def test_the_command_line_has_no_default_grid(tmp_path):
+    """No ISDF grid is a default: a run of the separable chain without
+    --grid-accuracy is refused and the refusal names the option."""
     full = argv(out=tmp_path)
     k = full.index('--grid-accuracy')
-    with pytest.raises(SystemExit):
-        cli.parser().parse_args(full[:k] + full[k + 2:])
-    assert '--grid-accuracy' in capsys.readouterr().err
+    with pytest.raises(SystemExit, match='--grid-accuracy'):
+        cli.declaration_of(cli.parser().parse_args(full[:k] + full[k + 2:]))
     assert cli.parser().parse_args(full).grid_accuracy == 'G3'
 
 
@@ -326,7 +325,8 @@ def test_an_adc2_minimum_goes_through_the_rate_table(adc2):
     assert table['k_r'] is None and table['k_ic'] is None
     assert table['pl'] is None
     assert set(table['channels_refused']['S1']) == {'soc_dv_cart', 'dipole',
-                                                    'd_ground'}
+                                                    'd_ground',
+                                                    'soc_dv_up_cart'}
 
 
 def test_two_methods_are_not_mixed_in_one_table(adc2):

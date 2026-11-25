@@ -227,7 +227,7 @@ def test_surfaces_and_the_four_point_driver(solvated_chain):
         potential_energy_surface(mol, _factory, ground_state=GroundState('rpa', 'hf'),
                                  excitation=ChargedExcitation(4, -1,
                                                               equilibrium=True),
-                                 chi0='dense-qb', factorization='four-index')
+                                 chi0='dense-qb', factorization='four-index', numerics=Numerics())
     assert env is chain.environment
 
 
@@ -238,11 +238,11 @@ def test_mean_field_surface_in_its_continuum():
     env = SolventScreening(mol, solvent='water')
     surface = potential_energy_surface(mol, _factory,
                                        ground_state=GroundState('dft', 'hf'),
-                                       environment=env)
+                                       environment=env, numerics=Numerics())
     assert isinstance(surface, MeanFieldSurface)
     assert surface.physics.environment == repr(env)
     e0 = surface.total_energy(mol)
-    assert abs(e0 - env.mean_field(mol, _factory).e_tot) < 1e-9
+    assert abs(e0 - env.mean_field(mol, _factory, Numerics()).e_tot) < 1e-9
     g, _, _ = surface.total_gradient(mol)
     h = 1e-4
     for ia, x in ((0, 2), (1, 1)):
@@ -291,8 +291,15 @@ def _central_gradient(energy, mol, h=1e-4):
 @pytest.mark.parametrize('kind', ['mean-field gas', 'mean-field water',
                                   'rpa water'])
 def test_whole_surface_gradients(kind):
-    """Each whole force against its own energy; measured below 2e-9 Ha/Bohr on
-    the O z-component with a 2-point stencil, gated at the ISDF floor."""
+    """Each whole force against its own energy, gated at the ISDF floor, and
+    free of a net force.
+
+    The energies carry ~5e-13 Ha of noise (the quasiparticle level, and in the
+    continuum its equilibrium shift as much again), which the 4-point stencil
+    at h = 1e-4 Bohr would turn into ~5e-9 Ha/Bohr per component. At h = 1e-3
+    the worst component is 1.3e-9 (mean-field water) and 1.6e-9 (rpa water),
+    and the stencil's truncation is below that; the analytic force sums over
+    the atoms to ~3e-14."""
     mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
     env = SolventScreening(mol, solvent='water')
     if kind == 'mean-field gas':
@@ -308,8 +315,10 @@ def test_whole_surface_gradients(kind):
             mol, _factory, state=0, environment=env, equilibrium=True,
             numerics=g1_numerics(mol, Numerics(bse={'solver': 'dense'})))
     analytic, _, _ = surface.total_gradient(mol)
-    fd = _central_gradient(surface.total_energy, mol)
-    assert np.abs(np.asarray(analytic) - fd).max() < 1e-8, (analytic, fd)
+    analytic = np.asarray(analytic)
+    assert np.abs(analytic.sum(axis=0)).max() < 1e-10, analytic.sum(axis=0)
+    fd = _central_gradient(surface.total_energy, mol, h=1e-3)
+    assert np.abs(analytic - fd).max() < 1e-8, (analytic, fd)
 
 
 # Equilibrium solvation of a relaxed neutral excited state (the response at

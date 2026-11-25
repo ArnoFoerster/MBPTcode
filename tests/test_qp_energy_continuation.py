@@ -51,7 +51,7 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.numerics.constants import (CD_NFREQ, HARTREE_TO_EV,
                                          LAPLACE_SCREENING_TOL)
 from src.SingleReference.GW.real_screening import ResidueRefused
@@ -162,7 +162,7 @@ def case(name):
     chain = ExcitedStateChain(
         mol, scf_factory, mf=mf,
         numerics=g1_numerics(mol, Numerics(isdf={'basis': rec['basis'], 'auxbasis': rec['auxbasis'], 'counts': rec['isdf']['counts'], 'n_start': rec['isdf']['n_start']},
-                                           qp={'residue_route': 'explicit'},
+                                           qp={'residue_route': 'explicit', **QP_SCHEME_D},
                                            quadrature={'ntau_gw': rec['cd_grid']['ntau_gw'], 'nfreq_cd': CD_NFREQ})))
     _CASES[name] = (mol, mf, chain.factors_at(mol, mf)[:2], chain, records)
     return _CASES[name]

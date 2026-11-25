@@ -1,15 +1,18 @@
 """The stages of a TADF run on the production BSE@GW chain, each a function
 of a `Run` that returns its record, and `run_tadf`, which runs them in order.
 
-    ground_minimum   s0    the ground-state minimum R0 on the declared mean
-                           field (in PCM at eps_static in a solvent); with
+    ground_minimum   s0    the ground-state minimum R0 of the declared
+                           ground state, E_KS of the mean field or
+                           E_HF + E_c^dRPA (in PCM at eps_static in a
+                           solvent); with
                            policies.r0 'input' the input geometry as it is,
                            recorded with no SCF, and taken by any later stage
                            without being asked for
     ground_modes     hess  the S0 Hessian at R0 and its normal modes:
                            pyscf's analytic Hessian of a density-fitted twin,
-                           or central differences of the declared mean
-                           field's force (`hessian_numerics`)
+                           or central differences of the declared ground
+                           state's force (the mean field's or
+                           E_HF + E_c^dRPA's, on `hessian_numerics`)
     vertical         vert  ONE shared evaluation at R0
                            (`StateManifold.evaluate`): both spectra, the
                            oscillator strengths, the spin-orbit table,
@@ -66,7 +69,11 @@ and every stage built on its minimum aside (`walk_again`: s0 takes every
 stage, s1 takes t1, vib and rate, t1 takes vib and rate) into
 unconverged/<stage>-<time>/, and the stage walks again from its start, as the
 solvated driver does (solvated.py, `_drop_unconverged`). A far start's
-chain ('s1_start_chain') is the far start's and stays.
+chain ('s1_start_chain') is the far start's and stays. A walk that ran out of
+steps on its way down is flagged 'walk_budget_exhausted_descending' instead
+(`excitations.still_descending`): a relaunch sets its stage aside but keeps
+'<stage>_progress' and geomeTRIC's files, and resumes the walk from its
+checkpoint with a fresh budget.
 
 Under ranks (`with distributed(comm):` around `run_tadf`) every rank runs
 the stages in lockstep and rank 0 writes; no stage takes a communicator.
@@ -74,7 +81,8 @@ the stages in lockstep and rank 0 writes; no stage takes a communicator.
 NUMERICAL FLAGS (the policy: refuse inputs, warn numerics). A
 numerical event does not stop the run: it is warned about and named in the
 stage record's `numerical_flags` ({flag: what it says}, empty when clean):
-'walk_not_converged' and 'refreeze_not_converged' of a walk (`relaxation_flags`),
+'walk_not_converged', 'walk_budget_exhausted_descending' and
+'refreeze_not_converged' of a walk (`relaxation_flags`),
 'saddle_check' where the saddle check did not end on a minimum,
 'hessian_asymmetric' where one of its finite-difference Hessians was,
 'scf_not_converged' (the count of SCFs the stage built that stopped short),
@@ -84,11 +92,17 @@ the stage raised (`numerical_flags.flag`), with its messages. The rate table gat
 every rate, adiabatic energy and dE_ST built on a flagged step says so.
 
 THE S0 HESSIAN (hess) is the analytic Hessian of a density-fitted twin, the
-central differences of the declared mean field's force, or an external file
+central differences of the declared ground state's force (E_KS: the mean
+field's, on `hessian_numerics`; E_HF + E_c^dRPA: the s0 walk's surface,
+`Run.ground_surface`, its mean fields on `hessian_numerics`, whose analytic
+Hessian does not exist, so the
+analytic-df route is refused for it), or an external file
 (`Policies.external_hessian`, an ORCA .hess, read as data by
 `duschinsky.read_orca_hessian`): its content must be the declared one and
 its geometry R0's, each atom within EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR, else
-the stage is refused. Every Huang-Rhys factor, reorganization energy and
+the stage is refused; under a ground state other than E_KS an external file
+(of a functional, at the minimum of another energy) is taken as given,
+warned about and flagged 'hess_ground_mismatch'. Every Huang-Rhys factor, reorganization energy and
 Franck-Condon sum of the rate table stands on these modes.
 
 SCHEME B (`Declaration.solvent_scheme` 'scheme-b-eq' or 'scheme-b-noneq',
@@ -162,40 +176,59 @@ state's minimum, as the solvated driver's (`solvated`) for 'eq'. The
 records keep the evaluation's own numbers under props['field_e0'] and
 props['field_omega'].
 
-A scheme-B surface writes no record of itself: a relaunch starts a new walk
-from the last accepted geometry of '<stage>_progress' (its optimizer Hessian,
-not nudged) on a surface built there, and goes on from a converged
-'<stage>_walked' on a surface built at its minimum, as the solvated driver
-does; the record holds `restarted_from`. Scheme B refuses what the loop does
-not run (`declaration.SCHEME_B_REFUSES`): another ground state than E_KS, an
-ISDF-K mean field, a span cut, a far start, the DF acceptance check, a
+A scheme-B surface writes its record into the walk's checkpoint
+(`SolvatedSurface.to_record`: its frozen chain, the orbitals that chain was
+built on, its SCF fit frames and what the loop carries), and the walk state
+keeps the run's SCF guess: a relaunch resumes the walk of
+'<stage>_progress' where it stood, on the surface it stood on
+(`Run.scheme_b_restored`), and goes on from a converged '<stage>_walked' on
+the surface it ended on. A checkpoint or stored walk without that record
+(written before) is refused by name, unless the launch asks for conventions
+frozen afresh where it resumes (--fresh-conventions-on-resume): a new walk
+from the last accepted geometry on a surface built there, flagged
+'walk_resumed_on_fresh_conventions', the record holding `restarted_from`. A
+state written between two refreeze passes rebuilds at the minimum, as the
+refreeze does. Scheme B refuses what the loop does
+not run (`declaration.SCHEME_B_REFUSES`): another ground state than E_KS, a
+span cut, a far start, the DF acceptance check, a
 Newton finish, a mean field converged above STATE_MODEL_SCF_GRAD_TOL, a
-non-equilibrium relaxed state, the UISC model, and a quasiparticle set
-selected at the geometry a chain is built at (admitted, adaptive): each
-scheme-B surface builds its own chain, so only a set fixed by orbital index
-(frontier, as the solvated driver's) keeps every surface of a run one model.
+non-equilibrium relaxed state, the UISC model, and the adaptive
+quasiparticle set, which its own chain selects.
+
+ONE QUASIPARTICLE SET (scheme B). Each scheme-B surface builds a chain of its
+own, and a set resolved on each one's spectrum (the admitted set is the pole
+condition on the mean field) could differ between surfaces whose energies
+the run combines. The run's first chain (R0, in S0's equilibrium charges)
+resolves the set, and every later chain -- the other spin, the walks, their
+refreezes, the evaluations at the minima, T2 and T3, a relaunch -- takes the
+same orbitals matched by overlap, re-keyed along each walk's accepted steps
+(`chain.CarriedQPSet`, kept in the store as 's0_qp_set'); an orbital that
+mixes into the set is absorbed and flagged, and the set is never resolved
+again.
 """
 import functools
 import hashlib
 import pathlib
 import time
-import warnings
 from dataclasses import asdict, replace
 from typing import Callable, NamedTuple
 
 import numpy as np
-from pyscf import gto
+from pyscf import df, gto
 
-from src.Base.numerical_flags import collecting, gathered
+from src.Base import progress
+from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR,
                                          HARTREE_TO_CM, HARTREE_TO_EV, HARTREE_TO_MEV,
-                                         HESSIAN_SCF_GRAD_TOL)
+                                         HESSIAN_SCF_GRAD_TOL, MB_PER_GB, PURITY_FLOOR)
 from src.Base.declaration import Excitation
+from src.Base.numerics.numerics import SolventNumerics
 from src.environments.environment import equilibrium_environment
 from src.Base.geometry.geometry import elements_of, molecule_at
 from src.Base.orbital_spaces import occupied_count
-from src.Base.pyscf.scf_convergence import WarmStart
+from src.Base.pyscf.scf_convergence import (WarmStart, restore_warm_start,
+                                            warm_start_record)
 from src.Base.factorization.separable_ri import (frame_turning_record, resolve_isdf_grid,
                                                  shell_tuple)
 from src.Base.utils.record_compat import stamp_unless
@@ -210,33 +243,48 @@ from src.gradients.gwbse.derivative_coupling import (analytic_coupling,
 from src.gradients.gwbse.state_manifold import StateManifold
 from src.photophysics import chain, df_check, rate_models, state_specific, uisc
 from src.photophysics.declaration import CONTINUATION_STAGES, ENERGY_STAGES
+from src.photophysics.rank_memory import (excited_step_estimate,
+                                          require_excited_step_fits)
+from src.photophysics.recipes import resolved_declaration
 from src.photophysics.minimum import (GW_BSE, GroundModes,
                                       from_gw_bse_record)
-from src.photophysics.records import (StageRefused, following, label, log,
+from src.Base.utils.timing import announce_stages
+from src.photophysics.records import (StageRefused, following, label, log, stamped,
                                       refreeze_summary, walk_fields)
 from src.photophysics.walks import checked_minimum, restart_from, walk_progress
 from src.gradients.gwbse.diagnostics import qp_bookkeeping
+from src.properties.characters import spectrum_symmetry
 from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import (grid_record, relaxation_fields,
                                         relaxation_flags, surface_of)
 from src.properties.hessian import (REFERENCE_FRAMES, numerical_hessian,
-                                    require_hessian_counts,
+                                    require_hessian_counts, surface_hessian,
                                     translation_residual)
 from src.properties.optimize import (relax, resolved_conv, saddle_test,
                                      surface_from_record, surface_record)
 from src.gradients.mean_field_surface import MeanFieldSurface
 from src.environments import solvation_loop as sl
 from src.gradients.solvated_surface import SolvatedSurface
+from src.photophysics.store import StoreRefused
+from src.photophysics import duschinsky_rates
 from src.properties.spin_orbit import declared_operator, spin_orbit_couplings
-from src.properties.spin_vibronic import (merge_scf_flags,
-                                          condon_element, spin_vibronic_coupling)
+from src.properties.spin_vibronic import (complete_derivatives, condon_element,
+                                          element_requests, merge_scf_flags,
+                                          spin_vibronic_coupling)
 from src.gradients.surface import lockstep_geometry
-from src.gradients.surface import driven_chain, followed_root
-from src.gradients.gwbse.surface_factory import reference_mean_field
+from src.gradients.surface import driven_chain, followed_root, protocol_member
+from src.gradients.gwbse.surface_factory import (numerics_read_by,
+                                                 reference_mean_field)
 from src.properties.vibronic import normal_modes
 
 #: The stages in the order they run ('vib' is the UISC model's alone).
 STAGE_ORDER = ('s0', 'hess', 'vert', 's1', 't1', 'vib', 'rate')
+#: The parts of an excited-state evaluation the log announces as they start
+#: and end (`timing.announce_stages`): the loop's SCF, the chain's
+#: factorization, the factors at a geometry, the static screening, the
+#: quasiparticle set and the Casida (BSE) solve.
+PROGRESS_STAGES = ('loop_scf', 'chain_factorization', 't_factors',
+                   't_screening', 't_qp', 't_casida')
 #: The stages whose geometry the ISDF-vs-DF acceptance check reads.
 CHECKED_STAGES = ('vert', 's1', 't1')
 
@@ -249,6 +297,20 @@ def scf_stamp(numerics):
     for name in ('test_set', 'pivot_points'):
         stamp_unless(record, name, record.get(name))
     return record
+
+
+# the solvent fields of the loop's starts (SolventNumerics.loop_multi_start,
+# loop_start_spread): they move the scheme-B vertical alone (`Stamps`)
+LOOP_START_FIELDS = ('loop_multi_start', 'loop_start_spread')
+
+
+def without_loop_starts(numerics):
+    """`numerics` with the loop's start fields at their defaults: what every
+    stamp but the vertical's is a function of, so every stamp written before
+    the fields existed stays what it was."""
+    default = SolventNumerics()
+    return replace(numerics, solvent=replace(
+        numerics.solvent, **{k: getattr(default, k) for k in LOOP_START_FIELDS}))
 
 
 class Stamps:
@@ -272,9 +334,18 @@ class Stamps:
         # each stamped only away from what its absence means
         # (record_compat.STAGE_STAMP_ABSENT)
         stamp_unless(ground, 'r0', d.policies.r0)
+        # R0 is the minimum of the declared E_0: a ground row with a chain
+        # stamps the part of the Numerics it reads (E_KS stamps nothing new)
+        row = chain.ground_row(d)
+        stamp_unless(ground, 'ground_state',
+                     None if row.cls is MeanFieldSurface else
+                     {'ground': d.ground,
+                      'numerics': numerics_read_by(row, n).identity()})
         stamp_unless(ground, 'solvent_scheme',
                      {'scheme': d.solvent_scheme,
-                      'loop': n.to_record()['solvent']} if d.scheme_b else None)
+                      'loop': {k: v for k, v in n.to_record()['solvent'].items()
+                               if k not in LOOP_START_FIELDS}}
+                     if d.scheme_b else None)
         hess = dict(ground, hessian=d.policies.hessian)
         if d.policies.hessian == 'external':
             hess['external_hessian'] = d.policies.external_hessian.sha256
@@ -289,13 +360,24 @@ class Stamps:
                         fd_hessian={'pair_layout': 'reference',
                                     'frames': REFERENCE_FRAMES})
         partial = stamp_unless({}, 'properties', d.policies.properties)
-        vert = dict(ground, numerics=n.identity(), **partial,
-                    factors=chain.grid_content(n.isdf.level, mol),
-                    kernel=d.kernel, ground=d.ground,
-                    qp_states=asdict(d.qp_states),
-                    states=(d.singlet, d.triplet, d.n_states))
+        # the loop's starts move the vertical's triplet loop alone: stamped
+        # there, where several are asked for, and left out of every stamp
+        # the walks and later stages inherit
+        realization = getattr(d, 'realization', 'isdf')
+        partial = stamp_unless(partial, 'realization', realization)
+        common = dict(ground, numerics=without_loop_starts(n).identity(),
+                      **partial,
+                      factors=(chain.grid_content(n.isdf.level, mol)
+                               if realization == 'isdf' else None),
+                      kernel=d.kernel, ground=d.ground,
+                      qp_states=asdict(d.qp_states),
+                      states=(d.singlet, d.triplet, d.n_states))
+        vert = dict(common, **({} if not n.solvent.loop_multi_start else
+                               {'loop_starts': {
+                                   'multi': True,
+                                   'spread': n.solvent.loop_start_spread}}))
         p = d.policies
-        walk = dict(vert, solvation=d.solvation, nudge_bohr=p.nudge_bohr,
+        walk = dict(common, solvation=d.solvation, nudge_bohr=p.nudge_bohr,
                     refreeze=p.refreeze, saddle_check=p.saddle_check,
                     far_start=(None if p.far_start is None
                                else p.far_start.sha256()),
@@ -304,6 +386,8 @@ class Stamps:
         # the T1 single point's geometry, for every stage that reads t1
         tda = ({} if p.tda_t1_minimum is None
                else {'tda_t1_minimum': p.tda_t1_minimum.sha256()})
+        # where the T1 walk starts, for every stage that reads t1
+        tda = stamp_unless(tda, 't1_start', p.t1_start)
         t1 = dict(walk, **tda)
         vib = dict(walk, hess=hess, rate_model=asdict(d.rate_model), **tda)
         rate = dict(vib, temperature=d.temperature,
@@ -331,8 +415,12 @@ class Run:
     use (`span`): a run that stops before its first SCF (a dry run) probes
     nothing."""
 
-    def __init__(self, declaration, store, max_memory):
+    def __init__(self, declaration, store, max_memory, fresh_conventions=False):
         d = declaration
+        #: A launch's opt-in to resume a scheme-B walk whose checkpoint keeps
+        #: no surface record (written before scheme-B surfaces kept one) on
+        #: conventions frozen afresh where it resumes (`refused_without_record`)
+        self.fresh_conventions = bool(fresh_conventions)
         self.declaration, self.store = d, store
         self.max_memory = int(max_memory)
         self.mol_in = gto.M(atom=d.system.atom, basis=d.system.basis,
@@ -388,31 +476,63 @@ class Run:
         GW-BSE state models on the declared chain (`chain.DeclaredChain`),
         their mean field configured from the declaration and converged by
         each model in its charges, warm-started where the declaration says,
-        and the loop's tolerances the declaration's Numerics."""
+        and the loop's tolerances the declaration's Numerics; every loop logs
+        each cycle."""
         d = self.declaration
         make_state = self.loop_states({'singlet': d.singlet - 1,
                                        'triplet': d.triplet - 1})
-        return chain.reaction_field(d), make_state, {'numerics': d.numerics}
+        # one log line per loop cycle (cycle, G, max|dq|, |dG|), so a loop
+        # that stalls shows in the run's log within its first cycles
+        return chain.reaction_field(d), make_state, {'numerics': d.numerics,
+                                                     'log': log}
 
-    def loop_states(self, roots):
+    @functools.cached_property
+    def qp_carried(self):
+        """The run's one quasiparticle set over its scheme-B surfaces
+        (`chain.CarriedQPSet`), kept in the store as 's0_qp_set' and read
+        back by a relaunch."""
+        name = 's0_qp_set'
+
+        def save(record):
+            self.write(name, record)
+        if self.reusable(name):
+            return chain.CarriedQPSet.from_record(self.read(name), self.mol_in,
+                                                  save=save)
+        return chain.CarriedQPSet(save=save)
+
+    def loop_states(self, roots, absorbed=None):
         """`state_specific.gwbse_states` of scheme B (`loop`) with the
-        zero-based `roots` of each spin."""
+        zero-based `roots` of each spin; absorbed: {kind: orbital groups}
+        the first model of that kind takes in. Every model's SCF keeps the
+        run's count of orbitals (`span`): scheme B declares no cut, but pyscf
+        drops the near-null overlap directions inside each SCF, and a count
+        taken anew at each geometry changes along a walk where an eigenvalue
+        crosses its threshold; the run counts that cut once, at its input
+        geometry (`chain.span_choice`)."""
         d = self.declaration
         make_scf = chain.mean_field_factory(
             d.reference, d.numerics, self.max_memory, self.histories,
             finish=d.policies.scf_finish, warm_start=self.warm_start,
-            span=(None, None), surface_route=d.numerics.scf.route,
+            span=((self.span['n_kept'], self.span['cut'])
+                  + ((self.span['by'],) if 'by' in self.span else ())),
             converge=False)
         return state_specific.gwbse_states(
             make_scf, d.numerics, d.kernel == 'bse-tda', roots=roots,
-            build_chain=chain.DeclaredChain(d), lr=d.scheme_b_lr)
+            build_chain=chain.DeclaredChain(d, self.qp_carried),
+            lr=d.scheme_b_lr,
+            absorbed=absorbed)
 
-    def loop_surface(self, kind, mol, where):
+    def loop_surface(self, kind, mol, where, absorbed=()):
         """The scheme-B surface of `kind` ('S0', 'singlet', 'triplet') whose
         first evaluation is at `mol`: G_eq, or for an excited state of a
         non-equilibrium scheme G_neq(X | S0) (module docstring); `where`
-        names it in the log."""
+        names it in the log; absorbed: the orbital groups its first chain
+        takes in (`vert_absorbed`)."""
         make_field, make_state, loop_kw = self.loop
+        if absorbed:
+            make_state = self.loop_states({'singlet': self.declaration.singlet - 1,
+                                           'triplet': self.declaration.triplet - 1},
+                                          {kind: absorbed})
         noneq = self.declaration.scheme_b_noneq and kind != 'S0'
         return SolvatedSurface(mol, make_field, make_state(kind),
                                label=f'{kind} {self.declaration.environment}'
@@ -421,22 +541,65 @@ class Run:
                                final_grad_max=resolved_conv(None)['opt_grad_max'],
                                **loop_kw)
 
+    def vert_absorbed(self, key, mol):
+        """The orbital groups the vertical's loops of state `key` rebuilt its
+        surface with at R0 (the vert record's `loop_refreezes`), merged where
+        they overlap, for a walk whose first geometry is R0 (`mol`): a walk
+        that starts there takes them in at once instead of finding the
+        mixing again; () elsewhere, or with no such record."""
+        if not self.store.has('vert') or not np.array_equal(
+                np.asarray(mol.atom_coords()),
+                np.asarray(self.mol0.atom_coords())):
+            return ()
+        loops = (self.read('vert').get('loop_refreezes') or {}).get(
+            label(key), {})
+        groups = [set(int(p) for p in g) for events in loops.values()
+                  for e in events if e.get('refrozen') for g in e['absorbed']]
+        merged = []
+        for g in groups:
+            for m in [m for m in merged if m & g]:
+                merged.remove(m)
+                g |= m
+            merged.append(g)
+        return tuple(tuple(sorted(g)) for g in sorted(merged, key=min))
+
     # ------------------------------------------------------------ helpers
+    def ground_surface(self, mol, factory=None):
+        """E_0's surface of the declaration at `mol`, the one the s0 walk
+        relaxes: the declared ground state (`chain_spec`), so that R0 is the
+        minimum of the E_0 the excited stages add Omega to. E_KS is the run's
+        mean field on its own Numerics; a ground row with a chain (dRPA:
+        E_HF + E_c^dRPA) on the part of the declaration's Numerics it reads,
+        its grid resolved as the excited surfaces' ground half resolves it.
+        factory: the mean fields' (the run's by default; the numerical
+        Hessian's on `hessian_numerics`)."""
+        d = self.declaration
+        row = chain.ground_row(d)
+        if row.cls is MeanFieldSurface:
+            return MeanFieldSurface(mol, self.factory, environment=self.env,
+                                    numerics=d.numerics)
+        return surface_of(self.spec, None, mol, factory or self.factory)
+
     def mean_field_factory(self, numerics, warm_start=None, span=None):
         """`chain.mean_field_factory` of this run on `numerics` (the run's
         own, or one derived from it), with its finish, in `span` (n_kept,
-        cut), by default the run's own."""
+        cut, by: `isdf_jk.span_confined`), by default the run's own."""
         d = self.declaration
         if span is None:
-            span = (self.span['n_kept'], self.span['cut'])
+            span = ((self.span['n_kept'], self.span['cut'])
+                    + ((self.span['by'],) if 'by' in self.span else ()))
         return chain.mean_field_factory(
             d.reference, numerics, self.max_memory, self.histories,
-            finish=d.policies.scf_finish, warm_start=warm_start, span=span,
-            surface_route=d.numerics.scf.route)
+            finish=d.policies.scf_finish, warm_start=warm_start, span=span)
 
     def write(self, name, record):
         """`record` under `name`, with the run's solvent scheme in it (every
-        record names the scheme it was computed in)."""
+        record names the scheme it was computed in). The run's
+        quasiparticle set is kept first once its first chain has settled it
+        (`chain.CarriedQPSet.settle`), so a relaunch past this record reads
+        it."""
+        if 'qp_carried' in self.__dict__:
+            self.qp_carried.settle()
         record = dict(record, solvent_scheme=self.declaration.solvent_scheme)
         self.store.write(name, record, self.stamp(name))
 
@@ -497,18 +660,21 @@ class Run:
                     out.append(k)
         return tuple(out)
 
-    def reference(self, gradients=(), couplings=(), relaxed=True):
+    def reference(self, gradients=(), couplings=(), relaxed=True,
+                  elements=None):
         """The chain at R0 and one evaluation there, which freezes the
         conventions every later evaluation reads: the relaxed states'
         declaration, or with relaxed=False the vertical one (they are one
         declaration in the gas phase)."""
         spec = self.relaxed_spec if relaxed else self.spec
         mol0 = self.mol0
-        mf0 = reference_mean_field(mol0, self.factory, spec.environment)
+        mf0 = reference_mean_field(mol0, self.factory, spec.environment,
+                                   self.declaration.numerics)
         excited = self.excited_at(spec, mol0, mf0, self.selected_partition())
         man = StateManifold(excited, states=self.manifold_states(
             self.s_key, self.t_key))
-        ev = man.evaluate(mol0, mf0, gradients=gradients, couplings=couplings)
+        ev = man.evaluate(mol0, mf0, gradients=gradients, couplings=couplings,
+                          elements=elements)
         self.partition = man.driven.resolved.qp_partition
         if spec is self.relaxed_spec:
             self.frozen = man.driven
@@ -541,7 +707,8 @@ class Run:
         chain. The chain's record is kept in 's1_start_chain', from which a
         later launch's T1 rebuild starts."""
         spec = self.relaxed_spec
-        mf = reference_mean_field(mol, self.factory, spec.environment)
+        mf = reference_mean_field(mol, self.factory, spec.environment,
+                                  self.declaration.numerics)
         man = self.manifold(self.s_key, self.t_key, chain=driven_chain(
             self.excited_at(spec, mol, mf)))
         man.evaluate(mol, mf)
@@ -580,7 +747,30 @@ class Run:
         chain_ = man.driven
         if chain_.resolved.qp_partition is None:
             return None
-        return chain_.posteriori_check(ev.mol, ev.mf, ev.spectrum, (key,))
+        return chain_.selection.posteriori_check(ev.mol, ev.mf, ev.spectrum, (key,))
+
+    def soc_elements(self, s_key, t_key):
+        """The `StateManifold.evaluate(elements=)` of a geometry whose
+        properties read the spin-orbit derivatives of <S|H_SO|T> and
+        <S|H_SO|T+1> (`geometry_properties`): their complete derivative's
+        amplitude responses on the Tamm-Dancoff kernel, None on the full BSE
+        (whose properties keep the two-path model, flagged)."""
+        d = self.declaration
+        if d.kernel != 'bse-tda':
+            return None
+        return element_requests(declared_operator(d.numerics),
+                                soc_pairs(s_key, t_key))
+
+    def minimum_requests(self, s_key, t_key):
+        """(couplings, elements, all) of the evaluation at a walk's minimum:
+        under policies.properties 'all' the couplings to the next singlet
+        and triplet and the spin-orbit elements (`soc_elements`); under
+        'energies' none, and the record keeps the energies, oscillator
+        strengths and dipoles alone (`geometry_properties`)."""
+        if self.declaration.policies.properties != 'all':
+            return (), None, False
+        return ((following(*s_key), following(*t_key)),
+                self.soc_elements(s_key, t_key), True)
 
     def manifold(self, *keys, chain=None):
         """A fresh manifold over the reported roots and `keys`, its own
@@ -601,7 +791,8 @@ class Run:
         if chain_ is None:
             spec = self.relaxed_spec
             mf0 = reference_mean_field(self.mol0, self.factory,
-                                       spec.environment)
+                                       spec.environment,
+                                       self.declaration.numerics)
             chain_ = driven_chain(self.excited_at(
                 spec, self.mol0, mf0, self.selected_partition()))
         if qp_floor is None:
@@ -652,13 +843,18 @@ class Run:
         a new walk from its geometry and Hessian, not nudged, on the surface
         handed in (built there, `resumable`), its progress kept under the
         first walk's start; its root is read at the minimum
-        (`scheme_b_minimum`) and comes back None."""
+        (`scheme_b_minimum`) and comes back None. A state written between two
+        refreeze passes (`optimize.minimum_state`) is not walked again: the
+        loop goes on at its next pass from that minimum."""
         d = self.declaration
         p = d.policies
         given = {} if hess_init is None else {'hess_init': hess_init}
         start = np.array(mol.atom_coords(), float)
         nudge, restarted = p.nudge_bohr, None
-        if d.scheme_b and resume is not None and resume.get('surface') is None:
+        # a state between two refreeze passes takes the loop up at its next
+        # pass, on the surface built at its minimum (`resumed_refreeze`)
+        if d.scheme_b and resume is not None and resume.get('surface') is None \
+                and not resume.get('rebuild'):
             mol, hessian, restarted = restart_from(resume, self.molecule_at)
             if hessian is not None:
                 given['hess_init'] = hessian
@@ -670,10 +866,12 @@ class Run:
                                 else None)
 
         def checkpoint(state):
-            self.write(f'{stage}_progress', {'start_bohr': start,
-                                             'state': state})
+            # the run's SCF guess rides with the walk state, so a resumed
+            # walk's next SCF starts from the density this one's would
+            self.write(f'{stage}_progress', {'start_bohr': start, 'state': dict(
+                state, scf_warm_start=warm_start_record(self.warm_start))})
         # the view carries the evaluation's own root-following entries
-        before = len(getattr(surface, 'follow_log', None) or [])
+        before = len(protocol_member(surface, 'follow_log') or [])
         mol_opt, info = relax(surface, mol, engine=p.engine,
                               verbose=self.store.root_rank,
                               refreeze=int(p.refreeze),
@@ -685,7 +883,7 @@ class Run:
             info['restarted_from'] = restarted
         # one root-following entry per forward pass the first walk ran: one
         # fewer than its evaluations when the first point was handed over
-        log_ = getattr(surface, 'follow_log', None) or []
+        log_ = protocol_member(surface, 'follow_log') or []
         info['first_point_replayed'] = (len(log_) - before
                                         == len(info.get('history') or []) - 1)
         # the root is the last walk's, followed on its own surface at the
@@ -706,17 +904,66 @@ class Run:
         return surface_from_record(record, self.mol_in, self.factory,
                                    environment=self.relaxed_spec.environment)
 
+    def scheme_b_restored(self, stage, record, at, where):
+        """The scheme-B surface of `stage` built at `at` with `record` (a
+        surface record a checkpoint kept, `SolvatedSurface.to_record`) taken
+        in: the walk goes on on the conventions it froze."""
+        return self.loop_surface(stage_kind(stage), at, where).restore(record)
+
+    def refused_without_record(self, stage, what):
+        """A scheme-B `what` of `stage` that keeps no surface record (written
+        before scheme-B surfaces kept one): refused, since a surface built
+        where it resumes freezes its conventions there and the walk would go
+        on on another surface; with the launch's `fresh_conventions` opt-in
+        warned about, flagged 'walk_resumed_on_fresh_conventions' and
+        allowed."""
+        text = (f'{stage}: the {what} keeps no surface record, so a surface '
+                f'built where it resumes would freeze its conventions there '
+                f'(another surface than the walk stood on)')
+        if not self.fresh_conventions:
+            raise StageRefused(
+                text + '; relaunch with --fresh-conventions-on-resume to go on '
+                'on conventions frozen afresh (recorded and flagged), or set '
+                'the stage aside to walk it again')
+        flag('walk_resumed_on_fresh_conventions',
+             text + '; going on on conventions frozen afresh there, as the '
+             'launch asked (--fresh-conventions-on-resume)', RuntimeWarning,
+             stacklevel=3)
+
     def resumable(self, stage, start):
         """(surface, state) of a walk '<stage>_progress' resumes from
-        `start`, the surface rebuilt from the state's record; None."""
+        `start`, the surface rebuilt from the state's record; None. The
+        run's SCF guess is put back to the one the walk state kept."""
         state = self.progress(stage, start)
+        if state is not None:
+            restore_warm_start(self.warm_start, state.get('scf_warm_start'))
+        if state is not None and state['surface'] is not None and \
+                self.declaration.scheme_b:
+            # a state between two passes holds the surface of the pass before,
+            # which the refreeze pass rebuilds at its minimum, as in one launch
+            at = self.molecule_at(np.asarray(state['coords'], float))
+            log(f'{stage}: resuming the walk in pass {state["pass"]} after '
+                f'{len(state["history"])} evaluations '
+                f'({self.store.path(stage + "_progress")}), on the surface it '
+                f'stood on'
+                + (', its refreeze pass from the minimum'
+                   if state.get('rebuild') else ''))
+            return self.scheme_b_restored(stage, state['surface'], at,
+                                          'resume'), state
         if state is not None and state['surface'] is None and \
                 self.declaration.scheme_b:
             at = self.molecule_at(np.asarray(state['coords'], float))
-            log(f'{stage}: a new walk from the last accepted geometry of '
-                f'pass {state["pass"]} after {len(state["history"])} '
-                f'evaluations ({self.store.path(stage + "_progress")}), on a '
-                f'surface built there')
+            if not state.get('rebuild'):
+                self.refused_without_record(stage, 'walk checkpoint')
+            if state.get('rebuild'):
+                log(f'{stage}: refreeze pass {state["pass"]} from the stored '
+                    f'minimum of the pass before '
+                    f'({self.store.path(stage + "_progress")})')
+            else:
+                log(f'{stage}: a new walk from the last accepted geometry of '
+                    f'pass {state["pass"]} after {len(state["history"])} '
+                    f'evaluations ({self.store.path(stage + "_progress")}), '
+                    f'on a surface built there')
             return self.loop_surface(stage_kind(stage), at, 'restart'), state
         if state is None or state['surface'] is None:
             return None
@@ -742,7 +989,15 @@ class Run:
         if not self.store.has(name):
             return None
         held = self.read(name)
+        if held['surface'] is not None and self.declaration.scheme_b:
+            mol = self.molecule_at(held['coords_bohr'])
+            log(f'{stage}: the walk is stored ({self.store.path(name)}); '
+                f'resuming at its minimum on the surface it ended on')
+            return (mol, held['info'], held['root'],
+                    self.scheme_b_restored(stage, held['surface'], mol,
+                                           'minimum'))
         if held['surface'] is None and self.declaration.scheme_b:
+            self.refused_without_record(stage, 'stored walk')
             mol = self.molecule_at(held['coords_bohr'])
             log(f'{stage}: the walk is stored ({self.store.path(name)}); '
                 f'resuming at its minimum on a surface built there')
@@ -771,7 +1026,9 @@ class Run:
             return mol, info, root, final, None
         name = stage.upper()
         flags = info.get('numerical_flags') or {}
-        if flags.get('walk_not_converged') or flags.get('tda_minimum_single_point'):
+        if (flags.get('walk_not_converged')
+                or flags.get('walk_budget_exhausted_descending')
+                or flags.get('tda_minimum_single_point')):
             log(f'{stage}: no saddle check, the walk did not relax')
             return mol, info, root, final, {
                 'status': 'not run: the walk did not relax'}
@@ -818,7 +1075,9 @@ class Run:
         HESSIAN_SCF_GRAD_TOL, whichever is tighter; the run's own where they
         already are that (a density-fitted run at or above the ceiling)."""
         d = self.declaration
-        scf = {'route': 'df', 'grid_level': None,
+        # without the ISDF-K mean field's own fit, which a fitted twin has not
+        scf = {'route': 'df', 'grid_level': None, 'test_set': None,
+               'pivot_points': None,
                'conv_tol_grad': min(d.numerics.scf.conv_tol_grad,
                                     HESSIAN_SCF_GRAD_TOL)}
         twin = (d.numerics
@@ -829,7 +1088,7 @@ class Run:
 
         def build():
             factory = self.mean_field_factory(twin)
-            mf = chain.solvated(self.env, factory)(self.mol0)
+            mf = chain.solvated(self.env, factory, twin)(self.mol0)
             from src.environments.pcm_derivatives import require_pyscf_pcm_hessian_fits
             require_pyscf_pcm_hessian_fits(mf)
             return np.asarray(mf.Hessian().kernel())
@@ -951,13 +1210,33 @@ def merged_flags(*parts):
 
 
 # ------------------------------------------------------------ properties
+def soc_pairs(s_key, t_key):
+    """The two spin-orbit elements whose derivatives a geometry's
+    properties hold: <S|H_SO|T> and <S|H_SO|T+1> (the T2 channel's)."""
+    return ((s_key, t_key), (s_key, following(*t_key)[1]))
+
+
+#: The record's name of each spin-orbit derivative model
+#: (`geometry_properties`'s 'soc_dv_model').
+SOC_DV_MODELS = ('complete', 'two-path')
+
+
 def geometry_properties(ev, s_key, t_key, n_states, derivatives=True,
                         spin_orbit=True, *, numerics):
     """Everything a rate needs at one geometry, off ONE evaluation: the
     energies of every reported root, the oscillator strengths and transition
     dipoles, the spin-orbit table, d(S0, S), d(S, S+1), d(T, T+1) and the
-    second-order derivative of <S|H_SO|T> through S+1, T+1 and the ground
-    state, with the couplings' `scf_flags` (empty when clean).
+    derivative of <S|H_SO|T> and of <S|H_SO|T+1> (the T2 channel's,
+    'soc_dv_up_cart'), with the couplings' `scf_flags` (empty when clean).
+
+    The derivatives are complete ('soc_dv_model' 'complete',
+    `spin_vibronic.complete_derivatives`) where the evaluation folded their
+    amplitude responses (`Run.soc_elements`, the Tamm-Dancoff kernel), their
+    four parts in 'soc_dv_parts' / 'soc_dv_up_parts' and the operator
+    difference's steps in 'soc_dv_numerics'; the paths through S+1 and T+1
+    (T for the T2 channel) stay in 'soc_dv_paths' / 'soc_dv_up_paths' as a
+    breakdown. On the full BSE they are the two-path sums ('two-path'),
+    warned about and flagged 'herzberg_teller_two_path'.
 
     derivatives=False (an evaluation with no adjoint, the continuation's):
     the energies, oscillator strengths, spin-orbit table and |V(S, T)|, and
@@ -989,12 +1268,14 @@ def geometry_properties(ev, s_key, t_key, n_states, derivatives=True,
     if soc is None:
         return dict(common, d_ground=None, nac=None, soc_v0=None,
                     soc_v0_vector=None, soc_dv_cart=None, soc_dv_paths=None,
-                    scf_flags=[])
+                    soc_dv_up_cart=None, soc_dv_up_paths=None, scf_flags=[],
+                    **NO_SOC_DV)
     if not derivatives:
         v0, v0_vector = condon_element(ev, soc['h_mo'], s_key, t_key)
         return dict(common, d_ground=None, nac=None, soc_v0=v0,
                     soc_v0_vector=v0_vector, soc_dv_cart=None,
-                    soc_dv_paths=None, scf_flags=[])
+                    soc_dv_paths=None, soc_dv_up_cart=None,
+                    soc_dv_up_paths=None, scf_flags=[], **NO_SOC_DV)
     s_next, t_next = following(*s_key)[1], following(*t_key)[1]
     d01, diags = analytic_ground_coupling(None, s_key, evaluation=ev)
     # the couplings' mean-field flags (above scf_force_tol, warned about and
@@ -1002,16 +1283,70 @@ def geometry_properties(ev, s_key, t_key, n_states, derivatives=True,
     scf = merge_scf_flags([], diags.get('scf_flags'))
     nac = {}
     for m, k in ((s_key, s_next), (t_key, t_next)):
+        # one property among many: a pair below COUPLING_GAP_MIN is NaN and
+        # flagged, and the record carries on (a rate refuses it there)
         nac[f'{label(m)}-{label(k)}'], diags = analytic_coupling(
-            None, m, k, evaluation=ev)
+            None, m, k, evaluation=ev, below_gap='undefined')
         merge_scf_flags(scf, diags.get('scf_flags'))
+    pairs = soc_pairs(s_key, t_key)
+    labels = getattr(ev, 'element_response', {})
+    complete = (complete_derivatives(ev, pairs, numerics)
+                if any(k[0] == 'soc_element' for k in labels) else None)
+    if complete is None:
+        flag('herzberg_teller_two_path',
+             f'the spin-orbit derivatives at {label(s_key)} are the two-path '
+             f'sums (through {label(s_next)} and {label(t_next)}): the '
+             f'complete derivative is the Tamm-Dancoff element\'s, and this '
+             f'evaluation folded none (full BSE); its Herzberg-Teller terms '
+             f'are truncated', RuntimeWarning)
+    kw = ({} if complete is None else
+          {'direct': 'complete', 'numerics': numerics, 'complete': complete})
     sv = spin_vibronic_coupling(ev, soc['h_mo'], s_key, t_key,
                                 singlet_paths=(s_next,),
-                                triplet_paths=(t_next,))
+                                triplet_paths=(t_next,),
+                                below_gap='undefined', **kw)
     merge_scf_flags(scf, sv.get('scf_flags'))
+    # the crossing with the triplet above, <S|H_SO|T+1>, through S+1 and T
+    # (couplings already in the evaluation): the T2 channel's derivative
+    up = spin_vibronic_coupling(ev, soc['h_mo'], s_key, t_next,
+                                singlet_paths=(s_next,),
+                                triplet_paths=(t_key,),
+                                below_gap='undefined', **kw)
+    merge_scf_flags(scf, up.get('scf_flags'))
+    dv_fields = (dict(NO_SOC_DV, soc_dv_model='two-path') if complete is None else
+                 {'soc_dv_model': 'complete', 'soc_dv_parts': sv['parts'],
+                  'soc_dv_up_parts': up['parts'],
+                  'soc_dv_numerics': {
+                      'operator': sv['operator_numerics'],
+                      'response': {f'{label(p[0])}-{label(p[1])}':
+                                   {f'{side}{eta}': info for (side, eta), info
+                                    in complete[p]['response'].items()}
+                                   for p in pairs}}})
     return dict(common, d_ground=d01, nac=nac, soc_v0=sv['v0'],
                 soc_v0_vector=sv['v0_vector'], soc_dv_cart=sv['dv_cart'],
-                soc_dv_paths=sv['paths'], scf_flags=scf)
+                soc_dv_paths=sv['paths'], soc_dv_up_cart=up['dv_cart'],
+                soc_dv_up_paths=up['paths'], scf_flags=scf, **dv_fields)
+
+
+#: The derivative-model fields of `geometry_properties` where it holds no
+#: complete derivative.
+NO_SOC_DV = {'soc_dv_model': None, 'soc_dv_parts': None,
+             'soc_dv_up_parts': None, 'soc_dv_numerics': None}
+
+
+def report_symmetry(labels):
+    """One log line per spin: the vert record's root irreps at R0 in the
+    solver's order (`characters.spectrum_symmetry`), where R0 has a point
+    group."""
+    if labels is None:
+        log('vert: R0 has no point-group symmetry; no root irreps recorded')
+        return
+    for spin in ('singlet', 'triplet'):
+        if spin in labels:
+            log(f'vert {spin} irreps in {labels["group"]}: ' + ', '.join(
+                f'{r["irrep"]}' + ('' if r['purity'] >= PURITY_FLOOR else
+                                   f'({r["purity"]:.2f})')
+                for r in labels[spin]))
 
 
 def report_properties(where, props):
@@ -1040,6 +1375,24 @@ def report_properties(where, props):
         f'cm^-1/Bohr; max |d_0S| {np.abs(props["d_ground"]).max():.3e}; '
         + ', '.join(f'max |d {k}| {np.abs(v).max():.3e}'
                     for k, v in props['nac'].items()))
+    for name, parts_key, total_key in (
+            ('<S|H_SO|T>', 'soc_dv_parts', 'soc_dv_cart'),
+            ('<S|H_SO|T+1>', 'soc_dv_up_parts', 'soc_dv_up_cart')):
+        parts = props.get(parts_key)
+        if not parts:
+            continue
+        held = {p: np.asarray(v, float) for p, v in parts.items()}
+        residual = np.abs(sum(held.values())
+                          - np.asarray(props[total_key], float)).max()
+        log(f'    d{name}/dR ({props["soc_dv_model"]}), max |part| cm^-1/Bohr; '
+            f'|sum of parts - total| {residual * HARTREE_TO_CM:.1e}')
+        steps = (props.get('soc_dv_numerics') or {}).get('operator') or {}
+        for p, v in held.items():
+            term = steps.get(p[len('operator_'):]) if p.startswith('operator_') else None
+            log(f'      {p:22s} {np.abs(v).max() * HARTREE_TO_CM:.6f}'
+                + ('' if term is None else
+                   f'  ({term["term"]}, Richardson {term["richardson_steps_bohr"]} Bohr, '
+                   f'floor {term["floor_relative"]} of itself)'))
 
 
 def surface_fields(manifold, mol, span):
@@ -1057,8 +1410,9 @@ def surface_fields(manifold, mol, span):
 
 # ---------------------------------------------------------------- stages
 def ground_minimum(run):
-    """s0: the ground-state minimum R0 on the declared mean field (under
-    scheme B G_eq(S0) of the loop); sets `run.mol0`. Returns the record."""
+    """s0: the ground-state minimum R0 of the declared ground state (E_KS of
+    the mean field, or E_HF + E_c^dRPA: `Run.ground_surface`; under scheme B
+    G_eq(S0) of the loop); sets `run.mol0`. Returns the record."""
     d = run.declaration
     if run.reusable('s0'):
         record = run.read('s0')
@@ -1072,12 +1426,12 @@ def ground_minimum(run):
         surface = run.loop_surface('S0', run.mol_in, 'R0')
         given = {'nudge': 0.0}
     else:
-        surface = MeanFieldSurface(run.mol_in, run.factory,
-                                   environment=run.env)
+        surface = run.ground_surface(run.mol_in)
         given = {}
     log(f's0: relaxing the ground state, {run.mol_in.natm} atoms, nao '
-        f'{run.mol_in.nao_nr()}, {d.reference}/{run.mol_in.basis} '
-        f'{d.mean_field_name}, {d.environment} ({d.solvent_scheme})')
+        f'{run.mol_in.nao_nr()}, E_0 {d.ground} on {d.reference}/'
+        f'{run.mol_in.basis} {d.mean_field_name}, {d.environment} '
+        f'({d.solvent_scheme})')
     mol, info = relax(surface, run.mol_in, engine=d.policies.engine,
                       verbose=run.store.root_rank, **given)
     if d.scheme_b:
@@ -1126,18 +1480,35 @@ def ground_modes(run):
     t0 = time.time()
     route = d.policies.hessian
     info = {}
-    if route == 'numerical':
+    on_mean_field = chain.ground_row(d).cls is MeanFieldSurface
+    if route == 'numerical' and not on_mean_field:
+        # the force of the E_0 R0 minimizes, on the surface the walk took;
+        # each displaced force kept as it is computed, read back on restart
+        log(f'hess: {6 * run.mol0.natm} displaced forces of E_0 '
+            f'({d.ground}) at R0')
+        fd = run.mean_field_factory(d.hessian_numerics, warm_start=WarmStart())
+        hess = surface_hessian(run.ground_surface(run.mol0, fd), run.mol0,
+                               verbose=run.store.root_rank, info=info,
+                               cache_dir=run.store.path('hess_forces'))
+    elif route == 'numerical':
         fd = run.mean_field_factory(d.hessian_numerics, warm_start=WarmStart())
         # mpi_map is the builtin map outside a distribution
         map_fn = functools.partial(mpi_map, comm=current_comm())
         log(f'hess: {6 * run.mol0.natm} displaced forces on '
             f'{d.hessian_numerics.scf.grid_level}, {n_ranks()} at a time')
-        hess = numerical_hessian(run.mol0, chain.solvated(run.env, fd),
+        hess = numerical_hessian(run.mol0, chain.solvated(run.env, fd,
+                                                          d.hessian_numerics),
                                  map_fn=map_fn, verbose=run.store.root_rank,
                                  info=info)
     elif route == 'external':
         log(f'hess: the external Hessian {d.policies.external_hessian.path}')
         hess, info = run.external_hessian()
+        if not on_mean_field:
+            flag('hess_ground_mismatch',
+                 f'the external Hessian is taken as given at R0, the minimum '
+                 f'of E_0 = {d.ground}: its modes are those of the energy the '
+                 f'file was computed on, whose force at R0 is not zero',
+                 RuntimeWarning)
     else:
         log('hess: the analytic Hessian of a density-fitted twin at R0')
         hess = run.analytic_df_hessian()
@@ -1187,7 +1558,9 @@ def vertical(run, walks_next=False):
     t0 = time.time()
     man, ev = run.reference(gradients=(run.s_key,) if want_force else (),
                             couplings=run.couplings if derivatives else (),
-                            relaxed=shared)
+                            relaxed=shared,
+                            elements=(run.soc_elements(run.s_key, run.t_key)
+                                      if derivatives else None))
     if walks:
         run.first['s1'] = (man, ev)
     if run.store.has('vert'):
@@ -1206,9 +1579,11 @@ def vertical(run, walks_next=False):
               'qp_partition': (None if run.partition is None
                                else run.partition.as_record()),
               'factor_layout': chain.factor_layout(man),
+              'root_symmetry': spectrum_symmetry(ev),
               'method': GW_BSE, 'kernel': d.kernel, 'solvation': d.solvation}
     run.write('vert', record)
     report_properties('vert (R0)', props)
+    report_symmetry(record['root_symmetry'])
     log('vert done', t0)
     run.accept('vert')
     return run.read('vert')
@@ -1224,14 +1599,20 @@ def scheme_b_vertical(run):
         return run.read('vert')
     t0 = time.time()
     make_field, make_state, loop_kw = run.loop
-    r = {kind: state_specific.vertical(make_field, make_state, kind, run.mol0,
-                                       loop_kw)
-         for kind in ('singlet', 'triplet')}
+    # the triplet's equilibrium loop also starts from the singlet's charges
+    # where the Numerics asks for several starts (solvation_loop.vertical_energies)
+    r = {'singlet': state_specific.vertical(make_field, make_state, 'singlet',
+                                            run.mol0, loop_kw)}
+    r['triplet'] = state_specific.vertical(
+        make_field, make_state, 'triplet', run.mol0, loop_kw,
+        starts={'partner': r['singlet']['loops']['eq_state'].q})
     man = run.manifold(run.s_key, run.t_key, chain=r['singlet']['state'].chain)
     # the ground state's equilibrium loop ended in S0's converged charges
     ev = man.evaluate(run.mol0, r['singlet']['ground'].mf,
                       couplings=(run.couplings
-                                 if d.policies.properties == 'all' else ()))
+                                 if d.policies.properties == 'all' else ()),
+                      elements=(run.soc_elements(run.s_key, run.t_key)
+                                if d.policies.properties == 'all' else None))
     e0 = r['singlet']['G']['eq_ground']
     props = free_energies(
         geometry_properties(ev, run.s_key, run.t_key, d.n_states,
@@ -1250,12 +1631,22 @@ def scheme_b_vertical(run):
               'absorption_G': {label(k): r[k[0]]['G']
                                for k in (run.s_key, run.t_key)},
               'absorption_flags': absorption_flags,
+              # the surfaces a loop rebuilt at R0 (solvation_loop, A surface
+              # lost at one geometry), by state and loop
+              **({} if not any(r[k[0]]['refreezes']
+                               for k in (run.s_key, run.t_key)) else
+                 {'loop_refreezes': {label(k): r[k[0]]['refreezes']
+                                     for k in (run.s_key, run.t_key)}}),
+              **({} if r['triplet'].get('starts') is None else
+                 {'loop_starts': {label(run.t_key):
+                                  r['triplet']['starts']['eq_state']}}),
               'qp_states': man.chain.realization.qp_states,
               'qp_bookkeeping': qp_bookkeeping(man.chain, run.mol0),
               'frame_turning': frame_turning_record(run.mol0),
               'qp_partition': (None if partition is None
                                else partition.as_record()),
               'factor_layout': chain.factor_layout(man),
+              'root_symmetry': spectrum_symmetry(ev),
               'numerical_flags': merged_flags(*(
                   {name: [f'{where} {loop} loop'] for loop, names in
                    flags.items() for name in names}
@@ -1263,6 +1654,7 @@ def scheme_b_vertical(run):
               'method': GW_BSE, 'kernel': d.kernel}
     run.write('vert', record)
     report_properties('vert (R0, in S0\'s equilibrium charges)', props)
+    report_symmetry(record['root_symmetry'])
     log('vert: absorption ' + ', '.join(
         f'{k} {v:.4f} eV' for k, v in record['absorption_eV'].items()), t0)
     return run.read('vert')
@@ -1317,13 +1709,15 @@ def finish_minimum(run, stage, walked, t0, extra):
     key = ('singlet' if singlet else 'triplet', root)
     s_key, t_key = (key, run.t_key) if singlet else (run.s_key, key)
     man = run.manifold(s_key, t_key, chain=final)
+    couplings, elements, full = run.minimum_requests(s_key, t_key)
     # at the S1 minimum the T1 force starts the T1 walk
     ev = man.evaluate(mol, gradients=((run.t_key,) if singlet and d.handover
                                       else ()),
-                      couplings=(following(*s_key), following(*t_key)))
+                      couplings=couplings, elements=elements)
     if singlet:
         run.first['t1'] = (man, ev, mol)
     props = geometry_properties(ev, s_key, t_key, d.n_states,
+                                derivatives=full, spin_orbit=full,
                                 numerics=d.numerics)
     record = {'props': props, 'root_followed': root,
               'solvation': d.solvation,
@@ -1364,8 +1758,8 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
     key = (kind, root)
     s_key, t_key = (key, run.t_key) if kind == 'singlet' else (run.s_key, key)
     man = run.manifold(s_key, t_key, chain=model.chain)
-    ev = man.evaluate(mol, model.mf,
-                      couplings=(following(*s_key), following(*t_key)))
+    couplings, elements, full = run.minimum_requests(s_key, t_key)
+    ev = man.evaluate(mol, model.mf, couplings=couplings, elements=elements)
     make_field, make_state, loop_kw = run.loop
     r = state_specific.vertical(make_field, make_state, kind, mol, loop_kw)
     if d.scheme_b_noneq:
@@ -1376,6 +1770,8 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
     else:
         e0, vertical_g = g_walk - r['emission'], r['G']['eq_state']
     props = free_energies(geometry_properties(ev, s_key, t_key, d.n_states,
+                                              derivatives=full,
+                                              spin_orbit=full,
                                               numerics=d.numerics),
                           {label(key): g_walk}, e0)
     refrozen = relaxation_fields(info).get('refreeze') in ('measured',
@@ -1478,7 +1874,9 @@ def s1_minimum(run):
             surface, resume = held
         elif d.scheme_b:
             resume = None
-            surface = run.loop_surface('singlet', start, where)
+            # the groups the vertical rebuilt S1's surface with at R0
+            surface = run.loop_surface('singlet', start, where,
+                                       run.vert_absorbed(run.s_key, start))
         elif far is not None:
             # the start is its own reference: a chain built there
             resume = None
@@ -1513,11 +1911,14 @@ def s1_minimum(run):
 
 def t1_minimum(run):
     """t1: the T1 walk from the S1 minimum, started on the S1 walk's final
-    Hessian, and one shared evaluation at its minimum."""
+    Hessian, and one shared evaluation at its minimum; under
+    `Policies.t1_start` 'r0' the T1 walk from R0 instead (`t1_from_r0`)."""
     d = run.declaration
     stored = stored_stage(run, 't1')
     if stored is not None:
         return stored
+    if d.policies.t1_start == 'r0':
+        return t1_from_r0(run)
     if not run.reusable('s1'):
         raise StageRefused('t1 walks from the S1 minimum: run s1 first')
     t0 = time.time()
@@ -1555,6 +1956,45 @@ def t1_minimum(run):
                                     hess_init=hess_init)
         except INSTABILITY_FAILURES as exc:
             # a refrozen pass that stops at the instability raises
+            if d.policies.tda_t1_minimum is None:
+                raise
+            return tda_single_point(run, None, f'{type(exc).__name__}: {exc}',
+                                    t0)
+    if d.policies.tda_t1_minimum is not None and \
+            stopped_at_instability(walked[1]):
+        return tda_single_point(run, walked, walked[1]['status'], t0)
+    return finish_minimum(run, 't1', walked, t0, lambda info: {})
+
+
+def t1_from_r0(run):
+    """t1 under `Policies.t1_start` 'r0': the T1 walk from R0, as the S1
+    walk starts there (nudged, on no prior Hessian; under scheme B on a loop
+    surface with the groups the vertical's triplet loop absorbed), with no
+    S1 walk, and one shared evaluation at its minimum. The same checkpoint,
+    resume, refreeze and Tamm-Dancoff fallback as the walk from S1."""
+    d = run.declaration
+    t0 = time.time()
+    start = run.mol0
+    walked, held = resume_point(run, 't1', start)
+    if walked is None:
+        if held is not None:
+            surface, resume = held
+        elif d.scheme_b:
+            resume = None
+            surface = run.loop_surface('triplet', start, 'R0',
+                                       run.vert_absorbed(run.t_key, start))
+        else:
+            resume = None
+            man, ev = run.reference(
+                gradients=(run.t_key,) if d.handover else ())
+            surface = man.surface(run.t_key, first_point=(
+                ev if d.handover else None))
+        log(f't1: relaxing {label(run.t_key)} from R0 on {surface.label()}'
+            + ('' if d.handover and not d.scheme_b
+               else f', start nudged by {d.policies.nudge_bohr} Bohr'))
+        try:
+            walked = walked_minimum(run, 't1', surface, start, resume)
+        except INSTABILITY_FAILURES as exc:
             if d.policies.tda_t1_minimum is None:
                 raise
             return tda_single_point(run, None, f'{type(exc).__name__}: {exc}',
@@ -1605,7 +2045,7 @@ def tda_single_point(run, walked, reason, t0):
     text = (f't1: the full-BSE triplet walk stopped at the instability ({reason}); '
             f'T1 is the full-BSE single point at the Tamm-Dancoff T1 minimum '
             f'(sha256 {tda.sha256()[:12]})')
-    warnings.warn(text, TdaSinglePoint, stacklevel=2)
+    flag('tda_minimum_single_point', text, TdaSinglePoint, stacklevel=2)
     log(text)
     walk = (None if walked is None else
             {'status': walked[1].get('status'), 'cycles': walked[1].get('cycles'),
@@ -1663,30 +2103,51 @@ RATE_RULES = {'tadf': RateRules((), tadf_table, print_tadf_table),
 MODEL_STAGES = tuple(s for r in RATE_RULES.values() for s in r.own_stages)
 
 
-def rates(run):
+def rates(run, t1_store=None, hessians=None):
     """rate: the declared rate model's table off the stored records
     (`RATE_RULES`). Refused where a record it reads is missing. A DF
     acceptance check that failed at a checked stage is warned about and
     flagged ('isdf_df_check_failed'); the table's `numerical_flags` holds
-    every stage record's flags by stage, beside the table's own."""
+    every stage record's flags by stage, beside the table's own.
+
+    t1_store: the `Store` of a T1 walked in a store of its own (from R0, in
+    parallel with the S1 walk), named by the caller; the t1 record is read
+    there (`t1_of_store`), every other record in the run's store. None reads
+    them all in the run's store.
+
+    hessians: declared excited-state Hessians
+    (`duschinsky_rates.ExcitedHessians`): the table carries, under
+    'duschinsky', ISC, RISC and k_IC on their Duschinsky baths beside its own
+    (`duschinsky_rates.duschinsky_alongside`), whose flags join the table's
+    under 'duschinsky'. The TADF table alone takes them."""
     d = run.declaration
     rules = RATE_RULES[d.rate_model.name]
     need = ('hess', 'vert', 's1', 't1') + rules.own_stages
-    missing = [n for n in need if not run.reusable(n)]
+    if (t1_store is not None or hessians is not None) and rules.own_stages:
+        raise StageRefused(f'rate: the {d.rate_model.name} model reads '
+                           f'{", ".join(rules.own_stages)} built on both '
+                           f'minima in one store; a T1 store of its own and '
+                           f'declared excited-state Hessians are read by the '
+                           f'TADF table alone')
+    here = [n for n in need if t1_store is None or n != 't1']
+    missing = [n for n in here if not run.reusable(n)]
     if missing:
         raise StageRefused(f'rate: needs {", ".join(missing)}')
-    records = {n: run.read(n) for n in need}
+    records = {n: run.read(n) for n in here}
+    if t1_store is not None:
+        records['t1'] = t1_of_store(run, t1_store)
     checks = {n: (records[n].get('isdf_df_check') or {}).get('verdict')
               for n in CHECKED_STAGES}
     failed = sorted(k for k, v in checks.items()
                     if v is not None and v != 'pass')
     if failed:
         # the policy: refuse inputs, warn numerics
-        warnings.warn(f'the ISDF-vs-DF acceptance check failed at '
-                      f'{", ".join(failed)} ({checks}); see '
-                      f'isdf_df_check_<stage> in {run.store.dir}. The rates '
-                      f'are computed and flagged', AcceptanceCheckFailed,
-                      stacklevel=2)
+        flag('isdf_df_check_failed',
+             f'the ISDF-vs-DF acceptance check failed at '
+             f'{", ".join(failed)} ({checks}); see '
+             f'isdf_df_check_<stage> in {run.store.dir}. The rates '
+             f'are computed and flagged', AcceptanceCheckFailed,
+             stacklevel=2)
     minima = (GroundModes.from_record(records['hess']),
               from_gw_bse_record(records['vert'], 'R0'),
               from_gw_bse_record(records['s1'], 'S1'),
@@ -1694,6 +2155,12 @@ def rates(run):
     table = rules.table(run, minima, records)
     table['isdf_df_check'] = checks
     table['solvent_scheme'] = d.solvent_scheme
+    if t1_store is not None:
+        table['t1_store'] = str(t1_store.dir)
+    if hessians is not None:
+        table['duschinsky'] = duschinsky_rates.duschinsky_alongside(
+            hessians, *minima[1:], run.mol_in, d.temperature,
+            d.lambda_env_ev, d.manifold_gaps)
     held = dict(records, s0=run.read('s0')) if run.reusable('s0') else records
     stage_flags = {n: dict(r.get('numerical_flags') or {})
                    for n, r in held.items()}
@@ -1702,10 +2169,69 @@ def rates(run):
     flags = {n: f for n, f in stage_flags.items() if f}
     if table.get('numerical_flags'):
         flags['rate'] = table['numerical_flags']
+    if (table.get('duschinsky') or {}).get('numerical_flags'):
+        flags['duschinsky'] = table['duschinsky']['numerical_flags']
     table['numerical_flags'] = flags
     run.write('rate', table)
     rules.printer(d.system.name, d.environment, table)
     return table
+
+
+class T1StoreRefused(StageRefused):
+    """A T1 store the rate table cannot read beside the run's own."""
+
+
+#: The records whose provenance must name one commit for a table read
+#: across two stores: the run's store's, then the T1 store's.
+ONE_COMMIT_HERE = ('s0', 'hess', 'vert', 's1')
+ONE_COMMIT_THERE = ('s0', 't1')
+
+
+def t1_of_store(run, t1_store, here=ONE_COMMIT_HERE):
+    """The t1 record of `t1_store` for the run's table, refused
+    (`T1StoreRefused`) with the difference named unless the two stores are
+    one run's: the T1 store holds s0 and t1 under this declaration's stamps
+    (`Store.read` names a field that differs), its R0 is the run's R0 to the
+    bit, and every record the table stands on (`ONE_COMMIT_HERE` of the
+    run's store, `ONE_COMMIT_THERE` of the T1 store) names one commit, a
+    clean one (no 'unknown', no '+dirty'). `here`: the run's records the
+    commit check covers (before the Hessian exists, the others)."""
+    where = f'the T1 store {t1_store.dir}'
+    if t1_store.dir == run.store.dir:
+        raise T1StoreRefused(f'{where} is the run\'s own store: name the '
+                             f'store the T1 walk wrote')
+    for name in ONE_COMMIT_THERE:
+        if not t1_store.has(name):
+            raise T1StoreRefused(f'rate: {where} holds no {name} record')
+    try:
+        s0_there = t1_store.read('s0', run.stamp('s0'))
+        t1 = t1_store.read('t1', run.stamp('t1'))
+    except StoreRefused as exc:
+        raise T1StoreRefused(f'rate: {where} is another declaration\'s: '
+                             f'{exc}') from exc
+    s0_here = run.read('s0')
+    x_here = np.asarray(s0_here['coords_bohr'], float)
+    x_there = np.asarray(s0_there['coords_bohr'], float)
+    if x_here.shape != x_there.shape or not np.array_equal(x_here, x_there):
+        moved = (float(np.abs(x_here - x_there).max())
+                 if x_here.shape == x_there.shape else 'another shape')
+        raise T1StoreRefused(f'rate: {where} has another R0 than '
+                             f'{run.store.dir} (largest difference {moved} '
+                             f'Bohr): its T1 walk did not start from this '
+                             f'run\'s ground state')
+    commits = {f'{name} ({run.store.dir})':
+               run.store.held(name)['provenance'].get('commit')
+               for name in here}
+    commits.update({f'{name} ({t1_store.dir})':
+                    t1_store.held(name)['provenance'].get('commit')
+                    for name in ONE_COMMIT_THERE})
+    named = set(commits.values())
+    if len(named) != 1 or any(c is None or c == 'unknown'
+                              or str(c).endswith('+dirty') for c in named):
+        raise T1StoreRefused(
+            'rate: the records of one table name one clean commit; these '
+            'name ' + ', '.join(f'{k}: {v}' for k, v in commits.items()))
+    return t1
 
 
 def vib(run):
@@ -1729,10 +2255,14 @@ def stages_of(model):
     return tuple(s for s in STAGE_ORDER if s not in MODEL_STAGES or s in own)
 
 
-def describe_run(run, stages, grid):
-    """The run's header line: system, chain, ranks, SCF, policies, stages
-    and store; then what the store holds."""
-    d, store = run.declaration, run.store
+def factors_line(run, grid):
+    """The header's factors: the ISDF level and its fit, or under a
+    density-fitted realization the factor's auxiliary basis."""
+    d = run.declaration
+    if d.realization != 'isdf':
+        return (f'factors density-fitted on '
+                f'{chain.factor_auxbasis(run.mol_in)} (realization '
+                f'{d.realization}, no ISDF grid)')
     isdf = d.numerics.isdf
     test_set = isdf.test_set_named(True)
     points = (f'{grid["grid_points_per_atom"]} points per atom'
@@ -1740,10 +2270,16 @@ def describe_run(run, stages, grid):
               'the default count pivoted from its parent'
               if isdf.pivot_points is None else
               f'{isdf.pivot_points} points pivoted from its parent')
-    fit = f', {test_set} fit'
+    return f'factors {isdf.level} ({points}, {test_set} fit)'
+
+
+def describe_run(run, stages, grid):
+    """The run's header line: system, chain, ranks, SCF, policies, stages
+    and store; then what the store holds."""
+    d, store = run.declaration, run.store
     log(f'{d.system.name}: {run.mol_in.natm} atoms, nao '
         f'{run.mol_in.nao_nr()}, {d.reference}/{run.mol_in.basis}, '
-        f'{d.mean_field_name}, factors {isdf.level} ({points}{fit}), '
+        f'{d.mean_field_name}, {factors_line(run, grid)}, '
         f'{d.environment}, '
         f'kernel {d.kernel}, {n_ranks()} '
         f'rank(s), SCF {d.numerics.scf.conv_tol:.0e}/'
@@ -1759,18 +2295,26 @@ def flag_scfs(run, name, stage):
     `numerical_flags` where SCFs it built stopped short (each warned about
     by `chain.mean_field_factory`), and every named flag the stage raised
     on any thread or rank (`numerical_flags.collecting`), as
-    {flag: [its messages]}."""
+    {flag: [its messages]}; a flag the stage already named in its record
+    keeps what the stage wrote there (a walk's status, a drift, an
+    asymmetry). The stage's long phases print where they are to the run's
+    log (`Base.progress`), whoever drives the stages."""
     since = len(run.histories)
     raised = []
-    with collecting(raised):
+    with collecting(raised), progress.reporting(progress_sink()), \
+            progress.where(name, key='stage'):
         record = stage(run)
     short = run.unconverged_scfs(since)
     named = {}
     for entry in gathered(raised):
         named.setdefault(entry['flag'], []).append(entry['message'])
+    if name == 'rate' or not run.store.has(name):
+        return record
+    own = run.read(name).get('numerical_flags') or {}
+    named = {k: v for k, v in named.items() if k not in own}
     if short:
         named['scf_not_converged'] = short
-    if named and name != 'rate' and run.store.has(name):
+    if named:
         run.flag(name, **named)
         record = run.read(name)
     return record
@@ -1800,6 +2344,22 @@ def unconverged_walk(run, stage):
     return None
 
 
+def budget_exhausted(run, stage):
+    """Whether the stored walk of `stage` (its record or its
+    '<stage>_walked') is flagged 'walk_budget_exhausted_descending'
+    (`relaxation_flags`), read under this declaration's stamp."""
+    for name in (stage, f'{stage}_walked'):
+        if not run.store.has(name):
+            continue
+        record = run.read(name)
+        if name != stage:
+            record = record.get('info') or {}
+        if 'walk_budget_exhausted_descending' in (
+                record.get('numerical_flags') or {}):
+            return True
+    return False
+
+
 def stage_files(store, stage):
     """The names in the store's directory that belong to `stage`: its
     record, every record inside it (walked, progress, the escape walk's),
@@ -1820,16 +2380,31 @@ def stage_files(store, stage):
 def walk_again(run, stages):
     """Set aside each walked stage of `stages` whose stored walk did not
     converge, with every stage built on its minimum (`BUILT_ON`), so this
-    launch walks it again from its start (module docstring). Returns
-    {stage: the names set aside}."""
+    launch walks it again from its start (module docstring); a walk that
+    ran out of steps on its way down ('walk_budget_exhausted_descending')
+    keeps its '<stage>_progress' and geomeTRIC's files, so this launch
+    resumes it from its checkpoint with a fresh budget. Returns {stage: the
+    names set aside}."""
     out = {}
     for stage in BUILT_ON:
         if stage not in stages:
             continue
         status = unconverged_walk(run, stage)
-        if status is None:
+        descending = status is None and budget_exhausted(run, stage)
+        if status is None and not descending:
             continue
-        names = [n for s in BUILT_ON[stage] for n in stage_files(run.store, s)]
+        kept = ((f'{stage}_progress', f'geometric_{stage}') if descending
+                else ())
+        names = [n for s in BUILT_ON[stage] for n in stage_files(run.store, s)
+                 if n.split('.')[0] not in kept]
+        if descending:
+            under = (f'unconverged/{stage}-'
+                     f'{time.strftime("%Y%m%dT%H%M%S", time.gmtime())}')
+            out[stage] = run.store.set_aside(names, under)
+            log(f'{stage}: the stored walk ran out of steps on its way down; '
+                f'resuming it from its checkpoint with a fresh budget, '
+                f'{", ".join(out[stage])} set aside in {under}')
+            continue
         under = (f'unconverged/{stage}-'
                  f'{time.strftime("%Y%m%dT%H%M%S", time.gmtime())}')
         out[stage] = run.store.set_aside(names, under)
@@ -1856,8 +2431,9 @@ def refuse_continuation_stages(declaration, stages):
 
 def refuse_energy_stages(declaration, stages):
     """Refuse, before any SCF, a stage outside ENERGY_STAGES under
-    policies.properties 'energies': the walks' minima and the rates read the
-    spin-orbit table and the couplings that declaration does not compute."""
+    policies.properties 'energies': the promoting modes and the rates read
+    the spin-orbit table and the couplings that declaration does not
+    compute; the walks keep their minima's energies without them."""
     if declaration.policies.properties == 'all':
         return
     refused = [s for s in stages if s not in ENERGY_STAGES]
@@ -1869,25 +2445,77 @@ def refuse_energy_stages(declaration, stages):
             f'{",".join(ENERGY_STAGES)}, or --properties all)')
 
 
-def run_tadf(declaration, store, *, max_memory, stages=None, dry_run=False):
+def progress_sink():
+    """Where the run's progress lines go (`Base.progress`): its log on rank 0
+    of the distribution, decided here on the main thread; nowhere on every
+    other rank."""
+    return stamped if is_root() else None
+
+
+def run_tadf(declaration, store, *, max_memory, stages=None, dry_run=False,
+             fresh_conventions=False):
     """Every asked stage of `declaration` (all of its rate model's,
     `stages_of`, when None) in order on `store`, inside the caller's
     distribution; returns {stage: record}. The s0 record is read whenever a
     later stage needs R0. `max_memory` (MB) is a resource of the launch.
     `dry_run` builds the run, makes every early refusal and returns before
-    the first SCF: a job's capability check."""
+    the first SCF: a job's capability check. `fresh_conventions`: the
+    launch's opt-in to resume a scheme-B walk from a checkpoint without a
+    surface record (`Run.refused_without_record`).
+
+    A run with a stage beyond s0 and vert takes the recipe its
+    declaration names, or the walk recipe where it names none
+    (`recipes.resolved_declaration`); 'none' takes every choice as given."""
     if stages is None:
         stages = stages_of(declaration.rate_model)
     unknown = set(stages) - set(STAGE_ORDER)
     if unknown:
         raise ValueError(f'stages {sorted(unknown)} not in {STAGE_ORDER}')
+    declaration = resolved_declaration(declaration, stages)
     refuse_continuation_stages(declaration, stages)
     refuse_energy_stages(declaration, stages)
-    run = Run(declaration, store, max_memory)
+    run = Run(declaration, store, max_memory,
+              fresh_conventions=fresh_conventions)
     describe_run(run, stages, run.refuse_early())
+    if set(stages) & set(CHECKED_STAGES):
+        step_memory(run)
     if dry_run:
         return {}
     out = {}
+    # every excited-state step's parts in the log as they start and end
+    announce_stages(log, PROGRESS_STAGES)
+    try:
+        with progress.reporting(progress_sink()):
+            _run_stages(run, store, declaration, stages, out)
+    finally:
+        announce_stages(None, ())
+    log(f'{declaration.system.name}: done; SCFs built {len(run.histories)}')
+    return out
+
+
+def step_memory(run):
+    """Log what a rank holds through the run's excited-state step
+    (`rank_memory.excited_step_estimate`) and refuse it, before the first
+    SCF, where that exceeds max_memory. Returns the estimate, GB a rank."""
+    mol = run.mol_in
+    naux = df.make_auxmol(mol, chain.factor_auxbasis(mol)).nao_nr()
+    comm = current_comm()
+    nranks = 1 if comm is None else comm.Get_size()
+    estimate = excited_step_estimate(
+        mol.nao_nr(), naux, mol.natm, nranks,
+        run.declaration.numerics,
+        # a medium without a PCM surface (sites alone) counts as none here
+        n_surf=getattr(run.env, 'ngrids', None),
+        density_fitted=run.declaration.realization != 'isdf')
+    total = require_excited_step_fits(estimate, run.max_memory, nranks)
+    log(f'excited-state step: about {total:.3g} GB a rank over {nranks} '
+        f'rank(s) (' + ', '.join(f'{k} {v:.3g}' for k, v in estimate.items())
+        + f'; GB), max_memory {run.max_memory / MB_PER_GB:.3g} GB')
+    return estimate
+
+
+def _run_stages(run, store, declaration, stages, out):
+    """`run_tadf`'s stages, in order, into `out`."""
     walk_again(run, stages)
     later = [s for s in stages if s != 's0']
     if ('s0' in stages or (later and store.has('s0'))
@@ -1904,5 +2532,3 @@ def run_tadf(declaration, store, *, max_memory, stages=None, dry_run=False):
                 vertical, walks_next='s1' in stages))
         else:
             out[name] = flag_scfs(run, name, STAGES[name])
-    log(f'{declaration.system.name}: done; SCFs built {len(run.histories)}')
-    return out

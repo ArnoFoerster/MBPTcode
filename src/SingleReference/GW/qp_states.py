@@ -19,11 +19,8 @@ in use:
                orbital it admits, Om_1 admits too. threshold='omega1' tests
                against a caller-supplied Om_1, which is the condition itself
                and is looser.
-    frontier   [nocc - half_width, nocc + half_width), widened until no
-               degenerate block is split. Inside a degenerate subspace the
-               eigenvectors are not determined, so giving one member of a pair
-               a quasiparticle energy and leaving the other at the mean field
-               differentiates across an arbitrary rotation.
+    frontier   retired and refused: a half-width around the gap solves too
+               few orbitals for the lowest excitations' diagonal.
     valence    every valence occupied orbital plus extra_virtuals virtuals,
                optionally filtered on pole strength Z > QP_WINDOW_Z_MIN. The
                core is read off the molecule, so the window is chemical rather
@@ -66,7 +63,7 @@ nor moves the orbital to the scissor: such roots are rare and often
 harmless.
 """
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -77,6 +74,7 @@ from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_BIN_EV,
                                          OUTSIDE_CURVE_OVERSHOOT_EV,
                                          QP_WINDOW_Z_MIN)
 from src.Base.declaration import QPStates
+from src.Base.numerical_flags import flag
 from src.SingleReference.GW.sum_over_poles import compressible, pole_condition
 from src.Solvers.qp_equation import quasiparticle_weight
 
@@ -99,8 +97,17 @@ class ResolvedQPStates:
     label: str = ''
 
 
-class CurveOvershoots(ValueError):
-    """An outside curve's spline leaves the range of its neighbouring knots."""
+class CurveOvershoots(RuntimeWarning):
+    """An outside curve's spline leaves the range of its neighbouring knots
+    by more than OUTSIDE_CURVE_OVERSHOOT_EV at a member's eigenvalue; the
+    curve is kept as fitted."""
+
+
+class CurveCrossesGap(ValueError):
+    """An outside curve puts a member's quasiparticle energy across the gap
+    (a virtual member below the window edge's, an occupied one above it):
+    wrong by construction, so the curve is refused rather than handed to
+    the BSE."""
 
 
 @dataclass(frozen=True)
@@ -123,12 +130,16 @@ class OutsideCurve:
     anchor:  the explicit edge orbital whose correction is the first knot.
     knots:   (eps, Delta) pairs in Hartree, eps ascending.
     probes:  {orbital: {'eps', 'ac', 'z', 'used' or 'dropped'}}, Hartree.
+    peak:    where the spline leaves its bracketing knots most at the members'
+             eigenvalues when it was fitted (`peak_overshoot`), eV; empty
+             when no member lies between two knots.
     """
     side: str
     members: Tuple[int, ...]
     anchor: int
     knots: Tuple[Tuple[float, float], ...]
     probes: Dict[int, dict] = field(default_factory=dict, hash=False)
+    peak: Dict[str, float] = field(default_factory=dict, hash=False)
 
     def _spline(self):
         x = np.array([k[0] for k in self.knots])
@@ -152,22 +163,53 @@ class OutsideCurve:
         d = np.where(lo, slope(x[0]), np.where(hi, slope(x[-1]), d))
         return delta, d
 
-    def overshoot(self, e):
-        """Hartree by which Delta at the eigenvalues `e` leaves [min, max] of
-        the two knots bracketing each: the spline's excursion where members
+    def excursions(self, e):
+        """Hartree by which Delta at each eigenvalue in `e` leaves [min, max]
+        of the two knots bracketing it: the spline's excursion where members
         read it; 0 beyond the knots, where the curve is the end tangent."""
-        if len(self.knots) < 2:
-            return 0.0
-        x, y, fit = self._spline()
         e = np.asarray(e, float)
-        inside = e[(e >= x[0]) & (e <= x[-1])]
-        if not inside.size:
-            return 0.0
-        i = np.clip(np.searchsorted(x, inside, side='right') - 1, 0,
+        out = np.zeros(e.shape)
+        if len(self.knots) < 2:
+            return out
+        x, y, fit = self._spline()
+        inside = (e >= x[0]) & (e <= x[-1])
+        if not inside.any():
+            return out
+        i = np.clip(np.searchsorted(x, e[inside], side='right') - 1, 0,
                     len(x) - 2)
         lo, hi = np.minimum(y[i], y[i + 1]), np.maximum(y[i], y[i + 1])
-        delta = fit(inside)
-        return float(np.max(np.maximum(delta - hi, lo - delta).clip(0.0)))
+        delta = fit(e[inside])
+        out[inside] = np.maximum(delta - hi, lo - delta).clip(0.0)
+        return out
+
+    def overshoot(self, e):
+        """The largest of `excursions(e)`, Hartree."""
+        e = np.asarray(e, float)
+        return float(np.max(self.excursions(e))) if e.size else 0.0
+
+    def peak_overshoot(self, eps):
+        """Where the members read the curve furthest outside its bracketing
+        knots, at the full eigenvalue array `eps` (Hartree): {'overshoot_eV',
+        'orbital', 'beyond_edge_eV' (that orbital's distance past the window
+        edge, outward), 'slope' (dDelta/deps there)}; empty when no member
+        lies between two knots."""
+        eps = np.asarray(eps, float)
+        members = np.asarray(self.members, int)
+        if len(self.knots) < 2 or not members.size:
+            return {}
+        x = self.knots
+        e = eps[members]
+        inside = (e >= x[0][0]) & (e <= x[-1][0])
+        if not inside.any():
+            return {}
+        over = self.excursions(e)
+        k = int(np.argmax(np.where(inside, over, -1.0)))
+        p = int(members[k])
+        _, slope = self(e[k:k + 1])
+        return {'overshoot_eV': float(over[k]) * HARTREE_TO_EV, 'orbital': p,
+                'beyond_edge_eV': abs(float(eps[p]) - float(eps[self.anchor]))
+                * HARTREE_TO_EV,
+                'slope': float(slope[0])}
 
     def as_record(self):
         """The curve in eV, for a record."""
@@ -179,7 +221,11 @@ class OutsideCurve:
                 'probes': {int(p): {k: (v * HARTREE_TO_EV
                                         if k in ('eps', 'ac') and v is not None
                                         else v) for k, v in rec.items()}
-                           for p, rec in sorted(self.probes.items())}}
+                           for p, rec in sorted(self.probes.items())},
+                'overshoot': dict(self.peak),
+                'n_satellite_probes': sum(
+                    1 for rec in self.probes.values()
+                    if str(rec.get('dropped', '')).startswith('a satellite'))}
 
 
 def admitted_by_pole_condition(eps, nocc, p, limit):
@@ -210,25 +256,6 @@ def is_quasiparticle_root(z):
     No tolerance: the bounds are those of the definition.
     """
     return quasiparticle_weight(z, 0.0)
-
-
-def frontier_qp_states(eps, nocc, half_width, degeneracy_tol):
-    """The frontier quasiparticle set, widened so no degenerate block is split.
-
-    Inside a degenerate subspace the eigenvectors are not determined, so an
-    individual orbital is not a smooth function of the geometry; giving one
-    half of a pair a quasiparticle energy and leaving the other at the mean
-    field differentiates across an arbitrary rotation.
-    """
-    if str(half_width).lower() == 'all':
-        return np.arange(len(eps))
-    w = int(half_width)
-    lo, hi = max(nocc - w, 0), min(nocc + w, len(eps))
-    while lo > 0 and eps[lo] - eps[lo - 1] < degeneracy_tol:
-        lo -= 1
-    while hi < len(eps) and eps[hi] - eps[hi - 1] < degeneracy_tol:
-        hi += 1
-    return np.arange(lo, hi)
 
 
 def valence_qp_states(mol, norb, nocc, extra_virtuals=10, filter_z=False,
@@ -264,9 +291,10 @@ def resolve_qp_states(spec: QPStates, eps, nocc, *, degeneracy_tol,
     the same spec here cannot disagree about which orbitals were solved, which
     is what makes their energies differenceable.
 
-    degeneracy_tol: required, and only read by kind='frontier'. A surface's own
-                    degeneracy tolerance is a frozen convention of that
-                    surface, so there is no default here to inherit silently.
+    degeneracy_tol: required: a surface's own degeneracy tolerance is a
+                    frozen convention of that surface, so there is no default
+                    here to inherit silently. No declared kind reads it since
+                    kind='frontier' was retired.
     omega1:         the lowest neutral dRPA excitation, required by
                     threshold='omega1'.
     mol/z:          the molecule kind='valence' reads its core off, and the
@@ -291,10 +319,6 @@ def resolve_qp_states(spec: QPStates, eps, nocc, *, degeneracy_tol,
         reach = {p: r for p, (_, r) in enumerate(tested)}
         explicit = [p for p, (ok, _) in enumerate(tested) if ok]
         name = f'admitted({spec.threshold})'
-    elif spec.kind == 'frontier':
-        explicit = frontier_qp_states(eps, nocc, spec.half_width,
-                                      degeneracy_tol)
-        name = f'frontier(half_width={spec.half_width})'
     elif spec.kind == 'valence':
         if mol is None:
             raise ValueError(
@@ -359,15 +383,23 @@ def scissor_route(scissor, p, eps, nocc, start):
     return 'sop', None
 
 
-def calibrate_scissor(eps, nocc, roots, excluded):
+def calibrate_scissor(eps, nocc, roots, excluded, carried=None):
     """Frozen shifts for the states Eq. (27) excludes, from explicit roots.
 
     `roots` maps a few probe orbitals to quasiparticle energies solved the
     expensive way at the reference geometry; every excluded orbital takes the
-    shift of the probe nearest it in orbital energy. Two tiers are enough
-    because the sensitivity splits that way: a 20 eV error on a core state
-    moves a frontier quasiparticle by 0.05 meV, while the inner valence costs
-    3.6-10 meV per eV, so the inner valence is what the probes must bracket.
+    shift of the probe nearest it in orbital energy ON ITS OWN SIDE OF THE
+    GAP. Two tiers are enough because the sensitivity splits that way: a 20 eV
+    error on a core state moves a frontier quasiparticle by 0.05 meV, while
+    the inner valence costs 3.6-10 meV per eV, so the inner valence is what
+    the probes must bracket.
+
+    A shift is never lent across the gap: an occupied probe's correction
+    lowers an orbital and a virtual one's raises it, so a virtual orbital
+    scissored by an occupied probe takes a hole's correction and every
+    excitation into it falls by eV. A side with no probe takes `carried`
+    ({orbital: shift}, the side's shifts from its last valid placement), and
+    without it the calibration is refused.
 
     The shifts are frozen here and never re-derived per geometry: a tier
     boundary re-decided at a displaced geometry puts a step in the surface for
@@ -378,12 +410,48 @@ def calibrate_scissor(eps, nocc, roots, excluded):
     if not probes:
         raise ValueError('a scissor needs at least one explicitly solved root')
     deltas = {q: float(roots[q]) - eps[q] for q in probes}
-    return {int(p): deltas[nearest_probe(eps, probes, p)] for p in excluded}
+    carried = {} if carried is None else carried
+    out = {}
+    for p in excluded:
+        p = int(p)
+        mine = same_side_probes(nocc, probes, p)
+        if mine:
+            out[p] = deltas[nearest_probe(eps, mine, p)]
+        elif p in carried:
+            out[p] = float(carried[p])
+        else:
+            raise ValueError(
+                f'orbital {p} is on the {gap_side(nocc, p)} side of the gap, '
+                f'where no explicitly solved root lies and no shift is '
+                f'carried: a scissor is never lent across the gap')
+    return out
 
 
-def nearest_probe(eps, probes, p):
+def gap_side(nocc, p):
+    """'occupied' or 'virtual': the side of the gap orbital p lies on."""
+    return 'occupied' if int(p) < int(nocc) else 'virtual'
+
+
+def same_side_probes(nocc, probes, p):
+    """The probes on orbital p's side of the gap, sorted."""
+    side = int(p) < int(nocc)
+    return sorted(int(q) for q in probes if (int(q) < int(nocc)) == side)
+
+
+def sides_without_probes(nocc, probes, excluded):
+    """The sides of the gap ('occupied', 'virtual') that hold a member of
+    `excluded` and no probe: where `calibrate_scissor` needs a carried
+    shift."""
+    return sorted({gap_side(nocc, p) for p in excluded
+                   if not same_side_probes(nocc, probes, p)})
+
+
+def nearest_probe(eps, probes, p, nocc=None):
     """The probe orbital nearest p in orbital energy, the lowest index on a
-    tie: the one whose shift a scissor lends p."""
+    tie: the one whose shift a scissor lends p. With `nocc`, the nearest on
+    p's own side of the gap where that side has one."""
+    if nocc is not None:
+        probes = same_side_probes(nocc, probes, p) or probes
     return min(sorted(int(q) for q in probes),
                key=lambda q: abs(eps[q] - eps[int(p)]))
 
@@ -442,17 +510,32 @@ def continuation_failed(p, failures):
 
 
 def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
-                      bin_ev=OUTSIDE_CURVE_BIN_EV, failures=None):
+                      bin_ev=OUTSIDE_CURVE_BIN_EV, failures=None, core=None):
     """The frozen `OutsideCurve` of one side from its probes' corrections.
 
     ac_shift/z: {probe: AC correction (without its orbital's own Eq. (18)
     term), pole strength}, Hartree. A probe whose continuation failed or whose
-    Z lies outside (0, 1] is dropped (`is_quasiparticle_root`). Bins of width
+    Z lies outside (0, 1] is dropped (`is_quasiparticle_root`), and so is one
+    whose Z lies below QP_WINDOW_Z_MIN, the bound that demotes a window
+    orbital: its root is a satellite, and alone in a bin it would be a knot
+    (thiophosgene/def2-TZVPP, BHLYP: a probe of Z 0.104 read +36 eV and
+    swung the spline 210 eV below its knots 50 eV further out). Bins of width
     bin_ev start at the anchor and step outward; each bin's knot is its mean
     eps and median correction, the median so that one odd orbital in a bin
     does not move the curve. The first bin is the anchor's: probes within it
     are left to the explicit root, which keeps the window edge continuous.
     failures: {probe: 'Class: message'} of the failed continuations.
+    core: an orbital energy (Ha), or None: a probe below it is a core level
+    and no knot, since a core level from a continuation route is not reliable
+    data; the core members still carry the curve, read past its outermost
+    knot on the tangent there.
+
+    A C2 spline gives up the no-overshoot of a shape-preserving cubic: where
+    it reads furthest past its bracketing knots at a member is recorded on
+    the curve (`peak`), and past OUTSIDE_CURVE_OVERSHOOT_EV it is warned
+    about and flagged 'outside_curve_overshoot' (CurveOvershoots); the curve
+    is kept as fitted. A curve that puts a member across the window edge is
+    refused (`refuse_gap_crossing`).
     """
     eps = np.asarray(eps, float)
     e0 = float(eps[int(anchor)])
@@ -464,8 +547,13 @@ def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
                'z': None if zp is None else float(zp)}
         if a is None or not np.isfinite(a):
             rec['dropped'] = continuation_failed(p, failures)
+        elif core is not None and float(eps[p]) < float(core):
+            rec['dropped'] = f'core level, below {float(core)} Ha'
         elif zp is None or not np.isfinite(zp) or not is_quasiparticle_root(zp):
             rec['dropped'] = f'Z_AC {zp} outside (0, 1]'
+        elif zp < QP_WINDOW_Z_MIN:
+            rec['dropped'] = (f'a satellite: Z_AC {zp} below '
+                              f'QP_WINDOW_Z_MIN = {QP_WINDOW_Z_MIN}')
         elif abs(float(eps[p]) - e0) < width:
             rec['dropped'] = 'within the window edge bin'
         else:
@@ -491,13 +579,50 @@ def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
     knots.sort()
     curve = OutsideCurve(side=side, members=tuple(int(p) for p in members),
                          anchor=int(anchor), knots=tuple(knots), probes=probes)
-    # a C2 spline gives up the no-overshoot of a shape-preserving cubic
-    over = curve.overshoot(eps[np.asarray(members, int)]) * HARTREE_TO_EV
-    if over > OUTSIDE_CURVE_OVERSHOOT_EV:
-        raise CurveOvershoots(
-            f'the {side} outside curve overshoots its knot values by '
-            f'{over:.3f} eV (bar OUTSIDE_CURVE_OVERSHOOT_EV = '
-            f'{OUTSIDE_CURVE_OVERSHOOT_EV} eV): knots (eV) '
-            f'{[[e * HARTREE_TO_EV, v * HARTREE_TO_EV] for e, v in knots]}. '
-            f"Use outside_scissor='tiers' for this system.")
+    peak = curve.peak_overshoot(eps)
+    curve = replace(curve, peak=peak)
+    refuse_gap_crossing(curve, eps, e0 + float(anchor_shift))
+    if peak and peak['overshoot_eV'] > OUTSIDE_CURVE_OVERSHOOT_EV:
+        flag('outside_curve_overshoot',
+             f'the {side} outside curve overshoots its knot values by '
+             f"{peak['overshoot_eV']:.3f} eV (warning above "
+             f'OUTSIDE_CURVE_OVERSHOOT_EV = {OUTSIDE_CURVE_OVERSHOOT_EV} eV) '
+             f"at orbital {peak['orbital']}, {peak['beyond_edge_eV']:.3f} eV "
+             f"past the window edge, slope dDelta/deps {peak['slope']:.3g}; "
+             f'the curve is kept', CurveOvershoots)
     return curve
+
+
+def refuse_gap_crossing(curve, eps, edge_qp):
+    """Raise `CurveCrossesGap` if `curve` puts a member's quasiparticle
+    energy eps_p + Delta(eps_p) past `edge_qp` (Hartree), the window edge's
+    own: below it on the virtual side, above it on the occupied side.
+
+    Members lie beyond the edge, so this needs the curve to fall faster than
+    the eigenvalues rise (dDelta/deps < -1 over the stretch from the edge):
+    a curve that reorders the levels it continues is wrong by construction,
+    and the BSE would read a pair energy across the gap.
+    """
+    members = np.asarray(curve.members, int)
+    if not members.size:
+        return
+    e = np.asarray(eps, float)[members]
+    delta, _ = curve(e)
+    qp = e + delta
+    sign = 1.0 if curve.side == 'virtual' else -1.0
+    past = np.flatnonzero(sign * (qp - float(edge_qp)) < 0.0)
+    if past.size:
+        k = past[np.argmin(sign * qp[past])]
+        p = int(members[k])
+        word = 'below' if curve.side == 'virtual' else 'above'
+        knots = [(round(x * HARTREE_TO_EV, 3), round(y * HARTREE_TO_EV, 3))
+                 for x, y in curve.knots]
+        raise CurveCrossesGap(
+            f'the {curve.side} outside curve puts {past.size} member(s) '
+            f'{word} the window edge orbital {int(curve.anchor)} '
+            f'({float(edge_qp) * HARTREE_TO_EV:.3f} eV): orbital {p} at '
+            f'eps {float(e[k]) * HARTREE_TO_EV:.3f} eV reads Delta '
+            f'{float(delta[k]) * HARTREE_TO_EV:.3f} eV, quasiparticle '
+            f'{float(qp[k]) * HARTREE_TO_EV:.3f} eV. A curve that reorders the '
+            f'levels it continues is wrong by construction. Knots (eps, '
+            f'Delta) eV: {knots}')

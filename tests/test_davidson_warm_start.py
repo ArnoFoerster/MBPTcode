@@ -19,7 +19,7 @@ it ends. Gated:
   * the holder undoes orbital sign flips and rotations, and declines another
     spin, another pair space and a step beyond DAVIDSON_WARM_START_MAX_SHIFT;
   * on the production chain (formaldehyde/cc-pVDZ PBE0, ISDF-K G1,
-    space-time, SOP, frontier set, Davidson, grid adjoint), the chain's own
+    space-time, SOP, admitted set, Davidson, grid adjoint), the chain's own
     warm start (`davidson_warm_start`, seeded by `commit`): with an empty
     holder, and before a geometry is committed, the solve is the cold one;
     after the commit a repeat there ends in one cycle and a displaced
@@ -329,7 +329,7 @@ def chain_solves():
         formaldehyde(), factory, ground_state=GroundState('dft', 'pbe0'),
         excitation=Excitation('singlet', root=1, kernel='bse'),
         chi0='space-time', residues='sop', solver='davidson',
-        factorization='isdf', qp_states=QPStates('frontier'),
+        factorization='isdf', qp_states=QPStates(),
         numerics=numerics_of({'grid_accuracy': 'G1', 'bse_adjoint': 'grid',
                               'nroots': 5, 'bse_conv_tol': WARM_CONV_TOL}))
     assert isinstance(chain.davidson_warm_start, DavidsonWarmStart)

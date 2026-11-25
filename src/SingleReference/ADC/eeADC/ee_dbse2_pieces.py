@@ -76,6 +76,7 @@ from src.SingleReference.ADC.eeADC.ee_gw_pieces import gw_modes_df
 from src.SingleReference.ADC.eeADC.ee_spin_blocks import SB
 from src.SingleReference.LinearResponse.linear_response import (
     static_screened_coulomb_aux)
+from src.Base.numerics.constants import EE_DBSE2_DENSE_LIMIT
 
 VERTICES = ('I', 'J', 'K', 'L')
 KERNELS = ('eq71', 'printed')
@@ -96,8 +97,6 @@ _TRIPLET_FREE = ('eq71',)
 _FIXED = {'I': 2, 'J': 3, 'K': 0, 'L': 1}
 # the leg of the doubles a vertex puts the singles' spin on
 _LEG = {'I': 'kc', 'K': 'kc', 'J': 'ld', 'L': 'ld'}
-# a channel of up to 40 singles builds A_eff densely, as the gw builder
-_DENSE_LIMIT = 40
 
 
 def dressed_factors(eps_hf, B, nocc):
@@ -627,7 +626,7 @@ def build_pieces_dbse2(eps_gw, eps_hf, B, nocc, kernel='eq71', sets=('eq71',),
 
     return {'M': M, 'V': V, 'Vt': Vt, 'D': D, 'dnorm2': dnorm2, 'segments': segments,
             'modes': (om, rho) if has61 else None, 'level': 'dbse2', 'no': no,
-            'nv': nv, 'be': _eq.SPIN_BLOCKED, 'dense_limit': _DENSE_LIMIT, 'sets': sets,
+            'nv': nv, 'be': _eq.SPIN_BLOCKED, 'dense_limit': EE_DBSE2_DENSE_LIMIT, 'sets': sets,
             'Bt': Bt, 'pairs': pairs}
 
 

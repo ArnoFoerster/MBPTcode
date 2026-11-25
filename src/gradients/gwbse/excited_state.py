@@ -93,11 +93,12 @@ Huang-Rhys factors, adiabatic gaps, reorganization energies, rates -- lives in
 `src/properties/` and knows only the `PotentialEnergySurface` protocol.
 """
 import copy
-import warnings
 from dataclasses import replace
 
 import numpy as np
 
+from src.Base import progress
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import CD_NFREQ, CONTINUATION_ROUTE, KAPPA
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting
 from src.gradients.gwbse.diagnostics import chain_diagnostics
@@ -117,8 +118,8 @@ from src.SingleReference.LinearResponse.davidson import DavidsonWarmStart
 from src.SingleReference.LinearResponse.rpa_energy import declared_ground_state
 from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
 from src.Base.orbital_spaces import get_occ_virt_indices
-from src.gradients.evaluation import GeometryCache
-from src.gradients.surface import PotentialEnergySurface
+from src.gradients.evaluation import GeometryCache, geometry_hash
+from src.gradients.surface import PotentialEnergySurface, composed_force
 from src.gradients.surface_identity import chain_identity, force_identity
 from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
                                             OrbitalCapture)
@@ -154,7 +155,7 @@ def refuse_continuation_choices(numerics):
             f"residues={CONTINUATION_ROUTE!r} with the quasiparticle "
             'Hamiltonian: its groups are solved on the pole model\'s common '
             'poles fitted to the contour\'s screening, which the continuation '
-            "does not build; solve the set diagonally (qp.hamiltonian False, "
+            "does not build; solve the set diagonally (QP_SCHEME_D, "
             "--no-qp-hamiltonian) or take residues='sop'.")
     if qp.select is not None:
         raise ValueError(
@@ -162,6 +163,39 @@ def refuse_continuation_choices(numerics):
             'selection budgets the pole model against the continuation, '
             'which here solves the set itself; declare the set by kind '
             "(admitted, frontier, valence or all).")
+
+
+def refuse_offdiagonal_choices(numerics):
+    """Refuse an off-diagonal window (qp.offdiagonal) on residues other
+    than the pole model's: its elements Sigma^c_pq(E_p + i eta) are taken on
+    each orbital's frozen poles. The switched pairs (qp.switch) take the same
+    elements, and couple the quasiparticle Hamiltonian's units: they are
+    refused off the pole model, without qp.hamiltonian, and beside a
+    window."""
+    qp = numerics.qp
+    if qp.offdiagonal is not None and qp.residue_route != 'sop':
+        raise ValueError(
+            f'qp.offdiagonal with residues={qp.residue_route!r}: the '
+            'off-diagonal elements of Sigma^c are taken on the pole model; '
+            "take residues='sop' (or qp.offdiagonal None, the diagonal "
+            'route)')
+    if qp.switch is None:
+        return
+    if qp.residue_route != 'sop':
+        raise ValueError(
+            f'qp.switch with residues={qp.residue_route!r}: the switched '
+            'pairs take the off-diagonal elements of Sigma^c on the pole '
+            "model; take residues='sop' (or qp.switch None, --no-qp-switch)")
+    if not qp.hamiltonian:
+        raise ValueError(
+            'qp.switch without qp.hamiltonian: the switched pairs couple the '
+            "units of the quasiparticle Hamiltonian; set qp.hamiltonian (or "
+            'qp.switch None: the diagonal scheme is QP_SCHEME_D)')
+    if qp.offdiagonal is not None:
+        raise ValueError(
+            'qp.switch with qp.offdiagonal: the window couples its pairs '
+            'whole already; take one of the two (qp.switch None, '
+            '--no-qp-switch)')
 
 
 #: The records `surface_of` stamps on the surface it returns, which
@@ -282,21 +316,36 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
     # (27) excludes, from its root at the reference geometry (uncalibrated,
     # up to 7.5 meV and 3e-4 Ha/Bohr); `probe` takes min eig(A - B) after
     # every matrix-free full-BSE solve; `qp_hamiltonian` solves the set's
-    # frozen groups as one quasiparticle Hamiltonian each.
+    # frozen groups as one quasiparticle Hamiltonian each; `qp_offdiagonal`
+    # couples every orbital of an energy window (`qp_window`); `qp_switch`
+    # couples the groups and lone orbitals by their gap (`qp_switch`).
     ntau_gw = chain_setting('quadrature.ntau_gw')
     e_min_below_gap = chain_setting('quadrature.e_min_below_gap')
     n_poles = chain_setting('qp.n_poles')
     sop_stride = chain_setting('qp.sop_stride')
+    sop_refit_z_min = chain_setting('qp.sop_refit_z_min')
     nroots = chain_setting('bse.nroots')
     bse_conv_tol = chain_setting('bse.conv_tol')
     probe = chain_setting('bse.probe')
     degeneracy_tol = chain_setting('qp.degeneracy_tol')
     tile_gb = chain_setting('layout.tile_gb')
     qp_window = chain_setting('qp.window')
+    qp_select = chain_setting('qp.select')
+    #: An admitted set (`QPStates(kind='admitted')`, set by the surface
+    #: factory, or qp.window 'admitted', set by the chain): the reference
+    #: moves out of it every orbital it finds no quasiparticle for
+    #: (`QuasiparticleSet.demote_low_weight`); an explicit window or 'all' is
+    #: solved as named.
+    qp_low_weight_outside = False
     residue_route = chain_setting('qp.residue_route')
     scissor = chain_setting('qp.scissor')
     outside_scissor = chain_setting('qp.outside_scissor')
+    qp_beyond_reach = chain_setting('qp.beyond_reach')
+    qp_curve_core = chain_setting('qp.curve_core')
     qp_hamiltonian = chain_setting('qp.hamiltonian')
+    qp_offdiagonal = chain_setting('qp.offdiagonal')
+    qp_offdiagonal_eta = chain_setting('qp.offdiagonal_eta')
+    qp_switch = chain_setting('qp.switch')
     solver = chain_setting('bse.solver')
     bse_adjoint = chain_setting('bse.adjoint')
     track = chain_setting('bse.track')
@@ -355,8 +404,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         carried = CarriedGrids() if carried is None else carried
         asked = (numerics.quadrature.nfreq_cd if carried.nfreq_cd is None
                  else carried.nfreq_cd)
-        self.conventions.nfreq_cd_floor = 0 if asked is None else int(asked)
-        self.conventions.nfreq_cd = CD_NFREQ if asked is None else int(asked)
+        self.conventions.set_up(
+            nfreq_cd_floor=0 if asked is None else int(asked),
+            nfreq_cd=CD_NFREQ if asked is None else int(asked))
 
         eps = np.asarray(self.mf0.mo_energy, float)
         occ, virt = get_occ_virt_indices(eps, self.nocc)
@@ -366,18 +416,22 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         self.quasiparticles.build_cd_grid(self.conventions.nfreq_cd, eps)
         ntau_w = (numerics.quadrature.ntau_w if carried.ntau_w is None
                   else carried.ntau_w)
-        self.conventions.ntau_w = (
+        self.conventions.set_up(ntau_w=(
             minimax_points_for_accuracy(gap, e_max,
                                         target=DEFAULT_TAU_TARGET)[0]
-            if ntau_w is None else int(ntau_w))
+            if ntau_w is None else int(ntau_w)))
         self.w_grid = TimeFrequencyGrid.minimax_split(
             self.ntau_w, gap, e_max, [0.0], [1.0],
             with_sine=False, with_inverse=False)
-        self.conventions.qp_set = self.quasiparticles.resolve_qp_set(
+        self.conventions.set_up(qp_set=self.quasiparticles.resolve_qp_set(
             eps, self.nocc,
             numerics.qp.window if carried.window is None else carried.window,
-            numerics.qp.degeneracy_tol)
-        self.conventions.window = tuple(int(p) for p in self.resolved.qp_set)
+            numerics.qp.degeneracy_tol))
+        self.conventions.set_up(
+            window=tuple(int(p) for p in self.resolved.qp_set))
+        if carried.window is None and isinstance(numerics.qp.window, str) \
+                and numerics.qp.window == 'admitted':
+            self.qp_low_weight_outside = True
         # A token per chain, renewed by every shallow copy (`__copy__`): what
         # owns the adaptive selection's working state, so a spin view never
         # refines the selection it shares, and the state matched in a held
@@ -385,6 +439,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         # a freed chain's identity, reused by another object, claims neither.
         self.selection_owner = object()
         refuse_continuation_choices(numerics)
+        refuse_offdiagonal_choices(numerics)
         self.selection.init_adaptive(numerics.qp.select, qp_partition)
 
     @property
@@ -392,41 +447,32 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         """The Casida step and the following of the state (`StateFollower`)."""
         return held_part(self, 'follower', StateFollower)
 
-    def forward(self, mol, mf):
-        """`StateFollower.forward`: the forward to the Casida step."""
-        return self.follower.forward(mol, mf)
-
-    def verified(self, mol, mf, shared, solved, solve):
-        """`StateFollower.verified`: the solved roots, checked."""
-        return self.follower.verified(mol, mf, shared, solved, solve)
-
-    def solve_casida(self, shared, warm=True):
-        """`StateFollower.solve_casida`."""
-        return self.follower.solve_casida(shared, warm=warm)
-
     def shared_forward(self, mol, mf):
         """`StateFollower.shared_forward`: one forward below the Casida step."""
         return self.follower.shared_forward(mol, mf)
 
-    def tracked_state(self, mol, mf, solution):
-        """`StateFollower.tracked_state`."""
-        return self.follower.tracked_state(mol, mf, solution)
-
-    def tracked_root(self, mol, mf, shared, solution, widen=True):
-        """`StateFollower.tracked_root`."""
-        return self.follower.tracked_root(mol, mf, shared, solution, widen=widen)
-
-    def following(self):
-        """`StateFollower.following`."""
-        return self.follower.following()
-
-    def hand_over(self, held):
-        """`StateFollower.hand_over`."""
-        return self.follower.hand_over(held)
-
     def commit(self, mol):
         """`StateFollower.commit`: a walk accepted `mol`."""
         return self.follower.commit(mol)
+
+    def pin_qp_switches(self, mol):
+        """The switches to the quasiparticle (`qp_branch_log` entries,
+        `switched`) the evaluation at `mol` made and no pin holds yet, their
+        branches pinned (`FrozenConventions.pin_qp_branch`): every later
+        geometry follows the root kept at `mol`, without a switch. The
+        evaluations held are dropped, so the walk's last accepted geometry is
+        evaluated again on the pinned branch. [] where `mol` switched
+        nothing."""
+        here = geometry_hash(mol)
+        pinned = self.conventions.qp_pinned
+        new = [e for e in self.qp_branch_log
+               if e.get('switched') and e['geometry'] == here
+               and e['orbital'] not in pinned]
+        got = self.conventions.pin_qp_branch(here, [e['orbital'] for e in new])
+        new = [e for e in new if e['orbital'] in got]
+        if new:
+            self.evaluations.clear()
+        return new
 
     @property
     def selection(self):
@@ -439,14 +485,6 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         """What a grow-only refreeze did to the explicit set
         (`QuasiparticleSelection.qp_growth`), which a walk's record reads."""
         return self.selection.qp_growth
-
-    def selection_record(self):
-        """`QuasiparticleSelection.selection_record`, for the records."""
-        return self.selection.selection_record()
-
-    def posteriori_check(self, mol, mf, spectra, targets):
-        """`QuasiparticleSelection.posteriori_check` at the end of a walk."""
-        return self.selection.posteriori_check(mol, mf, spectra, targets)
 
     @property
     def quasiparticles(self):
@@ -538,7 +576,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             'conventions': self.conventions.to_record(),
             'carried': self.carried_grids(
                 tuple(int(p) for p in self.conventions.window)
-                if np.ndim(self.qp_window) == 1 else None),
+                if carries_set(self.qp_window) else None),
             'ntau_w': self.ntau_w, 'w_grid': self.w_grid, 'gap': self.gap,
             'scf_layout': self.scf_layout(),
             'followed': followed(self.followed),
@@ -593,8 +631,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
                         else factorization))
         chain.__dict__.update(record['stamped'])
         chain.conventions = FrozenConventions.from_record(
-            record['conventions'], mol)
-        chain.conventions.ntau_w = record['ntau_w']
+            dict(record['conventions'], ntau_w=record['ntau_w']), mol)
         chain.w_grid = record['w_grid']
         chain.gap = record['gap']
         chain.hold_scf_layout(record['scf_layout'])
@@ -703,7 +740,8 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             # a relaxed density reads Y only; the skeleton is the force's
             return y, np.zeros((mf.mol.natm, 3))
         return y, qp_xc_correction_skeleton(mf, weights, self.nocc,
-                                            pending=pending)
+                                            pending=pending,
+                                            numerics=self.settings)
 
     def xc_correction(self, mf, states, reaction_field=None):
         """<p|Sigma_x - v_xc|p> for `states`: production's static term,
@@ -797,14 +835,14 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
     def spectrum(self, mol=None, mf=None):
         """Every excitation energy the Casida step returned, ascending, in Hartree."""
         mol, mf = self.mean_field(mol, mf)
-        return self.forward(mol, mf)[1].omega
+        return self.follower.forward(mol, mf)[1].omega
 
     def excited_states(self, mol=None, mf=None):
         """(omega, X, Y, nocc): every root the Casida step solved at `mol`,
         not just `state` (the `excited_states` ingredient of
         `src.gradients.surface`)."""
         mol, mf = self.mean_field(mol, mf)
-        solution = self.forward(mol, mf)[1]
+        solution = self.follower.forward(mol, mf)[1]
         return solution.omega, solution.x, solution.y, self.nocc
 
     def excitation(self, mol=None, mf=None):
@@ -826,6 +864,11 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         solution (a solvation loop's last cycle), the force finishes that
         reverse pass: its integrals, with the multiplier the density solved
         where the right-hand side is the same bits (`SolvedMultiplier`)."""
+        with progress.stage('gradient'):
+            return self._excitation_gradient(mol, mf)
+
+    def _excitation_gradient(self, mol, mf):
+        """`excitation_gradient` inside its progress stage."""
         self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
         self.require_scf_quality(mf, 'excitation_gradient')
@@ -948,7 +991,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
         self.require_scf_quality(mf, 'interstate_gradient')
-        return self.reverse.interstate_gradient_of(*self.forward(mol, mf), m, n)
+        return self.reverse.interstate_gradient_of(*self.follower.forward(mol, mf), m, n)
 
     def _refuse_split_ion(self, mol):
         """A charged state has no transition density, so its equilibrium is
@@ -1153,18 +1196,10 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         with self.one_fit_adjoint(mf, mean_field=True):
             g_om, diags = self.reverse.root_gradient(shared, solution, root)
             g_0 = self.mean_field_gradient(mf)
-        out = self.composed_total(mf, g_0, g_om, diags)
+        out = composed_force((g_0, mf.e_tot, {}), (g_om, diags))
         if held is not None:
             held.forces[('total', root)] = out
         return out
-
-    @staticmethod
-    def composed_total(mf, g_0, g_om, diags):
-        """(dE_ex/dR, E_ex, diagnostics) from the mean field's force and
-        (dOmega/dR, diagnostics): E_ex = E_0 + Omega, one assembly."""
-        diags = dict(diags, e_scf=mf.e_tot, grad_scf_max=float(np.abs(g_0).max()),
-                     grad_omega_max=float(np.abs(g_om).max()))
-        return g_0 + g_om, mf.e_tot + diags['omega'], diags
 
     # ------------------------------------------- the potential-energy surface
     def total_energy(self, mol=None, mf=None):
@@ -1184,10 +1219,14 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         contour-deformation size this chain grew to travel beside it
         (`carried_grids`), so only the geometry differs and the quadrature
         never steps back. A set given as orbital
-        indices -- what a `QPStates` declaration resolved to -- travels as
-        those ORBITALS, matched at `mol` by overlap, never re-resolved; a
-        half-width or 'all' is taken again at `mol`. The environment is the
+        indices -- what a `QPStates` declaration resolved to -- or the
+        admitted set travels as those ORBITALS, matched at `mol` by overlap,
+        never re-resolved; 'all' is taken again at `mol`. The environment is the
         same object; it rebuilds itself around the atoms.
+
+        With qp.beyond_reach 'outside' the set travels as this surface's own
+        explicit set (and, with qp_floor, only what that floor still holds):
+        an orbital a reference moved to the outside scissor never comes back.
 
         An adaptive set is selected again at `mol`, GROW-ONLY: the selection
         starts from this surface's explicit set and its own floor, so every
@@ -1221,9 +1260,18 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             floor |= set(carried['explicit'])
         if carried['floor'] is not None:
             floor |= set(carried['floor'])
-        # an explicit set travels as the orbitals it names, in the indices at
-        # `mol`; a half-width or 'all' is the asked one and is taken again
-        window = carried['window'] if np.ndim(self.qp_window) == 1 else None
+        # an explicit or admitted set travels as the orbitals it names, in
+        # the indices at `mol`; 'all' is taken again
+        window = carried['window'] if carries_set(self.qp_window) else None
+        if window is not None and self.qp_beyond_reach == 'outside':
+            # one way: an orbital a surface moved out of the set to the
+            # outside scissor (`QuasiparticleSet.demote_beyond_reach`) stays
+            # out, here and, through qp_floor, on a rebuild from an earlier
+            # surface; the set changes by that cut alone
+            kept = set(int(p) for p in carried['explicit'])
+            if qp_floor is not None and not reselect:
+                kept &= set(int(p) for p in qp_floor)
+            window = tuple(p for p in window if int(p) in kept)
         chain = type(self)(
             mol, self.scf_factory, spin=self.spin, state=state,
             bse_tda=self.bse_tda, mf=mf, environment=self.environment,
@@ -1231,29 +1279,33 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             factorization=factorization,
             qp_partition=None if reselect else view.qp_partition)
         if not reselect:
-            chain.conventions.qp_selection = self.selection.selection_record()
+            chain.conventions.set_up(
+                qp_selection=self.selection.selection_record())
         elif floor:
-            chain.conventions.qp_floor = tuple(sorted(floor))
+            chain.conventions.set_up(qp_floor=tuple(sorted(floor)))
         # The shifts are not carried: this geometry calibrates its own, on its
         # own explicit roots. The old ones ride along only so the record can
         # say how far the frozen convention moved.
-        chain.conventions.outside_shift_before = carried[
-            'outside_shift_before']
-        chain.conventions.outside_curve_before = carried[
-            'outside_curve_before']
+        chain.conventions.set_up(
+            outside_shift_before=carried['outside_shift_before'],
+            outside_curve_before=carried['outside_curve_before'])
         # THE FOLLOWED STATE, NOT ITS INDEX: the new surface's first
         # evaluation matches this one's committed eigenvector by overlap, so
         # at a near-degenerate pair it cannot start on the other state, and
         # its follow_log says how well the two surfaces' states agree.
-        if self.following() is not None:
-            chain.hand_over(self.following())
+        if self.follower.following() is not None:
+            chain.follower.hand_over(self.follower.following())
         # what shared a quasiparticle Hamiltonian here still does, and the
         # orbitals a group mixed with on the walk
-        chain.conventions.carried_subspaces = carried['subspaces']
-        chain.absorb_groups(carried['absorbed'])
+        chain.conventions.set_up(carried_subspaces=carried['subspaces'])
+        if carried['tied']:
+            chain.absorb_groups(carried['absorbed'], tied=carried['tied'])
+        else:
+            chain.absorb_groups(carried['absorbed'])
+        chain.qp_low_weight_outside = self.qp_low_weight_outside
         return chain
 
-    def absorb_groups(self, groups):
+    def absorb_groups(self, groups, tied=()):
         """Before the first forward: each of `groups` (orbital tuples here)
         one quasiparticle-Hamiltonian group, its orbitals in the explicit set
         (an adaptive set's candidates and floor), joined with the groups
@@ -1266,7 +1318,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         (`QuasiparticleSet._frozen_qp_subspaces`) and one left outside it
         between two members is matched as a unit of its own, which the next
         rotation inside the window refuses. A group reaching across the gap
-        is taken as given."""
+        is taken as given. The orbitals this adds to the explicit set are kept
+        as `absorbed_added`: no window couples them, however close they lie
+        (`QuasiparticleSet._frozen_qp_subspaces`)."""
         groups = tuple(tuple(int(p) for p in g) for g in groups)
         if not groups:
             return
@@ -1276,15 +1330,20 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             for g in groups)
         c = self.conventions
         members = {p for g in groups for p in g}
-        c.qp_set = np.asarray(sorted(set(int(p) for p in c.qp_set) | members),
-                              int)
-        if self.qp_select is not None:
-            c.qp_floor = tuple(sorted(set(c.qp_floor or ()) | members))
+        before = set(int(p) for p in c.qp_set)
         joined = tuple(c.carried_subspaces) + groups
-        c.carried_subspaces = tuple(
-            b for b in merged_blocks(sorted({p for g in joined for p in g}),
-                                     joined) if len(b) > 1)
-        c.absorbed = groups
+        c.set_up(
+            absorbed_added=tuple(sorted(set(c.absorbed_added)
+                                        | (members - before))),
+            qp_set=np.asarray(sorted(before | members), int),
+            carried_subspaces=tuple(
+                b for b in merged_blocks(sorted({p for g in joined
+                                                 for p in g}), joined)
+                if len(b) > 1),
+            absorbed=groups,
+            tied=tuple(tuple(sorted(int(p) for p in g)) for g in tied) or None)
+        if self.qp_select is not None:
+            c.set_up(qp_floor=tuple(sorted(set(c.qp_floor or ()) | members)))
 
     def carried_grids(self, window=None):
         """The grids this chain resolved, which a refrozen or restored chain
@@ -1300,6 +1359,13 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         kernel = 'BSE(TDA)@GW' if self.bse_tda else 'BSE@GW'
         return (f'{kernel} {self.spin} state {self.state} / {self.basis} / '
                 f'outside scissor / {self.environment!r}')
+
+
+def carries_set(window):
+    """Whether a chain's `qp.window` is a set its refreeze and restore carry
+    as orbitals: explicit indices or 'admitted' (resolved once, at the
+    reference); 'all' is every orbital wherever it is taken."""
+    return np.ndim(window) == 1 or window == 'admitted'
 
 
 def conventions_hash(surface):
@@ -1322,8 +1388,9 @@ def replayed_first_point(surface, mol):
                              conventions_hash(surface))
     if not differs:
         return first.result
-    warnings.warn(
+    flag('first_point_discarded',
         f'the first point handed to this surface ({first.spin} root '
         f'{first.state}) is discarded: it differs in {", ".join(differs)} '
-        f'from the first force asked of it, which is evaluated afresh')
+        f'from the first force asked of it, which is evaluated afresh',
+        UserWarning, stacklevel=1)
     return None

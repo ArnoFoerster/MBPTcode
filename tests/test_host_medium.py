@@ -40,6 +40,7 @@ from src.environments.reaction_field import ContinuumField, NoMedium
 from src.environments.solvent_screening import SolventScreening
 from src.gradients.adc.ee_state_model import ADC2State
 from src.gradients.state_models import HFState, MP2State
+from src.Base.numerics.numerics import Numerics
 from tests.adc_common import (ADC_TIGHT, ADC_NUMERICS, ATOMS, AUX, NF, make_scf_loop,
                               make_scf_tight, molecule)
 from tests.pins import assert_same
@@ -114,7 +115,7 @@ def test_each_convention_draws_its_spheres(cavity):
     assert np.allclose(r, want, rtol=0, atol=1e-14)
     # the PCM the SCF relaxes in sits on the same spheres
     env.check_ground_state_continuum(
-        env.mean_field(MOL, lambda m: make_scf_tight(m).run()).with_solvent)
+        env.mean_field(MOL, lambda m: make_scf_tight(m).run(), Numerics()).with_solvent)
 
 
 def test_cosmo_refuses_an_element_without_a_radius():
@@ -148,7 +149,7 @@ def test_eps_one_is_the_gas_phase_on_every_cavity(cavity, gas_s1):
     # scheme A's optical kernel and the ground state's reaction field
     assert not np.any(env.kernel_ao(MOL))
     gas_scf = make_scf_tight(MOL).run()
-    assert_same(env.mean_field(MOL, lambda m: make_scf_tight(m).run()).e_tot,
+    assert_same(env.mean_field(MOL, lambda m: make_scf_tight(m).run(), Numerics()).e_tot,
                 gas_scf.e_tot)
     # the ADC(2) state-specific loop
     state = adc2_s1(field)

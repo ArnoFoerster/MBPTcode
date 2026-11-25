@@ -205,7 +205,7 @@ def check_driver(mf, F):
         args = dict(level='adc2', spin='singlet', nroots=1)
         args.update(kw)
         try:
-            solve_ee_adc(mf, **args)
+            solve_ee_adc(mf, **args, numerics=Numerics())
             refused = False
         except (ValueError, NotImplementedError):
             refused = True

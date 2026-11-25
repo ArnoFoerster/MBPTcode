@@ -18,6 +18,9 @@ Gates, water/cc-pVDZ PBE0 in toluene (eps_static 2.38):
     different points inside that ball;
   * a rank whose reaction field differs from rank 0's ends on rank 0's mean
     field: the lock moves it;
+  * the gas SCF before the continuum's converges to its prelude thresholds
+    (`numerics.scf.prelude_tol`), in fewer cycles, and the solvated mean
+    field to its own, the full prelude's within that convergence;
   * the Newton finish and the warm start run on the solvated mean field over
     ranks;
   * the production chain's S1 force in PCM at 2 and 3 ranks is the serial
@@ -36,7 +39,7 @@ from src.Base.numerics.constants import (RANK_SPLIT_ENERGY_TOL, RANK_SPLIT_FORCE
                                          SCF_DIFFERENTIABLE_CONV_TOL,
                                          SCF_DIFFERENTIABLE_GRAD_TOL)
 from src.Base.declaration import Excitation, GroundState, QPStates
-from src.Base.factorization.distributed_df import distributed_mean_field
+from src.Base.factorization.distributed_df import distributed_mean_field, mark_prelude
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.Base.numerics.numerics import numerics_of
 from src.Base.pyscf.scf_convergence import WarmStart, newton_finished, warm_started
@@ -46,6 +49,7 @@ from src.Base.utils.parallel.mpi_grid import current_comm, distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.reference_mean_field import converged_factory
 from src.gradients.gwbse.surface_factory import potential_energy_surface
+from src.Base.numerics.numerics import Numerics
 from tests.molecules import WATER_DISTORTED
 
 WATER = WATER_DISTORTED
@@ -77,12 +81,13 @@ def built(mol, route):
     return mf
 
 
-def solvated(mol, factory):
+def solvated(mol, factory, numerics=None):
     """The factory's mean field in PCM(toluene), converged in the current
-    region's ranks."""
+    region's ranks on `numerics` (None: the defaults)."""
     warnings.simplefilter('ignore')
+    numerics = Numerics() if numerics is None else numerics
     env = SolventScreening(mol, solvent='toluene')
-    return env.mean_field(mol, converged_factory(factory))
+    return env.mean_field(mol, converged_factory(factory, numerics), numerics)
 
 
 def arrays(mf):
@@ -118,7 +123,7 @@ def test_solvated_mean_field_over_ranks(route, size):
     for bit, one rank is serial bit for bit, and more are the serial mean
     field to the convergence both ran to."""
     with distributed(None):
-        reference = solvated(water(), lambda mol: built(mol, route).run())
+        reference = solvated(water(), lambda mol: built(mol, route))
     assert hasattr(reference, 'with_solvent') and reference.converged
     serial = arrays(reference)
 
@@ -134,6 +139,62 @@ def test_solvated_mean_field_over_ranks(route, size):
     if size == 1:
         same_bits(out[0], serial)
     same_mean_field(out[0], serial, converged_bound(reference))
+
+
+#: The gas prelude's thresholds of the test below: looser than SCF_PRELUDE_TOL,
+#: so that the run's own value, not the default, is what the SCF reads.
+PRELUDE_TOL = (1e-5, 1e-2)
+
+
+@pytest.mark.parametrize('size', [1, 2])
+def test_gas_prelude_converges_to_its_own_thresholds(size):
+    """The factory's gas SCF before the continuum's is a prelude: a mean field
+    marked as one (`mark_prelude`) converges to the run's
+    `numerics.scf.prelude_tol`, in fewer cycles than to its own, and carries
+    its own thresholds again; the SCF in the continuum converges to its own,
+    to the full prelude's mean field within the convergence both ran to.
+    Unmarked, or on a Numerics without prelude thresholds, or outside a
+    continuum, the same mean field converges to its own."""
+    numerics = Numerics(scf={'prelude_tol': PRELUDE_TOL})
+
+    def run(prelude, numerics=numerics):
+        gas = []
+
+        def factory(mol):
+            mf = built(mol, 'df')
+            if prelude:
+                mark_prelude(mf)
+            gas.append(mf)
+            return mf
+
+        def one_rank(comm):
+            mf = solvated(water(), factory, numerics)
+            return (arrays(mf), converged_bound(mf),
+                    (mf.conv_tol, mf.conv_tol_grad))
+
+        out = run_simulated(one_rank, size) if size > 1 else [
+            one_rank(None)]
+        return out[0], gas[0]
+
+    full, full_gas = run(False)
+    loose, loose_gas = run(True)
+    default, default_gas = run(True, Numerics())
+    unset, unset_gas = run(True, Numerics(scf={'prelude_tol': None}))
+    own = (SCF_DIFFERENTIABLE_CONV_TOL, SCF_DIFFERENTIABLE_GRAD_TOL)
+    assert loose_gas.converged and loose_gas.cycles < full_gas.cycles
+    # the run's thresholds, not the default's, reached the prelude
+    assert loose_gas.cycles < default_gas.cycles < full_gas.cycles
+    assert unset_gas.cycles == full_gas.cycles
+    same_bits(unset[0], full[0])
+    assert (loose_gas.conv_tol, loose_gas.conv_tol_grad) == own
+    assert loose[0]['converged'] and loose[2] == own
+    same_mean_field(loose[0], full[0], full[1])
+
+    mf = mark_prelude(built(water(), 'df'))
+    converged_factory(lambda mol: mf, numerics)(mf.mol)
+    own_run = built(water(), 'df')
+    distributed_mean_field(own_run)
+    assert mf.cycles == own_run.cycles
 
 
 @pytest.mark.parametrize('size', [2, 3])
@@ -212,7 +273,7 @@ def test_newton_finish_and_warm_start_in_solvent(size):
 
 @pytest.mark.parametrize('size', [2, 3])
 def test_solvated_production_force_over_ranks(size):
-    """The production chain (ISDF-K G1, space-time, SOP, frontier set,
+    """The production chain (ISDF-K G1, space-time, SOP, admitted set,
     Davidson, grid adjoint) in PCM(toluene), S1 force at 2 and 3 simulated
     ranks: the ranks agree to a few ulp and the force is the serial chain's on
     the same mean field to RANK_SPLIT_FORCE_TOL. The factory leaves the SCF
@@ -236,7 +297,7 @@ def test_solvated_production_force_over_ranks(size):
             excitation=Excitation('singlet', root=2, kernel='bse'),
             environment=SolventScreening(mol, solvent='toluene'),
             chi0='space-time', residues='sop', solver='davidson',
-            factorization='isdf', qp_states=QPStates('frontier'),
+            factorization='isdf', qp_states=QPStates(),
             mf=mf, numerics=numerics_of({'grid_accuracy': 'G1',
                                          'bse_adjoint': 'grid', 'nroots': 5}))
         assert hasattr(chain.mf0, 'with_solvent')

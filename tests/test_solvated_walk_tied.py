@@ -12,7 +12,8 @@ cc-pvdz-ri / cc-pvdz-jkfit; the ADC(2) route's ground state (MP2).
      starts with the calibration loop, holds tied loops and ends on a full
      one (the converged gradient is a fully converged loop's); the saddle
      check's Hessian is taken on the untied twin, so it adds nothing to the
-     log; and its minimum's G is the fixed walk's to 1e-7 Ha.
+     log; and its minimum's G is the fixed walk's to 1e-7 Ha. The fixed walk
+     logs its loops too, every one 'full' with its cycle count.
 
 Run: python -m pytest -s tests/test_solvated_walk_tied.py
 """
@@ -102,7 +103,8 @@ def test_a_tied_walk_logs_its_loops_and_checks_its_minimum_untied(tmp_path, monk
     print(f'tied walk: {tied["cycles"]} steps, loops {modes}')
     assert tied['converged'] and fixed['converged']
     assert modes[0] == 'calibration' and 'tied' in modes and modes[-1] == 'full'
-    assert fixed['loop_log'] == []
+    assert fixed['loop_log'] and all(e['mode'] == 'full' and e['cycles'] > 0
+                                     for e in fixed['loop_log'])
     # the Hessian's forces on the untied twin: every loop full, none logged
     assert seen[0][0] is True and seen[0][1] == seen[1][1]
     assert tied['saddle_check']['status'] == fixed['saddle_check']['status']

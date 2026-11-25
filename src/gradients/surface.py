@@ -29,12 +29,14 @@ the way in and the energy, force and diagnostics on the way out, so every rank
 evaluates rank 0's geometry and every rank's next decision -- a step, a trust
 radius, a convergence test -- is taken from rank 0's numbers.
 """
+import functools
 from abc import ABC, abstractmethod
 
 import numpy as np
 
 from src.Base.numerics.constants import NUCLEAR_FD_STEP
 from src.Base.geometry.geometry import displaced
+from src.Base.utils.finite_difference import central_differences
 from src.Base.utils.parallel.mpi_grid import lockstep
 
 
@@ -115,10 +117,10 @@ def followed_root(surface, mol):
     entry is that geometry's own. A surface that keeps no coordinates beside
     its log (`follow_coords`) is read at its last entry.
     """
-    log = getattr(surface, 'follow_log', None) or []
+    log = protocol_member(surface, 'follow_log') or []
     if not log:
         return int(surface.state)
-    at = getattr(surface, 'follow_coords', None) or []
+    at = protocol_member(surface, 'follow_coords') or []
     if len(at) != len(log):
         return int(log[-1]['index'])
     here = np.asarray(mol.atom_coords(), float)
@@ -129,13 +131,18 @@ def followed_root(surface, mol):
     return int(log[k]['index'])
 
 
+def unwrapped(surface):
+    """The surface a wrapper holds (`PotentialEnergySurface.inner`), else
+    `surface` itself."""
+    inner = protocol_member(surface, 'inner')
+    return surface if inner is None else inner
+
+
 def commit(surface, mol):
     """Tell the state-following half of `surface` that a walk accepted `mol`
-    (`ExcitedStateChain.commit`); a surface that follows nothing ignores it."""
-    half = driven_chain(getattr(surface, 'surface', surface))
-    accept = getattr(half, 'commit', None)
-    if accept is not None:
-        accept(mol)
+    (`PotentialEnergySurface.commit`); a surface that follows nothing ignores
+    it."""
+    protocol_member(driven_chain(unwrapped(surface)), 'commit')(mol)
 
 
 def confirm(surface, mol):
@@ -144,8 +151,7 @@ def confirm(surface, mol):
     ({'flag', 'message'} each) its `confirm(mol)` returns, empty for a
     surface without one. A flag says the walk must not report that minimum
     as converged (properties.optimize)."""
-    check = getattr(surface, 'confirm', None)
-    return [] if check is None else list(check(mol))
+    return list(protocol_member(surface, 'confirm')(mol))
 
 
 #: What a property may ask of a surface, by name, and what each name is: the
@@ -175,7 +181,8 @@ INGREDIENT_DOCS = {
                       'Casida step',
     'spin_view': 'spin_view(spin, state), the same chain for another spin '
                  'or root',
-    'composed': 'composed(ground, excited), the total of a composed surface',
+    'composed': 'composed, True where the total is E_0 + Omega of its two '
+                'halves (`composed_force`), which a manifold assembles itself',
     'solver_used': 'solver_used(n_ov), the eigensolver a chain resolves',
     'spin': 'spin, the spin of the states a chain solves',
     'diagnostics': 'diagnostics(mol, mf=None, posteriori=False) -> {record '
@@ -185,6 +192,9 @@ INGREDIENT_DOCS = {
                  'scf_force_tol, warned about and carried on',
     'coupling': 'coupling(m, n) -> (d_mn (natm, 3) in 1/Bohr, diagnostics), '
                 'the derivative coupling between two states of one evaluation',
+    'force_integrals': 'force_integrals(mol=None, mf=None), refuses a mean '
+                       'field whose integrals its force cannot differentiate, '
+                       'before any post-SCF step',
 }
 
 
@@ -255,7 +265,25 @@ class PotentialEnergySurface(ABC):
 
     A class that mixes parts in lists `PotentialEnergySurface` LAST among its bases, so the
     methods its parts define come before the abstract ones in its MRO.
+
+    WHAT A WALK ASKS OF EVERY SURFACE, declared here with the answers of a
+    surface that follows no state: `inner`, the surface a wrapper holds (a
+    restraint, say), None for one that wraps nothing; `follow_log` and
+    `follow_coords`, the root-following entries and where each was evaluated
+    (`followed_root`); `commit(mol)`, a walk accepted `mol`; `confirm(mol)`,
+    the flags that refuse a converged minimum; `flags_at(mol)`, the numerical
+    flags raised at `mol`; `qp_growth`, what a grow-only refreeze added to an
+    adaptive explicit set. A wrapper forwards each to its `inner`.
     """
+
+    #: The surface a wrapper holds; None for one that wraps nothing.
+    inner = None
+    #: Root-following entries and the coordinates each was evaluated at.
+    follow_log = ()
+    follow_coords = ()
+    #: What a grow-only refreeze did to an adaptive explicit set; None for a
+    #: surface without one.
+    qp_growth = None
 
     #: The ingredients (`INGREDIENT_DOCS`) a class provides, declared on the
     #: class: `provides` reads this. `mean_field` is one of the abstract
@@ -295,6 +323,67 @@ class PotentialEnergySurface(ABC):
     def evaluate(self, mol, mf=None):
         """(dE/dR, E, diagnostics) at `mol`, rank 0's on every rank."""
         return evaluate(self, mol, mf)
+
+    def commit(self, mol):
+        """A walk accepted `mol`; a surface that follows nothing ignores it."""
+
+    def confirm(self, mol):
+        """Flags ({'flag', 'message'} each) that say the walk's converged
+        geometry `mol` is not on the state it followed; none by default."""
+        return []
+
+    def flags_at(self, mol):
+        """Names of the numerical flags raised at `mol`; none by default."""
+        return []
+
+    def pin_qp_switches(self, mol):
+        """The quasiparticle switches the evaluation at `mol` made, each
+        branch then pinned (followed without a switch) for the walk to
+        evaluate its last accepted geometry on; none by default."""
+        return []
+
+
+def protocol_member(surface, name):
+    """`surface`'s member `name` of what a walk asks of a surface (declared
+    on `PotentialEnergySurface`), the base class's default where `surface`
+    has none (or holds None for it): the one place a walk reads these
+    members, so an object that is not a `PotentialEnergySurface` (a model, a
+    bare test object, no surface at all) answers as a surface that follows
+    nothing."""
+    if name not in WALK_MEMBERS:
+        raise ValueError(f'{name!r} is not a walk member ({", ".join(WALK_MEMBERS)})')
+    own = getattr(surface, name, None)
+    if own is not None:
+        return own
+    default = getattr(PotentialEnergySurface, name)
+    return functools.partial(default, surface) if callable(default) else default
+
+
+def composed_force(ground, level, sign=1.0, name='omega', **extra):
+    """(dE/dR, E, diagnostics) of E = E_0 + sign * L: a ground state and a
+    level on it -- an excitation Omega (sign +1) or a quasiparticle eps^QP
+    (sign -1 for E^(N-1), +1 for E^(N+1)) -- composed into one force, the one
+    place a surface or a manifold adds the two.
+
+    ground: (dE_0/dR, E_0, its diagnostics); level: (dL/dR, its diagnostics),
+    L read off them as `name` unless `extra` gives it. The diagnostics are the
+    level's, with E_0 (`e_0`), E_c and the terms of E_0 where the ground's
+    carry them, L under `name`, the largest component of each force and
+    `extra`.
+    """
+    g_0, e_0, d_0 = ground
+    g_l, d_l = level
+    value = float(extra.pop(name) if name in extra else d_l[name])
+    return (np.asarray(g_0) + sign * np.asarray(g_l), e_0 + sign * value,
+            dict(d_l, e_0=e_0, e_c=d_0.get('e_c'), e0_terms=d_0.get('e0_terms'),
+                 grad_ground_max=float(np.abs(g_0).max()),
+                 **{name: value, f'grad_{name}_max': float(np.abs(g_l).max())},
+                 **extra))
+
+
+#: What a walk asks of every surface (`PotentialEnergySurface`).
+WALK_MEMBERS = ('inner', 'follow_log', 'follow_coords', 'qp_growth', 'commit',
+                'confirm', 'flags_at', 'pin_qp_switches')
 
 
 class FiniteDifferenceGradient(PotentialEnergySurface):
@@ -365,23 +454,19 @@ class FiniteDifferenceGradient(PotentialEnergySurface):
         crd = np.asarray(mol.atom_coords())
 
         def displaced_energy(job):
-            ia, x, sign = job
+            (ia, x), sign = job
             d = np.zeros((mol.natm, 3))
             d[ia, x] = sign * self.h
             return self.surface.total_energy(displaced(mol, d, crd))
 
         # The 6 natm displaced energies are independent; the pair of one
-        # component is differenced afterwards, in the same arithmetic as before.
-        jobs = [(ia, x, sign) for ia in range(mol.natm) for x in range(3)
-                for sign in (-1.0, 1.0)]
-        runner = map if self.map_fn is None else self.map_fn
-        energy = dict(zip(jobs, runner(displaced_energy, jobs)))
-        grad = np.zeros((mol.natm, 3))
-        for ia in range(mol.natm):
-            for x in range(3):
-                grad[ia, x] = ((energy[(ia, x, 1.0)] - energy[(ia, x, -1.0)])
-                               / (2.0 * self.h))
-        return grad, e0, {'fd_step': self.h}
+        # component is differenced afterwards.
+        slopes, _ = central_differences(
+            displaced_energy, [(ia, x) for ia in range(mol.natm)
+                               for x in range(3)], self.h, signs=(-1.0, 1.0),
+            runner=map if self.map_fn is None else self.map_fn)
+        return (np.array(slopes, float).reshape(mol.natm, 3), e0,
+                {'fd_step': self.h})
 
     def refreeze(self, mol, mf=None):
         """Refreeze the wrapped surface and keep differencing it."""

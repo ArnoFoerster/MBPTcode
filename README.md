@@ -28,7 +28,8 @@ run with k-point sampling, for crystals and slabs.
 - **[Analytic nuclear gradients](docs/methods/gradients.md)** — cubic-scaling
   dRPA and BSE@GW gradients on a frozen ISDF factorization and their dense
   counterparts, with an adjoint for every continuation and environment;
-  ADC(2) and MP2 forces.
+  ADC(2) and MP2 forces. Every excited-state run uses the quasiparticle
+  scheme A_sw unless another is named.
 - **[Potential-energy surfaces](docs/methods/properties.md)** — geometry
   optimization, vibronic analysis, conformers, spin-orbit and nonadiabatic
   couplings, band shapes, rates, and command lines for the photophysics of an

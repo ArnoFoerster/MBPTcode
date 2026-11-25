@@ -23,7 +23,10 @@ again at the minimum and the walk repeated until the energy stops moving
 (`refreeze=1`): passes continue until a rebuild moves the energy by less than 3
 meV (`REFREEZE_TOL_MEV`), at most four. A walk that still drifts, or does not
 converge, keeps its last geometry and is warned about and flagged
-(`refreeze_not_converged`; [Warnings, flags and refusals](../warnings.md)). A
+(`refreeze_not_converged`; [Warnings, flags and refusals](../warnings.md)); a
+pass whose rebuild fails keeps the minimum before it, flagged the same way.
+Each minimum is checkpointed before the next rebuild, so a relaunch goes on
+with the next pass. A
 property takes any surface that provides the ingredients it reads
 ([Gradients](gradients.md)). An excited-state walk starts from a tiny fixed
 random displacement of the input geometry, so a symmetric start can still reach
@@ -90,7 +93,11 @@ crossing of El-Sayed-forbidden pairs, and reverse intersystem crossing in
 TADF emitters, where T2 a few k_B T above T1 often carries the process. The
 derivative, projected on normal modes, is the Herzberg-Teller input of
 `spin_vibronic_rate`, and `photoluminescence` takes the T2 rates
-and the T1-T2 gap to weight a thermally populated T2.
+and the T1-T2 gap to weight a thermally populated T2. The sum through a few
+higher states is the derivative only near a degeneracy; the complete
+derivative (`direct='complete'`, Tamm-Dancoff) is asked of the evaluation
+with `elements=element_requests(operator, pairs)` and read with
+`complete_derivatives`.
 
 ```python
 import numpy as np
@@ -129,6 +136,43 @@ print('|dV/dR| =', np.linalg.norm(out['dv_cart']), 'Hartree/Bohr')
 `out['dv_cart']` holds the derivative for every atom and direction; pass
 `modes`, `masses` and `omega` from `vibronic.normal_modes` at a minimum to get
 it per normal mode as well.
+
+The same derivative is available for ADC(2): `adc2_spin_vibronic` takes one
+ADC(2) spectrum, couples the states through analytic ADC(2) derivative
+couplings, and adds the rest of the derivative (the change of the element
+itself at fixed states: its amplitudes, the orbitals and the operator), so
+that the result is the element's derivative up to the paths left out. In a
+solvent the spectrum's reaction field is held fixed, as for GW-BSE.
+
+```python
+from pyscf import gto, scf
+
+from src.Base.numerics.numerics import Numerics
+from src.gradients.adc.ee_spectrum import adc2_spectrum
+from src.gradients.state_models import HFState, MP2State
+from src.properties.adc2_spin_vibronic import adc2_spin_vibronic
+
+
+def make_scf(mol):
+    mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-jkfit')
+    mf.conv_tol, mf.conv_tol_grad = 1e-12, 1e-9
+    return mf
+
+
+mol = gto.M(atom='C 0 0 0; O 0.05 -0.03 1.40; H 0.12 0.943 -0.588; '
+                 'H -0.20 -0.943 -0.588', basis='cc-pvdz')
+numerics = Numerics(adc={'conv_tol': 1e-10})
+spec = adc2_spectrum(MP2State(HFState(mol, make_scf), frozen=2,
+                              auxbasis='cc-pvdz-ri', numerics=numerics), 3)
+S1, S2, T1, T2 = ('singlet', 0), ('singlet', 1), ('triplet', 0), ('triplet', 1)
+out = adc2_spin_vibronic(spec, S1, T1, (S2,), (T2,), numerics=numerics)
+print('|<S1|H_SO|T1>| =', out['v0'], 'Hartree')
+print('paths', {k: abs(v).max() for k, v in out['paths'].items()})
+```
+
+`photophysics.minimum.from_adc2_spectrum` puts this derivative into the
+ADC(2) minimum the rate chain reads, so its Herzberg-Teller and
+spin-vibronic rungs accept ADC(2) minima as they do GW-BSE ones.
 
 **Vibronic band shapes** — `band_shape(s_k, omega_k, e00, temperature,
 energies, *, gaussian_fwhm, lorentzian_fwhm)` gives the normalized absorption
@@ -348,9 +392,67 @@ python -m src.photophysics --system formaldehyde \
     --manifold-gaps stacked --out tadf
 ```
 
+The run uses the quasiparticle scheme A_sw unless told otherwise, in the gas
+phase and in every solvent alike (see [the quasiparticle
+scheme](gradients.md#the-quasiparticle-scheme)). Add `--no-qp-hamiltonian` to
+use the diagonal scheme D instead.
+
 The records land in `tadf/formaldehyde/gas/`. `--rate-model uisc` runs the
 UISC protocol of Samanta et al. instead, and `--distribute` under `srun`
 spreads the stages over MPI ranks.
+
+The rate table gives intersystem crossing S1 -> T1 and its reverse with a
+Condon and a Herzberg-Teller term, internal conversion S1 -> S0 from the
+derivative coupling, the radiative rate, the T1 -> S0 decay and the channel
+through T2. The S1-T1 and S1-T2 crossings carry a Herzberg-Teller term (the
+S1-T2 element's derivative through S2 and T1); T1 -> S0 and the other pairs
+of the thermal manifold are Condon only, and the table says so under
+`channel_models`. On the Tamm-Dancoff kernel a Herzberg-Teller term takes
+the spin-orbit element's complete nuclear derivative: how both states'
+amplitudes respond (the roots the solve holds exactly, the rest of the space
+by conjugate gradients), how the orbitals move, and how the operator itself
+moves at a fixed density. That last part is the one piece that is not
+analytic: a Richardson difference of the spin-orbit operator, whose steps the
+record names (the X2C one-electron operator carries a little noise from its
+decoupling, so it takes a longer step). On the full BSE the derivative is
+the sum through the next singlet and the next triplet only, which can be far
+from the derivative where neither lies close; such a run warns. Every table
+keeps the Condon rate beside the Herzberg-Teller one and says which
+derivative it took under `herzberg_teller_model`; each stage record holds the
+four parts of every complete derivative apart (`soc_dv_parts`). Every Franck-Condon sum is taken on the S0 modes, each state
+displaced along them, with no Duschinsky rotation and no excited-state
+frequencies (`bath`). Each vibronically promoted rate names the three modes
+that carry most of it. A crossing whose spin-orbit derivative is not defined
+(two roots closer than COUPLING_GAP_MIN at its minimum) keeps its Condon term
+and loses only its Herzberg-Teller term, which the table names.
+
+S1 and T1 can be walked at the same time, each from R0 in a store of its own,
+under one declaration. The rate command then takes the S1 store's command
+line and names the T1 store; it computes the S0 Hessian and the table there,
+and refuses a T1 store of another declaration, R0 or commit:
+
+```bash
+python -m src.photophysics rates --system formaldehyde \
+    --atom 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; H 0 -0.9429 -1.1123' \
+    --basis cc-pvdz --environment gas --grid-accuracy G1 --scf-grid GH \
+    --temperature 300 --lambda-env 0.05 \
+    --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 0 --df-check 0 \
+    --hessian analytic-df --relaxed-solvation equilibrium --span full \
+    --manifold-gaps stacked --out tadf_s1 --t1-out tadf_t1
+```
+
+With `--duschinsky-hessians s0.hess s1.hess t1.hess` (ORCA Hessians of S0, S1
+and T1, each at that program's own minimum, in the run's medium) and
+`--duschinsky-grids` (the integration grid of each, as labels) the table
+also carries, under `duschinsky` and labelled as such, intersystem crossing,
+its reverse and internal conversion on Duschinsky baths of those Hessians:
+their frequencies and mode mixing, with the run's own displacements,
+couplings and energies. The table's own rates stay the quoted ones. The
+record names every file with its sha256, and flags the T1 zero-point energy
+of a time-dependent DFT Hessian as an uncertainty of every crossing through
+T1. A deeply activated internal conversion can lie below what the real-time
+Duschinsky integral resolves; such a rate is flagged
+`fc_density_at_roundoff`.
 
 In a solvent the run names how its states are solvated, one way for every
 stage: `--solvent-scheme scheme-a` (the solvated BSE of Duchemin et al.),
@@ -373,7 +475,7 @@ python -m src.photophysics --system formaldehyde \
     --temperature 300 --lambda-env 0.05 --nudge 0.02 --no-far-start \
     --refreeze 1 --saddle-check 0 --df-check 0 --hessian analytic-df \
     --relaxed-solvation equilibrium --span full --manifold-gaps stacked \
-    --tda --qp-states frontier --scf df --grid-accuracy G1 --scf-grad-tol 1e-9 \
+    --tda --qp-states admitted --scf df --grid-accuracy G1 --scf-grad-tol 1e-9 \
     --out tadf
 ```
 

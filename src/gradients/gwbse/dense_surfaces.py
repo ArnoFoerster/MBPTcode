@@ -245,7 +245,21 @@ def mean_field_integrals(mf, mol):
     return realization, None
 
 
-def refuse_mismatched_integrals(mf, mol, auxmol, surface, auxbasis=True):
+def auxiliary_molecule(mol, auxbasis):
+    """The auxiliary basis on THIS geometry, or None without one.
+
+    Built from `atom_coords()`, the coordinates the integrals are evaluated
+    at, so the energy and the gradient fit in one auxiliary basis by
+    construction rather than by two spellings of the same geometry.
+    """
+    if auxbasis is None:
+        return None
+    return gto.M(atom=[(mol.atom_symbol(i), tuple(c)) for i, c
+                       in enumerate(mol.atom_coords())],
+                 unit='Bohr', basis=auxbasis, verbose=0)
+
+
+def refuse_mismatched_integrals(mf, mol, auxmol, surface):
     """Refuse a force whose mean field and post-SCF step use different (pq|rs).
 
     The gradient engine (`correlation_gradients`) folds the Fock matrix's
@@ -256,17 +270,13 @@ def refuse_mismatched_integrals(mf, mol, auxmol, surface, auxbasis=True):
     density-fitted in the auxiliary basis the post-SCF step fits in. A
     DF-RHF reference under exact post-SCF integrals, or an exact one under
     `auxbasis=`, returns a force 6e-5 Ha/Bohr off its own energy on water/
-    cc-pVDZ; `DenseRPASurface` and `QuasiparticleSurface`, which always use
-    the exact tensor, return forces 2.2e-6 and 6.7e-7 Ha/Bohr off on a
-    DF-RHF there (unfitted: 2e-9 to 4e-9, a central difference's
-    truncation). The energy is a well-defined functional either way (the RI
+    cc-pVDZ; `DenseRPASurface` and `QuasiparticleSurface` on the exact
+    tensor return forces 2.2e-6 and 6.7e-7 Ha/Bohr off on a DF-RHF there
+    (unfitted: 2e-9 to 4e-9, a central difference's truncation). The energy is a well-defined functional either way (the RI
     step of the dense-vs-cubic decomposition is an exact reference with an
     `auxbasis`), so only the force is refused.
 
     auxmol: the post-SCF auxiliary molecule, None for exact integrals.
-    auxbasis: whether `surface` takes an `auxbasis=` (`DenseBSESurface`);
-              `DenseRPASurface` and `QuasiparticleSurface` hold the exact
-              tensor only.
     """
     kind, mf_aux = mean_field_integrals(mf, mol)
     fitted_in = (getattr(getattr(mf, 'with_df', None), 'auxbasis', None)
@@ -288,9 +298,7 @@ def refuse_mismatched_integrals(mf, mol, auxmol, surface, auxbasis=True):
     else:
         return
     use = (' with auxbasis=None, or a density-fitted one with auxbasis= its '
-           'own auxiliary basis.' if auxbasis else
-           ': this surface transforms the exact (pq|rs) and takes no '
-           'auxiliary basis.')
+           'own auxiliary basis.')
     raise ValueError(
         f'{surface} differentiates its post-SCF step with the mean field\'s '
         f'orbital response built from the post-SCF integrals, but {why}: the '
@@ -325,15 +333,21 @@ class DenseRPASurface(PotentialEnergySurface):
     numerics: the run's `Numerics`, which the force's orbital-response
     (multiplier) solve reads; a surface without one gives energies and
     refuses a force.
+
+    auxbasis: None for the exact (pq|rs), or the auxiliary basis the
+    integrals are fitted in, as `DenseBSESurface` takes it: E_0 of an excited
+    surface fitted in one basis is this surface fitted in the same one, so
+    the two minima of an adiabatic energy stand on one set of integrals.
     """
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'mean_field', 'physics'})
+    INGREDIENTS = frozenset({'mean_field', 'physics', 'force_integrals'})
 
-    def __init__(self, mol, scf_factory=None, numerics=None):
+    def __init__(self, mol, scf_factory=None, numerics=None, auxbasis=None):
         self.mol0 = mol
         self._scf = scf_factory or tight_rhf
         self.response_numerics = numerics
+        self.auxbasis = auxbasis
         # The starting point is free -- Kohn-Sham included -- so the functional
         # is read off the mean field rather than assumed.
         self.physics_ground_state = declared_ground_state(self._scf(mol), 'rpa')
@@ -347,13 +361,29 @@ class DenseRPASurface(PotentialEnergySurface):
     def scf_factory(self, mol):
         return self._scf(mol)
 
+    def correlation_energy(self, mol, mf):
+        """E_c^dRPA in Hartree at (mol, mf), the trace formula on the RPA
+        block the build holds."""
+        return float(self._build(mol, mf)[3].qb.e_corr())
+
     def _build(self, mol, mf=None):
         mf = self._scf(mol) if mf is None else mf
         refuse_a_foreign_mean_field(mf, mol, 'DenseRPASurface')
         refuse_a_solvated_mean_field(mf, 'DenseRPASurface')
         nocc = mol.nelectron // 2
-        eri = mo_eri(mf, mol)
+        auxmol = auxiliary_molecule(mol, self.auxbasis)
+        eri = (mo_eri(mf, mol) if auxmol is None
+               else df_eri_mo(mol, auxmol, mf.mo_coeff))
         return mf, eri, nocc, QPqb(mf.mo_energy, eri, nocc, screening='rpa')
+
+    def force_integrals(self, mol=None, mf=None):
+        """Refuse a mean field whose integrals this surface's force cannot
+        differentiate (`refuse_mismatched_integrals`), without a post-SCF
+        step: what a driver checks before its first walk."""
+        mol, mf = self.mean_field(mol, mf)
+        refuse_mismatched_integrals(mf, mol,
+                                    auxiliary_molecule(mol, self.auxbasis),
+                                    'DenseRPASurface')
 
     @property
     def physics(self):
@@ -379,16 +409,15 @@ class DenseRPASurface(PotentialEnergySurface):
                                      'DenseRPASurface.total_gradient')
         mol = self.mol0 if mol is None else mol
         mf = self._scf(mol) if mf is None else mf
-        refuse_mismatched_integrals(mf, mol, None, 'DenseRPASurface',
-                                    auxbasis=False)
+        self.force_integrals(mol, mf)
         mf, eri, nocc, qp = self._build(mol, mf)
         e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf, mol,
                                  e_corr=qp.qb.e_corr())
         g_fock, g_eri = rpa_partials(qp.qb, nocc, mol.nao)
         y_extra, g_extra = kohn_sham_gradient_correction(mol, mf, nocc)
-        (g_corr,), (diag,) = correlation_gradients(mol, mf,
-                                                   [(g_fock, g_eri, y_extra)],
-                                                   eri_mo=eri, numerics=numerics)
+        (g_corr,), (diag,) = correlation_gradients(
+            mol, mf, [(g_fock, g_eri, y_extra)], eri_mo=eri,
+            auxmol=auxiliary_molecule(mol, self.auxbasis), numerics=numerics)
         grad = mean_field_skeleton_force(mf) + g_corr + g_extra
         return lockstep((grad, e0.total, {
             'e_corr': float(qp.qb.e_corr()),
@@ -398,7 +427,8 @@ class DenseRPASurface(PotentialEnergySurface):
     def refreeze(self, mol, mf=None):
         """Nothing is frozen on this surface; the copy is for the protocol.
         mf: not read; the surface converges its own SCF at `mol`."""
-        return DenseRPASurface(mol, self._scf, numerics=self.response_numerics)
+        return DenseRPASurface(mol, self._scf, numerics=self.response_numerics,
+                               auxbasis=self.auxbasis)
 
     def identity(self):
         """None: this surface freezes nothing that its forces could be told
@@ -433,10 +463,10 @@ class QuasiparticleSurface(PotentialEnergySurface):
     """
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'mean_field', 'physics'})
+    INGREDIENTS = frozenset({'mean_field', 'physics', 'force_integrals'})
 
     def __init__(self, mol, scf_factory, charge_change=-1, screening='rpa',
-                 orbital=None, numerics=None):
+                 orbital=None, numerics=None, auxbasis=None):
         if charge_change not in (-1, +1):
             raise ValueError(f'charge_change {charge_change}: -1 removes an '
                              f'electron, +1 adds one')
@@ -445,6 +475,9 @@ class QuasiparticleSurface(PotentialEnergySurface):
         self.mol0 = mol
         self._scf = scf_factory
         self.response_numerics = numerics
+        # None: the exact (pq|rs); else the basis they are fitted in, as on
+        # `DenseRPASurface`, the N-electron partner of the same row
+        self.auxbasis = auxbasis
         self.charge_change = charge_change
         self.screening = screening
         # eps enters with the sign of the electron count change reversed.
@@ -471,11 +504,18 @@ class QuasiparticleSurface(PotentialEnergySurface):
     def scf_factory(self, mol):
         return self._scf(mol)
 
+    def correlation_energy(self, mol, mf):
+        """E_c^dRPA in Hartree at (mol, mf), the trace formula on the RPA
+        block the build holds."""
+        return float(self._build(mol, mf)[3].qb.e_corr())
+
     def _build(self, mol, mf=None):
         mf = self._scf(mol) if mf is None else mf
         refuse_a_foreign_mean_field(mf, mol, 'QuasiparticleSurface')
         nocc = mol.nelectron // 2
-        eri = mo_eri(mf, mol)
+        auxmol = auxiliary_molecule(mol, self.auxbasis)
+        eri = (mo_eri(mf, mol) if auxmol is None
+               else df_eri_mo(mol, auxmol, mf.mo_coeff))
         # G0W0 replaces the reference's static exchange-correlation potential by
         # the self-energy, so a Kohn-Sham starting point carries the shift
         # <p|Sigma_x - v_xc|p>. On Hartree-Fock v_xc IS Sigma_x: the shift is
@@ -577,8 +617,7 @@ class QuasiparticleSurface(PotentialEnergySurface):
         mol = self.mol0 if mol is None else mol
         mf = self._scf(mol) if mf is None else mf
         refuse_a_solvated_mean_field(mf, 'QuasiparticleSurface', force=True)
-        refuse_mismatched_integrals(mf, mol, None, 'QuasiparticleSurface',
-                                    auxbasis=False)
+        self.force_integrals(mol, mf)
         energy, w, mf, eri, nocc, qp, e0 = self._state(mol, mf)
         norb = mol.nao
 
@@ -601,9 +640,9 @@ class QuasiparticleSurface(PotentialEnergySurface):
             shift = np.zeros(norb)
             shift[self.orbital] = self.sign * weight
         y_extra, g_extra = kohn_sham_gradient_correction(mol, mf, nocc, shift)
-        (g_corr,), (diag,) = correlation_gradients(mol, mf,
-                                                   [(g_fock, g_eri, y_extra)],
-                                                   eri_mo=eri, numerics=numerics)
+        (g_corr,), (diag,) = correlation_gradients(
+            mol, mf, [(g_fock, g_eri, y_extra)], eri_mo=eri,
+            auxmol=auxiliary_molecule(mol, self.auxbasis), numerics=numerics)
         grad = mean_field_skeleton_force(mf) + g_corr + g_extra
         return lockstep((grad, float(energy), {
             'qp_energy_eV': float(w) * HARTREE_TO_EV,
@@ -611,11 +650,22 @@ class QuasiparticleSurface(PotentialEnergySurface):
             'e0_terms': e0.terms,
             'stationarity': float(diag['stationarity'])}))
 
+    def force_integrals(self, mol=None, mf=None):
+        """Refuse a mean field whose integrals this surface's force cannot
+        differentiate (`refuse_mismatched_integrals`), without a post-SCF
+        step: what a driver checks before its first walk."""
+        mol, mf = self.mean_field(mol, mf)
+        refuse_mismatched_integrals(mf, mol,
+                                    auxiliary_molecule(mol, self.auxbasis),
+                                    'QuasiparticleSurface')
+
     def refreeze(self, mol, mf=None):
         """The same process with the orbital re-chosen at `mol`. mf: not
         read; the surface converges its own SCF at `mol`."""
         return QuasiparticleSurface(mol, self._scf, self.charge_change,
-                                    self.screening, numerics=self.response_numerics)
+                                    self.screening,
+                                    numerics=self.response_numerics,
+                                    auxbasis=self.auxbasis)
 
     def identity(self):
         """None: this surface freezes nothing that its forces could be told
@@ -655,7 +705,8 @@ class DenseBSESurface(PotentialEnergySurface):
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
     INGREDIENTS = frozenset({'diagnostics', 'excitation', 'excited_states',
-                             'mean_field', 'physics', 'qp_set', 'spin'})
+                             'force_integrals', 'mean_field', 'physics',
+                             'qp_set', 'spin'})
 
     #: The root index (`surface.root_attribute`).
     ROOT_ATTR = 'state'
@@ -821,6 +872,11 @@ class DenseBSESurface(PotentialEnergySurface):
             declared_ground_state(mf, 'rpa'), mf, mol,
             e_corr=b.qp.qb.e_corr() if self.screening == 'rpa' else 0.0)
 
+    def correlation_energy(self, mol, mf):
+        """E_c^dRPA in Hartree at (mol, mf), the trace formula on the
+        quasi-boson block the solve holds."""
+        return float(self._solve(mol, mf)[0].qp.qb.e_corr())
+
     def _solve(self, mol, mf):
         refuse_a_foreign_mean_field(mf, mol, 'DenseBSESurface')
         nocc = mol.nelectron // 2
@@ -871,8 +927,7 @@ class DenseBSESurface(PotentialEnergySurface):
         mol = mol or self.mol0
         mf = mf or self.scf_factory(mol)
         refuse_a_solvated_mean_field(mf, 'DenseBSESurface', force=True)
-        refuse_mismatched_integrals(mf, mol, self._auxmol(mol),
-                                    'DenseBSESurface')
+        self.force_integrals(mol, mf)
         b, eri, nocc, norb, _ = self._solve(mol, mf)
         gF, G4, tg, shift = self._omega_partials(b, mf)
         if self.screening == 'rpa':
@@ -882,7 +937,8 @@ class DenseBSESurface(PotentialEnergySurface):
         if shift is not None:
             # Omega alone: the shift's terms, not E_0's double counting
             target += (qp_xc_correction_Y(mf, shift, nocc),)
-            g_extra = qp_xc_correction_skeleton(mf, shift, nocc)
+            g_extra = qp_xc_correction_skeleton(mf, shift, nocc,
+                                                numerics=numerics)
         aux = self._auxmol(mol)
         Gs, diags = correlation_gradients(mol, mf, [target], eri_mo=eri,
                                           auxmol=aux, numerics=numerics)
@@ -892,17 +948,17 @@ class DenseBSESurface(PotentialEnergySurface):
             'n_qp': len(self.qp_set)}))
 
     def _auxmol(self, mol):
-        """The auxiliary basis on THIS geometry, or None without one.
+        """The auxiliary basis on THIS geometry (`auxiliary_molecule`)."""
+        return auxiliary_molecule(mol, self.auxbasis)
 
-        Built from `atom_coords()`, the coordinates the integrals are evaluated
-        at, so the energy (`_eri`) and the gradient fit in one auxiliary basis
-        by construction rather than by two spellings of the same geometry.
-        """
-        if self.auxbasis is None:
-            return None
-        return gto.M(atom=[(mol.atom_symbol(i), tuple(c)) for i, c
-                           in enumerate(mol.atom_coords())],
-                     unit='Bohr', basis=self.auxbasis, verbose=0)
+    def force_integrals(self, mol=None, mf=None):
+        """Refuse a mean field whose integrals this surface's force cannot
+        differentiate (`refuse_mismatched_integrals`), without a post-SCF
+        step: what a driver checks before its first walk."""
+        mol = mol or self.mol0
+        mf = mf or self.scf_factory(mol)
+        refuse_mismatched_integrals(mf, mol, self._auxmol(mol),
+                                    'DenseBSESurface')
 
     @flags_in_diagnostics
     def total_gradient(self, mol=None, mf=None):
@@ -911,8 +967,7 @@ class DenseBSESurface(PotentialEnergySurface):
         mol = mol or self.mol0
         mf = mf or self.scf_factory(mol)
         refuse_a_solvated_mean_field(mf, 'DenseBSESurface', force=True)
-        refuse_mismatched_integrals(mf, mol, self._auxmol(mol),
-                                    'DenseBSESurface')
+        self.force_integrals(mol, mf)
         b, eri, nocc, norb, e0 = self._solve(mol, mf)
         gF, G4, tg, shift = self._omega_partials(b, mf)
         if self.screening == 'rpa':

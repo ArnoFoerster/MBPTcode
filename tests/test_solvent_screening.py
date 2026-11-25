@@ -368,7 +368,7 @@ def check_cavity_order(mol, mf):
                 f'{env.ngrids} surface points over {mol.natm} spheres')
     ok &= check(getattr(env._pcm, '_cached_factorization', False),
                 'and its reaction-field solve is factorized once')
-    solvated = env.mean_field(mol, lambda _mol: mf)
+    solvated = env.mean_field(mol, lambda _mol: mf, Numerics())
     ok &= check(solvated.with_solvent.lebedev_order == PCM_LEBEDEV_ORDER
                 and getattr(solvated.with_solvent, '_cached_factorization',
                             False) and solvated.converged,

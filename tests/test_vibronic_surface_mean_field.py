@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
+from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import GEOM_OPT_CONV
 from src.environments.solvent_screening import SolventScreening
 from src.properties.optimize import relax_ground_state
@@ -50,7 +51,7 @@ def water():
 def solvated(water):
     return MeanFieldSurface(water, factory,
                             environment=SolventScreening(water,
-                                                         solvent='water'))
+                                                         solvent='water'), numerics=Numerics())
 
 
 def test_lambda_relaxation_is_on_the_surfaces_own_mean_field(water, solvated):
@@ -71,13 +72,13 @@ def test_lambda_relaxation_is_on_the_surfaces_own_mean_field(water, solvated):
 def test_relax_ground_state_in_an_environment(water):
     env = SolventScreening(water, solvent='water')
     mol, mf = relax_ground_state(water, factory, engine='cartesian',
-                                 environment=env)
+                                 environment=env, numerics=Numerics())
     assert hasattr(mf, 'with_solvent')
-    surface = MeanFieldSurface(mol, factory, environment=env)
+    surface = MeanFieldSurface(mol, factory, environment=env, numerics=Numerics())
     force = surface.total_gradient(mol, surface_mean_field(surface, mol))[0]
     assert np.abs(force).max() < GEOM_OPT_CONV['opt_grad_max']
     assert mf.e_tot == pytest.approx(surface_mean_field(surface, mol).e_tot,
                                      abs=1e-9)
-    gas_mol, gas_mf = relax_ground_state(water, factory, engine='cartesian')
+    gas_mol, gas_mf = relax_ground_state(water, factory, engine='cartesian', numerics=Numerics())
     assert not hasattr(gas_mf, 'with_solvent')
     assert abs(gas_mf.e_tot - mf.e_tot) > 1e-3

@@ -22,11 +22,20 @@ where the gate needs several tiles):
   * a rank keeps its tiles for the next call at the same geometry, within
     PCM_CAVITY_CACHE_GB (bit for bit what it evaluates afresh with nothing
     kept), and evaluates them again once the atoms move;
+  * the reaction-field matrix folds each tile's (nao, nao) term into the sum
+    as it is made: on one rank and over 3, what it allocates at once stays
+    within a few terms however many tiles the cavity has (it held every
+    tile's term until the sum before);
   * a solvated SCF over 3 ranks evaluates each cycle's cavity once in total,
     not once per rank, ends on the serial mean field, and leaves no
-    communicator on the continuum after the block.
+    communicator on the continuum after the block;
+  * the solvation loop's medium (`reaction_field.ContinuumField`) over 2 and
+    3 ranks in a distributed region: its potential and operator evaluate
+    only the rank's tiles (together the cavity once a call), return the
+    serial bits, and leave no communicator on the continuum.
 """
 import threading
+import tracemalloc
 import warnings
 
 import numpy as np
@@ -47,6 +56,7 @@ from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.environments import pcm_factorization
 from src.environments.pcm_derivatives import LIBCINT_BLOCK_LIMIT, owned_blocks
 from src.environments.pcm_factorization import _cavity_share, cavity_tiles, factorize_once
+from src.environments.reaction_field import ContinuumField
 from tests.molecules import WATER_DISTORTED
 
 WATER = WATER_DISTORTED
@@ -187,6 +197,41 @@ def test_ranks_evaluate_their_tiles(size, monkeypatch):
     assert census.total() == ngrids
 
 
+@pytest.mark.parametrize('size', [2, 3])
+def test_the_loops_medium_splits_its_tiles(size, monkeypatch):
+    mol = water()
+    dm = density(mol)[0]
+    small_tiles(monkeypatch, mol.nao)
+    with distributed(None):
+        serial = ContinuumField(mol, 2.38, 2.0)
+        v_serial = serial.electronic_potential(dm)
+        q = np.random.default_rng(3).standard_normal(v_serial.shape)
+        h_serial, e_serial = serial.operator(q)
+    tiles = cavity_tiles(mol.nao, serial.nsites)
+    census = Census(monkeypatch)
+
+    def one_rank(comm):
+        with distributed(comm):
+            field = ContinuumField(water(), 2.38, 2.0)
+            v = field.electronic_potential(dm)
+            h, e = field.operator(q)
+            return (threading.current_thread().name, v, h, e,
+                    cavity_comm(field._pcm['static']))
+
+    out = run_simulated(one_rank, size)
+    for rank, (name, v, h, e, attached) in enumerate(out):
+        mine = sum(tiles[k][1] - tiles[k][0]
+                   for k in owned_blocks(len(tiles), _Ranks(rank, size)))
+        # the potential evaluates the rank's tiles and keeps them; the
+        # operator reads them
+        assert sum(census.points[name]) == mine
+        assert attached is None
+        np.testing.assert_array_equal(v, v_serial)
+        np.testing.assert_array_equal(h, h_serial)
+        assert e == e_serial
+    assert census.total() == serial.nsites
+
+
 def solvated_mean_field(mol):
     warnings.simplefilter('ignore')
     mf = pyscf_solvent.PCM(dft.RKS(mol, xc='pbe0').density_fit(auxbasis='cc-pvdz-jkfit'))
@@ -301,3 +346,49 @@ def test_reaction_field_matrix_moves_slices_not_every_tile(size, monkeypatch):
     for n in received.values():
         # its slice of the start (zeros) and of every tile, then the sum
         assert n <= (ntiles + 1) * -(-whole // size) + whole, (n, whole, ntiles)
+
+
+@pytest.mark.parametrize('size', [1, 3])
+def test_reaction_field_matrix_holds_a_window_not_every_tile(size, monkeypatch):
+    """A term of the reaction-field matrix is (nset, nao, nao) whatever the
+    tile's width, so holding every tile's until the sum costs the tile count
+    times the matrix (about 940 GB a rank at nao 4520, 5800 tiles). Folded as
+    they are made, what `_get_vmat` allocates at once is a few terms a rank
+    (water aug-cc-pVTZ, so a term outweighs the bookkeeping), and the matrix
+    is the serial one bit for bit."""
+    mol = gto.M(atom=WATER, basis='aug-cc-pvtz', verbose=0)
+    dms = density(mol)
+    small_tiles(monkeypatch, mol.nao)
+    monkeypatch.setattr(pcm_factorization, 'PCM_CAVITY_CACHE_GB', 0.0)
+    with distributed(None):
+        serial = factorize_once(continuum(mol))
+        q = np.random.default_rng(3).standard_normal(serial._get_v(dms).shape)
+        vmat_serial = serial._get_vmat(q)
+    ntiles = len(cavity_tiles(mol.nao, serial.surface['grid_coords'].shape[0]))
+    term = 8.0 * vmat_serial.size
+    assert ntiles > 4 * 12
+    # the continua are built before the window measured: only _get_vmat is
+    pcms = [factorize_once(continuum(mol)) for _ in range(size)]
+
+    def one_rank(comm):
+        pcm = pcms[comm.Get_rank()]
+        if comm.Get_size() > 1:
+            attach_cavity_comm(pcm, comm)
+        return pcm._get_vmat(q)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        start = tracemalloc.get_traced_memory()[0]
+        out = run_simulated(one_rank, size)
+        peak = tracemalloc.get_traced_memory()[1] - start
+    finally:
+        tracemalloc.stop()
+    for vmat in out:
+        np.testing.assert_array_equal(vmat, vmat_serial)
+    # one tile's integrals (PER_TILE terms, libcint's buffer and the array
+    # handed back), the window's terms and slices, the running sum and the
+    # result, a rank; every rank is a thread here. Holding every tile's term
+    # is ntiles of them (16.7 terms measured serially at 79 tiles).
+    assert peak <= size * (2 * PER_TILE + 6) * term < ntiles * term, (
+        peak / term, ntiles)

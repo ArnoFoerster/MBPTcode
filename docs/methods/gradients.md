@@ -56,6 +56,44 @@ sits on (here the PBE0 total energy; `GroundState('rpa', 'hf')` gives the dRPA
 ground state on Hartree-Fock), `excitation` which state (omit it for the
 ground state), and `environment` an optional solvent or point charges.
 
+### The quasiparticle scheme
+
+Unless you name another, every excited-state calculation uses the same
+quasiparticle scheme, A_sw. This holds for the command line, in the gas phase
+and in every solvent, and for a direct call like the one above. A_sw takes
+the self-energy's residues from the pole model (`residues='sop'`) and solves
+orbitals that lie close together as one small quasiparticle Hamiltonian. It
+also couples two such units when their energies come close along a walk, with
+a coupling that is switched on smoothly as they approach (`QP_SWITCH`).
+
+The older diagonal scheme D gives every orbital its own root, with nothing
+coupled. It runs only where you ask for it by name: `QP_SCHEME_D` in Python,
+`--no-qp-hamiltonian` on the command line. Continuing the example above:
+
+```python
+from src.Base.numerics.numerics import QP_SCHEME_D
+
+s1_d = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pbe0'),
+                                excitation=Excitation('singlet'),
+                                numerics=Numerics(isdf={'level': 'G1'},
+                                                  qp=QP_SCHEME_D))
+grad_d, energy_d, info_d = s1_d.total_gradient(mol)
+```
+
+Some residue routes cannot carry part of A_sw: the switched coupling needs
+the pole model, and the quasiparticle Hamiltonian cannot run with the analytic
+continuation. Such a choice is refused until that part is switched off by
+name. Use `qp={'switch': None}` (`--no-qp-switch`) to keep the groups alone,
+or `QP_SCHEME_D` (`--no-qp-hamiltonian`) for neither.
+
+A photophysics run that walks an excited state (`src.photophysics`, any stage
+beyond the vertical energies) takes the walk recipe unless it names another,
+and the recipe fixes A_sw on the pole model. Such a run that names D or the
+explicit residues is refused (a declaration raises `RecipeRefused`, the
+command line stops with a message naming the option) until it also names the
+opt-out: `recipe='none'` on the declaration, `--recipe none` on the command
+line.
+
 On the dRPA ground state (`GroundState('rpa', 'hf')`) and the states built on
 it, two routes compute the same gradient:
 

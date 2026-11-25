@@ -90,13 +90,13 @@ and the rest stays a Duschinsky model.
 Energies in Hartree, time in atomic units, temperature in Kelvin.
 """
 import re
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
 
 from src.Base.geometry.geometry import molecule_at
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (BOLTZMANN_HARTREE_PER_KELVIN,
                                          DUSCHINSKY_CUMULANT_MAX_HALVINGS,
                                          DUSCHINSKY_CUMULANT_TOL,
@@ -420,10 +420,11 @@ def mode_sets(ground, excited, coordinates):
     u, s, vt = np.linalg.svd(j)
     dev = float(np.abs(s - 1.0).max())
     if dev > DUSCHINSKY_ORTHOGONALITY_TOL:
-        warnings.warn(f'the Duschinsky matrix is orthogonal only to {dev:.3g} '
-                      f'(singular values {s.min():.6f}..{s.max():.6f}); its '
-                      f'nearest orthogonal matrix is used',
-                      DuschinskyNotOrthogonal)
+        flag('duschinsky_not_orthogonal',
+             f'the Duschinsky matrix is orthogonal only to {dev:.3g} '
+             f'(singular values {s.min():.6f}..{s.max():.6f}); its '
+             f'nearest orthogonal matrix is used',
+             DuschinskyNotOrthogonal, stacklevel=1)
     return sg, se, u @ vt, dev
 
 

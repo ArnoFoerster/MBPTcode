@@ -52,9 +52,15 @@ tests/test_chain_row_fit_adjoint.py.
 Only (c) catches `row_fit_factors` falling back to the whole fit (D formed
 whole and the rows cut from it by `SlicedFactors.from_whole`): the rows and
 the numbers are the same, only formed whole.
+
+The trace of (c) knows a frame as src by its file's normalized name, so src
+loaded through `tests/..` (a test file's sys.path line, when that file is
+collected first) is still traced; one test loads it that way in a fresh
+process.
 """
 import inspect
 import os
+import subprocess
 import sys
 
 import numpy as np
@@ -98,10 +104,9 @@ from tests.test_chain_sliced_factors import (COMPOSED_GATHERS, H2O,
                                              reachable_rows)
 from tests.isdf_test_grid import g1, g1_kw, g1_numerics, DUCHEMIN_BLASE_FIT, duchemin_blase
 from tests.pins import assert_same, bitwise_arrays, isdf_gradient_bar
+from tests.src_frames import in_src
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-#: The package the memory scan traces: every frame whose code lives here.
-SRC = os.path.join(REPO, 'src') + os.sep
 SIZES = [2, 3, 8]
 BASIS = 'cc-pvdz'
 #: Water's 444 points in 7 tiles, ethylene's 888 in 14.
@@ -303,9 +308,12 @@ def traced(call, found, npts, widths, dims, inputs):
     briefly, not only what survives it. Below `eps_chain_gradient` the
     dense check is off: the orbital response's skeleton derivative is the
     mean field's own density fitting, blocked by `THREE_CENTER_BLOCK_BYTES`,
-    which holds all of a small molecule's (mu nu|P) in one block."""
+    which holds all of a small molecule's (mu nu|P) in one block. A frame
+    is known by its file's normalized name: src loaded through a path such
+    as `tests/..` (a test file's sys.path line, collected first) is still
+    src."""
     def tracer(frame, event, arg):
-        if not frame.f_code.co_filename.startswith(SRC):
+        if not in_src(frame.f_code):
             return None
         up = frame
         while up is not None and up.f_code.co_name != 'eps_chain_gradient':
@@ -425,7 +433,7 @@ def observables(surface, log=None, rank=0, size=1):
     if log is not None:
         watch(surface, log, rank, size)
     ex = surface.excited
-    roots = ex.forward(ex.mol0, ex.mf0)[1].omega
+    roots = ex.follower.forward(ex.mol0, ex.mf0)[1].omega
     force, energy, diags = evaluate(surface, own_water(H2O_DISPLACED))
     drpa = surface.ground.total_gradient(own_water(H2O_DISPLACED))[0]
     mol_opt, info = optimize(surface,
@@ -638,7 +646,7 @@ def test_ethylene_both_fits_are_the_one_estimator(monkeypatch):
         def rank(comm):
             surface = state_pair(ETHYLENE, bse_conv_tol=GATE_BSE_CONV_TOL,
                                  **kw)
-            roots = surface.excited.forward(surface.excited.mol0,
+            roots = surface.excited.follower.forward(surface.excited.mol0,
                                             surface.excited.mf0)[1].omega
             force, energy, diags = evaluate(surface,
                                             molecule(ETHYLENE_DISPLACED))
@@ -751,7 +759,9 @@ def test_the_dispatcher_carries_the_fit():
         return evaluate(surface, own_water(H2O_DISPLACED))[2]
 
     for diags in run_simulated(rank, 2):
-        assert set(diags['factor_gathers']) == {'X_mo', 'D', 'X_o', 'X_v'}
+        # the quasiparticle set's solve reads X_mo and D by rows, so only the
+        # chain's own gathers of them remain
+        assert set(diags['factor_gathers']) == {'X_mo', 'D'}
         assert diags['fit_held']['S_rows'] > 0
     with pytest.raises(TypeError, match='fit'):
         potential_energy_surface(own_water(), chain_scf, ground_state=ground,
@@ -807,3 +817,24 @@ def test_what_the_row_fit_cannot_serve_is_refused():
 
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q', '-p', 'no:cacheprovider']))
+
+
+def test_the_trace_knows_src_by_its_normalized_path(tmp_path):
+    """src loaded first through `tests/..`, as a test file's unnormalized
+    sys.path line loads it when that file is collected first: `traced`
+    still enters its frames and finds the arrays they name."""
+    code = ('import sys\n'
+            f'sys.path.insert(0, {os.path.join(REPO, "tests", "..")!r})\n'
+            'from src.Base.factorization.separable_ri import root_slab\n'
+            'name = root_slab.__code__.co_filename\n'
+            "assert '/tests/../src/' in name, name\n"
+            'import numpy as np\n'
+            'from tests.test_chain_row_fit import traced\n'
+            'found = set()\n'
+            'traced(lambda: root_slab(np.ones((5, 3)), slice(0, 5), slice(0, 3),\n'
+            '                         None), found, 5, {3}, None, [])\n'
+            'print(sorted(found))\n')
+    out = subprocess.run([sys.executable, '-c', code], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == '[(5, 3)]', out.stdout

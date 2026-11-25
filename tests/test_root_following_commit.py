@@ -1,6 +1,6 @@
 """Root following moves only on a geometry the walk accepted.
 
-WHAT BREAKS IF THIS FAILS. `ExcitedStateChain.tracked_root` replaced the
+WHAT BREAKS IF THIS FAILS. `StateFollower.tracked_root` replaced the
 followed eigenvector on EVERY forward pass: a trial step the walk then
 rejected, an energy read elsewhere, each of the 6N displacements of a
 Hessian. The next step was then matched against a geometry the walk never
@@ -81,7 +81,7 @@ def solution(x):
 
 def match(chain, mol, mf, x):
     """(root, weight) of the followed state among the planted roots `x`."""
-    root, _ = chain.tracked_root(mol, mf, None, solution(x))
+    root, _ = chain.follower.tracked_root(mol, mf, None, solution(x))
     return root, chain.follow_log[-1]['weight']
 
 

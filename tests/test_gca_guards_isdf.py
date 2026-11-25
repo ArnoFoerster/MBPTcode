@@ -64,9 +64,9 @@ def test_isdf_mean_field_force_carries_point_charges():
                             [0.4, 2.0, -1.9]], [0.6, -0.5, 0.4])
 
     def energy(shift):
-        return charges.mean_field(water(shift), isdf_rhf).e_tot
+        return charges.mean_field(water(shift), isdf_rhf, Numerics()).e_tot
 
-    force = isdf_mean_field_gradient(charges.mean_field(water(), isdf_rhf))
+    force = isdf_mean_field_gradient(charges.mean_field(water(), isdf_rhf, Numerics()))
     for ia, x in ((0, 0), (1, 2), (2, 1)):
         assert abs(force[ia, x] - central_difference(energy, ia, x)) < 1e-5
 

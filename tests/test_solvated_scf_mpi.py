@@ -19,7 +19,7 @@ under the communicator as the production driver's does:
     2 conv_tol_grad / gap (each SCF within |g| / gap of its stationary point)
   * the same with the Newton finish: every rank takes the same steps and
     Hessian products
-  * the production chain (ISDF-K G1, space-time, SOP, frontier set, Davidson,
+  * the production chain (ISDF-K G1, space-time, SOP, admitted set, Davidson,
     grid adjoint) S1 force in PCM: the same bits on every rank, and the
     serial chain's force on the SAME mean field to RANK_SPLIT_FORCE_TOL. Not
     the serial chain on its own SCF: the chain freezes its SOP poles from its
@@ -30,7 +30,14 @@ under the communicator as the production driver's does:
   * the same force on the row-distributed fit and sliced factors
     (sliced=True, fit='rows'): the same bits on every rank, the one-rank row
     chain's on the same mean field to RANK_SPLIT_FORCE_TOL, and the serial
-    replicated chain's to FIT_REALIZATION_FORCE_TOL.
+    replicated chain's to FIT_REALIZATION_FORCE_TOL. The row chains take the
+    replicated chain's frozen SOP poles, so the check measures the fit's
+    realization alone: on its own poles the vector fit of a realization can
+    keep one pole more or fewer for an orbital whose count sits on a
+    threshold (7 against 6 on one 4-rank mean field), which moves the force
+    by about 1.4e-6 Ha/Bohr between realizations, a property of the fit
+    model, not of ranks. The row chain's own pole counts and their distance
+    from the replicated chain's are printed.
 """
 import os
 import sys
@@ -55,6 +62,7 @@ from src.environments.solvent_screening import SolventScreening
 from src.Base.utils.parallel.mpi_grid import current_comm, distributed, grid_comm
 from src.gradients.reference_mean_field import converged_factory
 from src.gradients.gwbse.surface_factory import potential_energy_surface
+from src.Base.numerics.numerics import Numerics
 from tests.test_distributed_fit_mpi import Gate, bitwise, serial
 from tests.pins import RECORDING_BLAS, matches
 from tests.molecules import WATER_DISTORTED
@@ -88,13 +96,14 @@ def solvated(route, newton=False):
     warnings.simplefilter('ignore')
     mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
     env = SolventScreening(mol, solvent='toluene')
-    return env.mean_field(mol, converged_factory(factory(route, newton)))
+    return env.mean_field(mol, converged_factory(factory(route, newton), Numerics()), Numerics())
 
 
-def force(mf=None, rows=False):
-    """(S1 force, mean field, frozen SOP poles) of the production chain in
-    PCM(toluene), on `mf` where given; rows: on the row-distributed fit and
-    sliced factors."""
+def force(mf=None, rows=False, poles=None):
+    """(S1 force, mean field, {orbital: frozen SOP poles}) of the production
+    chain in PCM(toluene), on `mf` where given; rows: on the row-distributed
+    fit and sliced factors; poles: the SOP poles to freeze (another chain's),
+    in place of the chain's own fit."""
     warnings.simplefilter('ignore')
     mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
     chain = potential_energy_surface(
@@ -102,14 +111,26 @@ def force(mf=None, rows=False):
         excitation=Excitation('singlet', root=2, kernel='bse'),
         environment=SolventScreening(mol, solvent='toluene'),
         chi0='space-time', residues='sop', solver='davidson',
-        factorization='isdf', qp_states=QPStates('frontier'),
+        factorization='isdf', qp_states=QPStates(),
         mf=mf, numerics=numerics_of(dict(
             grid_accuracy='G1', bse_adjoint='grid', nroots=5,
             **(dict(sliced=True, fit='rows') if rows else {}))))
+    if poles is not None:
+        # frozen before the first evaluation, the chain keeps these
+        chain.conventions.sop_poles.update(
+            {int(p): np.array(v, float) for p, v in poles.items()})
     g = np.array(chain.total_gradient()[0])
-    poles = np.concatenate([chain.resolved.sop_poles[k]
-                            for k in sorted(chain.resolved.sop_poles)])
-    return g, chain.mf0, poles
+    return g, chain.mf0, dict(chain.conventions.sop_poles)
+
+
+def flat(poles):
+    """Every orbital's frozen poles, in orbital order, as one array."""
+    return np.concatenate([np.asarray(poles[k]) for k in sorted(poles)])
+
+
+def pole_counts(poles):
+    """{orbital: number of frozen poles}."""
+    return {int(k): len(v) for k, v in sorted(poles.items())}
 
 
 def scf_check(gate, route, newton):
@@ -168,17 +189,17 @@ def main(comm):
         own, _, own_poles = serial(force)
         gate.info(f'against the serial chain on its own SCF '
                   f'{np.abs(mine - own).max():.2e} Ha/Bohr; its frozen SOP '
-                  f'poles {np.abs(poles - own_poles).max():.1e} Ha apart '
+                  f'poles {np.abs(flat(poles) - flat(own_poles)).max():.1e} Ha apart '
                   f'(on the same mean field '
-                  f'{np.abs(poles - same_poles).max():.1e})')
+                  f'{np.abs(flat(poles) - flat(same_poles)).max():.1e})')
         gate.section('the same force on the row fit and sliced factors')
-        rows, _, _ = force(mf, rows=True)
+        rows, _, _ = force(mf, rows=True, poles=same_poles)
         everyone = gate.everyone(rows)
         # each rank assembles its own force: rank 0's to a few ulp
         gate.check(all(matches(g, everyone[0], RECORDING_BLAS,
                                quantity='gradient') for g in everyone),
                    'the same force on every rank')
-        one, _, _ = serial(force, mf, rows=True)
+        one, _, _ = serial(force, mf, rows=True, poles=same_poles)
         diff = float(np.abs(rows - one).max())
         gate.check(diff < RANK_SPLIT_FORCE_TOL,
                    "the one-rank row chain's force on the same mean field",
@@ -187,6 +208,12 @@ def main(comm):
         gate.check(diff < FIT_REALIZATION_FORCE_TOL,
                    "the serial replicated chain's force on the same mean "
                    'field', f'{diff:.2e} Ha/Bohr')
+        _, _, own_rows = serial(force, mf, rows=True)
+        counts = (pole_counts(same_poles), pole_counts(own_rows))
+        apart = (f'poles {np.abs(flat(same_poles) - flat(own_rows)).max():.1e}'
+                 ' Ha apart' if counts[0] == counts[1] else 'the counts differ')
+        gate.info(f'the row chain on its own poles: pole counts {counts[1]} '
+                  f'against the replicated {counts[0]}; {apart}')
     return gate.finish()
 
 

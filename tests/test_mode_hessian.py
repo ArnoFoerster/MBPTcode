@@ -75,7 +75,7 @@ def factory(mol):
 @pytest.fixture(scope='module')
 def ground():
     mol, mf = relax_ground_state(gto.M(atom=CH2O, basis='cc-pvdz', verbose=0),
-                                 factory)
+                                 factory, numerics=Numerics())
     omega, modes, masses, _ = normal_modes(mf, mol)
     return mol, mf, omega, modes, masses
 
@@ -97,7 +97,7 @@ def carbonyl(ground):
 
 def test_the_ground_surface_returns_its_own_normal_modes(ground):
     mol, mf, omega, modes, masses = ground
-    out = mode_hessian(MeanFieldSurface(mol, factory, mf=mf, own=True), mol,
+    out = mode_hessian(MeanFieldSurface(mol, factory, mf=mf, own=True, numerics=Numerics()), mol,
                        omega, modes, masses, range(modes.shape[1]))
     # measured 1.35 cm^-1 against pyscf's analytic Hessian
     assert np.abs(np.sort(out['omega_cm'])
@@ -168,7 +168,7 @@ class _NoisySurface:
 
 def test_noisy_gradients_are_flagged(ground):
     mol, mf, omega, modes, masses = ground
-    noisy = _NoisySurface(MeanFieldSurface(mol, factory, mf=mf, own=True))
+    noisy = _NoisySurface(MeanFieldSurface(mol, factory, mf=mf, own=True, numerics=Numerics()))
     with pytest.warns(HessianAsymmetric, match='asymmetric'):
         out = mode_hessian(noisy, mol, omega, modes, masses, [2, 3])
     assert out['hessian_asymmetric']
@@ -178,7 +178,7 @@ def test_noisy_gradients_are_flagged(ground):
 def test_the_ladder_refuses_steps_it_cannot_read_an_order_from(ground):
     mol, mf, omega, modes, masses = ground
     with pytest.raises(ValueError, match='halved'):
-        frequency_ladder(MeanFieldSurface(mol, factory, mf=mf, own=True), mol,
+        frequency_ladder(MeanFieldSurface(mol, factory, mf=mf, own=True, numerics=Numerics()), mol,
                          omega, modes, masses, [3], steps=(3e-3, 2e-3, 1e-3))
 
 

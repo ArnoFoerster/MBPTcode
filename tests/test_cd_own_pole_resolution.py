@@ -1,7 +1,7 @@
 """A quasiparticle root closer to its own orbital energy than the contour
 grid's smallest node: formaldehyde/cc-pVTZ (HF), orbital 6.
 
-The explicit-residue route on the frontier window, and the dense quasi-boson
+The explicit-residue route on the admitted set, and the dense quasi-boson
 route on the same molecule as the arbiter.
 
 Orbital 6 (HOMO-1) has a G0W0@HF correction of +9.4 meV with Z = 0.93. The
@@ -41,10 +41,12 @@ FORMALDEHYDE = ('C 0.0 0.0 -0.5296; O 0.0 0.0 0.6742; '
                 'H 0.0 0.9429 -1.1123; H 0.0 -0.9429 -1.1123')
 GROUND = GroundState('rpa', 'hf')
 EXPLICIT = SurfaceSpec(GROUND, chi0='space-time', residues='explicit',
-                       factorization='isdf', qp_states=QPStates('frontier'),
-                       numerics=numerics_of({'grid_accuracy': 'G3'}))
+                       factorization='isdf', qp_states=QPStates(),
+                       numerics=numerics_of({'grid_accuracy': 'G3',
+                                             'qp_hamiltonian': False,
+                                             'qp_switch': None}))
 QB = SurfaceSpec(GROUND, chi0='dense-qb', factorization='four-index',
-                 qp_states=QPStates('frontier'))
+                 qp_states=QPStates())
 #: The orbital whose root sits inside its own pole's band.
 ORBITAL = 6
 #: The explicit route against the dense quasi-boson one is ISDF at G3 and the

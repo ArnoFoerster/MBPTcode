@@ -14,7 +14,7 @@ Water/cc-pVDZ, the record's RHF (tests/test_outside_scissor.py).
 """
 import pytest
 
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.declaration import Excitation, GroundState
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.surface_factory import potential_energy_surface
@@ -47,7 +47,7 @@ def test_a_residue_backend_per_geometry_is_refused(water):
         potential_energy_surface(mol, scf_factory,
                                  ground_state=GroundState('dft', 'hf'),
                                  excitation=Excitation('singlet'),
-                                 chi0='space-time', residues='auto')
+                                 chi0='space-time', residues='auto', numerics=Numerics())
 
 
 def test_the_calibration_freezes_nothing_off_the_pole_model(water):
@@ -56,7 +56,8 @@ def test_the_calibration_freezes_nothing_off_the_pole_model(water):
     mol, mf = water
     chain = ExcitedStateChain(
         mol, scf_factory, mf=mf,
-        numerics=g1_numerics(mol, Numerics(qp={'residue_route': 'explicit', 'scissor': 'calibrate'})))
+        numerics=g1_numerics(mol, Numerics(qp={'residue_route': 'explicit', 'scissor': 'calibrate',
+                                               **QP_SCHEME_D})))
     chain.excitation(mol, mf)
     assert chain.resolved.scissor_map == {}
     assert set(chain.qp_diagnostics['routes'].values()) == {'explicit'}

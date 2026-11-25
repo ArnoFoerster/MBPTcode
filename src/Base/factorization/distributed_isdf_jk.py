@@ -208,6 +208,7 @@ class DistributedISDFJK(InstalledWithDF, df.df.DF):
     """
 
     _keys = {'comm', 'timings', 'source', 'tile', 'tiles', 'mine', 'coords',
+             'grid_auxbasis',
              'X', 'MT', 'held', 'fit_held', 'fit_kept', 'z_mode',
              'omega_kernels'}
 
@@ -216,6 +217,7 @@ class DistributedISDFJK(InstalledWithDF, df.df.DF):
             raise TypeError(f'DistributedISDFJK divides an ISDFJK, not a '
                             f'{type(source).__name__}')
         super().__init__(source.mol, auxbasis=source.auxbasis)
+        self.grid_auxbasis = source.grid_auxbasis
         comm = current_comm() if comm is None else comm
         self.comm, self.timings, self.source = comm, timings, source
         source.mark_distributed()

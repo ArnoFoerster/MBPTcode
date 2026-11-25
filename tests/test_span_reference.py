@@ -15,7 +15,9 @@ aug-cc-pVDZ agree with DF in the same span to 1 meV. Gated here:
     re-convergence;
   * a chain freezes its reference's span (`frozen_span`): every other
     geometry's SCF is solved in it and the force is the finite difference of
-    that energy; a mean field of another span dimension is refused;
+    that energy; a factory that lands on another span dimension at another
+    geometry is solved again in the reference's span, so the count is held
+    (a count that flips along a walk is no refusal);
   * the factors of benzene aug-cc-pVDZ in the span pass the orbital refusal,
     and those of the diffuse water (four extra diffuse s and p shells) are
     still refused there: the refusal fires on what the cut leaves, and names
@@ -134,7 +136,7 @@ def test_the_continuum_keeps_the_span():
     assert mf.mo_coeff.shape[1] == n and mf.span['n_dropped'] == 3
     assert mf.span['cut'] == CUT
     solvated = SolventScreening(mol, eps=2.4, eps_static=2.4).mean_field(
-        mol, factory)
+        mol, factory, Numerics())
     assert solvated.converged and solvated.mo_coeff.shape[1] == n
     assert solvated.span['n_kept'] == n
 
@@ -172,8 +174,9 @@ def test_the_chain_freezes_its_span():
     assert abs(g[1, 1] - (e[1] - e[0]) / (2 * h)) < 1e-6
 
 
-def test_a_chain_refuses_another_span_dimension():
-    """A walk whose SCF lands on another span is on another surface."""
+def test_a_chain_holds_its_span_dimension():
+    """A walk whose factory lands on another span dimension is solved again in
+    the reference's span: one orbital count, one surface."""
     mol = gto.M(atom=H2O, basis='cc-pvdz', verbose=0)
     nao = mol.nao_nr()
 
@@ -190,5 +193,7 @@ def test_a_chain_refuses_another_span_dimension():
     moved = mol.copy()
     moved.set_geom_(mol.atom_coords() + 1e-3, unit='Bohr')
     moved.build(False, False)
-    with pytest.raises(RuntimeError, match='another span'):
-        chain.mean_field(moved)
+    mf = chain.mean_field(moved)[1]
+    assert mf.mo_coeff.shape[-1] == nao - 2     # the reference's count
+    assert mf.span['frozen'] and mf.span['n_kept'] == nao - 2
+    assert mf.converged

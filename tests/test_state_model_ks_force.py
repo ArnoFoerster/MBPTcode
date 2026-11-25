@@ -3,7 +3,7 @@ mean_field_skeleton_force`, which `GWBSEState` and `HFState` take) carries the
 motion of the XC quadrature (pyscf's `grid_response`, off by default): it is translation
 invariant to 1e-9 Ha/Bohr on water/cc-pVDZ LRC-wPBEh on grid 1, where
 without it the forces sum to 1.6e-4 Ha/Bohr, and the scheme-B forces of
-`test_photophysics_scheme_b_run` miss their own differences by 3e-7.
+`test_photophysics_scheme_b_forces` miss their own differences by 3e-7.
 
 Run: python -m pytest tests/test_state_model_ks_force.py
 """

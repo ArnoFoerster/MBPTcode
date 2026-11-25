@@ -64,6 +64,10 @@ class GeometryCache:
             self._entries.popitem(last=False)
         return value
 
+    def clear(self):
+        """Drop every value held."""
+        self._entries.clear()
+
     def values(self):
         """The values held, oldest first."""
         return list(self._entries.values())

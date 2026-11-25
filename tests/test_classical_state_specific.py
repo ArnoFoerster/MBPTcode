@@ -48,6 +48,7 @@ from src.environments.split_equilibrium import ClassicalStateSpecific
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.properties.characters import roots
 from src.properties.excitations import SurfaceSpec, calc_vertical_excitation
+from src.Base.numerics.numerics import Numerics
 from tests.adc_common import five_point
 from tests.isdf_test_grid import g1
 from tests.test_split_equilibrium import grid_terms
@@ -159,7 +160,7 @@ def test_the_relaxed_density_in_scheme_b(mol, frozen):
     env = solvent_scheme(SolventScreening(mol, solvent='toluene'),
                          'classical-ss')
     assert isinstance(env, ClassicalStateSpecific)
-    mf0 = env.mean_field(mol, factory)
+    mf0 = env.mean_field(mol, factory, Numerics())
     chain = chain_on(mol, mf0, factory, environment=env)
     rz = mol.intor('int1e_r')[2]
     analytic = np.einsum('mn,mn', chain.excitation_density(
@@ -168,7 +169,7 @@ def test_the_relaxed_density_in_scheme_b(mol, frozen):
     def omega(lam):
         field['lam'] = lam
         if not frozen:
-            return chain.excitation(mol, env.mean_field(mol, factory))
+            return chain.excitation(mol, env.mean_field(mol, factory, Numerics()))
         mf = mf0.copy()
         mf.with_solvent = mf0.with_solvent.copy()
         mf.with_solvent.frozen = True
@@ -189,7 +190,7 @@ def schemes(mol):
     optical = SolventScreening(mol, solvent='toluene')
     a = solvent_scheme(optical, 'duchemin')
     b = solvent_scheme(optical, 'classical-ss')
-    mf = b.mean_field(mol, factory)
+    mf = b.mean_field(mol, factory, Numerics())
     return (chain_on(mol, mf, factory, environment=a),
             chain_on(mol, mf, factory, environment=b), mf, factory, optical)
 
@@ -246,7 +247,7 @@ def test_scheme_b_in_a_vacuum_continuum_is_the_gas_phase(mol):
     env = solvent_scheme(SolventScreening(mol, eps=1.0, eps_static=1.0,
                                           allow_static_eps=True),
                          'classical-ss')
-    mf_b, mf_g = env.mean_field(mol, factory), factory(mol)
+    mf_b, mf_g = env.mean_field(mol, factory, Numerics()), factory(mol)
     rec = chain_on(mol, mf_b, factory,
                    environment=env).state_specific_correction(mol, mf_b)
     gas = chain_on(mol, mf_g, factory).excitation(mol, mf_g)

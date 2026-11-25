@@ -17,7 +17,8 @@ medium `field` (`src.environments.reaction_field`): the reference for 'S0'
 (it freezes nothing), else the root `roots[kind]` of the spin (zero-based,
 the lowest by default), on the chain `build_chain` builds where it is given
 (`GWBSEState`). Each call of
-`make_state` is one surface: its first model builds the chain on its first
+`make_state` is one surface (for 'S0' too: every model's ISDF-K fit on the
+frames of its first geometry, `state_models.SurfaceFrames`): its first model builds the chain on its first
 evaluation and every later model is that one moved (`GWBSEState.at`), so a
 walk (`src.gradients.solvated_surface.SolvatedSurface`) stays on the
 conventions frozen at its first geometry. A singlet carries the
@@ -42,16 +43,16 @@ bar.
 `python -m src.photophysics solvated` (`solvated`) is the driver of these
 states.
 """
-import warnings
-
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (HARTREE_TO_MEV, REFREEZE_TOL_MEV,
                                          WALK_VERTICAL_G_FLAG_FACTOR)
 from src.environments import solvation_loop as sl
 from src.gradients.gwbse.state_model import GWBSEState
+from src.gradients.state_models import SurfaceFrames
 
 
 def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
-                 lr=True):
+                 lr=True, absorbed=None):
     """make_state(kind) of GW-BSE (module docstring): each call is one
     surface, its first model built at the first geometry and moved to every
     later one. make_scf(mol): the reference's configured, unconverged mean
@@ -60,32 +61,44 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     root of each spin (None: the lowest); build_chain: the chain's builder
     (`GWBSEState`), None for its own; lr: whether a singlet carries the
     linear-response term (False: the bare-exchange arm, the medium in the
-    loop alone)."""
+    loop alone); absorbed: {kind: orbital groups} the first model of that
+    kind takes in (`GWBSEState`'s absorbed), the groups a vertical's loops
+    rebuilt its surface with at the same geometry."""
     roots = dict({'singlet': 0, 'triplet': 0}, **(roots or {}))
+    absorbed = dict(absorbed or {})
 
     def make_state(kind):
         first = []
+        # the reference's surface: its mean field's conventions (an ISDF-K
+        # fit's frames) those of its first geometry
+        frames = SurfaceFrames()
 
         def build(m, field):
             if kind == 'S0':
-                return GWBSEState(m, make_scf, numerics=numerics)
+                return GWBSEState(m, make_scf, numerics=numerics,
+                                  scf_frames=frames)
             env = (field.transition_environment() if kind == 'singlet' and lr
                    else None)
             if first:
                 return first[0].at(m, make_scf, env)
             first.append(GWBSEState(m, make_scf, kind, roots[kind],
                                     bse_tda=bse_tda, lr_environment=env,
-                                    numerics=numerics, build_chain=build_chain))
+                                    numerics=numerics, build_chain=build_chain,
+                                    absorbed=absorbed.get(kind, ())))
             return first[0]
         return build
     return make_state
 
 
-def vertical(make_field, make_state, kind, m, loop_kw):
+def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None):
     """Vertical S0 -> kind energies of m in the slow charges of S0 (and the reverse).
     Both loops of the state stand on one surface: its second model is the first's moved
     to the same nuclei (a GW-BSE chain is built and its conventions frozen once).
-    The result holds the medium and the first model of each (module docstring)."""
+    The result holds the medium and the first model of each (module docstring).
+    starts ({name: charges at m}) and partner (another kind, whose equilibrium
+    loop at m gives a start where `starts` holds no 'partner'): the equilibrium
+    loop's further starts where the Numerics asks for several
+    (`solvation_loop.vertical_energies`)."""
     f = make_field(m)
     build = make_state(kind)
     held = {'ground': [], 'state': []}
@@ -97,10 +110,15 @@ def vertical(make_field, make_state, kind, m, loop_kw):
     def state():
         held['state'].append(build(m, f))
         return held['state'][-1]
-    r = sl.vertical_energies(ground, state, f, **loop_kw)
-    # the loops run in the order eq_ground, eq_state, neq_state, neq_ground
-    models = dict(eq_ground=held['ground'][0], eq_state=held['state'][0],
-                  neq_state=held['state'][1], neq_ground=held['ground'][1])
+    make_partner = (None if partner is None
+                    else (lambda: make_state(partner)(m, f)))
+    r = sl.vertical_energies(ground, state, f, starts=starts,
+                             make_partner=make_partner, **loop_kw)
+    # the loops run in the order eq_ground, eq_state (one model per start),
+    # neq_state, neq_ground; the equilibrium's model is the start kept
+    eq = getattr(r['loops']['eq_state'], 'model', None) or held['state'][0]
+    models = dict(eq_ground=held['ground'][0], eq_state=eq,
+                  neq_state=held['state'][-1], neq_ground=held['ground'][1])
     return dict(r, field=f, models=models, ground=models['eq_ground'],
                 state=models['eq_state'])
 
@@ -115,10 +133,11 @@ def walk_vs_vertical(kind, g_walk, g_vertical, refrozen, tol_energy):
     bar = (REFREEZE_TOL_MEV / HARTREE_TO_MEV if refrozen
            else WALK_VERTICAL_G_FLAG_FACTOR * tol_energy)
     if abs(gap) > bar:
-        warnings.warn(f'{kind} at its minimum: G_eq on the walk\'s surface and on '
-                      f'the vertical\'s differ by {gap:.2e} Ha (> {bar:.0e}): the two '
-                      'surfaces froze their conventions at different geometries',
-                      RuntimeWarning, stacklevel=2)
+        flag('walk_vs_vertical',
+             f'{kind} at its minimum: G_eq on the walk\'s surface and on '
+             f'the vertical\'s differ by {gap:.2e} Ha (> {bar:.0e}): the two '
+             'surfaces froze their conventions at different geometries',
+             RuntimeWarning, stacklevel=2)
     return gap, abs(gap) > bar
 
 

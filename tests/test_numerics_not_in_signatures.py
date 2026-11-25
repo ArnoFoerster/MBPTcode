@@ -3,8 +3,9 @@
 One immutable object, built once by the driver and handed down, defines the grids, quadratures,
 fit and Davidson settings of a run; a function that takes `ntau`, `counts`, `conv_tol` ... as its
 own keyword is a second way in, and the two disagree the moment a caller passes one and the object
-holds another. Read off the source by AST over the GW-BSE, gradient and property packages: no
-parameter of a function, method or lambda carries one of `SIGNATURE_NAMES`, except
+holds another. Read off the source by AST over the GW-BSE, gradient, property and
+wavefunction-method packages: no parameter of a function, method or lambda carries one of
+`SIGNATURE_NAMES`, except
 
   * `derive`, the one sanctioned way to change a field, and `src/Base/numerics/numerics.py`;
   * the rows of `numerics_signature_debt.json`, the signatures not yet converted. The list can only
@@ -19,12 +20,16 @@ import pathlib
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
-#: The packages the object covers: GW-BSE, gradients and properties, and what they build on.
+#: The packages the object covers: GW-BSE, gradients and properties, what they build on, and
+#: the wavefunction methods (ADC, coupled cluster, density matrices, Epstein-Nesbet,
+#: multireference), whose signatures are mostly still debt.
 PACKAGES = ('src/gradients', 'src/properties', 'src/Base', 'src/Solvers',
             'src/SingleReference/GW', 'src/SingleReference/LinearResponse',
             'src/SingleReference/BSE', 'src/SingleReference/Periodic',
             'src/photophysics', 'src/environments', 'src/fragments',
-            'src/SingleReference/common', 'src/EffectiveHamiltonian')
+            'src/SingleReference/common', 'src/SingleReference/ADC',
+            'src/SingleReference/CC', 'src/SingleReference/DensityMatrix',
+            'src/SingleReference/EpsteinNesbet', 'src/EffectiveHamiltonian')
 
 #: Parameter names that are a numerical choice of a run: grids, quadratures, the ISDF fit,
 #: the Davidson, the self-consistent loops' tolerances and mixing, the memory and layout

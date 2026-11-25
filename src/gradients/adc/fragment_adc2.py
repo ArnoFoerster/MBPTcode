@@ -159,6 +159,10 @@ class ADC2FragmentMethod(ReferenceMeanField):
     `Numerics` (the correlation force's Z-vector), required. One SCF per
     geometry (`ReferenceMeanField`), in the gas phase."""
 
+    #: The run's `Numerics` is held as `numerics`, the name every
+    #: `FragmentMethod` reads it under.
+    NUMERICS_ATTR = 'numerics'
+
     def __init__(self, mol, scf_factory, spin='singlet', auxbasis=None,
                  mf=None, *, numerics):
         if spin not in ee_ri_fold.SPINS:
@@ -191,7 +195,7 @@ class ADC2FragmentMethod(ReferenceMeanField):
     def ground_energy(self, mf):
         """E_HF + E_MP2 in the doubles' fit: the ground state ADC(2)
         excitation energies are measured from."""
-        ri = dcf.RIFactors(mf.mol, mf, self.auxbasis)
+        ri = dcf.RIFactors(mf.mol, mf, self.auxbasis, self.numerics)
         return mf.e_tot + dcf.mp2_pieces(ri.B, mf.mo_energy, 0, self.nocc)[0]
 
     def ground_gradient(self, mf):
@@ -246,7 +250,8 @@ class ADC2Response:
         if gamma is None:
             self.flags = {}
             return np.zeros((self.mol.natm, 3))
-        ri = dcf.RIFactors(self.mol, self.mf, self.auxbasis)
+        ri = dcf.RIFactors(self.mol, self.mf, self.auxbasis,
+                           self.numerics)
         events = []
         force, _, _ = dcf.correlation_force(self.mol, self.mf, ri, gamma, Gam,
                                             0, numerics=self.numerics,

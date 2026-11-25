@@ -24,7 +24,8 @@ What breaks each equivalence gate, in `src/gradients/gwbse/surface_factory.py`:
     to the 148-point counts instead of `SURFACE_GRID_ACCURACY` gives A1 = 8
     against G2's 16.
   * test_the_default_quasiparticle_set_is_the_admitted_one: `resolve_states`
-    resolving `QPStates('frontier')` instead of the spec it was given gives
+    resolving a half-width of 2 (the retired frontier set) instead of the
+    spec it was given gives
     (3, 4, 5, 6) where the pole condition admits (2, 3, 4, 5, 6, 7, 8).
   * test_comparing_two_ground_states_is_refused: `comparable_with` replaced
     by agreement on the environment alone does not raise PhysicsMismatch, and
@@ -124,7 +125,7 @@ def test_every_dispatch_row_builds_its_class(mol, name, expected, factory, kw):
     `_forward`, `refreeze` -- has to keep working, which is what makes this
     entry point additive rather than a second way to do everything.
     """
-    surface = potential_energy_surface(mol, factory, **kw)
+    surface = potential_energy_surface(mol, factory, **kw, numerics=Numerics())
     assert type(surface) is expected
 
 
@@ -137,7 +138,7 @@ def test_a_combination_with_no_class_lists_the_ones_that_have_one(mol):
     with pytest.raises(ValueError) as exc:
         potential_energy_surface(mol, rhf_tight, ground_state=DFT_HF,
                                  excitation=ChargedExcitation(4, -1),
-                                 chi0='dense-qb', factorization='four-index')
+                                 chi0='dense-qb', factorization='four-index', numerics=Numerics())
     assert 'RPAQPSurface' in str(exc.value)
     assert 'MeanFieldSurface' in str(exc.value)
 
@@ -152,7 +153,7 @@ def test_the_dense_bse_surface_refuses_a_mean_field_ground_state(mol):
     with pytest.raises(ValueError, match='refused'):
         potential_energy_surface(mol, rhf_tight, ground_state=DFT_HF,
                                  excitation=Excitation('singlet'),
-                                 chi0='dense-qb', factorization='four-index')
+                                 chi0='dense-qb', factorization='four-index', numerics=Numerics())
 
 
 def test_the_physics_survives_a_change_of_realization(mol):
@@ -164,18 +165,18 @@ def test_the_physics_survives_a_change_of_realization(mol):
     different answers.
     """
     cubic = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                     excitation=Excitation('singlet'))
+                                     excitation=Excitation('singlet'), numerics=Numerics())
     dense = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
                                      excitation=Excitation('singlet'),
-                                     chi0='dense-qb', factorization='four-index')
+                                     chi0='dense-qb', factorization='four-index', numerics=Numerics())
     assert cubic.physics == dense.physics
     assert cubic.realization != dense.realization
 
 
 def test_comparing_two_ground_states_is_refused(mol):
     """E_HF and E_HF + E_c^dRPA are not differenceable, whatever else agrees."""
-    mean_field = potential_energy_surface(mol, rhf_tight, ground_state=DFT_HF)
-    drpa = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF)
+    mean_field = potential_energy_surface(mol, rhf_tight, ground_state=DFT_HF, numerics=Numerics())
+    drpa = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF, numerics=Numerics())
     with pytest.raises(PhysicsMismatch):
         compare_surfaces(mean_field, drpa)
 
@@ -202,10 +203,10 @@ def test_comparing_a_singlet_with_a_triplet_is_what_a_gap_is(mol):
     resolving it in one place.
     """
     singlet = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                       excitation=Excitation('singlet'))
+                                       excitation=Excitation('singlet'), numerics=Numerics())
     triplet = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
                                        excitation=Excitation('triplet'),
-                                       chi0='dense-qb', factorization='four-index')
+                                       chi0='dense-qb', factorization='four-index', numerics=Numerics())
     report = compare_surfaces(singlet, triplet)
     assert report['realization_differs'] == [
         'chi0', 'residues', 'factorization', 'grid', 'outside_treatment',
@@ -221,9 +222,9 @@ def test_two_realizations_of_one_route_differ_in_nothing(mol):
     The gate on the one above -- a list that is never empty reports noise.
     """
     singlet = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                       excitation=Excitation('singlet'))
+                                       excitation=Excitation('singlet'), numerics=Numerics())
     triplet = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                       excitation=Excitation('triplet'))
+                                       excitation=Excitation('triplet'), numerics=Numerics())
     assert compare_surfaces(singlet, triplet)['realization_differs'] == []
 
 
@@ -257,12 +258,12 @@ def test_the_pole_model_refuses_a_core_state_by_its_reach(mol):
     with pytest.raises(ValueError) as exc:
         potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
                                  excitation=ChargedExcitation(0, -1),
-                                 residues='sop')
+                                 residues='sop', numerics=Numerics())
     assert 'orbital 0' in str(exc.value) and 'reach' in str(exc.value)
     # the HOMO is inside the wall, so the refusal is of the state and not of
     # the route
     potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                             excitation=ChargedExcitation(4, -1), residues='sop')
+                             excitation=ChargedExcitation(4, -1), residues='sop', numerics=Numerics())
 
 
 def test_a_route_with_no_adjoint_refuses_rather_than_differencing(mol):
@@ -273,14 +274,14 @@ def test_a_route_with_no_adjoint_refuses_rather_than_differencing(mol):
     """
     with pytest.raises(NotImplementedError, match='adjoint'):
         potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                 excitation=Excitation('singlet', qp='evgw'))
+                                 excitation=Excitation('singlet', qp='evgw'), numerics=Numerics())
     with pytest.raises(NotImplementedError, match='adjoint'):
         potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
                                  excitation=Excitation('singlet'),
-                                 chi0='imagfrequency')
+                                 chi0='imagfrequency', numerics=Numerics())
     potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
                              excitation=Excitation('singlet', qp='g0w0'),
-                             chi0='space-time')
+                             chi0='space-time', numerics=Numerics())
 
 
 def test_describe_prints_every_term_of_e_0(mol):
@@ -290,18 +291,18 @@ def test_describe_prints_every_term_of_e_0(mol):
     printing either number, so `describe` evaluates the terms rather than
     naming them.
     """
-    drpa = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF).describe()
+    drpa = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF, numerics=Numerics()).describe()
     for term in ('E_ref', 'E_x^HF - E_xc', 'E_c^dRPA'):
         assert term in drpa
     mean_field = potential_energy_surface(mol, pbe0,
-                                          ground_state=DFT_PBE0).describe()
+                                          ground_state=DFT_PBE0, numerics=Numerics()).describe()
     assert 'E_ref' in mean_field
     assert 'E_c^dRPA' not in mean_field
 
 
 def test_the_default_grid_is_the_validated_level(mol):
     """The default is G2's counts, never the 148-point silent fallback."""
-    surface = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF)
+    surface = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF, numerics=Numerics())
     assert surface.counts == G2_COUNTS
     assert 'G2' in surface.realization.grid
 
@@ -315,14 +316,14 @@ def test_a_basis_with_no_validated_level_is_refused(mol):
     """
     qz = gto.M(atom=mol.atom, basis='aug-cc-pvqz', verbose=0)
     with pytest.raises(ValueError, match='grid does not exist'):
-        potential_energy_surface(qz, rhf_tight, ground_state=RPA_HF)
-    potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF)
+        potential_energy_surface(qz, rhf_tight, ground_state=RPA_HF, numerics=Numerics())
+    potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF, numerics=Numerics())
 
 
 def test_the_solver_is_resolved_and_recorded(mol):
     """Water's pair space fits the dense Casida pair, so 'auto' is 'dense'."""
     surface = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                       excitation=Excitation('singlet'))
+                                       excitation=Excitation('singlet'), numerics=Numerics())
     assert surface.realization.solver == 'dense'
     n_ov = 5 * (mol.nao - 5)
     assert 2 * n_ov ** 2 * 8 / 1e9 <= BSE_DENSE_MAX_GB
@@ -335,7 +336,7 @@ def test_the_default_quasiparticle_set_is_the_admitted_one(mol):
     cures, so the set is compared against a direct call on the same spectrum.
     """
     surface = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF,
-                                       excitation=Excitation('singlet'))
+                                       excitation=Excitation('singlet'), numerics=Numerics())
     mf = rhf_tight(mol)
     direct = resolve_qp_states(QPStates(), mf.mo_energy, mol.nelectron // 2,
                                mol=mol,
@@ -344,19 +345,23 @@ def test_the_default_quasiparticle_set_is_the_admitted_one(mol):
     assert tuple(np.asarray(surface.excited.resolved.qp_set)) == direct.explicit
 
 
-def test_an_integer_window_still_gives_the_set_it_always_gave(mol):
-    """The additive `qp_window` sequence must not move the int branch.
-
-    `resolve_qp_set` is the frozen convention every existing surface was built on, so
-    a sequence being accepted has to leave a half-width bitwise where it was.
+def test_the_qp_set_is_a_sequence_admitted_or_all(mol):
+    """`resolve_qp_set`, the frozen convention every surface is built on: a
+    sequence is taken as given (sorted), 'all' is every orbital, 'admitted'
+    is the pole condition on this spectrum, and a half-width (the retired
+    frontier set) is refused rather than read as anything else.
     """
     eps = np.asarray(rhf_tight(mol).mo_energy, float)
-    by_width = QuasiparticleSet.resolve_qp_set(eps, 5, 2, 1e-4)
-    assert np.array_equal(by_width, np.arange(3, 7))
     by_sequence = QuasiparticleSet.resolve_qp_set(eps, 5, (6, 3, 5, 4), 1e-4)
-    assert np.array_equal(by_sequence, by_width)
+    assert np.array_equal(by_sequence, np.arange(3, 7))
     assert np.array_equal(QuasiparticleSet.resolve_qp_set(eps, 5, 'all', 1e-4),
                           np.arange(len(eps)))
+    admitted = resolve_qp_states(QPStates(), eps, 5, degeneracy_tol=1e-4)
+    assert np.array_equal(
+        QuasiparticleSet.resolve_qp_set(eps, 5, 'admitted', 1e-4),
+        np.asarray(admitted.explicit, int))
+    with pytest.raises(ValueError, match='frontier'):
+        QuasiparticleSet.resolve_qp_set(eps, 5, 2, 1e-4)
 
 
 def test_the_dispatcher_adds_nothing_to_the_excited_state_energy(mol):
@@ -368,11 +373,11 @@ def test_the_dispatcher_adds_nothing_to_the_excited_state_energy(mol):
     functional.
     """
     surface = potential_energy_surface(mol, pbe0, ground_state=DFT_PBE0,
-                                       excitation=Excitation('singlet'))
+                                       excitation=Excitation('singlet'), numerics=Numerics())
     direct = ExcitedStateChain(
         mol, pbe0, spin='singlet', state=0,
         numerics=g1_numerics(mol, Numerics(isdf={'counts': G2_COUNTS, 'n_start': 8},
-                                           qp={'window': surface.realization.qp_explicit, 'scissor': 'calibrate', 'residue_route': 'explicit'},
+                                           qp={'window': surface.realization.qp_explicit, 'scissor': 'calibrate', 'residue_route': 'sop'},
                                            bse={'solver': 'dense'})))
     # two independent SCF solves: a few ulp on the recording BLAS, energy class
     # bar on another
@@ -381,6 +386,6 @@ def test_the_dispatcher_adds_nothing_to_the_excited_state_energy(mol):
 
 def test_the_dispatcher_adds_nothing_to_the_drpa_ground_state(mol):
     """E_HF + E_c^dRPA through the entry point is the chain's own to a few ulp."""
-    surface = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF)
+    surface = potential_energy_surface(mol, rhf_tight, ground_state=RPA_HF, numerics=Numerics())
     direct = RPAGroundStateChain(mol, rhf_tight, numerics=Numerics(isdf={'counts': G2_COUNTS, 'n_start': 8}))
     assert_same(surface.total_energy(), direct.total_energy())  # as above

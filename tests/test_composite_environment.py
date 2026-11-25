@@ -41,6 +41,7 @@ from src.Base.environment_seam import Environment, NoEnvironment, attached_envir
 from src.environments.polarizable_sites import PolarizableSites
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.SingleReference.GW.reaction_field import environment_quasiparticle_shift
+from src.Base.numerics.numerics import Numerics
 from tests.pins import assert_same
 from tests.reference_scf import rhf_conv_1e12
 from tests.molecules import WATER_ROUNDED
@@ -133,7 +134,7 @@ def test_the_charges_reach_the_ground_state_and_nothing_else(water):
                 quantity='root', label='charges add no kernel')
     assert env.static_self_energy(None, mol) is None
 
-    mf = env.mean_field(mol, rhf_conv_1e12)
+    mf = env.mean_field(mol, rhf_conv_1e12, Numerics())
     assert isinstance(mf, qmmm.itrf.QMMM)
     assert mf.e_tot != pytest.approx(rhf_conv_1e12(mol).e_tot, abs=1e-6)
     with attached_environment(mf, charges):
@@ -179,7 +180,7 @@ def test_the_charges_do_not_move_the_sites_shift_to_first_order(water):
     charges = quadrupole_charges(QUADRUPOLE_Q)
     with attached_environment(mf, sites):
         alone = environment_quasiparticle_shift(mf)
-    polarized = charges.mean_field(mol, rhf_conv_1e12)
+    polarized = charges.mean_field(mol, rhf_conv_1e12, Numerics())
     with attached_environment(polarized, CompositeEnvironment(charges, sites)):
         together = environment_quasiparticle_shift(polarized)
     assert alone[nocc - 1] * HARTREE_TO_EV == pytest.approx(0.0452, abs=1e-3)
@@ -202,7 +203,7 @@ def test_a_uniform_crystal_field_shifts_the_levels_and_not_the_gap(water):
     gas = frontier(mf, nocc)
     for sign in (1.0, -1.0):
         charges = shell_charges(sign * SHELL_Q)
-        polarized = charges.mean_field(mol, rhf_conv_1e12)
+        polarized = charges.mean_field(mol, rhf_conv_1e12, Numerics())
         homo, lumo = frontier(polarized, nocc)
         d_homo, d_lumo = homo - gas[0], lumo - gas[1]
         assert abs(d_homo + sign * shell_potential(SHELL_Q)) < 5e-3
@@ -236,7 +237,7 @@ def test_a_four_charge_quadrupole_is_not_a_uniform_potential(water):
     assert abs(v_mo[nocc]) > 2.0 * abs(v_mo[nocc - 1])
 
     gas = frontier(mf, nocc)
-    polarized = charges.mean_field(mol, rhf_conv_1e12)
+    polarized = charges.mean_field(mol, rhf_conv_1e12, Numerics())
     homo, lumo = frontier(polarized, nocc)
     d_homo, d_lumo = homo - gas[0], lumo - gas[1]
     assert abs(d_lumo) > 0.2 and abs(d_homo) < 0.05

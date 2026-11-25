@@ -60,8 +60,8 @@ def _frequencies(omega2, eta):
     return np.sqrt(np.clip(omega2, eta**2, None))
 
 
-def casida_eigensolve(halves, factor='amb', lowest=None, threshold=5000,
-                      eta=CASIDA_NUMERICAL_EPS, numerics=None):
+def casida_eigensolve(halves, factor='amb', lowest=None,
+                      eta=CASIDA_NUMERICAL_EPS, numerics=None, local=False):
     """(omega, X, Y, Z, is_distributed): THE dense Casida eigensolve,
     [[A, B], [B, A]] [X, Y] = omega [X, -Y] with <X|X> - <Y|Y> = 1, from its
     Hermitian halves halves = [A + B, A - B], real or complex Hermitian. The
@@ -69,7 +69,8 @@ def casida_eigensolve(halves, factor='amb', lowest=None, threshold=5000,
     the last reference to each the solve frees them as it goes (a dense
     Casida problem is memory-bound: one n x n array more is the limit). One half is factored, L L^H, the other turned into the
     Hermitian form H = L^H (other) L, H Z = Z omega^2 (`eigh_symmetric`,
-    distributed above `threshold`):
+    distributed at or above numerics.layout.eigh_distribute_min, never with
+    `local`):
 
         factor 'amb', A - B = L L^H:  X + Y = L Z omega^-1/2,
                                       X - Y = L^-H Z omega^1/2;
@@ -82,8 +83,9 @@ def casida_eigensolve(halves, factor='amb', lowest=None, threshold=5000,
     there and the omega^2 reduction invalid. omega is floored at eta.
     lowest: how many of the lowest roots are kept (None: all). Distributed, Z, X and Y are
     None on every rank but the one holding Z whole (`eigh_symmetric`). numerics:
-    the run's Numerics, whose layout.eigh_device the eigensolve reads (None: the
-    default).
+    the run's Numerics, whose layout.eigh_device and eigh_distribute_min the
+    eigensolve reads (None: the defaults). local: replicated on every rank, at
+    any size.
     """
     if factor not in ('amb', 'apb'):
         raise ValueError(f"factor={factor!r}: 'amb' or 'apb'")
@@ -107,8 +109,7 @@ def casida_eigensolve(halves, factor='amb', lowest=None, threshold=5000,
         H *= root[:, None]
         H *= root[None, :]
         del plus
-        omega2, Z, distributed = eigh_symmetric(H, threshold=threshold,
-                                                numerics=numerics)
+        omega2, Z, distributed = eigh_symmetric(H, numerics=numerics, local=local)
         del H
         omega = _frequencies(omega2, eta)[keep]
         if Z is None:
@@ -132,8 +133,7 @@ def casida_eigensolve(halves, factor='amb', lowest=None, threshold=5000,
         del factored
         H = L.conj().T @ (other @ L)
         del other
-        omega2, Z, distributed = eigh_symmetric(H, threshold=threshold,
-                                                numerics=numerics)
+        omega2, Z, distributed = eigh_symmetric(H, numerics=numerics, local=local)
         del H
         omega = _frequencies(omega2, eta)[keep]
         if Z is None:
@@ -198,8 +198,9 @@ class CasidaSolver:
         self.keep_intermediates = keep_intermediates
         self.Z = None
 
-    def solve(self, threshold=5000, tda=False, numerics=None):
-        """Cholesky factorization where possible; switches to parallel ELPA above `threshold` dim when MPI is available.
+    def solve(self, tda=False, numerics=None):
+        """Cholesky factorization where possible; switches to parallel ELPA at
+        numerics.layout.eigh_distribute_min and above when MPI is available.
 
         tda=True ignores B (Tamm-Dancoff): plain Hermitian diagonalization of A,
         omega = eig(A), X = eigenvectors (X^T X = 1 normalization), Y = 0.
@@ -214,8 +215,7 @@ class CasidaSolver:
             if not self.keep_intermediates:
                 self.A = None
                 self.B = None
-            omega, Z_res, is_distributed = eigh_symmetric(A, threshold=threshold,
-                                                          numerics=numerics)
+            omega, Z_res, is_distributed = eigh_symmetric(A, numerics=numerics)
             del A
             if Z_res is None:
                 self.is_distributed = True
@@ -259,7 +259,7 @@ class CasidaSolver:
         halves = [ApB, minus]
         del ApB, minus
         omega, X, Y, Z_res, is_distributed = casida_eigensolve(
-            halves, factor, threshold=threshold, eta=self.eta, numerics=numerics)
+            halves, factor, eta=self.eta, numerics=numerics)
         if Z_res is None:
             # Z came back whole on rank 0; the other ranks are done.
             self.is_distributed = True
@@ -303,6 +303,5 @@ def casida_solve(A, B=None):
     plus, minus = A + B, A - B
     halves = [0.5 * (plus + plus.T), 0.5 * (minus + minus.T)]
     del plus, minus
-    omega, x, y, _, _ = casida_eigensolve(halves, factor='amb',
-                                          threshold=np.inf)
+    omega, x, y, _, _ = casida_eigensolve(halves, factor='amb', local=True)
     return omega, x, y

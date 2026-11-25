@@ -67,8 +67,8 @@ def test_an_unsettled_flex_resolvent_keeps_its_value_and_is_flagged(monkeypatch)
     rng = np.random.default_rng(3)
     A = rng.standard_normal((300, 300))
     H = A + A.T
-    monkeypatch.setattr(adc_r_flex, 'LANCZOS_MAX_STEPS', 2 * adc_r_flex.LANCZOS_BLOCK)
-    monkeypatch.setattr(adc_r_flex, 'SIGMA_CF_TOL', 0.0)
+    monkeypatch.setattr(adc_r_flex, 'FLEX_LANCZOS_MAX_STEPS', 2 * adc_r_flex.FLEX_LANCZOS_BLOCK)
+    monkeypatch.setattr(adc_r_flex, 'FLEX_SIGMA_CF_TOL', 0.0)
     r = adc_r_flex._Resolvent(lambda x: H @ x, rng.standard_normal(300))
     with pytest.warns(ADCNotConverged, match='not settled'):
         s, d = r(0.3)

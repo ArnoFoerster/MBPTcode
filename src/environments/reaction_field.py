@@ -19,6 +19,13 @@ plugs into the same loops.
 The contract:
 
     nsites                         number of response sites
+    site_keys()                    one integer per site naming the place it
+                                   stands for, the same at every geometry
+                                   (a continuum: its atom and the point of
+                                   that atom's angular grid), so charges
+                                   carried to another geometry go to the
+                                   sites they were found on
+                                   (src.environments.solvation_loop.carried)
     potential(dm)                  V_tot on the sites: nuclei minus the
                                    electrons of the AO density dm (spin-summed)
     electronic_potential(dm)       the electrons' part alone (density differences)
@@ -59,13 +66,17 @@ equilibrated state is the method's force in the fixed charges (the external
 operator's own derivative left out) plus force(D_eff) plus, for a method with
 an LR term, its weighted transition_force (src.environments.solvation_loop.force).
 """
+from contextlib import contextmanager
 from typing import Protocol
 
 import numpy as np
 import scipy.linalg
+from pyscf.dft import gen_grid
 from pyscf.solvent import pcm as pyscf_pcm
 from pyscf.solvent.grad import pcm as pcm_grad
 
+from src.Base.environment_seam import attach_cavity_comm, cavity_comm, detach_cavity_comm
+from src.Base.utils.parallel.mpi_grid import current_comm
 from src.environments.pcm_derivatives import (bound_pyscf_pcm_blocks,
                                               potential_integral_gradient,
                                               solvation_gradient,
@@ -79,6 +90,26 @@ RESPONSES = ('static', 'fast')
 CAVITY_KEYS = ('lebedev_order', 'vdw_scale', 'r_probe', 'radii_table', 'radius_set')
 
 
+def surface_site_keys(surface):
+    """The site keys of a pyscf cavity (`ContinuumField.site_keys`): each
+    site's unit normal is a row of the angular grid of its sphere, copied
+    bit for bit, so its point is found by those bits; refused where one is
+    not."""
+    ng = int(surface['ng'])
+    unit = np.ascontiguousarray(gen_grid.MakeAngularGrid(ng)[:, :3])
+    point = {row.tobytes(): k for k, row in enumerate(unit)}
+    normals = np.ascontiguousarray(surface['norm_vec'], dtype=float)
+    keys = np.empty(normals.shape[0], dtype=np.int64)
+    for atom, (p0, p1) in enumerate(surface['gslice_by_atom']):
+        for i in range(p0, p1):
+            k = point.get(normals[i].tobytes())
+            if k is None:
+                raise ValueError(f'cavity site {i} of atom {atom}: its normal is no '
+                                 f'point of the {ng}-point angular grid')
+            keys[i] = atom * ng + k
+    return keys
+
+
 def _cavity_of(env):
     """The cavity settings of a SolventScreening."""
     cavity = env.cavity_settings
@@ -89,6 +120,8 @@ class ReactionField(Protocol):
     """See the module docstring."""
 
     nsites: int
+
+    def site_keys(self): ...
 
     def potential(self, dm): ...
 
@@ -117,13 +150,36 @@ class ReactionField(Protocol):
     def scf_continuum(self): ...
 
 
+@contextmanager
+def _split_cavity(p):
+    """The continuum `p` with the region's communicator attached
+    (`attach_cavity_comm`) for the block, so each rank evaluates only its
+    share of the cavity tiles and the result is the same bits at every rank
+    count (src.environments.pcm_factorization). The solvation loop calls the
+    potential and the operator on every rank at the same point of every
+    cycle, which is what the reduction needs. Nothing is attached serially,
+    or where an enclosing block already attached one."""
+    comm = current_comm()
+    split = (comm is not None and comm.Get_size() > 1
+             and cavity_comm(p) is None)
+    if split:
+        attach_cavity_comm(p, comm)
+    try:
+        yield p
+    finally:
+        if split:
+            detach_cavity_comm(p)
+
+
 class ContinuumField:
     """A polarizable continuum (pyscf's PCM: IEF-PCM, C-PCM, COSMO, SS(V)PE)
     on one cavity, answering at eps_static ('static') and eps_inf ('fast').
 
     Built from a `SolventScreening`, whose cavity settings it copies, so the
     surface is the one its linear-response term and its ground-state SCF use.
-    Charges follow pyscf's symmetrized response, Q = (K^-1 R + R^T K^-T) / 2."""
+    Charges follow pyscf's symmetrized response, Q = (K^-1 R + R^T K^-T) / 2.
+    Over ranks the potential and the operator split the cavity tiles over the
+    region's communicator (`_split_cavity`), the same bits as serially."""
 
     def __init__(self, mol, eps_static, eps_inf, method='IEF-PCM',
                  cavity=None, new_pcm=None, transition=None, differentiable=True):
@@ -140,6 +196,7 @@ class ContinuumField:
         self._Q = {}
         self._Q_factor = {}
         self.nsites = self._pcm['static'].surface['grid_coords'].shape[0]
+        self._site_keys = None
 
     @classmethod
     def from_environment(cls, env, mol=None):
@@ -165,8 +222,20 @@ class ContinuumField:
         factorize_once(p)
         return p
 
+    def site_keys(self):
+        """atom * ng + k for every site: the atom whose sphere carries it and
+        the point k of the ng-point angular grid it stands on. The cavity keeps
+        only the points of each sphere whose switching weight is not
+        negligible, so the count and the order of its sites change along a
+        walk while these keys do not."""
+        if self._site_keys is None:
+            self._site_keys = surface_site_keys(self._pcm['static'].surface)
+        return self._site_keys
+
     def electronic_potential(self, dm):
-        return -self._pcm['static']._get_v(np.asarray(dm)[None])[0]
+        p = self._pcm['static']
+        with _split_cavity(p):
+            return -p._get_v(np.asarray(dm)[None])[0]
 
     def potential(self, dm):
         return self._pcm['static'].v_grids_n + self.electronic_potential(dm)
@@ -198,7 +267,8 @@ class ContinuumField:
     def operator(self, q):
         q = np.asarray(q, float)
         p = self._pcm['static']
-        return p._get_vmat(q[None])[0], float(q @ p.v_grids_n)
+        with _split_cavity(p):
+            return p._get_vmat(q[None])[0], float(q @ p.v_grids_n)
 
     def transition_environment(self):
         return self._transition
@@ -290,6 +360,9 @@ class NoMedium:
 
     def __init__(self, mol):
         self.mol = mol
+
+    def site_keys(self):
+        return np.zeros(0, dtype=np.int64)
 
     def potential(self, dm):
         return np.zeros(0)

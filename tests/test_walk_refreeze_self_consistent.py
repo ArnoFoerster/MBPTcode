@@ -45,6 +45,7 @@ import src.gradients.gwbse.conventions as conventions
 import src.properties.optimize as optimize_module
 from src.Base.numerics.constants import (HARTREE_TO_MEV, REFREEZE_TOL_MEV,
                                          WALK_STEP_SHRINK)
+from src.Base.numerics.numerics import Numerics
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.GW.qp_selection import contiguous_runs
 from src.gradients.gwbse.conventions import ConventionsLost, FrozenConventions
@@ -113,6 +114,9 @@ class Field:
 
     def __init__(self, mol):
         self.mol = mol
+
+    def site_keys(self):
+        return np.zeros(1, dtype=np.int64)
 
     def operator(self, q):
         return np.array(q, float), 0.0
@@ -271,7 +275,7 @@ def surface(water, log, **kw):
         built.append(State(m, target, start.atom_coords(), log, **kw))
         return built[0]
     return SolvatedSurface(start, Field, make_state, label='stand-in S1',
-                           make_ground=lambda m, f: Ground(m, target))
+                           make_ground=lambda m, f: Ground(m, target), numerics=Numerics())
 
 
 def run(walker, s, start, tmp_path):

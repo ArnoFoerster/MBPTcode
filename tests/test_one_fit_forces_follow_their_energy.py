@@ -13,7 +13,7 @@ density-fitted Hartree-Fock reference (no xc quadrature floor):
 
   (a) the dRPA ground-state force and the BSE@GW singlet force of the
       space-time route (contour-deformation residues) and of the SOP route
-      (frontier states with the outside scissor, the grid BSE adjoint), each
+      (admitted states with the outside scissor, the grid BSE adjoint), each
       against a 4-point central difference of the chain's own energy:
       serially on the default fit, and on the row fit over 2, 3 and 8
       simulated ranks, every rank's force rank 0's and within
@@ -156,7 +156,7 @@ def bse(mol, **layout):
 def sop(mol, **kw):
     spec = SurfaceSpec(GroundState('dft', 'hf'), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
-                       factorization='isdf', qp_states=QPStates(kind='frontier'),
+                       factorization='isdf', qp_states=QPStates(),
                        numerics=numerics_of(dict(kw, bse_adjoint='grid', test_set=DUCHEMIN_BLASE_FIT)))
     chain = surface_of(spec, Excitation('singlet', root=1, kernel='bse'), mol,
                        sop_scf)

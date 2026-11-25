@@ -221,7 +221,10 @@ class Store:
             raise StoreRefused(
                 f'{self.path(name)} was computed under another declaration '
                 f'(differs in {differ}): it belongs to another surface. Point '
-                f'the store at a fresh directory, or declare what it used.')
+                f'the store at a fresh directory, or declare what it used '
+                f'(a walk takes the walk recipe unless it names another: a '
+                f'store written without it resumes under --recipe none and '
+                f'the options it was written with).')
         return held['record']
 
     def reusable(self, name, stamp):

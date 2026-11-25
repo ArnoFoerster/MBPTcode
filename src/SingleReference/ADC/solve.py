@@ -70,7 +70,7 @@ def davidson_follow(aop_vec, diag, nH, norb, homo_index, ref_vec, nroots,
 
 
 def solve_handwritten(s, static_correction, nroots, homo_index, ref_vec, tol,
-                      threshold, verbose, max_cycle):
+                      verbose, max_cycle):
     """The hand-written routes of either solver class: dense eigh
     (benchmarking) or root-following Davidson on s.handwritten_operator
     (production). Returns (e, Z); vectors and the convergence flag 'conv' on
@@ -78,7 +78,7 @@ def solve_handwritten(s, static_correction, nroots, homo_index, ref_vec, tol,
     nocc = s.nocc
     if not s.matrix_free:
         H = s.build_supermatrix(nocc, static_correction)
-        e, Z, vec = diag_dense(H, s.norb, threshold=threshold)
+        e, Z, vec = diag_dense(H, s.norb)
         # dense: eigh either returns every root or raises, so this one
         # really is all-True rather than a stand-in for an unread flag
         s.last_result = {'vec': vec, 'conv': np.ones_like(e, dtype=bool)}
@@ -124,11 +124,12 @@ def downfolded_seed_vectors(aop_vec, diag, nH, norb, orbital_window, omega0,
     return e_eff, seeds
 
 
-def diag_dense(H, norb, threshold=5000):
-    """Dense diagonalization on the shared backend (ELPA-distributed above
-    threshold); (eGF, Z, Reigv) sorted ascending. Only rank 0 gets Reigv/Z
-    when the solve was distributed."""
-    eGF, Reigv, _ = eigh_symmetric(H, threshold=threshold)
+def diag_dense(H, norb, numerics=None):
+    """Dense diagonalization on the shared backend (ELPA-distributed at
+    numerics.layout.eigh_distribute_min and above; None: the default);
+    (eGF, Z, Reigv) sorted ascending. Only rank 0 gets Reigv/Z when the solve
+    was distributed."""
+    eGF, Reigv, _ = eigh_symmetric(H, numerics=numerics)
     if Reigv is None:
         return eGF, None, None      # not this rank's eigenvectors
     Z = np.sum(Reigv[:norb, :] ** 2, axis=0)

@@ -91,6 +91,19 @@ class SimulatedComm:
             w.shared = None
         w.barrier.wait()                       # ...before it is cleared
 
+    def Split(self, color, key=0):
+        """The ranks of this group that pass the same `color`, ordered by
+        (key, rank), as a new simulated group: MPI_Comm_split. Each colour's
+        first rank makes its group's shared state and every member takes it
+        from the gather, so the colours' groups run their collectives apart."""
+        mine = (int(color), int(key), self._rank)
+        every = self.allgather(mine)
+        members = sorted((k, r) for c, k, r in every if c == mine[0])
+        first = members[0][1]
+        world = _SimulatedWorld(len(members)) if self._rank == first else None
+        worlds = self.allgather(world)
+        return SimulatedComm(worlds[first], [r for _, r in members].index(self._rank))
+
     def allgather_blocks(self, buf, blocks):
         """buf[start_r:stop_r] <- rank r's rows, for every rank r.
 

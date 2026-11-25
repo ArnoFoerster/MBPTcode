@@ -196,11 +196,14 @@ class DavidsonWarmStart:
 
     def guess(self, mol, mo_coeff, nocc, spin):
         """The held roots of `spin` carried into `mo_coeff` of `mol`,
-        (X, Y), where they belong to its atoms, basis and pair space near its
-        geometry; else None."""
+        (X, Y), where they belong to its atoms, basis and occupied count near
+        its geometry; else None. A basis cut to another count of overlap
+        eigenvectors here gives another number of virtuals: the roots are
+        carried through the rectangular T_vv into this geometry's pair
+        space."""
         held = self.held.get(spin)
         fits = (held is not None and int(nocc) == held[2]
-                and np.shape(mo_coeff) == held[1].shape
+                and np.shape(mo_coeff)[0] == held[1].shape[0]
                 and mol.nao_nr() == held[0].nao_nr()
                 and np.array_equal(mol.atom_charges(), held[0].atom_charges())
                 and float(np.abs(mol.atom_coords()
@@ -214,12 +217,12 @@ class DavidsonWarmStart:
         t = (mo0.T @ gto.mole.intor_cross('int1e_ovlp', mol0, mol)
              @ np.asarray(mo_coeff, float))
         t_oo, t_vv = t[:no, :no], t[no:, no:]
-        nv, k = t_vv.shape[0], X.shape[1]
+        (nv, nv_here), k = t_vv.shape, X.shape[1]
 
         def carried(Z):
             Z = Z.reshape(no, nv, k)
             return np.einsum('ij,iak,ab->jbk', t_oo, Z, t_vv,
-                             optimize=True).reshape(no * nv, k)
+                             optimize=True).reshape(no * nv_here, k)
 
         return carried(X), carried(Y)
 
@@ -238,6 +241,18 @@ class CasidaBreakdown(StepFailed):
 
     def __init__(self, message, min_eig_amb):
         super().__init__(message)
+        self.min_eig_amb = min_eig_amb
+
+
+class ImaginaryRoot(CasidaInstability):
+    """The Casida problem has an imaginary root: (A + B) is not positive
+    definite while (A - B) is, so omega^2 < 0 for the lowest root and no
+    real excitation lies below it. The Tamm-Dancoff problem (A alone) can
+    still be stable. A refusal: no subspace or tolerance gives a real root."""
+
+    def __init__(self, message, min_eig_apb, min_eig_amb):
+        super().__init__(message)
+        self.min_eig_apb = min_eig_apb
         self.min_eig_amb = min_eig_amb
 
 
@@ -367,12 +382,18 @@ def solve_casida_davidson(lr_solver, nocc, numerics=None,
 
 def probe_after_solve(apply_AB, diag_d, omega, X, Y, probe, stats=None,
                       comm=None):
-    """min eig(A - B) on the block action a Davidson just ran on, after it:
-    the converged Davidson from 1/d for probe=True, or for 'sign' the sign
-    alone, proven from the span of the roots' X - Y first
-    (`_lowest_amb_local`). Nothing here reaches the roots. A value <= 0
-    refuses them (`UnstableReference`): the reference is unstable and the
-    Casida omega^2 reduction invalid. Returns the value."""
+    """min eig(A - B) on the block action a Davidson just ran on, after it,
+    and then min eig(A + B): the converged Davidson from 1/d for
+    probe=True, or for 'sign' the signs alone, proven from the span of the
+    roots' X - Y (and X + Y) first (`_lowest_amb_local`). Nothing here
+    reaches the roots. min eig(A - B) <= 0 refuses them
+    (`UnstableReference`): the reference is unstable and the Casida omega^2
+    reduction invalid; min eig(A + B) <= 0 with (A - B) positive refuses
+    them as an imaginary root (`ImaginaryRoot`), whose direction the solve
+    may never have met (`DAVIDSON_INDEFINITE_TOL` sees it only once it
+    has) -- with probe=True; the sign-only probe certifies from the roots'
+    span, which such a direction is not in. The (A + B) probe's record is `stats`' 'probe_apb',
+    'probe_apb_matvecs' and 'probe_apb_source'. Returns min eig(A - B)."""
     sign_only = isinstance(probe, str) and probe.lower() == 'sign'
     # The roots' X - Y, lowest first: nothing here reaches the roots.
     order = np.argsort(omega, kind='stable')
@@ -381,6 +402,22 @@ def probe_after_solve(apply_AB, diag_d, omega, X, Y, probe, stats=None,
         start=(X - Y)[:, order] if sign_only else None)[0])
     if amb <= 0:
         raise unstable_reference(amb)
+    held = None if stats is None else {}
+    apb = float(lowest_amb_from_action(
+        lambda z: _plus_b(apply_AB, z), diag_d, sign_only=sign_only,
+        stats=held, comm=comm,
+        start=(X + Y)[:, order] if sign_only else None)[0])
+    if stats is not None:
+        stats.update(probe_apb=apb,
+                     probe_apb_matvecs=held.get('probe_matvecs'),
+                     probe_apb_source=held.get('probe_source'))
+    if apb <= 0:
+        raise ImaginaryRoot(
+            'Casida roots refused after the solve: the Casida problem has '
+            f'an imaginary root -- min eig(A+B) = {apb:.6f} Ha <= 0 while '
+            f'min eig(A-B) = {amb:.6f} Ha, so the lowest omega^2 is negative '
+            'and the roots returned lie above it. The Tamm-Dancoff problem '
+            '(A alone) can still be stable.', apb, amb)
     return amb
 
 
@@ -1262,10 +1299,12 @@ def _davidson_root(apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym,
 
 
 def _casida_breakdown(apply_AB, diag_d, conv_tol, comm=None):
-    """The `CasidaBreakdown` for a projected (A-B) block that is not positive
-    definite, telling a stable reference's numerical breakdown from an
-    unstable reference (`UnstableReference`, min eig(A-B) <= 0 measured) by
-    the (A-B) probe, run cold over `comm`. Only the probe's own failures --
+    """The `CasidaBreakdown` for a projected block that is not positive
+    definite, telling a stable problem's numerical breakdown from an
+    unstable reference (`UnstableReference`, min eig(A-B) <= 0 measured) and
+    from an imaginary root (`ImaginaryRoot`, min eig(A+B) <= 0 with (A-B)
+    positive) by the (A-B) probe and, where (A-B) is positive, the same
+    probe on (A+B), run cold over `comm`. Only the probe's own failures --
     its Davidson out of iterations (`AmbProbeNotConverged`), or ranks whose
     iterations fell apart meeting at the lockstep (ValueError) -- become the
     "did not converge" breakdown; any other exception is a defect and raises
@@ -1277,14 +1316,38 @@ def _casida_breakdown(apply_AB, diag_d, conv_tol, comm=None):
         amb = None
         detail = ('min eig(A-B) probe did not converge; smallest '
                   f'orbital-energy difference {diag_d.min():.4f} Ha')
-    # A congruence of a positive definite (A-B) is positive definite, so
-    # with the reference stable it is the subspace that failed: the loop's
-    # projected problem loses accuracy as |r| nears round-off.
+    # The projected block is [[a, b], [b, a]], a congruence of the Casida
+    # Hessian, which is positive definite only with (A - B) AND (A + B):
+    # with (A - B) positive, (A + B) is probed as well (the same probe on the
+    # action with B's sign turned). Nitrosomethane aug-cc-pVDZ, LRC-wPBEh,
+    # full BSE at its S0 minimum: min eig(A - B) = +0.034 Ha, min eig(A + B)
+    # = -0.0017 Ha (one n -> pi* pair), a root at 0.20i eV.
+    apb = None
+    if amb is not None and amb > 0:
+        try:
+            apb = float(lowest_amb_from_action(
+                lambda z: _plus_b(apply_AB, z), diag_d, comm=comm)[0])
+        except (AmbProbeNotConverged, ValueError):
+            apb = None
+    if apb is not None and apb <= 0:
+        return ImaginaryRoot(
+            'Casida-form Davidson refused: the Casida problem has an '
+            f'imaginary root -- min eig(A+B) = {apb:.6f} Ha <= 0 while '
+            f'(A-B) is positive definite ({detail}), so the lowest omega^2 is '
+            'negative and no real excitation lies below it. No subspace or '
+            'tolerance gives a real root here. The Tamm-Dancoff problem (A '
+            'alone) can still be stable; the full problem at this geometry '
+            'is not.', apb, amb)
+    # A congruence of a positive definite Hessian is positive definite, so
+    # with (A - B) and (A + B) both positive it is the subspace that failed:
+    # the loop's projected problem loses accuracy as |r| nears round-off.
     if amb is not None and amb > 0:
         return CasidaBreakdown(
             'Casida-form Davidson broke down numerically: the projected '
-            '(A-B) block is not positive definite although (A-B) itself '
-            f'is ({detail}), so the reference is stable and the trial '
+            'block is not positive definite although (A-B) itself '
+            f'is ({detail}'
+            + ('' if apb is None else f', min eig(A+B) = {apb:.6f} Ha')
+            + '), so the problem is stable and the trial '
             'subspace is what failed, as it does when conv_tol '
             f'({conv_tol:g} Ha) asks for a residual approaching round-off '
             f'({_residual_floor(diag_d):.1e} Ha on this pair space). '
@@ -1300,6 +1363,13 @@ def _casida_breakdown(apply_AB, diag_d, conv_tol, comm=None):
         'the LOWEST solution (vary the initial guess, follow '
         'instabilities) -- a converged non-minimum reference produces '
         'exactly this failure.', amb)
+
+
+def _plus_b(apply_AB, z):
+    """(A z, -B z): the action whose A - B is A + B, for the (A - B)
+    probe."""
+    a, b = apply_AB(z)
+    return a, -np.asarray(b)
 
 
 def unstable_reference(amb, when='before the solve returned its roots'):
@@ -1346,7 +1416,7 @@ def _dense_casida(apply_AB, diag_d, nroots, conv_tol, batch):
     A = 0.5 * (A + A.T)
     B = 0.5 * (B + B.T)
     omega, X, Y, _, _ = casida_eigensolve([A + B, A - B], 'amb', lowest=nroots,
-                                          threshold=np.inf)
+                                          local=True)
     r = np.sqrt(np.sum((A @ X + B @ Y - X * omega)**2, axis=0)
                 + np.sum((B @ X + A @ Y + Y * omega)**2, axis=0))
     return omega, X, Y, r <= conv_tol

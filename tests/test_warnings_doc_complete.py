@@ -111,42 +111,20 @@ def test_every_flag_and_warning_class_has_a_row():
 # there is no flag to record.
 NOT_NUMERICAL = {
     'src/Base/numerical_flags.py': 1,                    # `flag` itself
-    'src/Base/utils/linear_algebra/diagonalization.py': 3,   # GPU / ELPA fall back to the host solve
+    'src/Base/utils/linear_algebra/diagonalization.py': 4,   # GPU / ELPA fall back to the host solve
     'src/Base/utils/parallel/threads.py': 1,             # pool capped at the CPUs the thread may use
     'src/Base/utils/record_io.py': 1,                    # the commit is stamped 'unknown' in the record
     # per element, silenced under `register`, which flags 'ri_tier_short';
     # and max_error picking the tightest tiers, the max_error=None set
     'src/Base/basis/cp2k_basis.py': 2,
+    # form=None takes the exact form where the Laplace one cannot run
+    'src/SingleReference/ADC/eeADC/ee_dbse2_ri_fold.py': 1,
 }
 
 # plain numerical warnings still to become named flags, by file: a count that
 # may only go down (a file that drops to zero leaves the list)
 PLAIN_WARNING_DEBT = {
-    'src/SingleReference/ADC/eeADC/ee_dbse2_ri_fold.py': 1,
     'src/SingleReference/ADC/eeADC/ee_fold.py': 2,
-    'src/SingleReference/ADC/eeADC/vertical.py': 1,
-    'src/SingleReference/ADC/sigma_driver.py': 2,
-    'src/gradients/gwbse/adaptive_selection.py': 1,
-    'src/gradients/gwbse/excited_state.py': 1,
-    'src/gradients/gwbse/qp_set.py': 5,
-    'src/gradients/gwbse/state_following.py': 2,
-    'src/gradients/isdf_derivatives.py': 1,
-    'src/gradients/reference_mean_field.py': 1,
-    'src/gradients/rpa/factor_chain.py': 1,
-    'src/gradients/state_identity.py': 2,
-    'src/gradients/state_models.py': 1,
-    'src/photophysics/chain.py': 1,
-    'src/photophysics/rate_chain.py': 1,
-    'src/photophysics/stages.py': 2,
-    'src/photophysics/state_specific.py': 1,
-    'src/properties/characters.py': 1,
-    'src/properties/duschinsky.py': 1,
-    'src/properties/excitations.py': 3,
-    'src/properties/franck_condon.py': 2,
-    'src/properties/herzberg_teller.py': 1,
-    'src/properties/hessian.py': 1,
-    'src/properties/mode_hessian.py': 1,
-    'src/properties/optimize.py': 2,
 }
 
 

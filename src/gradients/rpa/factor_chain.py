@@ -68,8 +68,6 @@ adjoint closes on the frozen frames and the skeletons' on the SCF's turning
 frames, so the two share one pass but not one seed.
 """
 import time
-import warnings
-import collections
 import weakref
 
 import numpy as np
@@ -77,26 +75,34 @@ from pyscf import df as pyscf_df
 
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.geometry.body_frame import BodyFrame
-from src.gradients.isdf_mean_field import mean_field_skeleton_force
+from src.Base.numerical_flags import flag
+from src.gradients.mean_field_surface import mean_field_force
 from src.gradients.surface_identity import chain_identity
 from src.Base.numerics.constants import (ENVIRONMENT_CACHE_SIZE,
                                          EVALUATION_CACHE_SIZE, FIT_CHOLESKY_BLOCK,
                                          FIT_REALIZATIONS, ISDF_DEFAULT_TEST_SET,
                                          ISDF_FIT_ERROR_FAILED)
-from src.Base.numerics.numerics import (Numerics, numerics_or_default,
+from src.Base.numerics.numerics import (Numerics, required_numerics,
                                         require_same_numerics)
 from src.environments.environment import dresses_interaction
 from src.Base.environment_seam import resolve_environment
 from src.Base.geometry.geometry import elements_of
-from src.Base.factorization.separable_ri import (atomic_frames, aux_metric_sqrt,
+from src.Base.factorization.separable_ri import (UnrepresentedOrbitals,
+                                                 atomic_frames, aux_metric_sqrt,
                                                  fit_M_streaming, fit_M_whole, fit_settings,
                                                  refuse_unrepresented_factors,
                                                  resolve_isdf_grid, runtime_atomic_radii,
-                                                 subshells, fit_test_set_layout)
+                                                 subshells, fit_test_set_layout,
+                                                 MetricEigensystems)
 from src.Base.factorization.separable_ri import require_grid
 from src.Base.factorization.ao_product_fit import (ao_product_fit,
                                                    ao_product_fit_rows,
-                                                   pivoted_points)
+                                                   grown_pivot_count,
+                                                   level_pivot_floor,
+                                                   pivot_count, pivoted_points,
+                                                   pivots_grown,
+                                                   refused_on_parent)
+from src.Base.step_failed import StepFailed
 from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
 from src.Base.utils.record_compat import FACTORIZATION_ABSENT
@@ -112,13 +118,39 @@ from src.gradients.mean_field_response import eps_chain_gradient, held_skeletons
 from src.gradients.ao_product_fit_adjoint import ao_product_fit_adjoint_gauges
 from src.gradients.rpa.exchange_double_counting import (exx_double_counting_Y,
                                                         exx_double_counting_skeleton)
+from src.gradients.evaluation import GeometryCache
 from src.gradients.reference_mean_field import ReferenceMeanField
+from src.Base.factorization.factor_storage import (gathers_of, is_sliced,
+                                                   whole, whole_shape)
 
 #: What `FrozenFactorization.to_record` keeps beside the body frame.
 FACTORIZATION_RECORD = ('basis', 'auxbasis', 'counts', 'n_start', 'radii_tag',
                         'radii', 'fit_errors', 'seconds', 'pts_local', 'owner',
                         'frames', 'M', 'naux', 'layout', 'sliced', 'fit',
-                        'fit_block', 'test_set', 'pivot_points')
+                        'fit_block', 'test_set', 'pivot_points',
+                        'pivots_grown', 'runtime_radii')
+
+
+class _PointsGrown(Exception):
+    """The factorization pivoted its points again at the reference geometry:
+    the factors at hand are stale (`FactorChain.factors_at` builds them
+    again)."""
+
+
+class PivotsShort(StepFailed, UnrepresentedOrbitals):
+    """The factors on a frozen default pivot count miss an orbital density at
+    a geometry other than the factorization's reference: the count can grow
+    only by a refreeze, which `factorization.ask_more_points` asks the next
+    rebuild for (`properties.optimize.convention_refreeze`). Outside a walk
+    it is the refusal it carries (`UnrepresentedOrbitals`)."""
+
+    def __init__(self, exc, factorization):
+        super().__init__(
+            f'{exc} The factors stand on {factorization.M} points pivoted at '
+            f'the reference geometry, frozen with the factorization; a '
+            f'refreeze pivots again with more of them.', exc.orbitals,
+            exc.residuals)
+        self.factorization = factorization
 
 
 def radii_tag(radii):
@@ -144,11 +176,15 @@ class GaugeRows:
     re-run for it. The X_mo and X_ao rows are the first gauge's, shared.
     `layout` is the communicator the rows were cut over (`slice_comm`), the
     entry's key beside the geometry, never one to reach the ranks through.
+    `eigensystems`: the `separable_ri.MetricEigensystems` the row fit's
+    metric roots were formed in (rank 0's), which its adjoint reads
+    (`row_fit_branches`), or None.
     """
 
-    def __init__(self, mol, layout, source, serial):
+    def __init__(self, mol, layout, source, serial, eigensystems=None):
         self.mol, self.layout, self.source = mol, layout, source
         self.serial = serial
+        self.eigensystems = eigensystems
         self.gauges = []
 
     def get(self, gauge):
@@ -192,7 +228,7 @@ class FrozenFactorization:
     the same requirement as being SHARED BETWEEN CHAINS. Only the second is
     this object's business.
 
-    Its choices are `numerics`' (`Numerics`): the `isdf` section's basis,
+    Its choices are `numerics`' (`Numerics`, required): the `isdf` section's basis,
     auxiliary basis, grid, radii and fit realization, the `layout` section's
     `sliced` and `fit_block`. The level (`isdf.level`) is the named way to
     fix `counts` and `n_start` together -- a validated accuracy level or four
@@ -243,18 +279,53 @@ class FrozenFactorization:
     matrix over the parent grid (`ao_product_fit.pivoted_points`), chosen
     here, at the reference geometry, and kept with their atoms in the frozen
     frames like any tabulated grid; a refreeze pivots again.
+
+    A DEFAULT COUNT GROWS. Where the factors on the default count miss an
+    orbital density (`FactorChain.orbital_residuals_of`), the count grows
+    (`ao_product_fit.grown_pivot_count`, warned as 'isdf_pivots_grown'): at
+    the reference geometry, before any factors have passed the bar, the
+    points are pivoted again there in place (`grow_at_reference`); anywhere
+    else the chain raises `PivotsShort`, a walk refreezes at its last
+    accepted geometry and the rebuild pivots the grown count there
+    (`ask_more_points`, `rebuilt_at`). `pivots_grown` is the floor of the
+    default count: the floor a named accuracy level carries
+    (`ao_product_fit.level_pivot_floor`), raised to the count the default
+    grew to (None where neither applies), carried by every rebuild, so a
+    walk's count never changes between steps and never shrinks; it is in the
+    record (`to_record`, omitted while None). The whole parent, or its
+    numerical rank, is refused. An explicit `pivot_points` never grows.
     """
 
-    def __init__(self, mol, numerics=None):
-        numerics = numerics_or_default(numerics)
+    def __init__(self, mol, numerics=None, pivot_floor=None):
+        numerics = required_numerics(numerics, 'FrozenFactorization')
         # Refused before the radii are optimized or anything is placed.
         self._refuse_fit_layout(numerics)
         # a factorization always names a grid: unnamed, its test set is the
         # AO-product one
         self.test_set = numerics.isdf.test_set or ISDF_DEFAULT_TEST_SET
         self.pivot_points = numerics.isdf.pivot_points
+        if pivot_floor is not None and (self.pivot_points is not None or
+                                        self.test_set != 'ao_products'):
+            raise ValueError(
+                f'pivot_floor={pivot_floor} grows the default pivot count of '
+                f'the AO-product fit; this factorization holds '
+                f'test_set={self.test_set!r}, pivot_points='
+                f'{self.pivot_points}')
+        self.pivots_grown = None if pivot_floor is None else int(pivot_floor)
+        self.parent_size, self.pivot_short = None, False
+        # a grid for counts the radii table holds no row of, declared: every
+        # rebuild declares it again (`rebuilt_at`)
+        self.runtime_radii = bool(numerics.isdf.runtime_radii)
         elements = elements_of(mol)
         self._resolve_grid(mol, numerics.isdf, elements)
+        # A named level carries the floor of its default pivot count
+        # (`level_pivot_floor`); the level is stored as its counts, so the
+        # floor travels as the grown count does, through every rebuild.
+        level_floor = (level_pivot_floor(mol, numerics.isdf.level, self.basis)
+                       if self.pivot_points is None
+                       and self.test_set == 'ao_products' else None)
+        if level_floor is not None:
+            self.pivots_grown = max(self.pivots_grown or 0, level_floor)
         self._place_points(mol, numerics.isdf, elements)
         self._lay_out(mol)
         self._open_caches(numerics)
@@ -352,9 +423,16 @@ class FrozenFactorization:
             # bits another rank holds)
             t0 = time.perf_counter()
             pts_local, owner, self.parent_size = pivoted_points(
-                mol, self.radii, origins, self.frames, self.pivot_points)
+                mol, self.radii, origins, self.frames, self.pivot_points,
+                floor=self.pivots_grown)
             self.pts_local, self.owner = lockstep((pts_local, owner))
             self.seconds['pivot'] = time.perf_counter() - t0
+            asked = (self.pivot_points if self.pivot_points is not None else
+                     min(self.parent_size,
+                         max(pivot_count(mol.natm, self.parent_size),
+                             self.pivots_grown or 0)))
+            # stopped at the parent's numerical rank: more points add none
+            self.pivot_short = len(self.owner) < asked
         # Frozen frames are frozen in the molecule: they turn with the Kabsch
         # rotation of each geometry onto this one, so a rigid motion moves
         # the points with the atoms and the energy cannot see it.
@@ -366,7 +444,7 @@ class FrozenFactorization:
                 npts = sum(len(subshells()[n]) * len(r)
                            for n, r in next(iter(self.radii.values())).items())
                 self.fit_failed = sorted(failed)
-                warnings.warn(
+                flag('isdf_fit_failed',
                     f'ISDF atomic grid FAILED its fit for '
                     f'{", ".join(f"{el} {e:.2f}" for el, e in sorted(failed.items()))} '
                     f'at {self.basis}/{npts} points per atom: a fit error near 1 '
@@ -409,6 +487,81 @@ class FrozenFactorization:
         # rows go with it. One `GaugeRows` per mean field, every gauge's.
         self._rows_cache = weakref.WeakKeyDictionary()
         self._kept = 0
+        self._open_growth()
+
+    def _open_growth(self):
+        """No factors served yet (`served`), no larger count asked of the
+        next rebuild (`ask_more_points`)."""
+        self.served = False
+        self.pivot_request = None
+
+    def can_grow(self):
+        """Whether the pivot count may grow: the default count of the
+        AO-product fit, below the whole parent and its numerical rank."""
+        return (self.test_set == 'ao_products' and self.pivot_points is None
+                and not self.pivot_short
+                and (self.parent_size is None or self.M < self.parent_size))
+
+    def grown_count(self):
+        """The count a growth asks for (`ao_product_fit.grown_pivot_count`;
+        twice the points held where the parent's size is not known, which
+        `pivoted_points` caps at it)."""
+        return (grown_pivot_count(self.M, self.parent_size)
+                if self.parent_size is not None else 2 * self.M)
+
+    def at_reference(self, mol):
+        """Whether `mol` stands at the geometry the points were pivoted at."""
+        return bool(np.array_equal(
+            lockstep(np.asarray(mol.atom_coords(), float)),
+            self.body.reference))
+
+    def refused(self, mol, exc):
+        """What the chain does where its factors at `mol` refuse (`exc`):
+        True after the points were pivoted again with a grown count at the
+        reference geometry, in place (`grow_at_reference`), where nothing has
+        been served yet; else raises -- `PivotsShort` where only a refreeze
+        can grow the count, `exc` where the count never grows (explicit, or
+        the whole parent)."""
+        if not self.can_grow():
+            if self.test_set == 'ao_products' and self.pivot_points is None:
+                raise refused_on_parent(exc, self.M,
+                                        self.parent_size or self.M) from exc
+            raise exc
+        if self.served or not self.at_reference(mol):
+            raise PivotsShort(exc, self) from exc
+        self.grow_at_reference(mol, exc)
+        return True
+
+    def grow_at_reference(self, mol, exc=None):
+        """This factorization with its points pivoted again at the reference
+        geometry `mol` on the grown count (`grown_count`), every convention
+        else kept and the caches emptied; warned ('isdf_pivots_grown') with
+        the refusal `exc` that asked for it."""
+        grown = self.grown_count()
+        if exc is not None:
+            pivots_grown(self.M, grown, self.parent_size or grown, exc)
+        fresh = self._rebuilt(mol, grown)
+        seconds = dict(self.seconds)
+        self.__dict__.update(fresh.__dict__)
+        for key, value in seconds.items():
+            self.seconds[key] = self.seconds.get(key, 0.0) + value
+
+    def ask_more_points(self, exc=None):
+        """Ask the next rebuild (`rebuilt_at`) for the grown count, as a walk
+        refreezing on a `PivotsShort` does, or a solvent loop's model
+        (`GWBSEState.refreeze_here`): True when that grows the count, warned
+        about and flagged 'isdf_pivots_grown' with the refusal `exc` that
+        asked for it, as a growth at the reference is; False where it
+        cannot."""
+        if not self.can_grow():
+            return False
+        grown = self.grown_count()
+        if grown <= max(self.M, self.pivot_request or 0):
+            return False
+        if exc is not None:
+            pivots_grown(self.M, grown, self.parent_size or grown, exc)
+        self.pivot_request = grown
+        return True
 
     def slice_comm(self):
         """The communicator the factors are cut into grid rows over, or None
@@ -433,14 +586,16 @@ class FrozenFactorization:
         entry = self.rows_entry(mol, mf)
         return None if entry is None else entry.get(gauge)
 
-    def keep_rows(self, mol, mf, gauge, rows, source=None):
+    def keep_rows(self, mol, mf, gauge, rows, source=None, eigensystems=None):
         """Hold `rows`, built at `mol` for `mf` in `gauge` over the ranks of
         `slice_comm`, while `mf` lives; `source`, the row fit's M^T tiles
-        further gauges are formed from (`GaugeRows`)."""
+        further gauges are formed from, and `eigensystems`, its metric
+        roots' (`GaugeRows`)."""
         entry = self.rows_entry(mol, mf)
         if entry is None:
             self._kept += 1
-            entry = GaugeRows(mol, self.slice_comm(), source, self._kept)
+            entry = GaugeRows(mol, self.slice_comm(), source, self._kept,
+                              eigensystems)
             self._rows_cache[mf] = entry
         entry.put(gauge, rows)
 
@@ -462,23 +617,41 @@ class FrozenFactorization:
         Every owned choice travels verbatim (explicit radii included; atomic
         radii are element-only and rebuild identically); only the placed
         points, frames and pair layout are derived again. Callers rebuild
-        through here so that no setting is dropped by one of them.
+        through here so that no setting is dropped by one of them. A grown
+        default pivot count travels as the floor of the new one, raised to
+        what `ask_more_points` asked for (`carried_floor`).
         """
+        return self._rebuilt(mol, self.carried_floor())
+
+    def carried_floor(self):
+        """The default pivot count a factorization built after this one
+        starts from: the count this one grew to, raised to what
+        `ask_more_points` asked for; None where neither happened."""
+        floor = max(self.pivots_grown or 0, self.pivot_request or 0)
+        return floor or None
+
+    def _rebuilt(self, mol, pivot_floor):
+        """`rebuilt_at` on the default pivot count raised to `pivot_floor`."""
         return type(self)(mol, Numerics(
             isdf={'basis': self.basis, 'auxbasis': self.auxbasis,
                   'counts': self.counts, 'n_start': self.n_start,
                   'radii': (self.radii if self.radii_tag is not None
                             else None),
                   'fit': self.fit, 'test_set': self.test_set,
-                  'pivot_points': self.pivot_points},
-            layout={'sliced': self.sliced, 'fit_block': self.fit_block}))
+                  'pivot_points': self.pivot_points,
+                  'runtime_radii': self.runtime_radii},
+            layout={'sliced': self.sliced, 'fit_block': self.fit_block}),
+            pivot_floor=pivot_floor)
 
     def to_record(self):
         """Every convention this object owns -- the settings, radii,
-        placed points, owners, frames, body frame and pair layout -- for
-        `from_record` (`record_io` writes it)."""
-        return {name: getattr(self, name) for name in FACTORIZATION_RECORD} | {
-            'body_reference': self.body.reference}
+        placed points, owners, frames, body frame and pair layout, and the
+        grown pivot count where the default grew -- for `from_record`
+        (`record_io` writes it)."""
+        return {name: getattr(self, name) for name in FACTORIZATION_RECORD
+                if not (name == 'pivots_grown' and self.pivots_grown is None)
+                and not (name == 'runtime_radii' and not self.runtime_radii)
+                } | {'body_reference': self.body.reference}
 
     @classmethod
     def from_record(cls, record):
@@ -493,6 +666,8 @@ class FrozenFactorization:
         out._fit_cache = weakref.WeakKeyDictionary()
         out._rows_cache = weakref.WeakKeyDictionary()
         out._kept = 0
+        out.parent_size, out.pivot_short = None, False
+        out._open_growth()
         return out
 
     def auxmol(self, mol):
@@ -647,6 +822,12 @@ def require_default_fit(numerics):
             'its force would be of another function than its energy')
 
 
+def factorization_field(name):
+    """A chain attribute that IS one field of its `factorization`, read there."""
+    return property(lambda chain: getattr(chain.factorization, name),
+                    doc=f'`FrozenFactorization.{name}`')
+
+
 class FactorChain(ReferenceMeanField):
     """Reference-frozen radii, layout and frames; the factors at any geometry;
     adjoints on (eps, X_mo, D) carried to the nuclei.
@@ -662,7 +843,7 @@ class FactorChain(ReferenceMeanField):
     orbitals, and the gradient is one `lockstep` at the end of
     `nuclear_gradient`.
 
-    `numerics` (`Numerics`) holds every choice; the chain reads its `isdf`
+    `numerics` (`Numerics`, required) holds every choice; the chain reads its `isdf`
     section -- basis, auxiliary basis, grid by level or counts, radii, fit --
     and `layout` -- sliced, fit_block -- here, and holds the object as
     `settings`. `layout.sliced` asks for a factorization whose factors are
@@ -688,7 +869,11 @@ class FactorChain(ReferenceMeanField):
     (`refuse_unrepresented_factors`, measured once per mean field in the
     gauge of D, `orbital_residuals_of`). The near-null AO combinations of an
     augmented basis carry such orbitals, and a BSE on them binds a spurious
-    root no other check refuses. The bar is not a keyword.
+    root no other check refuses. The bar is not a keyword. On the default
+    pivot count of the AO-product fit a refusal grows the count instead
+    (`FrozenFactorization`, 'A DEFAULT COUNT GROWS'): at the reference the
+    factors are built again on the grown points, elsewhere the chain raises
+    `PivotsShort` for a walk to refreeze on.
     """
 
     #: Whether every kernel this chain calls reads `SlicedFactors`.
@@ -700,7 +885,8 @@ class FactorChain(ReferenceMeanField):
     def __init__(self, mol, scf_factory, numerics=None, mf=None,
                  environment=None, factorization=None):
         self.mol0, self.scf_factory = mol, scf_factory
-        self.settings = numerics = numerics_or_default(numerics)
+        self.settings = numerics = required_numerics(numerics,
+                                                     type(self).__name__)
         # (weak reference to a mean field, relative residual of each orbital
         # density) measured: a memo that keeps no dead geometry alive
         self._orbital_residuals = []
@@ -711,7 +897,8 @@ class FactorChain(ReferenceMeanField):
         # its own factorization, which a table lookup ignores; a shared
         # factorization keeps its own. Both resolve a level the same way.
         if factorization is None:
-            factorization = FrozenFactorization(mol, numerics)
+            with stage(None, 'chain_factorization'):
+                factorization = FrozenFactorization(mol, numerics)
         else:
             factorization.require_match(numerics)
         self.construction_seconds['factorization'] = time.perf_counter() - t0
@@ -721,27 +908,33 @@ class FactorChain(ReferenceMeanField):
                 'that do not take SlicedFactors; build its factorization with '
                 'sliced=False')
         self.factorization = factorization
-        self.basis, self.auxbasis = factorization.basis, factorization.auxbasis
-        self.counts, self.n_start = factorization.counts, factorization.n_start
-        self.sliced = factorization.sliced
-        self.fit, self.fit_block = factorization.fit, factorization.fit_block
         self.nocc = mol.nelectron // 2
         # the one given, else the one attached to the reference mean field,
         # else the gas phase; a given mean field is completed by it (charges)
         self.environment = resolve_environment(environment, mf)
-        self._environment_cache = collections.OrderedDict()
+        self._environment_cache = GeometryCache(ENVIRONMENT_CACHE_SIZE)
         # a dict to accumulate phase timings into, or None for no timing
         self.timer = None
         self._init_reference(mol, scf_factory, mf)
 
-        # the same objects, not copies, so two chains on one factorization
-        # have bitwise identical factors
-        self.radii = factorization.radii
-        self.pts_local, self.owner = factorization.pts_local, factorization.owner
-        self.frames = factorization.frames
-        self.body = factorization.body
-        self.M, self.naux = factorization.M, factorization.naux
-        self.layout = factorization.layout
+    # What the frozen factorization owns, read off it rather than copied: the
+    # same objects, so two chains on one factorization have bitwise identical
+    # factors, and nothing here can name another factorization's.
+    basis = factorization_field('basis')
+    auxbasis = factorization_field('auxbasis')
+    counts = factorization_field('counts')
+    n_start = factorization_field('n_start')
+    sliced = factorization_field('sliced')
+    fit = factorization_field('fit')
+    fit_block = factorization_field('fit_block')
+    radii = factorization_field('radii')
+    pts_local = factorization_field('pts_local')
+    owner = factorization_field('owner')
+    frames = factorization_field('frames')
+    body = factorization_field('body')
+    M = factorization_field('M')
+    naux = factorization_field('naux')
+    layout = factorization_field('layout')
 
     def refreeze(self, mol, factorization=None, mf=None, walked=None,
                  qp_floor=None):
@@ -840,7 +1033,7 @@ class FactorChain(ReferenceMeanField):
 
     def mean_field_gradient(self, mf):
         """The force of this mean field's reported energy, the quadrature's
-        motion included (`mean_field_skeleton_force`).
+        motion included (`mean_field_surface.mean_field_force`).
 
         The half of `kohn_sham_gradient_correction` outside the Lagrangian:
         the grid's motion on a KS reference is the partner of the
@@ -849,28 +1042,24 @@ class FactorChain(ReferenceMeanField):
         force on every rank.
         """
         self.require_scf_quality(mf, 'mean_field_gradient')
-        return lockstep(np.asarray(mean_field_skeleton_force(mf)))
+        return np.asarray(mean_field_force(mf, self.settings))
 
     def environment_at(self, mol):
         """The environment around this geometry, built once per geometry.
 
         A cavity moves with the atoms, so each displaced geometry gets its
-        own. The key is the exact bytes of the atomic charges and coordinates
-        and the atom count: charges because a cavity follows element radii,
-        unrounded because rounding lets two finite-difference displacements
-        share a reaction field (a wrong force no gate would report). Content
-        rather than `id(mol)`, which is safe only by accident.
+        own. The key is the nuclei (`evaluation.geometry_key`: the exact bytes
+        of the coordinates and nuclear charges, and the electron count):
+        charges because a cavity follows
+        element radii, unrounded because rounding lets two finite-difference
+        displacements share a reaction field (a wrong force no gate would
+        report). Content rather than `id(mol)`, which is safe only by
+        accident. The last ENVIRONMENT_CACHE_SIZE geometries are held.
         """
-        key = (mol.atom_charges().tobytes(), mol.atom_coords().tobytes(),
-               mol.natm)
-        hit = self._environment_cache.get(key)
-        if hit is not None:
-            self._environment_cache.move_to_end(key)
-            return hit
-        hit = self.environment.for_geometry(mol)
-        self._environment_cache[key] = hit
-        while len(self._environment_cache) > ENVIRONMENT_CACHE_SIZE:
-            self._environment_cache.popitem(last=False)
+        hit = self._environment_cache.get(mol)
+        if hit is None:
+            hit = self._environment_cache.put(
+                mol, self.environment.for_geometry(mol))
         return hit
 
     def auxmol(self, mol):
@@ -962,7 +1151,9 @@ class FactorChain(ReferenceMeanField):
         comm = self.factorization.slice_comm()
         base = entry.first()
         if entry.source is not None:
-            d = entry.source.metric_root_rows(auxmol, gauge)
+            d = entry.source.metric_root_rows(auxmol, gauge,
+                                              entry.eigensystems,
+                                              numerics=self.settings)
         else:
             _, Mfit, V = self.factorization.shareable_factors(mol, auxmol, crd)
             d = Mfit.T @ aux_metric_sqrt(auxmol, gauge, V=V)
@@ -987,8 +1178,7 @@ class FactorChain(ReferenceMeanField):
         over the current ranks, so no rank forms the whole (npts, naux)."""
         if block is None:
             return np.zeros(np.shape(factor))
-        npts, naux = ((factor.npts, factor.naux)
-                      if isinstance(factor, SlicedFactors) else factor.shape)
+        npts, naux = whole_shape(factor, 'D')
         return GridTileRows.zeros(npts, naux, block, current_comm())
 
     def split_factor(self, mol, auxmol, crd):
@@ -1021,8 +1211,21 @@ class FactorChain(ReferenceMeanField):
         Sliced over ranks, X_mo, D and X_ao are one `SlicedFactors` holding
         this rank's rows of each (`sliced_factors_at`); kernels gather what
         they read whole. On the row fit they are the rows it built, and on one
-        rank its whole arrays.
+        rank its whole arrays. Built again where the factorization grew its
+        pivot count at the reference on their refusal
+        (`FrozenFactorization.refused`).
         """
+        while True:
+            try:
+                out = self._factors_at(mol, mf)
+            except _PointsGrown:
+                continue
+            self.factorization.served = True
+            return out
+
+    def _factors_at(self, mol, mf):
+        """`factors_at` once, raising `_PointsGrown` where the factorization
+        pivoted its points again."""
         auxmol = self.auxmol(mol)
         crd = self.coords(mol)
         eps = np.asarray(mf.mo_energy, float)
@@ -1030,12 +1233,12 @@ class FactorChain(ReferenceMeanField):
                 or self.factorization.slice_comm() is not None):
             with self.phase('t_factors'):
                 rows = self.sliced_factors_at(mol, mf, auxmol, crd)
-                if isinstance(rows, SlicedFactors):
+                if is_sliced(rows):
                     self.orbital_residuals_of(mol, mf, auxmol, rows, None)
                 else:
                     self.orbital_residuals_of(mol, mf, auxmol, rows[0],
                                               rows[1])
-            if isinstance(rows, SlicedFactors):
+            if is_sliced(rows):
                 return rows, rows, eps, auxmol, crd, rows
             x_mo, d, x_ao = rows
             return x_mo, d, eps, auxmol, crd, x_ao
@@ -1063,10 +1266,17 @@ class FactorChain(ReferenceMeanField):
         for held, rel in self._orbital_residuals:
             if held() is mf:
                 return rel
-        rel, _ = refuse_unrepresented_factors(
-            mol, auxmol, np.asarray(mf.mo_coeff, float), x_mo, d,
-            root=aux_metric_sqrt(auxmol, self.environment_at(mol)),
-            nocc=self.nocc, comm=current_comm())
+        try:
+            rel, _ = refuse_unrepresented_factors(
+                mol, auxmol, np.asarray(mf.mo_coeff, float), x_mo, d,
+                environment=self.environment_at(mol), nocc=self.nocc,
+                comm=current_comm())
+        except UnrepresentedOrbitals as exc:
+            # a default count grows: in place at the reference (the factors
+            # are built again), else by a refreeze (`PivotsShort`)
+            if self.factorization.refused(mol, exc):
+                raise _PointsGrown() from exc
+            raise
         self._orbital_residuals = ([(weakref.ref(mf), rel)] + [
             (held, r) for held, r in self._orbital_residuals
             if held() is not None])[:EVALUATION_CACHE_SIZE + 1]
@@ -1094,10 +1304,14 @@ class FactorChain(ReferenceMeanField):
         if hit is not None:
             return hit
         # where the interaction is dressed the fit's M^T tiles stay with the
-        # rows: the other gauges are right products of them (`gauge_factor`)
+        # rows: the other gauges are right products of them (`gauge_factor`),
+        # and its metric roots' eigensystems stay for its adjoint
         kept = [] if dresses_interaction(env, auxmol) else None
+        eigensystems = None
         if self.factorization.fit == 'rows' and kept is not None:
-            rows = self.row_fit_factors(mol, mf, auxmol, crd, keep=kept)
+            eigensystems = MetricEigensystems()
+            rows = self.row_fit_factors(mol, mf, auxmol, crd, keep=kept,
+                                        eigensystems=eigensystems)
         elif self.factorization.fit == 'rows':
             rows = self.row_fit_factors(mol, mf, auxmol, crd)
         else:
@@ -1105,14 +1319,18 @@ class FactorChain(ReferenceMeanField):
             rows = SlicedFactors.from_whole((x_ao @ mf.mo_coeff, d, x_ao, crd),
                                             self.factorization.slice_comm())
         self.factorization.keep_rows(mol, mf, gauge, rows,
-                                     source=kept[0] if kept else None)
+                                     source=kept[0] if kept else None,
+                                     eigensystems=eigensystems)
         return rows
 
-    def row_fit_factors(self, mol, mf, auxmol, crd, keep=None):
+    def row_fit_factors(self, mol, mf, auxmol, crd, keep=None,
+                        eigensystems=None):
         """(X_mo, D, X_ao) of the row-distributed fit on the frozen points:
         `SlicedFactors` over more than one rank, whole arrays on one.
         keep: a list the fit's `RowFit` is appended to, its M^T tiles kept
         for further gauges (`gauge_factor`) and its collocation dropped.
+        eigensystems: a `separable_ri.MetricEigensystems` the metric root
+        and its eigensystem are kept in for the fit's adjoint, or None.
 
         `separable_ri.fit_rows` solves the balanced, regularized estimator on
         the frozen pair layout, the reference geometry's screen that the fit
@@ -1146,7 +1364,8 @@ class FactorChain(ReferenceMeanField):
                                   layout=self.factorization.layout,
                                   tiles=tiles)
         x_mo = fit.mo_rows(mf.mo_coeff)
-        d = fit.metric_root_rows(auxmol, self.environment_at(mol))
+        d = fit.metric_root_rows(auxmol, self.environment_at(mol),
+                                 eigensystems, numerics=self.settings)
         x_ao = fit.ao_rows()
         if keep is not None:
             fit.X = None
@@ -1220,8 +1439,7 @@ class FactorChain(ReferenceMeanField):
         with one_fit_adjoint(mf) as pending:
             if self.factorization.fit != 'rows':
                 x_bar, d_bar, d_bar_bare = (
-                    a.gather() if isinstance(a, GridTileRows) else a
-                    for a in (x_bar, d_bar, d_bar_bare))
+                    whole(a) for a in (x_bar, d_bar, d_bar_bare))
             if self.factorization.fit == 'rows':
                 with self.phase('t_orbital'):
                     y = orbital_rotation_rows(x_mo, x_bar, self.fit_block)
@@ -1234,8 +1452,7 @@ class FactorChain(ReferenceMeanField):
                                               len(crd),
                                               len(product_pairs(mol)[0]),
                                               'FactorChain.nuclear_gradient')
-                y = (x_mo.require(current_comm()).gather('X_mo')
-                     if isinstance(x_mo, SlicedFactors) else x_mo).T @ x_bar
+                y = whole(x_mo, 'X_mo').T @ x_bar
             if y_extra is not None:
                 y = y + y_extra
             capture = getattr(self, '_orbital_capture', None)
@@ -1302,9 +1519,7 @@ class FactorChain(ReferenceMeanField):
             if d_bar_bare is not None:
                 every.append(GaugeAdjoint(d_bar_bare, None))
             for g in gauges:
-                whole = (g.d_bar.gather() if isinstance(g.d_bar, GridTileRows)
-                         else g.d_bar)
-                every.append(GaugeAdjoint(whole, g.environment,
+                every.append(GaugeAdjoint(whole(g.d_bar), g.environment,
                                           root_bar=g.root_bar,
                                           kernel_bar=g.kernel_bar))
             if getattr(self.factorization, 'test_set', None) == 'ao_products':
@@ -1342,9 +1557,12 @@ class FactorChain(ReferenceMeanField):
 
         Inside the force's `one_fit_adjoint` window the call carries the
         skeletons' seeds too (`PendingFitAdjoint.contract`), and `held` is
-        that one call's ledger.
+        that one call's ledger. The metric roots' eigensystems are those the
+        forward fit at this geometry kept (`GaugeRows.eigensystems`).
         """
         env = self.environment_at(mol)
+        entry = self.factorization.rows_entry(mol, mf)
+        eigensystems = None if entry is None else entry.eigensystems
         if dresses_interaction(env, auxmol):
             bare = d_bar_bare
             dressed = [GaugeAdjoint(d_bar, env, root_bar=root_bar,
@@ -1366,7 +1584,8 @@ class FactorChain(ReferenceMeanField):
                                       block=self.fit_block,
                                       pending=pending_fit_adjoint(mf),
                                       gauges=dressed,
-                                      test_set=self.factorization.test_set)
+                                      test_set=self.factorization.test_set,
+                                      eigensystems=eigensystems)
         return adjoint
 
     def _assembled(self, g_orb, g_coll, g_fit, diags, x_mo,
@@ -1380,8 +1599,9 @@ class FactorChain(ReferenceMeanField):
                      branch_orbital=float(np.abs(g_orb).max()),
                      branch_collocation=float(np.abs(g_coll).max()),
                      branch_fit=float(np.abs(g_fit).max()))
-        if isinstance(x_mo, SlicedFactors):
-            diags['factor_gathers'] = dict(x_mo.gathers)
+        gathers = gathers_of(x_mo)
+        if gathers is not None:
+            diags['factor_gathers'] = gathers
         if getattr(x_mo, 'fit_held', None) is not None:
             diags['fit_held'] = dict(x_mo.fit_held)
         if adjoint_held is not None:

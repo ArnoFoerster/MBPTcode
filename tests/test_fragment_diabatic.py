@@ -3,7 +3,8 @@ gradient of its diabatic matrix, against exact references.
 
 An offset stacked ethylene dimer (4 A apart, slipped so that no symmetry makes
 a term vanish by accident), cc-pVDZ, RHF, BSE@G0W0 on the ISDF/space-time chain,
-singlet; one site state per monomer unless stated. The Tamm-Dancoff gates come
+singlet, quasiparticles on HOMO-1..LUMO+1 (`PINNED_SET`); one site state
+per monomer unless stated. The Tamm-Dancoff gates come
 first; the full-BSE ones repeat the decisive ones for the pencil form.
 
 WHAT EACH GATE IS FOR:
@@ -122,6 +123,12 @@ OMEGA0 = 0.30
 #: five cycles stopped 0.003 Ha short of the pole and could not decide).
 OMEGA0_GUARD = 0.28
 BASIS, AUX = 'cc-pvdz', 'cc-pvdz-ri'
+#: The quasiparticle set every chain here solves: HOMO-1..LUMO+1 of the dimer
+#: (16 occupied). The set is not what this file tests, and the admitted set
+#: makes every displaced chain's GW solve several times dearer (27 orbitals
+#: against 4; the file took more than twice as long); the energies quoted
+#: above are on this set.
+PINNED_SET = (14, 15, 16, 17)
 
 
 def factory(mol):
@@ -134,25 +141,25 @@ def factory(mol):
 @pytest.fixture(scope='module')
 def chain():
     mol = gto.M(atom=DIMER, basis=BASIS, verbose=0)
-    return ExcitedStateChain(mol, factory, bse_tda=True, numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol)}))
+    return ExcitedStateChain(mol, factory, bse_tda=True, numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol), 'qp_window': PINNED_SET}))
 
 
 @pytest.fixture(scope='module')
 def charged_chain():
     mol = gto.M(atom=DIMER, basis=BASIS, verbose=0)
-    return ExcitedStateChain(mol, factory, bse_tda=True, environment=PointCharges(*CHARGES), numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol)}))
+    return ExcitedStateChain(mol, factory, bse_tda=True, environment=PointCharges(*CHARGES), numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol), 'qp_window': PINNED_SET}))
 
 
 @pytest.fixture(scope='module')
 def full_chain():
     mol = gto.M(atom=DIMER, basis=BASIS, verbose=0)
-    return ExcitedStateChain(mol, factory, bse_tda=False, numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol)}))
+    return ExcitedStateChain(mol, factory, bse_tda=False, numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol), 'qp_window': PINNED_SET}))
 
 
 @pytest.fixture(scope='module')
 def charged_full_chain():
     mol = gto.M(atom=DIMER, basis=BASIS, verbose=0)
-    return ExcitedStateChain(mol, factory, bse_tda=False, environment=PointCharges(*CHARGES), numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol)}))
+    return ExcitedStateChain(mol, factory, bse_tda=False, environment=PointCharges(*CHARGES), numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol), 'qp_window': PINNED_SET}))
 
 
 @pytest.fixture(scope='module')

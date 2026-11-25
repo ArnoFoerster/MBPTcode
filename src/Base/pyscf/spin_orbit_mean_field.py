@@ -257,3 +257,97 @@ def mean_field_term(mol, dm, two_electron='somf', comm=None, auxbasis=None):
     jk = _soc_jk_amfi if two_electron == 'amfi' else _soc_jk
     vj, vk = jk(mol, dm)
     return lockstep(np.ascontiguousarray(vj - 1.5 * vk), comm)
+
+
+def _soc_adjoint_exact(mol, P):
+    """(3, nao, nao) A with sum P (J - (3/2) K)[dm] = sum A dm for every
+    symmetric dm, exact two-electron integrals: the forward contractions
+    of `_soc_jk` read with P in place of the output (J: 'lk->ij' becomes
+    'ji->kl'; the two exchanges 'jk->il' and 'li->kj' become each other's
+    scripts on P^T, transposed)."""
+    Pt = np.ascontiguousarray(np.asarray(P, float).T)
+    aj, ka, kb = _vhf.direct_mapdm(mol._add_suffix('int2e_p1vxp1'), 'a4ij',
+                                   ('ji->s1kl', 'li->s1kj', 'jk->s1il'), Pt, 3,
+                                   mol._atm, mol._bas, mol._env)
+    A = aj - 1.5 * (ka.transpose(0, 2, 1) + kb.transpose(0, 2, 1))
+    return 0.5 * (A + A.transpose(0, 2, 1))
+
+
+def _soc_adjoint_amfi(mol, P):
+    """_soc_adjoint_exact on the one-centre blocks alone (`_soc_jk_amfi`)."""
+    nao = mol.nao_nr()
+    out = np.zeros((3, nao, nao))
+    atom = copy.copy(mol)
+    for b0, b1, p0, p1 in mol.aoslice_by_atom():
+        atom._bas = mol._bas[b0:b1]
+        out[:, p0:p1, p0:p1] = _soc_adjoint_exact(atom, np.asarray(P)[p0:p1, p0:p1])
+    return out
+
+
+def _soc_adjoint_ri(mol, P, auxbasis):
+    """_soc_adjoint_exact by the resolution of the identity of `_soc_jk_ri`:
+
+        J side   A_J = sum_Q [V^-1 w]_Q (Q|kl),   w_P = sum_ij P_ij (ij|P)^SO
+        K side   sum P (K1 - K1^T)[dm] = sum M K1[dm], M = P - P^T, and
+                 d/d dm of sum M K1[dm] = -K1[M] (the antisymmetry of
+                 (ij|P)^SO in ij), K1[X]_ab = sum (ac|P)^SO [V^-1]_PQ (Q|db) X_cd,
+                 with X = U s V^T (its singular factors) in place of the
+                 density's eigen-factor;
+
+    serial, tiles of the auxiliary shells under SOMF_RI_TILE_GB."""
+    auxmol = df.addons.make_auxmol(mol, auxbasis)
+    nao, naux = mol.nao_nr(), auxmol.nao_nr()
+    P = np.asarray(P, float)
+    low = scipy.linalg.cholesky(auxmol.intor('int2c2e'), lower=True)
+    M = P - P.T
+    U, s, Vt = np.linalg.svd(M)
+    keep = s > DENSITY_FACTOR_TOL * max(float(s.max()), 1e-300)
+    left = np.ascontiguousarray(U[:, keep] * s[keep])
+    right = np.ascontiguousarray(Vt[keep].T)
+    nf = left.shape[1]
+    plain = df.incore.aux_e2(mol, auxmol, 'int3c2e', aosym='s1')    # (k, l, Q)
+    fit = np.einsum('klQ,km->Qml', plain, right, optimize=True)
+    fit = scipy.linalg.cho_solve((low, True), fit.reshape(naux, -1)).reshape(naux, nf, nao)
+    words = SOMF_RI_TILE_GB * 1e9 / 8
+    rows = _shell_tiles(auxmol.ao_loc_nr(), max(1, int(words / (3 * nao * nao))))
+    w = np.zeros((3, naux))
+    K1 = np.zeros((3, nao, nao))
+    for a0, a1, p0, p1 in rows:
+        soc = df.incore.aux_e2(mol, auxmol, 'int3c2e_pvxp1', aosym='s1', comp=3,
+                               shls_slice=(0, mol.nbas, 0, mol.nbas, a0, a1))
+        w[:, p0:p1] = np.einsum('xijP,ij->xP', soc, P, optimize=True)
+        half = np.einsum('xacP,cm->xaPm', soc, left, optimize=True)
+        del soc
+        K1 += (half.reshape(3 * nao, -1) @ fit[p0:p1].reshape(-1, nao)).reshape(3, nao, nao)
+        del half
+    coef = scipy.linalg.cho_solve((low, True), w.T)                  # (naux, 3)
+    A = np.einsum('klQ,Qx->xkl', plain, coef, optimize=True) + 1.5 * K1
+    return 0.5 * (A + A.transpose(0, 2, 1))
+
+
+def mean_field_adjoint(mol, P, two_electron='somf', comm=None, auxbasis=None):
+    """(3, nao, nao) symmetric A^eta with sum_mn P_mn T^eta[dm]_mn = sum_mn
+    A^eta_mn dm_mn for every symmetric dm, T = `mean_field_term` (without the
+    alpha^2/4 prefactor, the same `two_electron` and `auxbasis`): the
+    derivative of an element of the mean-field operator with the matrix P
+    (any AO matrix, a transition density) with respect to the density it is
+    built at. Rank 0 builds it from its P and every rank returns rank 0's
+    array. Collective."""
+    if two_electron not in TWO_ELECTRON_TERMS:
+        raise ValueError(f"two_electron={two_electron!r}: one of "
+                         f"{TWO_ELECTRON_TERMS}")
+    if auxbasis is not None and two_electron != 'ri-somf':
+        raise ValueError(
+            f"two_electron={two_electron!r} with auxbasis={auxbasis!r}: the "
+            "fitting basis is named for 'ri-somf' alone")
+    comm = current_comm() if comm is None else comm
+    nao = mol.nao_nr()
+    if comm is not None and comm.Get_size() > 1 and comm.Get_rank() != 0:
+        return lockstep(np.zeros((3, nao, nao)), comm)
+    if two_electron == 'ri-somf':
+        A = _soc_adjoint_ri(mol, P, jkfit_auxbasis(mol) if auxbasis is None else auxbasis)
+    elif two_electron == 'amfi':
+        A = _soc_adjoint_amfi(mol, P)
+    else:
+        A = _soc_adjoint_exact(mol, P)
+    return lockstep(np.ascontiguousarray(A), comm)

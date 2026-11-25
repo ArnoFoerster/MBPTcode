@@ -1,7 +1,7 @@
 """A followed BSE state that leaves the solved roots is searched for again,
 then refused -- never replaced by whichever root overlaps it best.
 
-`ExcitedStateChain.tracked_root` matches the previous step's eigenvector
+`StateFollower.tracked_root` matches the previous step's eigenvector
 against the roots of this geometry. A best overlap below
 ROOT_FOLLOW_WEIGHT_MIN means the state is not among them: the walk used to
 warn and carry on with that best root, which put another state's force into
@@ -87,7 +87,7 @@ def plant(chain, columns, calls):
 def anchored(mean_field, roots):
     mol, mf = mean_field
     chain = follower(mol)
-    chain.tracked_root(mol, mf, *forward(mol, mf, roots[:, :NROOTS]))
+    chain.follower.tracked_root(mol, mf, *forward(mol, mf, roots[:, :NROOTS]))
     return chain
 
 
@@ -100,7 +100,7 @@ def test_a_lost_state_is_found_by_the_wider_solve(mean_field, roots):
     wide = roots[:, [1, 2, 3, 0, 4, 5]]
     calls = []
     plant(chain, wide, calls)
-    root, found = chain.tracked_root(mol, mf, *forward(mol, mf, narrow))
+    root, found = chain.follower.tracked_root(mol, mf, *forward(mol, mf, narrow))
     assert calls == [ROOT_FOLLOW_RESOLVE_FACTOR * NROOTS]
     assert chain.nroots == NROOTS, 'the wider solve must not stick'
     assert root == 3
@@ -116,7 +116,7 @@ def test_a_state_missing_from_the_wider_solve_is_refused(mean_field, roots):
     calls = []
     plant(chain, roots[:, 1:2 * NROOTS + 1], calls)
     with pytest.raises(RootFollowingLost, match='refused'):
-        chain.tracked_root(mol, mf, *forward(mol, mf, roots[:, 1:NROOTS + 1]))
+        chain.follower.tracked_root(mol, mf, *forward(mol, mf, roots[:, 1:NROOTS + 1]))
     assert calls == [ROOT_FOLLOW_RESOLVE_FACTOR * NROOTS]
     assert len(chain.follow_log) == 1, 'a refused step is not logged'
 
@@ -135,7 +135,7 @@ def test_every_root_solved_is_refused_without_a_resolve(mean_field, roots):
     full = roots @ q.T
     assert np.abs(roots[:, 0] @ full).max() < ROOT_FOLLOW_WEIGHT_MIN
     with pytest.raises(RootFollowingLost):
-        chain.tracked_root(mol, mf, *forward(mol, mf, full))
+        chain.follower.tracked_root(mol, mf, *forward(mol, mf, full))
     assert calls == []
 
 
@@ -147,6 +147,6 @@ def test_a_followed_state_is_returned_as_before(mean_field, roots):
     plant(chain, roots, calls)
     order = [2, 0, 1]
     x = roots[:, order]
-    root, found = chain.tracked_root(mol, mf, *forward(mol, mf, x))
+    root, found = chain.follower.tracked_root(mol, mf, *forward(mol, mf, x))
     assert root == 1 and calls == [] and found.x is x
     assert 'widened_to' not in chain.follow_log[-1]

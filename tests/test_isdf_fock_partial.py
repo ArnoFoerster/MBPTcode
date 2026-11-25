@@ -251,7 +251,7 @@ def test_the_excited_state_gradient_follows_its_own_surface():
         chain = ExcitedStateChain(
             mol, build, state=0, spin='singlet',
             numerics=g1_numerics(mol, Numerics(isdf={'basis': 'cc-pvdz', 'n_start': 8},
-                                               qp={'window': 2},
+                                               qp={'window': 'admitted'},
                                                bse={'solver': 'davidson', 'nroots': 3})))
         g = chain.total_gradient(mol)[0]
         # ONE chain, its frozen conventions held, only the geometry moving:

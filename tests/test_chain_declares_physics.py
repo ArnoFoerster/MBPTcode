@@ -169,7 +169,7 @@ def test_the_dispatcher_checks_what_the_class_declares(mol, ks):
     """
     surface = potential_energy_surface(
         mol, pbe0, ground_state=GroundState('dft', 'pbe0'),
-        excitation=Excitation('triplet', root=2, kernel='bse-tda'))
+        excitation=Excitation('triplet', root=2, kernel='bse-tda'), numerics=Numerics())
     assert isinstance(type(surface).physics, property)
     assert surface.physics == SurfacePhysics(
         GroundState('dft', 'pbe0'),
@@ -301,7 +301,7 @@ def test_a_charged_state_declares_the_orbital_it_removes(mol, hf):
     homo = mol.nelectron // 2 - 1
     surface = potential_energy_surface(
         mol, rhf_tight, ground_state=GroundState('rpa', 'hf'),
-        excitation=ChargedExcitation(homo, -1))
+        excitation=ChargedExcitation(homo, -1), numerics=Numerics())
     assert surface.physics.excitation == ChargedExcitation(homo, -1)
     assert np.sign(surface.sign) == -1
 

@@ -97,7 +97,7 @@ import warnings
 import numpy as np
 
 from src.Base.numerics.constants import EE_GW_LAPLACE_TARGET, EE_RI_TILE_GB
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.grids.grids import minimax_time_grid
 from src.Base.utils.parallel.mpi_grid import (allgather_ranges, ordered_chain_sum,
                                              ordered_sum)
@@ -781,7 +781,7 @@ class RIFoldDBSE2(RIFoldADC2):
             raise ValueError(f"kernel={kernel!r}; expected one of {_pieces.KERNELS}")
         if singles not in _pieces.SINGLES:
             raise ValueError(f"singles={singles!r}; expected one of {_pieces.SINGLES}")
-        device = numerics_or_default(numerics).layout.device
+        device = required_numerics(numerics, 'RIFoldDBSE2').layout.device
         if device not in DEVICES:
             raise ValueError(f'numerics.layout.device={device!r}; expected one of '
                              f'{DEVICES}')

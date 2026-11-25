@@ -137,6 +137,8 @@ def main(argv=None):
                  pts_local=np.vstack(chain.pts_local), pt_owner=chain.owner, frames=chain.frames)
     if chain.body is not None and not chain.body.fixed:
         extra.update(ref_coords=chain.body.reference)
+        if chain.body.linear:
+            extra.update(ref_axis=chain.body.axis)
     _, Mfit_ref, V_ref = chain.factorization.shareable_factors(mol, auxmol, crd)
     extra.update(Mfit_ref=Mfit_ref, D_ref_dressed=d, X_mo_ref=x_mo,
                  D_ref_bare=(np.zeros(0) if d_bare is None else d_bare))

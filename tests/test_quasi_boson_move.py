@@ -390,8 +390,9 @@ def test_mo_eri_is_the_bare_interaction_and_not_the_environment_aware_one(h4):
 def test_the_quasiparticle_root_is_the_global_one(water):
     """solve_diag is the largest-weight root of every root, and with that
     root as a seed it returns it again: the seeded rule follows a root, it
-    does not move it. Following the bare level eps_p + delta_p instead would
-    not: on orbital 15 its bracket holds a satellite below QP_WINDOW_Z_MIN."""
+    does not move it. Seeded at the bare level eps_p + delta_p, orbital 15's
+    bracket holds a satellite below QP_WINDOW_Z_MIN beside the quasiparticle:
+    the quasiparticle is kept, and the switch logged with the root it left."""
     _, mf, eri, nocc, norb = water
     eps = np.asarray(mf.mo_energy, float)
     qp = production_qb.QPqb(eps, eri, nocc, screening='rpa')
@@ -401,8 +402,12 @@ def test_the_quasiparticle_root_is_the_global_one(water):
         w_seeded, z_seeded = qp.solve_diag(p, w0=w)
         assert abs(w_seeded - w) < 1e-10 and abs(z_seeded - z) < 1e-8
     assert abs(qp.solve_diag(15)[1] - GLOBAL_Z_ORBITAL_15) < 5e-3
-    _, z_bare = qp.solve_diag(15, w0=eps[15] + qp.delta[15])
-    assert z_bare < QP_WINDOW_Z_MIN < qp.solve_diag(15)[1]
+    qp.branch_log.clear()
+    with pytest.warns(RuntimeWarning, match='the quasiparticle'):
+        got = qp.solve_diag(15, w0=eps[15] + qp.delta[15])
+    assert_same(got, qp.solve_diag(15), label=('switched root, Z', 15))
+    entry = qp.branch_log[-1]
+    assert entry['orbital'] == 15 and entry['switched'][1] < QP_WINDOW_Z_MIN
 
 
 # ---------------------------------------------------------------------------

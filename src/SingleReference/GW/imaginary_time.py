@@ -19,7 +19,7 @@ import numpy as np
 
 from src.Base.numerics.constants import (BYTES_PER_GB, DEFAULT_TAU_TARGET, ISDF_TILE_GB,
                                          SCREENED_CHUNK_BYTES)
-from src.Base.factorization.sliced_factors import SlicedFactors, column_tiles
+from src.Base.factorization.sliced_factors import column_tiles
 from src.Base.utils.parallel.mpi_grid import (agreement, contiguous_block,
                                               current_comm, partition, reduce_sum)
 from src.Base.utils.grids.grids import minimax_frequency_grid
@@ -36,6 +36,7 @@ from src.SingleReference.LinearResponse.space_time import (
     owned_frequency_blocks, polarizability_projected_sweep,
     polarizability_projected_tau, split_branches, sweep_waves,
     three_index_slice, wave_items)
+from src.Base.factorization.factor_storage import is_sliced, on_layout
 
 
 class SigmaPairs:
@@ -282,8 +283,7 @@ def screened_interaction_tau_blocked(X, D, eps, nocc, grid, Ctw, mu=None,
             tau_indices = partition(ntau, comm.Get_rank(), comm.Get_size())
     rank = 0 if comm is None else comm.Get_rank()
     nranks = 1 if comm is None else comm.Get_size()
-    if isinstance(X, SlicedFactors):
-        X.require(comm)
+    on_layout(X, comm)
     X_o, X_v, e_o, e_v, mu, _, _ = split_branches(X, eps, nocc, mu)
     if nranks > 1:
         agreement((X_o, X_v, D, eps, Ctw, transform), comm, audit_only=True,
@@ -606,12 +606,12 @@ def sigma_factor_tiles(X_ao, D, mo_coeff, eps, nocc, mu=None, comm=None,
     if mu is None:
         mu = particle_hole_window(eps, nocc)[2]
     C = np.asarray(mo_coeff)
-    if isinstance(X_ao, SlicedFactors):
+    if is_sliced(X_ao):
         f = X_ao.require(comm)
         parts, npts, whole = [f.X_ao, f.coulomb_rows(D)], f.npts, False
         coords = f.coords if coords is None else coords
     elif X_ao is None:
-        if isinstance(X_mo, SlicedFactors):
+        if is_sliced(X_mo):
             f = X_mo.require(comm)
             parts, npts, whole = [f.X_mo, f.coulomb_rows(D)], f.npts, False
             coords = f.coords if coords is None else coords
@@ -923,3 +923,43 @@ def selfenergy_diag(X, D, eps, nocc, grid, states, transforms, mu,
         agreement((sigma, Bs), comm, audit_only=True,
                   label='selfenergy_diag outputs')
     return sigma, (proj_tau, Wt_tau, Bs)
+
+
+def self_energy_diagonal_density_fitted(B, W_omega, eps, nocc, tau_points,
+                                        omega_in, omega_out, states, mu=None,
+                                        ranges=None):
+    """Sigma^c_pp(i.omega_out) on the density-fitted factor B (naux, nmo,
+    nmo), (nstates, nfreq): `self_energy_matrix_imaginary_time`'s
+    quadrature -- W - I carried to the time grid by the same cosine
+    transform, Sigma^<,> per tau and folded back by the same cosine and sine
+    transforms -- with the pair densities read off B,
+
+        Sigma^<_pp(tau) =  sum_i e^{(e_i - mu) tau} B_p[:,i]^T Wt(tau) B_p[:,i]
+        Sigma^>_pp(tau) = -sum_a e^{-(e_a - mu) tau} B_p[:,a]^T Wt(tau) B_p[:,a]
+
+    (B_p = B[:, p, :]), the diagonal the separable factors give on the grid."""
+    occ, virt = get_occ_virt_indices(eps, nocc)
+    if mu is None:
+        mu = particle_hole_window(eps, nocc)[2]
+    rW, rS = ranges or sigma_fit_ranges(eps, nocc, mu=mu)
+    Ctw, _ = minimax_transform_weights(COSINE_WT, tau_points, omega_in, *rW,
+                                       warn=False)
+    Wt_tau = _transform_screened(Ctw, W_omega)
+    C, _ = minimax_transform_weights(COSINE_TW, tau_points, omega_out, *rS,
+                                     warn=False)
+    S, _ = minimax_transform_weights(SINE_TW, tau_points, omega_out, *rS,
+                                     warn=False)
+    e_o, e_v = eps[occ] - mu, eps[virt] - mu
+    states = np.atleast_1d(states)
+    ntau = len(tau_points)
+    sig_l = np.zeros((ntau, len(states)))
+    sig_g = np.zeros((ntau, len(states)))
+    for k in range(ntau):
+        tau = tau_points[k]
+        w, u = np.exp(e_o * tau), np.exp(-e_v * tau)
+        for s, p in enumerate(states):
+            Bp = B[:, int(p), :]
+            bYb = np.einsum('Pq,Pq->q', Bp, Wt_tau[k] @ Bp)
+            sig_l[k, s] = bYb[occ] @ w
+            sig_g[k, s] = -(bYb[virt] @ u)
+    return -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))

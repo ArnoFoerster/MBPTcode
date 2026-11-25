@@ -83,10 +83,10 @@ def test_a_translated_state_is_followed(reference, shift):
     mol, mf, x, y = reference
     chain = follower(mol)
     om = np.arange(NROOTS, dtype=float)
-    chain.tracked_root(mol, mf, None, solution(om, x, y))
+    chain.follower.tracked_root(mol, mf, None, solution(om, x, y))
     moved = translated(mol, shift)
     # without the wider re-solve: the state is among these roots
-    root = chain.tracked_state(moved, mf, solution(om, x, y))
+    root = chain.follower.tracked_state(moved, mf, solution(om, x, y))
     step = chain.follow_log[-1]
     assert root == 0
     assert step['weight'] > (1.0 - 1e-5 if shift < 1e-2 else 0.9)

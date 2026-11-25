@@ -54,7 +54,7 @@ def test_partition_round_trips_through_the_vert_checkpoint(monkeypatch):
     part = man.driven.resolved.qp_partition
     assert part.holes, 'the gate needs holes'
     stored = json.loads(json.dumps(
-        man.driven.selection_record()['partition']))
+        man.driven.selection.selection_record()['partition']))
     back = AdaptivePartition.from_record(stored)
     assert back == part and back.tier_of == part.tier_of
 

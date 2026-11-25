@@ -106,6 +106,22 @@ def test_a_flag_raised_inside_a_stage_is_named_in_its_record(tmp_path):
         'planted': ['a shortfall inside the stage']}
 
 
+def test_a_flag_the_stage_already_named_keeps_the_stage_value(tmp_path):
+    run = run_of(tmp_path)
+
+    def stage(run_):
+        flag('walk_not_converged', 's0 did not relax', RuntimeWarning)
+        flag('planted', 'a shortfall inside the stage', RuntimeWarning)
+        run_.write('s0', {'coords_bohr': run_.mol_in.atom_coords(),
+                          'numerical_flags': {'walk_not_converged': 'max cycles'}})
+        return run_.read('s0')
+    with pytest.warns(RuntimeWarning):
+        record = stages.flag_scfs(run, 's0', stage)
+    assert record['numerical_flags'] == {
+        'walk_not_converged': 'max cycles',
+        'planted': ['a shortfall inside the stage']}
+
+
 def stub_run(tmp_path, records):
     """A run whose store holds `records` and writes into `written`."""
     written = {}

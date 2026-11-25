@@ -39,10 +39,13 @@ from tests.molecules import WATER_AT_ORIGIN_COARSE
 CONTINUATION_VS_SOP_MEV = 3.0
 #: The continuation on a set declared by kind (the command line's default set
 #: is adaptive, which the continuation refuses).
-PADE = ('--residues', 'pade', '--qp-states', 'admitted')
+PADE = ('--residues', 'pade', '--qp-states', 'admitted', '--no-qp-hamiltonian')
 #: The comparison's declaration: one density-fitted mean field for both.
 SHARED = ('--basis', 'aug-cc-pvdz', '--scf', 'df', '--qp-states', 'admitted',
-          '--outside-scissor', 'curve')
+          '--outside-scissor', 'curve',
+          # the continuation solves every member alone, and the pole model it
+          # is compared with does the same: the diagonal scheme D
+          '--no-qp-hamiltonian')
 #: Water on a per-element basis, the factors and the ISDF-K mean field each on
 #: 400 pivoted AO-product points.
 WATER = WATER_AT_ORIGIN_COARSE
@@ -105,7 +108,7 @@ def test_a_walk_stage_is_refused_before_any_scf(tmp_path, stages):
 def test_the_declaration_refuses_what_the_continuation_does_not_carry():
     with pytest.raises(DeclarationRefused, match='scheme-b-eq'):
         declaration(*PADE, '--environment', 'toluene', '--solvent-scheme',
-                    'scheme-b-eq', '--scf', 'df', '--qp-states', 'frontier',
+                    'scheme-b-eq', '--scf', 'df', '--qp-states', 'admitted',
                     '--no-qp-hamiltonian')
     with pytest.raises(DeclarationRefused, match='hamiltonian'):
         declaration(*PADE, '--qp-hamiltonian')

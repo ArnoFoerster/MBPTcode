@@ -281,7 +281,7 @@ def test_the_two_legs_of_an_ionization_share_one_ground_state(screening, neutral
     mol = h2()
     cation = QuasiparticleSurface(mol, rhf, charge_change=-1,
                                   screening=screening, numerics=Numerics())
-    vertical = cation.total_energy(mol) - neutral(mol, rhf).total_energy(mol)
+    vertical = cation.total_energy(mol) - neutral(mol, rhf, numerics=Numerics()).total_energy(mol)
     _, _, diag = cation.total_gradient(mol)
     assert abs(vertical + diag['qp_energy_eV'] / HARTREE_TO_EV) < 1e-10, (
         f'{screening}: E^(N-1) - E^N is {vertical:.10f} Ha but the '
@@ -533,7 +533,7 @@ def solvated_pair(mol):
     dresses the interaction the post-SCF methods see. A guard that watched only
     one would let the other through.
     """
-    return (SolventScreening(mol, solvent='water').mean_field(mol, rhf),
+    return (SolventScreening(mol, solvent='water').mean_field(mol, rhf, Numerics()),
             attach_solvent_screening(rhf(mol), solvent='water', mol=mol))
 
 

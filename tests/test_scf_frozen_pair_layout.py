@@ -93,7 +93,7 @@ def test_every_stencil_straddles_a_pair_crossing():
 
 def test_the_ground_state_force_follows_its_energy_across_the_crossing():
     mol0 = _reference()
-    surface = MeanFieldSurface(mol0, _factory)
+    surface = MeanFieldSurface(mol0, _factory, numerics=Numerics())
     g = surface.total_gradient(mol0)[0][MOVED]
     diffs = []
     for h in STEPS:
@@ -108,7 +108,7 @@ def test_the_ground_state_force_follows_its_energy_across_the_crossing():
 
 def test_a_displaced_mean_field_fits_on_the_reference_layout():
     mol0 = _reference()
-    surface = MeanFieldSurface(mol0, _factory)
+    surface = MeanFieldSurface(mol0, _factory, numerics=Numerics())
     e0 = surface.total_energy(mol0)
     frozen = surface.pair_layout()
     assert _pairs(frozen) == _screen(mol0)
@@ -122,7 +122,7 @@ def test_a_displaced_mean_field_fits_on_the_reference_layout():
 
 def test_refreeze_takes_the_layout_at_the_new_reference():
     mol0 = _reference()
-    surface = MeanFieldSurface(mol0, _factory)
+    surface = MeanFieldSurface(mol0, _factory, numerics=Numerics())
     surface.total_energy(mol0)
     moved = _at(mol0, STEPS[0])
     again = surface.refreeze(moved)

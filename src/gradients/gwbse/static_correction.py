@@ -76,7 +76,7 @@ def qp_xc_correction_Y(mf, weights, nocc):
     return Y
 
 
-def qp_xc_correction_skeleton(mf, weights, nocc, pending=None):
+def qp_xc_correction_skeleton(mf, weights, nocc, pending=None, numerics=None):
     """(natm, 3) of d/dR sum_p w_p <p|Sigma_x - v_xc|p>, coefficients fixed;
     a matrix of weights is sum_pq w_pq <p|Sigma_x - v_xc|q>.
 
@@ -105,5 +105,6 @@ def qp_xc_correction_skeleton(mf, weights, nocc, pending=None):
     # chain's own static exchange uses; taking it from the auxiliary basis
     # would differentiate one operator while the energy carries another.
     grad = exchange_skeleton(mf, gs, nocc, channels=delta, coulomb=False,
-                             pending=pending, what='the Sigma_x - v_xc skeleton')
+                             pending=pending, what='the Sigma_x - v_xc skeleton',
+                             numerics=numerics)
     return grad + xc_skeleton(mf, gs, weight=-1.0, pending=pending)

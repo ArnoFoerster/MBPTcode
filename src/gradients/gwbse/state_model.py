@@ -19,7 +19,7 @@ The reference is `state_models.HFState` (the mean field in the field, its
 refusal of loose orbital gradients, its rank lockstep before any decision);
 each call hands the chain a copy of it, because the chain holds what it
 computed at a geometry by the identity of the mean field
-(`excited_state.ExcitedStateChain.forward`), and a mean field
+(`state_following.StateFollower.forward`), and a mean field
 re-converged in place would be taken for the last one.
 
 drho_rel = d Omega / d h is the chain's Lagrangian density
@@ -63,6 +63,12 @@ on (`gradients.solvated_surface.SolvatedSurface` refuses a second one).
 `commit(mol)` is a walk's accepted step: the chain's conventions and its
 followed state move there (`ExcitedStateChain.commit`).
 
+The mean field's own conventions. An ISDF-K mean field's fit is placed on
+the atomic frames, pivoted points and pair layout of the surface's first SCF
+at every other geometry (`state_models.SurfaceFrames`), as the chain freezes
+its own: `at` keeps the surface's, a model built afresh (and `refrozen`)
+takes its first call's. A density-fitted mean field has none to keep.
+
 Refreeze. `refrozen(mol, lr_environment)` is this state on the surface a
 chain built afresh at `mol` freezes, as a vertical energy's model does: a
 model with no chain, whose first call builds one on the mean field it is
@@ -75,6 +81,20 @@ state (`bse.track`) hands the followed state over, its index at `mol`
 evaluation matches by overlap (as `ExcitedStateChain.refreeze` does), so the
 rebuilt surface cannot start on the other state of a near-degenerate pair.
 The reference (spin None) freezes nothing and is its own refreeze.
+
+Refreeze in the loop. The conventions frozen in the first call's charges
+can stop matching the orbitals of a later call at the same nuclei: the
+state's own reaction field mixes near-degenerate orbitals across frozen
+units (a charge-transfer state's field moves donor and acceptor levels
+against each other), and the chain refuses (`ConventionsLost`).
+`refreeze_here(exc)` is the loop's answer (`solvation_loop`, A surface lost
+at one geometry), as a walk's `convention_refreeze` is the walker's: the
+orbitals the refusal names are absorbed into their unit
+(`FrozenConventions.absorb`), and the next call builds a chain afresh on its
+own mean field at these nuclei with them in one group, the followed state
+handed over as `refrozen` does. Models moved here later with `at` share the
+rebuilt chain. A refusal naming no partner, or one whose absorption grows
+nothing, cannot be rebuilt.
 
 Which chain. By default the model builds `ExcitedStateChain` on its
 Numerics. `build_chain(mol, mf, spin, state, bse_tda, environment)` builds it
@@ -104,11 +124,21 @@ import numpy as np
 from src.Base.numerics.numerics import numerics_of
 from src.environments.split_equilibrium import LinearResponseOnly
 from src.Base.utils.parallel.mpi_grid import lockstep
-from src.gradients.isdf_mean_field import mean_field_skeleton_force
-from src.gradients.state_models import HFState, StateResult
+from src.gradients.mean_field_surface import mean_field_force
+from src.gradients.state_models import HFState, StateResult, SurfaceFrames
+from src.gradients.gwbse.conventions import ConventionsLost
+from src.gradients.rpa.factor_chain import FrozenFactorization, PivotsShort
 from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
-from src.gradients.surface import followed_root
+from src.gradients.surface import composed_force, followed_root
 
+
+
+def tied_at_keys(conventions):
+    """The switched pairs `conventions` absorbed at a tie, as indices at its
+    keys (`FrozenConventions.tied_at_keys`); none for conventions that keep
+    no such record."""
+    got = getattr(conventions, 'tied_at_keys', None)
+    return () if got is None else tuple(got())
 
 class GWBSEState:
     """The reference (spin None) or one BSE root of a G0W0-BSE surface in an
@@ -122,19 +152,25 @@ class GWBSEState:
     (or a mapping for `numerics_of`), required: the chain's settings and the
     loop's (its solvent section, `solvation_loop.loop_numerics`); bse_tda the
     kernel; build_chain: the chain's builder, None for `ExcitedStateChain`
-    on the Numerics (module docstring).
+    on the Numerics (module docstring); scf_frames: the `SurfaceFrames` of
+    the surface (None: this model's first call is its reference, a surface
+    of its own); absorbed: orbital groups (indices at this geometry) the
+    chain this model builds takes in as one group each
+    (`ExcitedStateChain.absorb_groups`), the groups a loop at this geometry
+    rebuilt a surface with before (`refreeze_here`).
     """
 
     def __init__(self, mol, make_scf, spin=None, state=0, bse_tda=False,
                  lr_environment=None, numerics=None, chain=None,
-                 build_chain=None):
+                 build_chain=None, scf_frames=None, absorbed=()):
         if numerics is None:
             raise ValueError('GWBSEState needs its Numerics (the ISDF grid, the BSE '
                              'solver, the loop tolerances): there are no defaults '
                              'to fall back on')
         self.mol, self.spin, self.state, self.bse_tda = mol, spin, state, bse_tda
         self.make_scf = make_scf
-        self.reference = HFState(mol, make_scf)
+        self.scf_frames = SurfaceFrames() if scf_frames is None else scf_frames
+        self.reference = HFState(mol, make_scf, self.scf_frames)
         # what the loop checks against its field's transition_environment()
         self.lr_environment = lr_environment
         env = None if lr_environment is None else LinearResponseOnly(lr_environment)
@@ -147,7 +183,12 @@ class GWBSEState:
         self._owns_chain = chain is None
         # a followed state handed over by `refrozen`, for the chain built first
         self._handover = None
-        self._absorbed = ()
+        self._absorbed = tuple(tuple(int(p) for p in g) for g in absorbed)
+        # the default pivot count a chain this model replaces grew to, which
+        # the chain built next starts from (`FrozenFactorization.carried_floor`)
+        self._pivot_floor = None
+        # the switched pairs among them absorbed at a tie (coupled whole)
+        self._tied = ()
         self._first = None
         self.mf = None
         # (h, e, result) of the last call, read back for the same operator
@@ -189,7 +230,8 @@ class GWBSEState:
                              'call this model once before moving it')
         moved = GWBSEState(mol, make_scf, self.spin, self.state, self.bse_tda,
                            lr_environment=lr_environment, numerics=self.numerics,
-                           chain=self.chain, build_chain=self.build_chain)
+                           chain=self.chain, build_chain=self.build_chain,
+                           scf_frames=self.scf_frames)
         self._require_same_continuum(moved)
         return moved
 
@@ -212,7 +254,7 @@ class GWBSEState:
             raise ValueError('the surface is fixed at the first evaluation; '
                              'call this model once before refreezing it')
         chain = self.chain
-        following = chain.following()
+        following = chain.follower.following()
         fresh = GWBSEState(mol, self.make_scf, self.spin,
                            followed_root(chain, mol) if following is not None
                            else self.state,
@@ -224,28 +266,111 @@ class GWBSEState:
         # the orbitals a frozen group mixed with on the walk, taken in by the
         # fresh chain (`ExcitedStateChain.absorb_groups`)
         fresh._absorbed = chain.conventions.absorbed_at_keys()
+        # and the pivot count the walk grew to, or a refreeze asked for
+        fresh._pivot_floor = carried_floor(chain)
+        fresh._tied = tied_at_keys(chain.conventions)
         return fresh
+
+    def refreeze_here(self, exc):
+        """The loop's answer to `exc` raised by a call at these nuclei
+        (module docstring, Refreeze in the loop): None unless it is a
+        `ConventionsLost` raised while this model has a chain; else {'refrozen': True,
+        'absorbed': the orbital groups the next chain takes in} with the
+        chain dropped for the next call to build afresh, or {'refrozen':
+        False, 'reason'} where nothing can be absorbed."""
+        if self.chain is not None and isinstance(exc, PivotsShort):
+            return self._grown_here(exc)
+        if (self.chain is None or not isinstance(exc, ConventionsLost)
+                or exc.conventions is None):
+            return None
+        if not exc.mixing or not exc.conventions.absorb(exc.mixing):
+            return {'refrozen': False, 'reason': (
+                'the refusal names no orbital the unit mixed with'
+                if not exc.mixing else
+                'absorbing the orbitals it names grows no group')}
+        chain = self.chain
+        following = chain.follower.following()
+        if following is not None:
+            self.state = followed_root(chain, self.mol)
+        self._handover = following
+        self._absorbed = exc.conventions.absorbed_at_keys()
+        self._tied = tied_at_keys(exc.conventions)
+        self.chain, self._owns_chain, self._first = None, True, None
+        self._last = None
+        return {'refrozen': True,
+                'absorbed': [[int(p) for p in g] for g in self._absorbed]}
+
+    def _grown_here(self, exc):
+        """`refreeze_here` on a `PivotsShort`: the chain's factors on its
+        default pivot count miss an orbital density in this cycle's charges,
+        and the count grows only by a new chain. The grown count
+        (`FrozenFactorization.ask_more_points`) is carried to the chain built
+        next, and the factors are pivoted again there, warned about and
+        flagged 'isdf_pivots_grown' as at a walk's refreeze; {'refrozen':
+        False, 'reason'} where the count cannot grow (an explicit count, or
+        the whole parent)."""
+        factorization = exc.factorization
+        if not factorization.ask_more_points(exc):
+            return {'refrozen': False, 'reason': (
+                'the pivot count cannot grow: an explicit count, or the '
+                'whole parent grid')}
+        chain = self.chain
+        following = chain.follower.following()
+        if following is not None:
+            self.state = followed_root(chain, self.mol)
+        self._handover = following
+        self._absorbed = chain.conventions.absorbed_at_keys()
+        self._pivot_floor = factorization.carried_floor()
+        self.chain, self._owns_chain, self._first = None, True, None
+        self._last = None
+        return {'refrozen': True,
+                'absorbed': [[int(p) for p in g] for g in self._absorbed],
+                'pivot_points': {'refused': int(factorization.M),
+                                 'asked': int(self._pivot_floor)}}
 
     def commit(self, mol):
         """A walk accepted `mol` (module docstring); the reference follows
-        nothing."""
+        nothing. A chain builder that carries one set over a run's surfaces
+        (`follow`) re-keys it here."""
         if self.chain is not None:
             self.chain.commit(mol)
+            follow = getattr(self.build_chain, 'follow', None)
+            if follow is not None:
+                follow(self.chain)
+
+    def pin_qp_switches(self, mol):
+        """The chain's quasiparticle switches at `mol`, pinned
+        (`ExcitedStateChain.pin_qp_switches`); none without a chain."""
+        if self.chain is None:
+            return []
+        got = self.chain.pin_qp_switches(mol)
+        if got:
+            self._last = None
+        return got
 
     def _chain(self, mf):
         if self.chain is not None:
             return self.chain
+        floor = self._pivot_floor
         if self.build_chain is not None:
+            kw = {} if floor is None else {'pivot_floor': floor}
             self.chain = self.build_chain(self.mol, mf, self.spin, self.state,
-                                          self.bse_tda, self.environment)
+                                          self.bse_tda, self.environment, **kw)
         else:
             self.chain = ExcitedStateChain(
                 self.mol, self._no_factory, spin=self.spin, state=self.state,
                 bse_tda=self.bse_tda, environment=self.environment, mf=mf,
-                numerics=self.numerics)
+                numerics=self.numerics,
+                factorization=(None if floor is None else FrozenFactorization(
+                    self.mol, self.numerics, pivot_floor=floor)))
             if self._handover is not None:
-                self.chain.hand_over(self._handover)
-        self.chain.absorb_groups(self._absorbed)
+                self.chain.follower.hand_over(self._handover)
+        # the tied pairs only where there are any: every other call is the
+        # one it was before ties were kept
+        if self._tied:
+            self.chain.absorb_groups(self._absorbed, tied=self._tied)
+        else:
+            self.chain.absorb_groups(self._absorbed)
         return self.chain
 
     def __call__(self, h, e):
@@ -280,12 +405,14 @@ class GWBSEState:
 
     def force(self, h, e):
         """(F, info) in the fixed charges (module docstring): the reference's
-        force (`mean_field_skeleton_force`) on the mean field this call handed the chain
+        force (`mean_field_force`) on the mean field this call handed the chain
         (`HFState.force` would converge it once more), plus dOmega/dR."""
         r = self(h, e)
-        F = np.asarray(mean_field_skeleton_force(self.mf), float)
+        F = np.asarray(mean_field_force(self.mf, self.numerics), float)
         if self.spin is not None:
-            F = F + self.chain.excitation_gradient(self.mol, self.mf)[0]
+            F = composed_force((F, self.mf.e_tot, {}),
+                               self.chain.excitation_gradient(self.mol,
+                                                              self.mf))[0]
         return lockstep(F), dict(dm_eff=r.dm_eff, lr=[], flags=r.info['flags'])
 
     def loop_response(self, h, field, numerics):
@@ -335,3 +462,11 @@ def _settings(environment):
     cavity = tuple(sorted((k, np.asarray(v).tobytes() if isinstance(v, np.ndarray)
                            else v) for k, v in optical.cavity_settings.items()))
     return optical.method, float(optical.eps_optical), cavity
+
+
+def carried_floor(chain):
+    """The default pivot count a chain built after `chain` starts from
+    (`FrozenFactorization.carried_floor`); None for a chain without a
+    factorization of its own, or one that never grew."""
+    factorization = getattr(chain, 'factorization', None)
+    return None if factorization is None else factorization.carried_floor()

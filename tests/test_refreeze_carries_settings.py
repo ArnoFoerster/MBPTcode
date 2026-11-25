@@ -34,7 +34,7 @@ def _factory(mol):
 
 def test_every_choice_travels():
     numerics = g1_numerics(_water(), Numerics(
-        qp={'n_poles': 7, 'sop_stride': 3, 'window': 1, 'scissor': 'calibrate',
+        qp={'n_poles': 7, 'sop_stride': 3, 'window': 'admitted', 'scissor': 'calibrate',
             'residue_route': 'sop'},
         quadrature={'nfreq_cd': 32, 'ntau_gw': 18}, bse={'solver': 'dense'}))
     chain = ExcitedStateChain(_water(), _factory, spin='triplet',

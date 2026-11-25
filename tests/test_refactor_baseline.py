@@ -221,7 +221,7 @@ def test_mean_field_surface_is_bitwise_what_was_recorded(baseline, water):
     (5e-15, its sums in tile order); the energies are the record's own."""
     recorded = baseline['surfaces']['water']['MeanFieldSurface']
     assert recorded['status'] == 'ok'
-    surface = MeanFieldSurface(water, lambda mol: scf_factory(mol, baseline))
+    surface = MeanFieldSurface(water, lambda mol: scf_factory(mol, baseline), numerics=Numerics())
     blas = baseline['blas']
     for label, entry in recorded['geometries'].items():
         mol = at_coords(water, entry['atom_coords_bohr'])

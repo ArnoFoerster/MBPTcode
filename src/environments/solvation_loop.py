@@ -80,8 +80,14 @@ change of a charge and of G are below their tolerances. A cycle at zero charges
 whose answer is zero (a medium with no response: no sites, or a continuum at
 eps = 1) is the fixed point itself and ends the loop at once, converged; the
 gas-phase call that set q0 = 0 is that cycle, so such a loop calls the state
-once. A loop that reaches
-loop_max_cycle first is a numerical event (the policy: refuse inputs, warn
+once. A loop that stalls under DIIS (`loop_stalled`: over its last
+SOLVATION_LOOP_STALL_CYCLES cycles max|dq| does not fall, or falls too slowly
+to reach tol_q inside the cap) goes on from there with damped steps, q +
+SOLVATION_LOOP_DAMPING (q_new - q), in a fresh DIIS (the old steps dropped):
+warned (SolvationNotConverged)
+and flagged 'solvation_loop_damped', converged or not; one that stalls again
+stops there. A loop that reaches
+loop_max_cycle first, or stalls again, is a numerical event (the policy: refuse inputs, warn
 numerics): it warns (SolvationNotConverged, a RuntimeWarning) and
 returns its last cycle -- G at the charges the state was last solved in --
 with converged False and the flag 'solvation_loop_not_converged' in its
@@ -131,6 +137,42 @@ may be node-local); the other ranks take rank 0's. A state model without
 checkpoint() / restore() / identity() is refused when a checkpoint is asked
 for.
 
+Several starts. Where two states of one multiplicity but different polarity
+lie close, the loop can converge, unflagged, to either of two self-consistent
+solutions, depending on its start: in its own charges each is the state asked
+for (a less polar state from the default start, a charge-transfer-like one,
+lower by tens of meV, from charges of that character). `equilibrate_starts(make_state, field, starts)` runs the loop from
+the default start and from each named start in `starts` (another state's
+converged charges at the same geometry, the caller's), each on a fresh state
+model, and keeps the converged loop of lowest G; its result records every
+start ({'start', 'G', 'cycles', 'converged', 'flags'} each) and the one kept,
+and converged loops whose G spread more than the Numerics' loop_start_spread
+are a numerical event: warned about (SolvationStartsDisagree) and flagged
+'solvation_starts_disagree' on the kept loop. It runs only where the Numerics
+asks for it (solvent.loop_multi_start) and a named start exists; otherwise it
+is the plain loop, and nothing it returns moves. `vertical_energies` takes
+the equilibrium loop of the state so, from S0's charges and its `starts`,
+and with make_partner (another state's model, e.g. the other spin's lowest)
+from that state's equilibrium charges, its loop run there first.
+
+A surface lost at one geometry. A state model whose frozen surface cannot
+be read in the mean field of a later cycle at the same nuclei raises
+`StepFailed` (a GW-BSE chain whose conventions, frozen in the first cycle's
+charges, no longer match the orbitals of the state's own reaction field:
+`gradients.gwbse.conventions.ConventionsLost`). equilibrate(...,
+refreeze=True) answers it through the model's `refreeze_here(exc)`: the
+model rebuilds its surface at these nuclei (None from it: not an event it
+knows, raised on), the cycle is evaluated again in the same charges, and the
+loop goes on with its convergence test in G started again; each event is in
+the result's `refreezes` ({'cycle', 'lost', 'refrozen', ...} each) and warned
+about (SolvationRefrozen, flag 'solvation_loop_refrozen'). A model that
+cannot rebuild it, or a rebuilt surface that raises again, ends the loop at
+its last cycle (G at the charges the state was last solved in, a NaN result
+where there was none), converged False, flagged
+'solvation_loop_refreeze_failed'. `vertical_energies` asks for it; a walk's
+loops do not, since the walker refreezes the whole surface itself
+(`properties.optimize`). A loop with a checkpoint refuses it.
+
 Numerics. The loop's tolerances are those of the `numerics` handed to it, or
 else of the state model's own (`state.numerics`, a GW-BSE model's), so one
 object is passed once; two different objects are refused.
@@ -148,9 +190,13 @@ import os
 import numpy as np
 from pyscf import lib
 
+from src.Base import progress
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import SOLVATION_LOOP_DIIS_SPACE
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.step_failed import StepFailed, convention_events_handled
+from src.Base.numerics.constants import (SOLVATION_LOOP_DAMPING,
+                                         SOLVATION_LOOP_DIIS_SPACE,
+                                         SOLVATION_LOOP_STALL_CYCLES)
+from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import read_record, write_record
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root, lockstep
 
@@ -161,6 +207,18 @@ CHECKPOINT_FORMAT = 1
 class SolvationNotConverged(RuntimeWarning):
     """A loop that reached max_cycle with its charges or G still moving more
     than their tolerances (warned, flagged, the last cycle returned)."""
+
+
+class SolvationRefrozen(RuntimeWarning):
+    """A cycle whose state model could not read its frozen surface at these
+    nuclei, and rebuilt it there (module docstring, A surface lost at one
+    geometry), or could not (the loop ended flagged)."""
+
+
+class SolvationStartsDisagree(RuntimeWarning):
+    """Converged loops of one state from different starts whose G spread more
+    than loop_start_spread: two self-consistent solutions (warned, flagged,
+    the lowest kept; module docstring, Several starts)."""
 
 
 class LoopResult:
@@ -176,11 +234,50 @@ class LoopResult:
             caller's criterion ended (equilibrate's stop)
     flags   the numerical events G is built on, {'flag': name, 'message':
             text} each: the state model's of the last cycle and
-            'solvation_loop_not_converged' or 'solvation_loop_stopped'
+            'solvation_loop_not_converged', 'solvation_loop_stopped',
+            'solvation_loop_refrozen' or 'solvation_loop_refreeze_failed'
+    refreezes  the surfaces the model rebuilt in the loop (module docstring,
+            A surface lost at one geometry), [] for none
     """
 
     def __init__(self, **kw):
         self.__dict__.update(kw)
+
+
+def carried(q, keys, field, fill=None):
+    """Charges q found on the sites `keys` (a field's `site_keys()` where they
+    were found) put on the sites of `field`, the start of its loop at another
+    geometry: each site keeps the charge found on the same key, a site that
+    was not there takes `fill`'s charge on it (charges on `field`'s own
+    sites, e.g. S0's equilibrium there) or zero. A cavity drops and gains
+    sites along a walk; carrying by position would put charges on other
+    places of the surface even where the count is the same. None where q is
+    None or no site is shared. keys None: q was found on `field`'s own
+    sites (a start given at its geometry); its size must then be the
+    field's."""
+    if q is None:
+        return None
+    q = np.asarray(q, float)
+    if keys is None:
+        if q.size != field.nsites:
+            raise ValueError(f'start charges on {q.size} sites for a field of '
+                             f'{field.nsites}, with no site keys to carry them')
+        return np.array(q)
+    keys, here = np.asarray(keys), np.asarray(field.site_keys())
+    if keys.shape != q.shape:
+        raise ValueError(f'{q.size} charges with {keys.size} site keys')
+    if np.array_equal(keys, here):
+        return np.array(q)
+    found = dict(zip(keys.tolist(), q.tolist()))
+    shared = [k in found for k in here.tolist()]
+    if not any(shared):
+        return None
+    out = (np.zeros(here.size) if fill is None
+           else np.array(fill, float, copy=True))
+    for i, (k, s) in enumerate(zip(here.tolist(), shared)):
+        if s:
+            out[i] = found[k]
+    return out
 
 
 def slow_charges(field, dm_eff):
@@ -293,7 +390,7 @@ def loop_numerics(state, numerics):
 
 
 def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
-                checkpoint=None, stop=None):
+                checkpoint=None, stop=None, refreeze=False):
     """The loop of the module docstring: G_eq of `state` in `field`, or with
     slow = (q_s, c_s) (slow_charges of another state) G_neq. q0: starting
     charges (default: the answer to the state's gas-phase density); required
@@ -301,13 +398,15 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
     "Frozen surfaces").
     numerics: a `src.Base.numerics.numerics.Numerics`, whose solvent section holds the
     loop's tolerances loop_tol_q, loop_tol_energy and its loop_max_cycle; None
-    takes the state model's own, else the defaults (`loop_numerics`). checkpoint: a path (JSON, its arrays
+    takes the state model's own (`loop_numerics`); with neither it is refused. checkpoint: a path (JSON, its arrays
     beside it) written after every cycle and resumed from when present
     (module docstring). stop: stop(cycle, q, q_new, r) -> bool, a criterion
     that ends the loop before its tolerances (module docstring, Stopping
-    early); refused with checkpoint."""
-    numerics = loop_numerics(state, numerics)
-    loop = numerics_or_default(numerics).solvent
+    early); refused with checkpoint. refreeze: rebuild the model's surface
+    where a cycle cannot read it (module docstring, A surface lost at one
+    geometry); refused with checkpoint."""
+    numerics = required_numerics(loop_numerics(state, numerics), 'the solvation loop')
+    loop = numerics.solvent
     tol_q, tol_energy, max_cycle = (loop.loop_tol_q, loop.loop_tol_energy,
                                     loop.loop_max_cycle)
     say = log or (lambda *a: None)
@@ -318,6 +417,10 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
         raise ValueError('a loop stopped by a criterion of its caller keeps no '
                          'checkpoint: its resumed cycles would not know where '
                          'it stopped; run it without one or without stop')
+    if refreeze and checkpoint is not None:
+        raise ValueError('a loop that may rebuild its surface keeps no '
+                         'checkpoint: a resumed loop would not rebuild it; '
+                         'run it without one or without refreeze')
     if checkpoint is not None and not all(hasattr(state, name) for name in (
             'checkpoint', 'restore', 'identity')):
         raise ValueError(f'{type(state).__name__} has no checkpoint() / restore() / '
@@ -340,8 +443,7 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
     identity = (None if checkpoint is None
                 else _identity(state, field, slow, q0, tol_q, tol_energy))
     saved = None if checkpoint is None else _resume(checkpoint, state, identity)
-    diis = lib.diis.DIIS()
-    diis.space = SOLVATION_LOOP_DIIS_SPACE
+    diis = _fresh_diis()
     # the gas-phase call, kept as the first cycle when its answer is zero
     pre = None
     if saved is None:
@@ -353,27 +455,42 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
             pre = r
         q = lockstep(np.array(q0, float), check=True)
         history, G_old, steps, start = [], None, [], 1
+        damped_at, reset = None, None
     else:
         q, G_old = saved['q'], saved['G_old']
         history, steps = list(saved['history']), list(saved['steps'])
-        for x, err in steps:
+        damped_at, reset = saved.get('damped_at'), saved.get('diis_reset')
+        for k, (x, err) in enumerate(steps):
+            if k == reset:
+                diis = _fresh_diis()
             diis.update(x, xerr=err)
         start = history[-1][0] + 1
     dq, dG = (history[-1][2] if history else float('nan')), None
     last = None
+    events, own = [], []
+    stalled_at = None
     for cycle in range(start, max_cycle + 1):
         if pre is not None and not np.any(q):
             # the gas-phase call was made at these charges: it is this cycle
             r = pre
+        elif refreeze:
+            with progress.where(f'loop cycle {cycle}'):
+                r = _refreezing(state, field.operator(q), cycle, events, own)
+            if r is None:
+                return _refreeze_failed(last, q, history, events, own, cycle)
+            if events and events[-1]['cycle'] == cycle:
+                # G before the rebuild is on the other surface
+                G_old = None
         else:
-            r = state(*field.operator(q))
+            with progress.where(f'loop cycle {cycle}'):
+                r = state(*field.operator(q))
         pre = None
         q_new, V = answer(r.dm_eff)
         q_new, V, dm_eff, E = lockstep((q_new, V, np.array(r.dm_eff), r.energy),
                                        check=True)
         r.dm_eff, r.energy = dm_eff, E
         if not np.isfinite(E):
-            return _stopped(r, q, history, cycle)
+            return _stopped(r, q, history, cycle, events, own)
         pol = lockstep(polarization(field, q, slow))
         G = r.energy - pol
         dq = float(np.max(np.abs(q_new - q))) if q.size else 0.0
@@ -391,20 +508,39 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
                               polarization=pol, q=q, dm_eff=r.dm_eff,
                               info=r.info, history=history, converged=True,
                               stopped_early=early,
-                              flags=list((r.info or {}).get('flags', [])))
+                              flags=list((r.info or {}).get('flags', [])) + own,
+                              refreezes=events)
         last = (r, q, pol, G)
         G_old = G
+        since = max(events[-1]['cycle'] if events else 0, damped_at or 0)
+        stalled_at = loop_stalled(history, since, loop)
+        if stalled_at is not None and damped_at is None and q.size:
+            # DIIS stalls: the loop goes on from here on damped steps in a
+            # fresh DIIS (module docstring)
+            damped_at, reset, diis = cycle, len(steps), _fresh_diis()
+            flag('solvation_loop_damped', f'the solvation loop stalled under DIIS '
+                 f'at cycle {cycle} ({stalled_at}); it goes on with damped steps '
+                 f'(mixing {SOLVATION_LOOP_DAMPING}) in a fresh DIIS to its cap '
+                 f'of {max_cycle}',
+                 SolvationNotConverged, into=own)
+            say(f'solvation loop damped from cycle {cycle}: {stalled_at}')
+            stalled_at = None
+        if stalled_at is not None:
+            break
         if q.size:
             # every step, not the last DIIS space: replayed alone they sit in
             # other slots of DIIS's ring and the extrapolation's bits move
-            steps.append((q_new, q_new - q))
-            q = diis.update(q_new, xerr=q_new - q)
+            x = q_new if damped_at is None else q + SOLVATION_LOOP_DAMPING * (q_new - q)
+            steps.append((x, q_new - q))
+            q = diis.update(x, xerr=q_new - q)
         else:
             q = q_new
         if checkpoint is not None and is_root():
             write_record(checkpoint, dict(
                 format=CHECKPOINT_FORMAT, identity=identity, q=q, G_old=G_old,
-                history=history, steps=steps, state=state.checkpoint()))
+                history=history, steps=steps, damped_at=damped_at,
+                diis_reset=reset,
+                state=state.checkpoint()))
     if last is None:
         # resumed from a checkpoint already at max_cycle: its charges, solved once
         r = state(*field.operator(q))
@@ -413,52 +549,250 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
         last = (r, q, pol, r.energy - pol)
     r, q, pol, G = last
     dG_txt = float('nan') if dG is None else dG
-    text = (f'the solvation loop did not converge in {max_cycle} cycles: last '
-            f'max|dq| {dq:.2e} (tol_q {tol_q:.0e}), |dG| {dG_txt:.2e} Ha '
-            f'(tol_energy {tol_energy:.0e}); its last cycle is returned')
-    flags = list((r.info or {}).get('flags', []))
+    ran = history[-1][0] if history else max_cycle
+    text = (f'the solvation loop did not converge in {ran} cycles'
+            + ('' if stalled_at is None else f' of its {max_cycle}')
+            + f': last max|dq| {dq:.2e} (tol_q {tol_q:.0e}), |dG| '
+            f'{dG_txt:.2e} Ha (tol_energy {tol_energy:.0e}); its last cycle '
+            f'is returned')
+    flags = list((r.info or {}).get('flags', [])) + own
+    if stalled_at is not None:
+        say(f'solvation loop stopped: {stalled_at}')
+        flag('solvation_loop_cycling', f'the solvation loop cycles or stays '
+             f'flat, stopped at cycle {ran} before its cap of {max_cycle}: '
+             f'{stalled_at}', SolvationNotConverged, into=flags)
     flag('solvation_loop_not_converged', text, SolvationNotConverged, into=flags)
     return LoopResult(energy=G, state_energy=r.energy, polarization=pol, q=q,
                       dm_eff=r.dm_eff, info=r.info, history=history,
-                      converged=False, stopped_early=False, flags=flags)
+                      converged=False, stopped_early=False, flags=flags,
+                      refreezes=events)
 
 
-def _stopped(r, q, history, cycle):
+def _fresh_diis():
+    diis = lib.diis.DIIS()
+    diis.space = SOLVATION_LOOP_DIIS_SPACE
+    return diis
+
+
+def loop_stalled(history, since=0, loop=None, n=SOLVATION_LOOP_STALL_CYCLES):
+    """Why a loop cannot converge inside its cap, or None. Over its last `n`
+    cycles after cycle `since` (its surface last rebuilt there) the smallest
+    max|dq| falls at a rate r per cycle against the smallest one before them
+    (history [(cycle, G, max|dq|)]): a loop with r >= 1 repeats a pattern or
+    stays flat; one with r < 1 whose max|dq| would reach the loop's
+    loop_tol_q only after its loop_max_cycle at that rate creeps past its
+    cap (loop: the Numerics' solvent section; None judges the fall alone). Either way it would run a
+    GW-BSE evaluation a cycle for nothing. A loop already below tol_q, or
+    one that reaches it inside the cap at its own rate, however slowly, goes
+    on."""
+    tol_q = None if loop is None else loop.loop_tol_q
+    max_cycle = None if loop is None else loop.loop_max_cycle
+    h = [x for x in history if x[0] > since]
+    if len(h) <= n:
+        return None
+    before = min(x[2] for x in h[:-n])
+    window = [x[2] for x in h[-n:]]
+    now = min(window)
+    if tol_q is not None and now < tol_q:
+        return None
+    shown = ', '.join(f'{d:.2e}' for d in window)
+    span = f'cycles {h[-n][0]}-{h[-1][0]}'
+    if not before > 0 or now >= before:
+        return (f'over {span} max|dq| did not fall (smallest {now:.2e}, '
+                f'before them {before:.2e}): {shown}')
+    rate = (now / before) ** (1.0 / n)
+    if tol_q is None or max_cycle is None:
+        return None
+    need = int(np.ceil(np.log(tol_q / now) / np.log(rate)))
+    left = int(max_cycle) - int(h[-1][0])
+    if need <= left:
+        return None
+    return (f'over {span} max|dq| fell {rate:.3f} a cycle to {now:.2e}: '
+            f'{need} more cycles to tol_q {tol_q:.0e}, its cap leaves {left}: '
+            f'{shown}')
+
+
+def _refreezing(state, operator, cycle, events, own):
+    """The state's answer in `operator`, its surface rebuilt here first when
+    it raises `StepFailed` and the model knows the event (module docstring,
+    A surface lost at one geometry); None when the model could not rebuild
+    it or the rebuilt one raised again, the event in `events` and its flag in
+    `own` either way."""
+    try:
+        with convention_events_handled():
+            return state(*operator)
+    except StepFailed as exc:
+        rebuild = getattr(state, 'refreeze_here', None)
+        event = None if rebuild is None else rebuild(exc)
+        if event is None:
+            raise
+        lost = f'{type(exc).__name__}: {exc}'
+        events.append(dict(event, cycle=int(cycle), lost=lost))
+    if not events[-1]['refrozen']:
+        return None
+    try:
+        with convention_events_handled():
+            r = state(*operator)
+    except StepFailed as again:
+        events[-1].update(refrozen=False,
+                          failed=f'{type(again).__name__}: {again}')
+        return None
+    flag('solvation_loop_refrozen',
+         f'the state model rebuilt its surface at cycle {cycle} of the '
+         f'solvation loop, at these nuclei in the charges of that cycle, '
+         f'and the loop went on there ({events[-1]["lost"]})',
+         SolvationRefrozen, stacklevel=3, into=own)
+    return r
+
+
+def _refreeze_failed(last, q, history, events, own, cycle):
+    """The LoopResult of a loop whose model could not rebuild its surface at
+    cycle `cycle` (module docstring): its last cycle, else NaN."""
+    event = events[-1]
+    text = (f'the solvation loop stopped at cycle {cycle}: the state model '
+            f'could not read its surface there and '
+            + (f'the surface rebuilt there raised again ({event["failed"]})'
+               if 'failed' in event else
+               f'could not rebuild it ({event.get("reason", "")})')
+            + f'; {event["lost"]}. '
+            + ('Its last cycle is returned, not converged' if last is not None
+               else 'G is NaN'))
+    if last is None:
+        flags = list(own)
+        flag('solvation_loop_refreeze_failed', text, SolvationRefrozen,
+             stacklevel=3, into=flags)
+        return LoopResult(energy=np.nan, state_energy=np.nan,
+                          polarization=np.nan, q=q, dm_eff=None, info=None,
+                          history=history, converged=False,
+                          stopped_early=False, flags=flags, refreezes=events)
+    r, q_last, pol, G = last
+    flags = list((r.info or {}).get('flags', [])) + own
+    flag('solvation_loop_refreeze_failed', text, SolvationRefrozen,
+         stacklevel=3, into=flags)
+    return LoopResult(energy=G, state_energy=r.energy, polarization=pol,
+                      q=q_last, dm_eff=r.dm_eff, info=r.info, history=history,
+                      converged=False, stopped_early=False, flags=flags,
+                      refreezes=events)
+
+
+def equilibrate_starts(make_state, field, starts=None, slow=None, q0=None,
+                       numerics=None, log=None, refreeze=False):
+    """The loop of `equilibrate` from several starts (module docstring,
+    Several starts): make_state() -> a fresh state model; q0 the default start
+    (None: the gas-phase answer); starts {name: charges}, more starts (None
+    entries and a size other than the cavity's are skipped). With the
+    Numerics' solvent.loop_multi_start off, or no named start, the plain loop
+    of one model. Otherwise one loop per start, the converged one of lowest G
+    kept (the lowest finite G where none converged), its LoopResult carrying
+    `starts` (every start's {'start', 'G', 'cycles', 'converged', 'flags'}),
+    `start` (the kept one's name) and `model` (its state model); a spread of
+    the converged G above loop_start_spread warns and adds
+    'solvation_starts_disagree' to its flags. refreeze: `equilibrate`'s, for
+    every start."""
+    first = make_state()
+    numerics = loop_numerics(first, numerics)
+    loop = required_numerics(numerics, 'the solvation loop').solvent
+    named = {k: np.asarray(v, float) for k, v in (starts or {}).items()
+             if v is not None and np.size(v) == field.nsites and field.nsites}
+    if not loop.loop_multi_start or not named:
+        return equilibrate(first, field, slow=slow, q0=q0, numerics=numerics,
+                           log=log, refreeze=refreeze)
+    say = log or (lambda *a: None)
+    runs = []
+    for i, (name, q) in enumerate([('default', q0)] + sorted(named.items())):
+        model = first if i == 0 else make_state()
+        say(f'solvation loop from start {name!r}')
+        r = equilibrate(model, field, slow=slow, q0=q, numerics=numerics, log=log,
+                        refreeze=refreeze)
+        runs.append((name, r, model))
+    seen = [dict(start=name, G=float(r.energy), cycles=len(r.history),
+                 converged=bool(r.converged),
+                 flags=sorted({f['flag'] for f in r.flags}))
+            for name, r, _ in runs]
+    good = [x for x in runs if x[1].converged and np.isfinite(x[1].energy)]
+    pool = good or [x for x in runs if np.isfinite(x[1].energy)] or runs[:1]
+    # the first of equal G: the default start where every start agrees
+    name, r, model = min(pool, key=lambda x: (x[1].energy if np.isfinite(x[1].energy)
+                                              else np.inf))
+    r.starts, r.start, r.model = seen, name, model
+    if len(good) > 1:
+        G = [x[1].energy for x in good]
+        spread = float(max(G) - min(G))
+        if spread > loop.loop_start_spread:
+            text = (f'the solvation loop converged to different G from its starts '
+                    f'({", ".join(f"{x[0]} {x[1].energy:.10f}" for x in good)} Ha; '
+                    f'spread {spread:.2e} > loop_start_spread '
+                    f'{loop.loop_start_spread:.0e}): two self-consistent solutions; '
+                    f'the lowest ({name!r}) is kept')
+            flags = list(r.flags)
+            flag('solvation_starts_disagree', text, SolvationStartsDisagree,
+                 into=flags)
+            r.flags = flags
+    return r
+
+
+def _stopped(r, q, history, cycle, events=(), own=()):
     """The NaN LoopResult of a state model that returned no number at cycle
-    `cycle` (module docstring)."""
+    `cycle` (module docstring); events/own: the loop's refreezes and their
+    flags before it."""
     text = (f'the solvation loop stopped at cycle {cycle}: the state model '
             'returned no number (NaN energy); G is NaN')
-    flags = list((r.info or {}).get('flags', []))
+    flags = list((r.info or {}).get('flags', [])) + list(own)
     flag('solvation_loop_stopped', text, SolvationNotConverged, stacklevel=3,
          into=flags)
     return LoopResult(energy=np.nan, state_energy=np.nan, polarization=np.nan,
                       q=q, dm_eff=r.dm_eff, info=r.info, history=history,
-                      converged=False, stopped_early=False, flags=flags)
+                      converged=False, stopped_early=False, flags=flags,
+                      refreezes=list(events))
 
 
-def vertical_energies(make_ground, make_state, field, **loop_kw):
+def vertical_energies(make_ground, make_state, field, starts=None,
+                      make_partner=None, **loop_kw):
     """Absorption and emission of one state at one geometry (module
     docstring). make_ground() / make_state() -> fresh state models (each loop
     warm-starts its own). Returns the four loops, their G, the two vertical
     energies (Hartree), whether every loop converged and, by loop, the names
     of the flags each carries (none for a clean run). Both loops of the
     state start from S0's equilibrium charges (module docstring, "Frozen
-    surfaces")."""
-    g0 = equilibrate(make_ground(), field, **loop_kw)
-    gx = equilibrate(make_state(), field, q0=g0.q, **loop_kw)
+    surfaces"); with the Numerics' solvent.loop_multi_start the equilibrium
+    loop of the state also starts from each of `starts` ({name: charges})
+    and, with make_partner() -> another state's fresh model and no 'partner'
+    in `starts`, from that state's equilibrium charges here, its loop run
+    from S0's (`equilibrate_starts`); `starts` in the result then holds every
+    start of that loop ({'eq_state': [...]}) and `partner_q` the partner's
+    charges. The state's loops rebuild a surface they cannot read at these
+    nuclei (`equilibrate`'s refreeze, module docstring); `refreezes` holds
+    each such loop's events by loop."""
+    m0 = make_ground()
+    g0 = equilibrate(m0, field, **loop_kw)
+    starts = dict(starts or {})
+    numerics = loop_numerics(m0, loop_kw.get('numerics'))
+    multi = required_numerics(numerics, 'the solvation loop').solvent.loop_multi_start
+    partner_q = starts.get('partner')
+    if multi and field.nsites and make_partner is not None and partner_q is None:
+        partner_q = equilibrate(make_partner(), field, q0=g0.q, refreeze=True,
+                                **loop_kw).q
+        starts['partner'] = partner_q
+    gx = equilibrate_starts(make_state, field, starts, q0=g0.q, refreeze=True,
+                            **loop_kw)
     neq_x = equilibrate(make_state(), field, slow=slow_charges(field, g0.dm_eff),
-                        q0=g0.q, **loop_kw)
+                        q0=g0.q, refreeze=True, **loop_kw)
     neq_0 = equilibrate(make_ground(), field, slow=slow_charges(field, gx.dm_eff),
                         **loop_kw)
     loops = dict(eq_ground=g0, eq_state=gx, neq_state=neq_x, neq_ground=neq_0)
-    return dict(loops=loops, G={k: v.energy for k, v in loops.items()},
-                absorption=neq_x.energy - g0.energy,
-                emission=gx.energy - neq_0.energy,
-                converged=all(v.converged for v in loops.values()),
-                # the names of each loop's flags (LoopResult.flags): the
-                # caveats the two vertical energies are built on
-                flags={k: sorted({f['flag'] for f in v.flags})
-                       for k, v in loops.items() if v.flags})
+    out = dict(loops=loops, G={k: v.energy for k, v in loops.items()},
+               absorption=neq_x.energy - g0.energy,
+               emission=gx.energy - neq_0.energy,
+               converged=all(v.converged for v in loops.values()),
+               # the names of each loop's flags (LoopResult.flags): the
+               # caveats the two vertical energies are built on
+               flags={k: sorted({f['flag'] for f in v.flags})
+                      for k, v in loops.items() if v.flags},
+               refreezes={k: v.refreezes for k, v in loops.items()
+                          if v.refreezes})
+    if getattr(gx, 'starts', None) is not None:
+        out.update(starts={'eq_state': gx.starts}, partner_q=partner_q)
+    return out
 
 
 def force(state, field, result, flags=None):

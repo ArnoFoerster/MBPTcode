@@ -62,9 +62,10 @@ def test_a_chain_with_no_factorization_builds_its_own(mol):
 def test_two_chains_on_one_factorization_share_the_arrays(mol):
     """Not equal -- the SAME objects, which is what makes the factors bitwise
     identical rather than merely close."""
-    shared = FrozenFactorization(mol, Numerics(isdf={'counts': g1(mol)}))
-    a = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
-    b = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
+    numerics = Numerics(isdf={'counts': g1(mol)})
+    shared = FrozenFactorization(mol, numerics)
+    a = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
+    b = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
     assert a.radii is b.radii is shared.radii
     assert a.pts_local is b.pts_local
     assert a.frames is b.frames
@@ -75,9 +76,10 @@ def test_two_chains_on_one_factorization_share_the_arrays(mol):
 def test_shared_factors_are_bitwise_identical_at_a_displaced_geometry(mol, displaced):
     """The gate. At the reference the two agree by construction, so the
     measurement has to be made where they could differ."""
-    shared = FrozenFactorization(mol, Numerics(isdf={'counts': g1(mol)}))
-    a = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
-    b = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
+    numerics = Numerics(isdf={'counts': g1(mol)})
+    shared = FrozenFactorization(mol, numerics)
+    a = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
+    b = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
     mf = rhf_tight_default_cycles(displaced)
     xa, da, epsa, _, crda, _ = a.factors_at(displaced, mf)
     xb, db, epsb, _, crdb, _ = b.factors_at(displaced, mf)
@@ -117,10 +119,11 @@ def test_the_shared_factorization_is_built_once_not_per_chain(mol, monkeypatch):
 
     monkeypatch.setattr(fc_module, 'runtime_atomic_radii', counted)
 
-    shared = FrozenFactorization(mol, Numerics(isdf={'counts': g1(mol)}))
+    numerics = Numerics(isdf={'counts': g1(mol)})
+    shared = FrozenFactorization(mol, numerics)
     once = calls['n']
-    RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
-    RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
+    RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
+    RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
     assert calls['n'] == once, 'a shared factorization must not re-optimize radii'
 
     calls['n'] = 0
@@ -205,13 +208,14 @@ def test_the_per_geometry_fit_is_paid_once_for_all_chains(mol):
     layout and carrying different continua have different D, so a cache drawn
     after the gauge would hand one chain the other's screening.
     """
-    shared = FrozenFactorization(mol, Numerics(isdf={'counts': g1(mol)}))
+    numerics = Numerics(isdf={'counts': g1(mol)})
+    shared = FrozenFactorization(mol, numerics)
     # one mean field for both: two SCFs differ in their last bits under a
     # BLAS without conditional reproducibility (5e-14 Ha on a cluster's MKL),
     # which is not what sharing the fit is asked about
     mf = rhf_tight_default_cycles(mol)
-    a = RPAGroundStateChain(mol, rhf_tight_default_cycles, mf=mf, factorization=shared)
-    b = RPAGroundStateChain(mol, rhf_tight_default_cycles, mf=mf, factorization=shared)
+    a = RPAGroundStateChain(mol, rhf_tight_default_cycles, mf=mf, factorization=shared, numerics=numerics)
+    b = RPAGroundStateChain(mol, rhf_tight_default_cycles, mf=mf, factorization=shared, numerics=numerics)
 
     entered, fits = {'n': 0}, {'n': 0}
     orig_factors, orig_fit = FactorChain.factors, FrozenFactorization.shareable_factors
@@ -270,8 +274,9 @@ def test_the_fit_cache_does_not_retain_dead_geometries(mol):
     environment cache cannot be fixed this way."""
     import gc
 
-    shared = FrozenFactorization(mol, Numerics(isdf={'counts': g1(mol)}))
-    chain = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared)
+    numerics = Numerics(isdf={'counts': g1(mol)})
+    shared = FrozenFactorization(mol, numerics)
+    chain = RPAGroundStateChain(mol, rhf_tight_default_cycles, factorization=shared, numerics=numerics)
     crd = mol.atom_coords() * BOHR_TO_ANGSTROM
     for i in range(4):
         c = crd.copy()

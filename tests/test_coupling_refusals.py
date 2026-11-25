@@ -7,7 +7,9 @@
   COUPLING_GAP_MIN are refused, off an evaluation and off a chain.
 - The configuration term has no canonical rotation for a degenerate orbital
   pair: gamma on such a pair is refused, as `multipliers` refuses its
-  right-hand side.
+  right-hand side. One that divides nowhere by zero (no RuntimeWarning, the
+  diagonal and a degenerate pair without density included) gives the
+  weights w_f and w_s bitwise as the masked division did.
 - The configuration term's Z-vector is solved on the evaluation's own
   `Numerics`: one whose multiplier_max_iter stops it short warns
   CphfNotConverged and flags 'orbital_response_not_converged', and a
@@ -16,14 +18,18 @@
 Stub chains and evaluations for the first two (each refusal fires before any
 electronic structure), water/cc-pVDZ DF-RHF for the last two.
 """
+import warnings
+
 import numpy as np
 import pytest
 from pyscf import gto
 
 from src.Base import numerical_flags
-from src.Base.numerics.constants import COUPLING_GAP_MIN
+from src.Base.numerics.constants import (COUPLING_GAP_MIN,
+                                         ORBITAL_MULTIPLIER_DEGENERACY_TOL)
 from src.Base.numerics.numerics import Numerics
 from src.Base.pyscf.cphf import CphfNotConverged
+from src.gradients import orbital_coupling
 from src.gradients.gwbse.state_following import CasidaSolution
 from src.gradients.gwbse.derivative_coupling import (analytic_coupling,
                                                      analytic_ground_coupling,
@@ -64,6 +70,11 @@ class StubChain:
     def forward(self, mol, mf):
         return None, CasidaSolution(np.zeros(2), np.zeros((4, 2)),
                                     np.zeros((4, 2)), {})
+
+    @property
+    def follower(self):
+        """The stub is its own follower (`ExcitedStateChain.follower`)."""
+        return self
 
     @property
     def reverse(self):
@@ -131,6 +142,48 @@ def test_density_on_a_degenerate_orbital_pair_is_refused(water):
         gvv[0, 1] = gvv[1, 0] = 0.3
         with pytest.raises(RuntimeError, match='degenerate orbital pair'):
             configuration_coupling(mol, mf, nocc, goo, gvv, Numerics())
+    finally:
+        mf.mo_energy = held
+
+
+def test_the_configuration_term_divides_nowhere_by_zero(water, monkeypatch):
+    mol, mf = water
+    nocc = mol.nelectron // 2
+    norb = len(mf.mo_energy)
+    rng = np.random.default_rng(11)
+    goo = rng.standard_normal((nocc, nocc))
+    gvv = rng.standard_normal((norb - nocc, norb - nocc))
+    gvv[0, 1] = gvv[1, 0] = 0.0     # no density on the degenerate pair
+    weights = []
+
+    def kept(mol, mf, nocc, w_f, w_s, numerics):
+        weights.append((w_f, w_s))
+        return real(mol, mf, nocc, w_f, w_s, numerics)
+    real = orbital_coupling.z_vector_contraction
+    monkeypatch.setattr(orbital_coupling, 'z_vector_contraction', kept)
+    held = mf.mo_energy.copy()
+    try:
+        for eps in (held, np.r_[held[:nocc + 1], held[nocc], held[nocc + 2:]]):
+            mf.mo_energy = eps
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', RuntimeWarning)
+                d = configuration_coupling(mol, mf, nocc, goo, gvv, Numerics())
+            assert np.isfinite(d).all()
+            # the masked division the term took before, warnings silenced
+            gam = orbital_coupling._transition_weight(goo, gvv, nocc, norb)
+            de = eps[None, :] - eps[:, None]
+            block = np.zeros((norb, norb), bool)
+            block[:nocc, :nocc] = block[nocc:, nocc:] = True
+            np.fill_diagonal(block, False)
+            degenerate = block & (np.abs(de)
+                                  < ORBITAL_MULTIPLIER_DEGENERACY_TOL)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                g = np.where(block, gam / np.where(degenerate, np.inf, de),
+                             0.0)
+            w_s = np.where(block, -g * eps[None, :] + 0.5 * gam, 0.0)
+            w_f, w_s_new = weights.pop()
+            assert np.array_equal(w_f, 0.5 * (g + g.T))
+            assert np.array_equal(w_s_new, 0.5 * (w_s + w_s.T))
     finally:
         mf.mo_energy = held
 

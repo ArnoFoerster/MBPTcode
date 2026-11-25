@@ -3,7 +3,8 @@
 `MeanFieldSurface` is the ground-state surface every walk and Hessian of the
 property layer can take: no excited-state machinery, and of the frozen
 conventions only those of the ISDF-K fit (its pair layout, and on pivoted
-AO-product points the reference's frames and selection).
+AO-product points, or wherever an atom's covariant frame is degenerate, the
+reference's frames and selection).
 `mean_field_force` is its force, the one definition the property layer's
 convergence checks read too.
 """
@@ -13,8 +14,10 @@ from src.Base.declaration import SurfacePhysics
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.environments.environment import environment_label
 from src.Base.environment_seam import resolve_environment
+from src.Base.numerics.numerics import required_numerics
 from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout,
                                             interpolated_exchange, reference_frames)
+from src.Base.factorization.separable_ri import atomic_frames
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
 from src.Base.utils.parallel.mpi_grid import lockstep, lockstep_mean_field
 from src.SingleReference.LinearResponse.rpa_energy import declared_ground_state
@@ -31,7 +34,21 @@ def pivoted_frames(mf):
     return reference_frames(mf)
 
 
-def mean_field_force(mf):
+def surface_frames(mf):
+    """The frames a surface through `mf` freezes: `pivoted_frames`, or, on
+    any other ISDF-K fit, `reference_frames` where an atom's covariant frame
+    is degenerate (a linear molecule, a symmetric top), which has no
+    derivative there; None otherwise (its clouds follow each geometry's own
+    frames)."""
+    held = pivoted_frames(mf)
+    if held is not None or not interpolated_exchange(mf):
+        return held
+    if atomic_frames(mf.mol)[1].any():
+        return reference_frames(mf)
+    return None
+
+
+def mean_field_force(mf, numerics=None):
     """dE/dR of the energy this mean field reported, whatever built its exchange.
 
     The definition is `isdf_mean_field.mean_field_skeleton_force`, which keeps
@@ -42,8 +59,9 @@ def mean_field_force(mf):
     Rank 0's force on every rank: pyscf's threaded GEMM adds its partial sums
     in thread-arrival order and its density-fitted gradient blocks by each
     process's free memory, so every rank's own call differs in its last bits.
+    numerics: the run's, which the fitted metrics' factors are solved on.
     """
-    return lockstep(mean_field_skeleton_force(mf))
+    return lockstep(mean_field_skeleton_force(mf, numerics))
 
 
 class MeanFieldSurface(PotentialEnergySurface):
@@ -74,8 +92,10 @@ class MeanFieldSurface(PotentialEnergySurface):
     INGREDIENTS = frozenset({'mean_field', 'physics'})
 
     def __init__(self, mol, scf_factory, mf=None, environment=None,
-                 own=False):
-        """`mf` is the reference mean field where the caller already has one.
+                 own=False, *, numerics):
+        """`mf` is the reference mean field where the caller already has one;
+        `numerics` the run's Numerics, which every SCF of this surface is
+        converged on (`converged_factory`, the environment's `mean_field`).
 
         The declaration (which functional E_0 is, a property of the reference
         and not of a geometry) reads it, so a surface built without one
@@ -86,6 +106,10 @@ class MeanFieldSurface(PotentialEnergySurface):
         """
         self.mol0 = mol
         self._scf = scf_factory
+        # the run's Numerics, which every SCF of the surface converges on;
+        # not `numerics`, which `potential_energy_surface` sets on every
+        # surface to the settings it resolved
+        self.scf_numerics = required_numerics(numerics, 'MeanFieldSurface')
         self._mf0 = mf
         self.environment = resolve_environment(environment, None)
         self._own = bool(own) and mf is not None
@@ -119,7 +143,7 @@ class MeanFieldSurface(PotentialEnergySurface):
         if not self._layout:
             self._layout.append(scf_pair_layout(mf))
         if not self._frames:
-            self._frames.append(pivoted_frames(mf))
+            self._frames.append(surface_frames(mf))
         return self._mean_fields.put(mol, mf)
 
     def _converged(self, mol):
@@ -127,7 +151,8 @@ class MeanFieldSurface(PotentialEnergySurface):
         over the ranks, rank 0's on every rank."""
         return lockstep_mean_field(
             self.environment.for_geometry(mol).mean_field(
-                mol, converged_factory(self._scf)))
+                mol, converged_factory(self._scf, self.scf_numerics),
+                self.scf_numerics))
 
     def pair_layout(self):
         """The AO-pair columns the ISDF-K fit of the mean field at mol0
@@ -152,7 +177,7 @@ class MeanFieldSurface(PotentialEnergySurface):
             mf = (self._mf0 if self._own else
                   self._mean_field(self.mol0))
             if not self._frames:
-                self._frames.append(pivoted_frames(mf))
+                self._frames.append(surface_frames(mf))
         return self._frames[0]
 
     def mean_field(self, mol=None, mf=None):
@@ -188,13 +213,22 @@ class MeanFieldSurface(PotentialEnergySurface):
     def total_gradient(self, mol=None, mf=None):
         mol = mol if mol is not None else self.mol0
         mf = mf or self._mean_field(mol)
-        return np.asarray(mean_field_force(mf)), float(mf.e_tot), {}
+        if np.array_equal(mol.atom_coords(), self.mol0.atom_coords()):
+            # every other geometry places its points on the frames frozen
+            # here, so the force here is taken on them too: one convention,
+            # the energy's, at every point of the surface
+            frames = surface_frames(mf)
+            if not self._frames:
+                self._frames.append(frames)
+        return (np.asarray(mean_field_force(mf, self.scf_numerics)),
+                float(mf.e_tot), {})
 
     def refreeze(self, mol, mf=None):
         """The surface at `mol`; nothing is frozen on it.
 
         mf: not read; the surface converges its own mean field at `mol`."""
-        return MeanFieldSurface(mol, self._scf, environment=self.environment)
+        return MeanFieldSurface(mol, self._scf, environment=self.environment,
+                                numerics=self.scf_numerics)
 
     def identity(self):
         """None: this surface freezes nothing that its forces could be told

@@ -19,6 +19,9 @@ moves the `__main__` body into `run()`, and has one argument-free `test_*`
 that asserts `run()`; a `test_*` function never takes an argument no fixture
 supplies and never returns its verdict. `test_conventions.py` fails on either,
 and `conftest.py` makes pytest's warning about a returned value an error.
+`conftest.py` also puts the repository root on `sys.path`, so a bare `pytest`
+or a run from `tests/` imports `src` and `tests` as `python -m pytest` from
+the root does (`test_collects_without_pythonpath.py`).
 
 `test_imports.py` is the cheap one to run first: it imports every module under
 `src/` in about a second and separates a missing `src.` module from a missing
@@ -28,7 +31,7 @@ optional third-party one.
 
 | area | tests |
 |---|---|
-| imports, constants, interfaces; the gradient layer below the property layer; module paths named in comments and docstrings | `test_imports`, `test_constants_registry`, `test_base`, `test_layering`, `test_text_names_resolve` |
+| imports (also from `tests/` without PYTHONPATH), constants, interfaces; the gradient layer below the property layer; module paths named in comments and docstrings | `test_imports`, `test_constants_registry`, `test_base`, `test_layering`, `test_text_names_resolve`, `test_collects_without_pythonpath` |
 | a numerical fallback warns with its own class and leaves a named flag | `test_numerical_flags` |
 | thread and memory policy | `test_blas_single_threaded`, `test_allocation_memory` |
 | basis sets read from CP2K | `test_cp2k_basis` |
@@ -57,22 +60,44 @@ optional third-party one.
 | eigenvalue self-consistency | `test_evgw` |
 | imaginary axis and time | `test_imaginary_axis_gw`, `test_imaginary_axis_gw_dft`, `test_mpi_grid_distribution`, `test_screening_frequency_grid` |
 | grids | `test_grids`, `test_minimax_tau_grid`, `test_time_frequency_grid`, `test_matsubara_ir` |
-| ISDF factorization | `test_frame_sign_convention`, `test_grid_radii_optimizer`, `test_isdf_fit_timings`, `test_separable_factors_grid_keywords`, `test_isdf_grid_keywords`, `test_metric_root_cache`, `test_isdf_one_grid_call`, `test_isdf_refuses_cartesian`, `test_ao_product_fit` |
+| ISDF factorization | `test_frame_sign_convention`, `test_grid_radii_optimizer`, `test_isdf_fit_timings`, `test_separable_factors_grid_keywords`, `test_isdf_grid_keywords`, `test_level_pivot_floor`, `test_metric_root_cache`, `test_isdf_one_grid_call`, `test_isdf_refuses_cartesian`, `test_ao_product_fit` |
 | BSE | `test_davidson_casida`, `test_davidson_isdf_bse`, `test_davidson_benzene_bse`, `test_bse_df_driver`, `test_bse_screening_energies`, `test_davidson_triplet`, `test_casida_normalization`, `test_davidson_residual_floor`, `test_davidson_small_pair_space`, `test_casida_subspace_eigen`, `test_davidson_timings`, `test_davidson_preconditioner`, `test_probe_after_davidson`, `test_davidson_trial_space`, `test_davidson_force_policy`, `test_davidson_one_body_lockstep`, `test_qp_hamiltonian_group_span`, `test_qp_hamiltonian_large_group`, `test_bse_force_residual_tolerance`, `test_davidson_warm_start` |
-| environment and solvent | `test_environment`, `test_solvent_screening`, `test_ground_state_cavity_check`, `test_solvent_mean_field`, `test_reaction_field`, `test_pcm_cavity_blocks`, `test_pcm_cavity_tiles`, `test_solvated_ground_surface` |
+| a Casida problem with an imaginary root ((A - B) positive definite, (A + B) not) is refused as one in the matrix-free solve, never returned as its real roots above it nor reported as a numerical breakdown; a stable problem's failed projection stays a numerical breakdown | `test_casida_imaginary_root` |
+| environment and solvent | `test_environment`, `test_solvent_screening`, `test_ground_state_cavity_check`, `test_solvent_mean_field`, `test_reaction_field`, `test_pcm_cavity_blocks`, `test_pcm_cavity_tiles`, `test_rank_memory`, `test_solvated_ground_surface` |
 | any medium by eps and n^2, the cavity conventions, their records and resume keys, the gas limit and forces in such a medium | `test_host_medium`, `test_host_medium_loops` (slow) |
 | a relaxed excited state in equilibrium with its solvent: full and split equilibrium, the dRPA ground state in both modes | `test_relaxed_equilibrium_solvation`, `test_split_equilibrium`, `test_drpa_equilibrium_solvation` |
 | the state models' force of a Kohn-Sham reference carries the motion of its XC grid | `test_state_model_ks_force` |
 | the mean-field part of the MP2, ADC(2) and state-model forces is the tiled assembly, the same bits at every rank count | `test_correlated_mean_field_force` |
-| the stage pipeline's four named solvent schemes and scheme B: refusals, stamps, external S0 Hessian; forces against their own energy, the stages, their restart, the saddle check | `test_photophysics_scheme_b`, `test_photophysics_scheme_b_run` (slow) |
-| analytic gradients: the ISDF fit and its adjoint, the force's pieces in tiles, one SCF per record | `test_skeleton_tiles`, `test_xc_grid_response`, `test_mean_field_force_tiles`, `test_fitted_mean_field_force`, `test_one_fit_adjoint`, `test_fit_adjoint_stability`, `test_one_fit_forces_follow_their_energy`, `test_sop_force_follows_its_energy`, `test_adjoint_grid_tiles`, `test_one_scf_per_record`, `test_row_fit_frozen_layout`, `test_ao_product_fit_adjoint`, `test_ao_product_fit_rows`, `test_isdf_test_sets`, `test_ao_product_isdf_k`, `test_isdf_rows_census`, `test_exchange_skeleton_split`, `test_exchange_realization`, `test_fitted_exchange_conditioning` |
+| the stage pipeline's four named solvent schemes and scheme B: refusals, stamps, external S0 Hessian; forces against their own energy, the stages, their restart, the saddle check, each on the DF and the ISDF-K mean field | `test_photophysics_scheme_b`, `test_photophysics_scheme_b_forces`, `test_photophysics_scheme_b_stages`, `test_photophysics_scheme_b_saddle` (slow), `test_photophysics_scheme_b_restart` (about 41 minutes, heavy); the loop's mean field over ranks and along one surface: `test_hf_state_ranks`; the run's one quasiparticle set over its surfaces: `test_qp_set_carried`; the walk recipe and members beyond the pole condition to the outside curve: `test_walk_recipe`; a loop that cycles stops before its cap, or goes on damped: `test_solvation_loop_stall`; a loop tied to the gradient stops only below its charge floor: `test_tied_loop_floor`; charges carried to the next geometry by cavity site: `test_solvation_carry_by_site`; a walk out of budget while still descending resumes: `test_walk_budget_descending`; a resumed scheme-B walk restores its surface from the record: `test_scheme_b_resume_restores_surface` (heavy); a long stage of a run says where it is: `test_progress_lines`; a switched pair at a tie joins one group: `test_qp_switched_pair_tie`; a T1 walk from R0 (`--t1-start r0`): `test_t1_walk_from_r0`; every root's point-group irrep in the vert record: `test_vert_root_symmetry` |
+| analytic gradients: the ISDF fit and its adjoint, the force's pieces in tiles, one SCF per record | `test_skeleton_tiles`, `test_xc_grid_response`, `test_mean_field_force_tiles`, `test_fitted_mean_field_force`, `test_one_fit_adjoint`, `test_fit_adjoint_stability`, `test_one_fit_forces_follow_their_energy`, `test_sop_force_follows_its_energy`, `test_adjoint_grid_tiles`, `test_qp_set_by_rows`, `test_one_scf_per_record`, `test_row_fit_frozen_layout`, `test_ao_product_fit_adjoint`, `test_ao_product_fit_rows`, `test_isdf_test_sets`, `test_ao_product_isdf_k`, `test_isdf_rows_census`, `test_isdf_radii_search`, `test_exchange_skeleton_split`, `test_exchange_realization`, `test_fitted_exchange_conditioning` |
 | several states off one evaluation: one forward pass, one Casida solve per spin | `test_shared_states` |
 | couplings, spin-orbit and relaxation records read off one evaluation; a second forward at the reference is the first bit for bit; one sign convention for Casida vectors | `test_shared_evaluation_consumers`, `test_second_forward_bitwise`, `test_casida_phase` |
-| a frozen surface along a walk: interpolation frames that turn with the molecule, the mean field's pair layout kept | `test_body_fixed_frames`, `test_scf_frozen_pair_layout` |
-| the SCF record and its optional warm start and Newton finish; a relaxation's quasi-Newton Hessian | `test_scf_convergence`, `test_relax_hessian` |
+| a frozen surface along a walk: interpolation frames that turn with the molecule, the mean field's pair layout kept | `test_body_fixed_frames`, `test_scf_frozen_pair_layout`, `test_linear_frames` |
+| the SCF record and its optional warm start and Newton finish; a converged mean field kept on disk so a relaunch starts from it; a relaxation's quasi-Newton Hessian | `test_scf_convergence`, `test_stored_warm_start`, `test_relax_hessian` |
+| the SCF's DIIS on its scaled DIIS matrix: no averaging tail at tight thresholds, the displaced solvated geometry that stalled | `test_scaled_diis` |
+| the metric factor of a density fit chosen from the metric's spectrum, the same on every BLAS, serially and over ranks | `test_metric_mode_by_spectrum` |
 | the quasiparticle energy on the BSE diagonal: the pole model's frozen verdict, the scissors' static terms, the force against its own energy | `test_pole_model_route_frozen`, `test_inside_scissor_static_term`, `test_solvated_outside_scissor`, `test_qp_energy_assembly` (slow) |
-| the vertical stage's property set (--properties energies): no spin-orbit pass or coupling, the energies of the full set, its stamp, the stages that read couplings refused | `test_vertical_properties` (slow) |
+| a pole model that keeps its quasiparticle: a fitted model with no root of pole strength `qp.sop_refit_z_min` frozen on the start poles at the reference for a lone orbital, flagged; a group keeps its fitted common poles; acetaldehyde/cc-pVDZ PBE0, one occupied orbital's data and one group's | `test_sop_lost_quasiparticle` |
+| the Laplace form of W at a real frequency refuses a grid whose time axis is its frequency axis (chi0 summed directly in frequency): the representation check and the screening both refuse | `test_laplace_refuses_frequency_axis` |
+| the property set of the vertical stage and the walks' minima (--properties energies): no spin-orbit pass or coupling at R0 or at the s1 and t1 minima, the energies of the full set, the stamps, the stages that read couplings refused and the walks not | `test_vertical_properties` (slow) |
 | R0 as the input geometry (--r0 input): the s0 stage records it with no SCF, the stamps say so and walked runs keep theirs, a later stage takes it unasked | `test_r0_from_input` |
+| a vertical on the off-diagonal window (20 eV default) at the input geometry, TDA and full BSE: the record names the window, the cut and the orbitals left out | `test_b_vertical_at_input` |
+| A full-basis run counts pyscf's own SCF cut once and every geometry of a walk keeps that count: the S1 energy smooth across an overlap eigenvalue crossing the cut (FD against the force), a strained count flagged, and on pyscf >= 2.13 the reference mean field pyscf's own | `test_span_count_held` |
+| A followed state is matched across two geometries whose virtual counts differ, through the rectangular orbital overlap (the same match as in the full count), the change warned about and flagged; the warm start is carried the same way; an equal count is bitwise unchanged | `test_state_overlap_count_change` |
+| A walk following its state by the anchor (`--track anchor`) keeps the state it started on through a crossing that step-to-step following passes onto the other state; the step's own choice is logged where the anchor overrides it, a small anchor margin is warned about and flagged; the overlap mode logs what it logged | `test_root_following_anchor` |
+| Scheme B's state models solve every SCF in the run's count of orbitals | `test_scheme_b_span_held` |
+| A default ISDF pivot count that runs short grows in a scheme-B loop cycle and at a walk's refreeze, flagged, and the grown count is carried to every later chain; an explicit count is refused; a rebuild keeps its declared runtime radii | `test_isdf_pivot_growth_loop` |
+| A mean field converged on another's distributed slices differentiates the fit those slices hold: its exchange skeleton's point chain is the pivoted selection's, not the unpivoted parent cloud, whether the selection is handed over or placed again | `test_shared_slices_point_chain` |
+| The density-fitted factor B = V^-1/2 (P|pq) in the ISDF fit's gauge reproduces the fitted four-index integrals, and an adjoint on (eps, B) reaches the nuclei through the shared orbital-response Lagrangian and the three- and two-centre integrals (FD, water and formaldehyde, PBE0 on a DF mean field) | `test_df_factorization` |
+| The density-fitted polarizability on the separable chain's time grid, proj(tau) and chi0 by the same transform, and its adjoint: the dRPA energy's force and a static-screening functional against FD; the ISDF chain's E_c on the same grid within its fit's floor of the density-fitted one | `test_df_space_time` |
+| The quasiparticle-set pass reads its interaction through one factor interface: on the density-fitted factor eps^QP of the HOMO and LUMO (pole model and explicit residues) against FD, and the ISDF chain's roots on the same grids within its fit's floor of them | `test_df_quasiparticle` |
+| chi0 summed directly in imaginary frequency on the density-fitted factor (the route's production mode, no time grid): the dRPA energy's and eps^QP's forces against FD, and the time grid's quadrature error beside it | `test_df_frequency_chi0` |
+| BSE@GW on the density-fitted factor: the matrix-free roots the dense ones, `solve_bse_df`'s on its own gauge, and the forces of the lowest singlet (TDA and full), triplet and of an interstate element against FD, the static chi0 on the time grid and summed directly | `test_df_bse` |
+| The excited-state surface on the density-fitted factor through the table's two density-fitted rows (chi0 summed in frequency, chi0 on the separable chain's time grid): the total gradient against FD of the same surface's energy, the identity naming the realization, a record read back bit for bit, the separable chain's Omega within its fit's error | `test_df_excited_state` |
+| The run's realization (`--realization isdf`, `df`, `df_tau`): each takes its surface and mean field under the walk recipe, the default leaves the declaration's identity and stamps as they were, a density-fitted store is refused to a separable run, a mix is refused | `test_realization_recipe` |
+| A chain keeps its reference's count of orbitals at every geometry, from its own factory or a mean field handed in, where an SCF would cut another number of directions; an equal count is untouched | `test_chain_holds_orbital_count` |
+| A pair of roots closer than COUPLING_GAP_MIN in the vertical: its coupling is NaN and flagged, the record kept; asked for alone it is refused, and so is a rate on a derivative built on it | `test_coupling_gap_undefined` |
+| The s0 stage relaxes the declared ground state: E_HF + E_c^dRPA under --ground rpa (the excited surfaces' E_0, its force against FD), E_KS of the mean field under the default; a stored s0 of the other ground state is refused; the hess stage on the same E_0 (numerical: the dRPA force's differences, its modes those of the dRPA minimum; analytic refused under rpa; an external file flagged 'hess_ground_mismatch') | `test_s0_declared_ground` |
 | the photophysics ISDF-K mean field on its own declared fit (--scf-isdf-test-set, --scf-pivot-points): it reaches the handle and the stamp, the factors' fit does not, a handle on another fit is refused, the s0 walk runs on a tabulated and on a pivoted mean field (the reference's selection frozen), the vertical stands on it | `test_isdfk_scf_numerics` (slow) |
 | the vertical stage on the analytic continuation (`--residues pade`): its energies beside the pole model's, no derivative in its record, every reverse pass, walk stage, scheme B, quasiparticle Hamiltonian and adaptive set refused, a per-element basis on a pivoted ISDF-K mean field | `test_vertical_continuation` (slow) |
 | vibronic band shapes and radiative rates | `test_band_shape`, `test_photoluminescence` |
@@ -91,17 +116,24 @@ optional third-party one.
 | force constants by differencing the analytic gradient | `test_numerical_hessian`, `test_mode_hessian`, `test_hessian_frozen_pair_layout` |
 | fragment-diabatic BSE (Tamm-Dancoff and full) and its analytic gradient | `test_fragment_diabatic` (about an hour) |
 | the fragment-diabatic BSE with the quasiparticle Hamiltonian: A_eff does not depend on how a degenerate group's orbitals rotate into each other, the same pair solved diagonally is refused, the root gradient through the partition is the chain's, the element gradients match finite differences (Tamm-Dancoff and full) | `test_fragment_diabatic_qp_hamiltonian` (about 14 minutes) |
+| the off-diagonal quasiparticle window (`qp.offdiagonal`): the elements and their adjoint on model data (a group's resolvent through a degenerate pair); in the chain the window frozen with the set, its orbitals past the set at their scissored energies on poles fitted to their own contractions (recorded, with their nearest poles), the groups left as solved, the force against its energy (Hartree-Fock, PBE0, groups, toluene, past the set with tier and curve scissors), dense against matrix-free, sliced over ranks; water and formaldehyde aug-cc-pVDZ, LRC-wPBEh, Tamm-Dancoff, the window at the set's edge, the default 20 eV window and the full 2 Ha window, gas and toluene | `test_qp_window`, `test_qp_offdiagonal_window`, `test_qp_offdiagonal_window_fd` (heavy) |
+| the dense quasi-boson 'df' rows: E_0's row reads the auxiliary basis exactly as the excited and the charged rows do, the ground surface a driver builds fits in the excited surface's basis, and an adiabatic driver refuses a mean field the ground force would refuse before any walk | `test_dense_df_ground_row` |
+| the switched pair coupling (`qp.switch`): the switch and a group's derivative of it; far apart the groups alone, bitwise; the force against its energy inside the switching region (Hartree-Fock and PBE0 in the gas phase, Hartree-Fock in toluene); a mixed pair lost apart and matched inside a switched chain; two inside-scissor members sharing their shifts by s, and the force with them chained; the refusals | `test_qp_switch` |
+| two inside-scissor members of the switched coupling crossing as one block (`qp.switch`, `_blend_elements`): PBE0 formaldehyde across the avoided crossing of virtuals 12/13, their static element s <p|Sigma_x - v_xc|q>, the energy smooth across it and the force its central difference there | `test_qp_blend_pair_unit` |
 | fragment-diabatic ADC(2) (singlets and triplets) and its analytic gradient | `test_fragment_adc2` |
+| analytic ADC(2) derivative couplings between excited states: dense and tiled routes, the diagonal limit is the excitation gradient, central differences of the ISR eigenvectors in the symmetric gauge | `test_adc2_derivative_coupling` |
+| the ADC(2) second-order spin-vibronic derivative: the spin-orbit mean-field adjoint, the amplitude adjoint of the ISR transition density, the remainder D against central differences at fixed ISR vectors, the rate layer's ADC(2) minimum carrying it | `test_adc2_spin_vibronic` |
 | the fragment population callback answers pyscf's full-tensor and `mode='pop'` (2.14) calls with the same localization cost | `test_population_tensor_pyscf_modes` |
 | the fragment partition's checkpoint over ranks: rank 0 reads, every rank gets its verdict and arrays bit for bit | `test_fragment_checkpoint_ranks` (thread-ranks under pytest; `mpirun -n 2` as a script) |
 | the triplet fragment partition (GW-BSE and ADC(2)) and the triplet-triplet (Dexter) coupling with its gradient | `test_fragment_triplet_transfer` |
 | triplet-triplet annihilation: the triplet-pair configuration model against full CI; golden-rule transfer rates between molecules | `test_tta_coupling`, `test_transfer_rates` |
 | an environment from a charged structure file, and the diabatic gradient in it | `test_protein_environment` (unit tests in seconds; the gradient gate about 10 minutes) |
-| distributed linear algebra | `test_numroc`, `test_elpa_casida` |
+| the QM/MM boundary: link atoms at a ratio of the cut bond, the lever rule, ORCA's point-charge and force-field files; the fragment-diabatic elements through a link atom against finite differences | `test_qmmm_boundary`, `test_fragment_diabatic_link_atoms` (heavy) |
+| distributed linear algebra; a dense eigensolve past the 32-bit LAPACK workspace (naux > 32766) | `test_numroc`, `test_elpa_casida`, `test_elpa_eigh_mpi`, `test_eigenvector_gauge`, `test_lapack_safe_eigh` (its n = 32768 case with MBPT_SLOW_GATES=1) |
 | MPI: the context, `lockstep` and the collectives | `test_mpi_context`, `test_mpi_grid_primitives`, `test_mpi_map`, `test_layering`, `test_ordered_reductions` |
-| MPI: the GW/ISDF kernels over ranks | `test_kernel_lockstep`, `test_simulated_ranks`, `test_isdf_fit_ranks`, `test_dyson_over_frequencies`, `test_frequency_rows_serial_shaped`, `test_qp_states_over_ranks`, `test_sliced_factors`, `test_gw_tiles_distributed`, `test_frequency_rounds`, `test_sop_fits_over_ranks` |
+| MPI: the GW/ISDF kernels over ranks | `test_correlation_fit_over_ranks`, `test_density_residual_solve`, `test_kernel_lockstep`, `test_simulated_ranks`, `test_isdf_fit_ranks`, `test_dyson_over_frequencies`, `test_frequency_rows_serial_shaped`, `test_qp_states_over_ranks`, `test_sliced_factors`, `test_gw_tiles_distributed`, `test_frequency_rounds`, `test_sop_fits_over_ranks`, `test_factor_storage_protocol` |
 | MPI: the BSE Davidson over ranks | `test_block_action_split`, `test_isdf_block_action_rows`, `test_block_action_trims`, `test_davidson_lockstep`, `test_distributed_trial_space` |
-| MPI: the distributed SCF | `test_distributed_df`, `test_static_exchange_distributed`, `test_chain_distributed_scf`, `test_distributed_scf_grid`, `test_orbital_response_distributed`, `test_state_pair_force_distributed_ks` |
+| MPI: the distributed SCF | `test_distributed_df`, `test_distributed_diis`, `test_static_exchange_distributed`, `test_chain_distributed_scf`, `test_point_charges_over_ranks`, `test_point_charges_mpi` (real MPI), `test_distributed_scf_grid`, `test_orbital_response_distributed`, `test_state_pair_force_distributed_ks` |
 | MPI: a solvated chain on the row fit and sliced factors, the solvated SCF over ranks | `test_solvated_row_fit`, `test_solvated_sliced_energy`, `test_solvated_scf_ranks`, `test_adaptive_solvated_ranks`, `test_tadf_rank_paths` |
 | MPI: surfaces and the optimizer over ranks | `test_surface_comm`, `test_optimize_under_ranks` |
 | periodic: GDF integrals, response, W, BSE, self-energy | `test_pbc_df_integrals`, `test_pbc_casida`, `test_pbc_w`, `test_pbc_bse`, `test_pbc_amplitudes`, `test_pbc_self_energy`, `test_pbc_sigma_folding`, `test_pbc_rpa`, `test_pbc_kpath`, `test_pbc_gdf_build` (factors from one open file, and built over ranks), `test_pbc_symmetry` (k-mesh point group) |
@@ -223,6 +255,25 @@ OMP_NUM_THREADS=1 mpirun -n 2 python tests/test_solvated_scf_mpi.py
 OMP_NUM_THREADS=1 mpirun -n 3 python tests/test_solvated_scf_mpi.py
 ```
 
+`test_correlation_fit_mpi` checks that the correlation fit is rank 0's on
+every rank, row count and bits, also where the ranks' own spectra would split
+at the eigen-replacement's cut, and that the MP2 ground state in a continuum,
+tiled over the ranks, returns rank 0's numbers on every rank:
+
+```bash
+OMP_NUM_THREADS=1 mpirun -n 2 python tests/test_correlation_fit_mpi.py
+OMP_NUM_THREADS=1 mpirun -n 4 python tests/test_correlation_fit_mpi.py
+```
+
+`test_density_residual_solve_mpi` checks that the orbital-density check's RI
+fit is solved on one rank, that every rank returns the one-process residuals
+bit for bit, and that a working set above max_memory is refused on every rank:
+
+```bash
+OMP_NUM_THREADS=1 mpirun -n 2 python tests/test_density_residual_solve_mpi.py
+OMP_NUM_THREADS=1 mpirun -n 3 python tests/test_density_residual_solve_mpi.py
+```
+
 `test_exchange_skeleton_mpi` checks the four-centre exchange skeleton with
 its atoms split over the ranks against two separate pyscf passes:
 
@@ -235,6 +286,14 @@ of the folded ADC(2) operator are the same bytes on every rank:
 
 ```bash
 OMP_NUM_THREADS=1 mpirun -n 2 python tests/test_df_factor_build_mpi.py
+```
+
+`test_explicit_residues_mpi` solves an explicit quasiparticle set with C_ov
+held by pair columns over the ranks and checks every rank's roots and
+adjoints against one rank's:
+
+```bash
+OMP_NUM_THREADS=1 mpirun -n 3 python tests/test_explicit_residues_mpi.py
 ```
 
 `test_node_shared_mpi` builds node-shared arrays more often than an MPI
@@ -280,3 +339,8 @@ taking part and once with the workers parked in `serve_distributed_solves`, and
 compares each with the serial solve. On more than one rank a cell that fell back
 to `eigh` fails, so a missing `pyelpa` shows as a failure, not as a pass. Run
 serially, as the suite does, it checks the comparisons only.
+
+`test_elpa_eigh_mpi` (`mpirun -n 4 python tests/test_elpa_eigh_mpi.py`) checks
+the eigensolves a distributed run shares through ELPA -- the auxiliary metric's
+eigen-replacement and root and the SCF's generalized eigenproblem -- against the
+serial ones; without `pyelpa` it prints SKIPPED.

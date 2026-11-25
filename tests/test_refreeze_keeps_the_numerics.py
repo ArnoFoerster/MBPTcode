@@ -34,7 +34,11 @@ def h2(bond):
 
 @pytest.fixture(scope='module')
 def g1():
-    return Numerics(isdf={'counts': resolve_isdf_grid('G1', BASIS, ['H'])[0]})
+    # an explicit set (H2: orbitals 0-2): the refreeze here stretches the
+    # bond 0.74 -> 1.20 A, over which the admitted set's higher virtuals leave
+    # their span (ConventionsLost); the gates are about the grids carried
+    return Numerics(isdf={'counts': resolve_isdf_grid('G1', BASIS, ['H'])[0]},
+                    qp={'window': (0, 1, 2)})
 
 
 def test_an_excited_refreeze_keeps_the_numerics_as_asked(g1):

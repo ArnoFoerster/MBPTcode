@@ -42,6 +42,7 @@ from src.environments.solvent_screening import EnclosingPCM, SolventScreening
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.Base.numerics.numerics import numerics_of
+from src.Base.numerics.numerics import Numerics
 from tests.isdf_test_grid import g1, g1_route
 from tests.pins import assert_same
 from tests.molecules import WATER_ROUNDED_LOW
@@ -85,15 +86,15 @@ def test_the_cavity_encloses_the_shell(small):
     assert np.abs(pcm.v_grids_n - v_n).max() < 1e-12
     # a shell 60 A away is a bubble the solute does not see
     far = _continuum(mol, shell=[('O', (0, 0, 60.0))])
-    e_plain = plain.mean_field(mol, _factory).e_tot
-    assert abs(far.mean_field(mol, _factory).e_tot - e_plain) < 1e-9
-    near = continuum.mean_field(mol, _factory)
+    e_plain = plain.mean_field(mol, _factory, Numerics()).e_tot
+    assert abs(far.mean_field(mol, _factory, Numerics()).e_tot - e_plain) < 1e-9
+    near = continuum.mean_field(mol, _factory, Numerics())
     assert isinstance(near.with_solvent, EnclosingPCM)
     assert abs(near.e_tot - e_plain) > 1e-6
     # the ground state and the response share the shell
     with pytest.raises(ValueError, match='enclosed shell differs'):
         continuum.check_ground_state_continuum(
-            plain.mean_field(mol, _factory).with_solvent)
+            plain.mean_field(mol, _factory, Numerics()).with_solvent)
     moved = mol.copy()
     moved.set_geom_(mol.atom_coords() + 0.01, unit='Bohr')
     for other in (continuum.for_geometry(moved), continuum.static_partner()):
@@ -160,7 +161,7 @@ def test_through_the_gw_routes():
     composite = ContinuumWithSites(continuum, sites)
     factory = lambda m: scf.RHF(m).density_fit(auxbasis='cc-pvdz-ri').run(
         conv_tol=1e-11)
-    mf = composite.mean_field(mol, factory)
+    mf = composite.mean_field(mol, factory, Numerics())
     nocc = mol.nelectron // 2
 
     def levels(environment, mode='casida'):

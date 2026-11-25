@@ -2,7 +2,7 @@
 distributed ISDF-K SCF, under simulated ranks, on the production flag set.
 
 `calc_vertical_excitation` with space-time chi0, ISDF factors, SOP residues
-on the frontier states, sliced factors on the row fit, the grid BSE adjoint
+on the admitted states, sliced factors on the row fit, the grid BSE adjoint
 and grid accuracy G1, the mean field an ISDF-K SCF that `converged_factory`
 converges over the ranks. Every rank must hold rank 0's grid after that SCF:
 otherwise rank 1 re-prunes its own on its first Fock build and the xc
@@ -81,7 +81,7 @@ def record(xc, forces):
     mol = gto.M(atom=WATER, basis=BASIS, verbose=0, max_memory=MAX_MEMORY)
     spec = SurfaceSpec(GroundState('dft', xc), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
-                       factorization='isdf', qp_states=QPStates(kind='frontier'),
+                       factorization='isdf', qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': GRID_ACCURACY, 'sliced': True,
                                  'fit': 'rows', 'bse_adjoint': 'grid'}))
     rec = calc_vertical_excitation(spec, Excitation('singlet', root=1,

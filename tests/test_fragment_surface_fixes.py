@@ -76,7 +76,8 @@ def test_the_seeding_loops_flags_are_logged(monkeypatch):
                                flags=[flag] if model is ground else [],
                                history=[], polarization=0.0)
     monkeypatch.setattr(solvated_surface.sl, 'equilibrate', equilibrate)
-    surf = SolvatedSurface(mol, lambda m: SimpleNamespace(nsites=4),
+    surf = SolvatedSurface(mol, lambda m: SimpleNamespace(
+                               nsites=4, site_keys=lambda: np.arange(4)),
                            lambda m, f: state, make_ground=lambda m, f: ground)
     monkeypatch.setattr(surf, '_fraction', lambda s: None)
     surf.total_energy(mol)

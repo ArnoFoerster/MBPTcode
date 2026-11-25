@@ -66,7 +66,15 @@ import numpy as np
 from pyscf.data import nist
 
 from src.Base.numerics.constants import (HEAVY_ATOM_Z, QDPT_HERMITICITY_TOL,
-                                         SOC_MANIFOLD_CONV_TOL)
+                                         SOC_MANIFOLD_CONV_TOL,
+                                         SOC_OPERATOR_FD_STEP,
+                                         SOC_OPERATOR_RICHARDSON_FLOOR,
+                                         SOC_OPERATOR_RICHARDSON_FLOOR_X2C,
+                                         SOC_OPERATOR_RICHARDSON_STEP,
+                                         SOC_OPERATOR_RICHARDSON_STEP_X2C)
+from src.Base.utils.finite_difference import central_differences
+from src.Base.geometry.geometry import molecule_at
+from src.Base.utils.parallel.mpi_grid import lockstep
 from src.Base.numerics.numerics import (Numerics, Stamped, numerics_identity,
                                         require_one_stamp)
 from src.Base.utils.linear_algebra.diagonalization import diagonalize_matrix
@@ -135,6 +143,24 @@ def x2c_one_electron(mol):
     return one_electron_term(mol)
 
 
+def one_electron_operator(mol, one_electron):
+    """(3, nao, nao) the one-electron term of `soc_operator`: 'x2c',
+    'breit-pauli' or 'koseki' (there)."""
+    if one_electron == 'koseki':
+        h1 = np.zeros((3, mol.nao_nr(), mol.nao_nr()))
+        for ia in range(mol.natm):
+            with mol.with_rinv_origin(mol.atom_coord(ia)):
+                h1 -= koseki_charge(mol.atom_charge(ia)) * \
+                    mol.intor_asymmetric('int1e_prinvxp', 3)
+        return h1 * SOC_PREFACTOR
+    if one_electron == 'x2c':
+        return x2c_one_electron(mol)
+    if one_electron == 'breit-pauli':
+        return mol.intor_asymmetric('int1e_pnucxp', 3) * SOC_PREFACTOR
+    raise ValueError(f"one_electron={one_electron!r}: 'x2c', "
+                     f"'breit-pauli' or 'koseki'")
+
+
 def soc_operator(mol, dm=None, *, two_electron, one_electron, auxbasis=None):
     """(3, nao, nao) real antisymmetric spin-orbit operator, Hartree.
 
@@ -169,20 +195,8 @@ def soc_operator(mol, dm=None, *, two_electron, one_electron, auxbasis=None):
                 f"screening inside its effective charges, so "
                 f"two_electron={two_electron!r} would count it twice. Pass "
                 f"two_electron=None.")
-        h1 = np.zeros((3, mol.nao_nr(), mol.nao_nr()))
-        for ia in range(mol.natm):
-            with mol.with_rinv_origin(mol.atom_coord(ia)):
-                h1 -= koseki_charge(mol.atom_charge(ia)) * \
-                    mol.intor_asymmetric('int1e_prinvxp', 3)
-        return h1 * SOC_PREFACTOR
-
-    if one_electron == 'x2c':
-        h1 = x2c_one_electron(mol)
-    elif one_electron == 'breit-pauli':
-        h1 = mol.intor_asymmetric('int1e_pnucxp', 3) * SOC_PREFACTOR
-    else:
-        raise ValueError(f"one_electron={one_electron!r}: 'x2c', "
-                         f"'breit-pauli' or 'koseki'")
+        return one_electron_operator(mol, one_electron)
+    h1 = one_electron_operator(mol, one_electron)
     if two_electron is None:
         return h1
     if dm is None:
@@ -333,6 +347,129 @@ def soc_vectors(h_mo, nocc, singlet, triplet):
     xs, ys, xt, yt = (None if a is None else np.asarray(a, float).ravel()
                       for a in (xs, ys, xt, yt))
     return EXCITED_SPIN_FACTOR * interstate_element(h_mo, nocc, xs, xt, ys, yt)
+
+
+def element_weight(nocc, xs, xt):
+    """(norb, norb) G with <S|H_SO^eta|T> = sum_pq G_pq h^eta_pq between two
+    Tamm-Dancoff roots, xs and xt (n_ov,) or (nocc, nvir): the spin factor
+    and the signs of `interstate_element` in one matrix, nonzero on the
+    occupied-occupied and virtual-virtual blocks only."""
+    xs = np.reshape(np.asarray(xs, float), (nocc, -1))
+    xt = np.reshape(np.asarray(xt, float), (nocc, -1))
+    norb = nocc + xs.shape[1]
+    g = np.zeros((norb, norb))
+    g[:nocc, :nocc] = -xt @ xs.T
+    g[nocc:, nocc:] = xs.T @ xt
+    return EXCITED_SPIN_FACTOR * g
+
+
+def element_rhs(h_mo, nocc, xs, xt):
+    """((3, n_ov), (3, n_ov)): d<S|H_SO^eta|T>/dX_S and d<S|H_SO^eta|T>/dX_T
+    of two Tamm-Dancoff roots at a fixed operator (`soc_vectors`), so that
+    the element is either one dotted with its root."""
+    h_oo, h_vv, _ = _blocks(np.asarray(h_mo), nocc)
+    xs = np.reshape(np.asarray(xs, float), (nocc, -1))
+    xt = np.reshape(np.asarray(xt, float), (nocc, -1))
+    b_s = (-np.einsum('xji,ja->xia', h_oo, xt, optimize=True)
+           + np.einsum('xab,ib->xia', h_vv, xt, optimize=True))
+    b_t = (-np.einsum('xji,ia->xja', h_oo, xs, optimize=True)
+           + np.einsum('xab,ia->xib', h_vv, xs, optimize=True))
+    return (EXCITED_SPIN_FACTOR * b_s.reshape(3, -1),
+            EXCITED_SPIN_FACTOR * b_t.reshape(3, -1))
+
+
+def operator_derivative(mol, dm, P, term, step=SOC_OPERATOR_FD_STEP):
+    """(natm, 3, 3) sum_mn P_mn dh^eta_mn/dR_{A,x} of the AO spin-orbit
+    operator `term` (`declared_operator`) at the fixed AO density dm:
+    central differences, each build shared over the current ranks as
+    `soc_operator` shares it; a collective."""
+    coords = mol.atom_coords()
+
+    def contracted(job):
+        k, sign = job
+        c = coords.copy()
+        c[divmod(k, 3)] += sign * step
+        return np.einsum('xmn,mn->x', soc_operator(molecule_at(mol, c), dm, **term), P)
+
+    slopes, _ = central_differences(contracted, range(3 * mol.natm), step,
+                                    signs=(1.0, -1.0))
+    return lockstep(np.array(slopes).reshape(mol.natm, 3, 3))
+
+
+def operator_steps(term, numerics):
+    """{'one_electron': (step, floor), 'two_electron': (step, floor) or
+    None} of `richardson_operator_derivative` for the operator `term`, the
+    steps (Bohr) the run's `numerics` names (`PropertiesNumerics`
+    soc_operator_step*: the X2C one-electron term on its own) and the
+    relative floor measured at each default step (None at a step named
+    otherwise, which nothing measured)."""
+    p = numerics.properties
+    x2c = term['one_electron'] == 'x2c'
+    one = p.soc_operator_step_x2c if x2c else p.soc_operator_step
+    floor_one = ((SOC_OPERATOR_RICHARDSON_FLOOR_X2C
+                  if one == SOC_OPERATOR_RICHARDSON_STEP_X2C else None) if x2c else
+                 (SOC_OPERATOR_RICHARDSON_FLOOR
+                  if one == SOC_OPERATOR_RICHARDSON_STEP else None))
+    two = None
+    if term['two_electron'] is not None:
+        two = (p.soc_operator_step,
+               SOC_OPERATOR_RICHARDSON_FLOOR
+               if p.soc_operator_step == SOC_OPERATOR_RICHARDSON_STEP else None)
+    return {'one_electron': (one, floor_one), 'two_electron': two}
+
+
+def richardson_operator_derivative(mol, dm, weights, term, numerics):
+    """({'one_electron': (nw, natm, 3, 3), 'two_electron': ... or None},
+    numerics record): sum_mn W_mn dh^eta_mn/dR_{A,x} of each term of the AO
+    spin-orbit operator `term` at the fixed AO density dm, for each AO weight
+    of `weights` (nw, nao, nao), every weight off the same builds.
+
+    Each term is differenced apart, Richardson over (h, 2h) on the step the
+    run's `numerics` names for it (`operator_steps`): (4 D(h) - D(2h)) / 3,
+    D the central difference, an error O(h^4). This is the one piece of the
+    element's derivative that is not analytic: neither the X2C one-electron
+    operator nor the two-electron spin-orbit integrals have nuclear
+    derivative integrals here. Each build is shared over the current ranks
+    as `soc_operator` shares it; a collective.
+
+    The record: per term {'term', 'step_bohr', 'richardson_steps_bohr'
+    (h, 2h), 'floor_relative' (the measured scatter at that step, None at a
+    step not measured)}, None for an operator without that term."""
+    steps = operator_steps(term, numerics)
+    w = np.asarray(weights, float)
+    coords = mol.atom_coords()
+    natm = mol.natm
+
+    def build(part, m):
+        if part == 'one_electron':
+            return one_electron_operator(m, term['one_electron'])
+        return mean_field_term(m, dm, term['two_electron'],
+                               auxbasis=term['auxbasis']) * SOC_PREFACTOR
+
+    out, record = {}, {}
+    for part, held in steps.items():
+        if held is None:
+            out[part] = record[part] = None
+            continue
+        h, floor = held
+        d = {}
+        for scale in (1.0, 2.0):
+            def contracted(job, part=part, delta=scale * h):
+                k, sign = job
+                c = coords.copy()
+                c[divmod(k, 3)] += sign * delta
+                return np.einsum('xmn,wmn->wx', build(part, molecule_at(mol, c)), w,
+                                 optimize=True)
+
+            slopes, _ = central_differences(contracted, range(3 * natm),
+                                            scale * h, signs=(1.0, -1.0))
+            d[scale] = np.array(slopes)           # (3 natm, nw, 3)
+        rich = (4.0 * d[1.0] - d[2.0]) / 3.0
+        out[part] = lockstep(np.moveaxis(rich.reshape(natm, 3, w.shape[0], 3), 2, 0))
+        record[part] = {'term': term[part], 'step_bohr': h,
+                        'richardson_steps_bohr': [h, 2.0 * h],
+                        'floor_relative': floor}
+    return out, record
 
 
 def density_vector(h_mo, gamma):
@@ -583,11 +720,11 @@ def chain_manifolds(chain, mol=None, mf=None, evaluation=None):
                              f'spectrum; give it a target of each spin')
         return evaluation.spectrum['singlet'], evaluation.spectrum['triplet']
     mol, mf = chain.mean_field(mol, mf)
-    shared, sol_a = chain.forward(mol, mf)
+    shared, sol_a = chain.follower.forward(mol, mf)
     other = copy.copy(chain)
     other.spin = 'triplet' if chain.spin == 'singlet' else 'singlet'
     # the other spin on the same quasiparticle Hamiltonian, where there is one
-    sol_b = other.solve_casida(shared, warm=False)
+    sol_b = other.follower.solve_casida(shared, warm=False)
     stamp = numerics_identity(chain)
     a = Stamped((sol_a.omega, sol_a.x, sol_a.y), stamp)
     b = Stamped((sol_b.omega, sol_b.x, sol_b.y), stamp)

@@ -12,6 +12,7 @@ from src.SingleReference.ADC.eeADC import ee_driver
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 from tests.adc_common import ee_numerics
 from tests.molecules import WATER_AT_ORIGIN
+from src.Base.numerics.numerics import Numerics
 
 ATOMS = ['H 0 0 0; F 0 0 0.917',
          WATER_AT_ORIGIN,
@@ -30,15 +31,15 @@ def test_routes_agree_and_match_pyscf(atom, level, method):
 
     runs = {
         'dense': solve_ee_adc(mf, level=level, nroots=3, spin='singlet',
-                              matrix_free=False)[0],
-        'davidson': solve_ee_adc(mf, level=level, nroots=3, spin='singlet')[0],
+                              matrix_free=False, numerics=Numerics())[0],
+        'davidson': solve_ee_adc(mf, level=level, nroots=3, spin='singlet', numerics=Numerics())[0],
         # auxbasis='exact' is the plumbing check: the DF kernels must
         # reproduce the dense route bit for bit. Real RI accuracy is a
         # separate, tolerance-based test below.
         'df': solve_ee_adc(mf, level=level, nroots=3, spin='singlet',
-                           df=True, auxbasis='exact')[0],
+                           df=True, auxbasis='exact', numerics=Numerics())[0],
         'spinorbital': solve_ee_adc(mf, level=level, nroots=3,
-                                    route='spinorbital', spin='singlet')[0],
+                                    route='spinorbital', spin='singlet', numerics=Numerics())[0],
     }
     for name, e in runs.items():
         assert np.abs(np.sort(e) - ref).max() < 1e-6, name
@@ -48,9 +49,9 @@ def test_routes_agree_and_match_pyscf(atom, level, method):
 def test_triplet_channel_agrees_across_routes(atom):
     mol = gto.M(atom=atom, basis='sto-3g', verbose=0)
     mf = scf.RHF(mol).run()
-    a = solve_ee_adc(mf, level='adc3', nroots=3, spin='triplet')[0]
+    a = solve_ee_adc(mf, level='adc3', nroots=3, spin='triplet', numerics=Numerics())[0]
     b = solve_ee_adc(mf, level='adc3', nroots=3, spin='triplet',
-                     route='spinorbital')[0]
+                     route='spinorbital', numerics=Numerics())[0]
     assert np.abs(np.sort(a) - np.sort(b)).max() < 1e-6
 
 
@@ -62,8 +63,8 @@ def test_default_df_is_within_fitting_error(atom):
     from going unnoticed."""
     mol = gto.M(atom=atom, basis='sto-3g', verbose=0)
     mf = scf.RHF(mol).run()
-    ref = solve_ee_adc(mf, level='adc3', nroots=3, spin='singlet')[0]
-    got = solve_ee_adc(mf, level='adc3', nroots=3, spin='singlet', df=True)[0]
+    ref = solve_ee_adc(mf, level='adc3', nroots=3, spin='singlet', numerics=Numerics())[0]
+    got = solve_ee_adc(mf, level='adc3', nroots=3, spin='singlet', df=True, numerics=Numerics())[0]
     d = np.abs(np.sort(got) - np.sort(ref)).max()
     assert d < 0.05, d
     assert d > 0, 'default DF should not be bit-identical to dense integrals'
@@ -73,11 +74,11 @@ def test_bad_options_raise():
     mol = gto.M(atom=ATOMS[0], basis='sto-3g', verbose=0)
     mf = scf.RHF(mol).run()
     with pytest.raises(ValueError):
-        solve_ee_adc(mf, level='adc3', route='spinorbital', df=True)
+        solve_ee_adc(mf, level='adc3', route='spinorbital', df=True, numerics=Numerics())
     with pytest.raises(ValueError):
-        solve_ee_adc(mf, level='adc3', spin='doublet')
+        solve_ee_adc(mf, level='adc3', spin='doublet', numerics=Numerics())
     with pytest.raises(ValueError):
-        solve_ee_adc(mf, level='adc5')
+        solve_ee_adc(mf, level='adc5', numerics=Numerics())
 
 
 def test_every_route_returns_the_convergence_flags(monkeypatch):
@@ -95,7 +96,7 @@ def test_every_route_returns_the_convergence_flags(monkeypatch):
     for name, kw in routes.items():
         kw = dict(kw)
         m = kw.pop('mf', mf)
-        r = solve_ee_adc(m, level='adc2', nroots=3, matrix_free=False, **kw)
+        r = solve_ee_adc(m, level='adc2', nroots=3, matrix_free=False, **kw, numerics=Numerics())
         assert r.converged.shape == (3,) and r.converged.all(), name
     real = ee_driver.solve_symmetric
 

@@ -46,7 +46,7 @@ from src.Base.pyscf.pyscf_interface import auxmol_of, response_kernel
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.common.df_amplitudes import (PAIR, amplitude_fock,
                                                       doubles_denominator, singlet_pairs)
-from src.Base.factorization.distributed_df import correlation_metric_mode, rank0_metric_factor
+from src.Base.factorization.distributed_df import auxmol_metric_mode, rank0_metric_factor
 from src.Base.factorization.isdf_jk import interpolated_exchange
 from src.gradients.df_assembly import fit_coefficients, two_electron_skeleton_df
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
@@ -59,27 +59,28 @@ class RIFactors:
     """Whole RI factors of every MO pair in one fit: J (nmo, nmo, naux)
     = (pq|P), V the metric, X = L^-1 (V = L L^T), B = J X^T."""
 
-    def __init__(self, mol, mf, auxbasis):
+    def __init__(self, mol, mf, auxbasis, numerics=None):
         self.auxmol = pyscf_df.addons.make_auxmol(mol, auxbasis)
         J = pyscf_df.incore.aux_e2(mol, self.auxmol, intor='int3c2e', aosym='s1')
         J = J.reshape(mol.nao, mol.nao, self.auxmol.nao)
         C = np.asarray(mf.mo_coeff)
         self.J = np.einsum('mp,nq,mnP->pqP', C, C, J, optimize=True)
-        self.V, self.X = whitening(self.auxmol)
+        self.V, self.X = whitening(self.auxmol, numerics)
         self.B = np.einsum('pqQ,PQ->pqP', self.J, self.X, optimize=True)
 
 
-def whitening(auxmol):
+def whitening(auxmol, numerics=None):
     """(V, X) of the auxiliary metric V: X = L^-1 for V = L L^T, or, where V
     has an eigenvalue below the eigen-replacement's cut, that replacement, the
-    one the energy's fit takes (`distributed_df.correlation_metric_mode`,
+    one the energy's fit takes (`distributed_df.auxmol_metric_mode`,
     `correlation_df`): X then has one row per kept eigenvector, and X^T X is
     the pseudo-inverse of V. Over the current region's ranks the choice and
-    the factor are rank 0's (`rank0_metric_factor`), a collective every rank
-    calls."""
+    the factor are rank 0's (`rank0_metric_factor`, on the run's `numerics`),
+    a collective every rank calls."""
     V = auxmol.intor('int2c2e')
-    mode = correlation_metric_mode(auxmol, current_comm())
-    low, mode = rank0_metric_factor(auxmol, auxmol, mode=mode)
+    mode = auxmol_metric_mode(auxmol, current_comm())
+    low, mode = rank0_metric_factor(auxmol, auxmol, mode=mode,
+                                    numerics=numerics)
     if mode == 'eig':
         return V, low
     return V, scipy.linalg.solve_triangular(low, np.eye(low.shape[0]), lower=True)
@@ -188,7 +189,8 @@ def correlation_force(mol, mf, ri, gamma0, Gam, nf, Y_extra=None, numerics=None,
     jk_fit(mf)                     # refuses a mean field with no JK fit
     auxjk = auxmol_of(mf, mol)
     fjk = fitted_fock_skeleton(mol, auxjk, gamma_ao, 2.0 * Co @ Co.T,
-                               occ=np.sqrt(2.0) * Co, exchange=1.0)
+                               occ=np.sqrt(2.0) * Co, exchange=1.0,
+                               numerics=numerics)
     Gs = 0.5 * (Gam + Gam.transpose(1, 0, 2))
     G3 = 0.5 * np.einsum('pqP,PQ->pqQ', Gs, ri.X, optimize=True)
     G2 = np.einsum('pqP,pqQ->PQ', fit_coefficients_whitened(ri.J, ri.V, ri.X), G3, optimize=True)
@@ -203,7 +205,7 @@ def mp2_density(mf, mol, frozen, auxbasis, numerics=None, flags=None, scaling=No
     d E_MP2 / d h_pq; numerics, flags and scaling as mp2_force's."""
     jk_fit(mf)                     # refuses a mean field with no JK fit
     nocc = mol.nelectron // 2
-    ri = RIFactors(mol, mf, auxbasis)
+    ri = RIFactors(mol, mf, auxbasis, numerics)
     e2, gamma, Gam = mp2_pieces(ri.B, mf.mo_energy, frozen, nocc, scaling)
     gamma = relax(mf, mol, ri.B, gamma, Gam, frozen, None, numerics, flags).gamma
     return e2, gamma
@@ -222,7 +224,7 @@ def mp2_force(mf, mol, frozen, auxbasis, excited=None, numerics=None, flags=None
     jk_fit(mf)                     # refuses a mean field with no JK fit
     C = np.asarray(mf.mo_coeff)
     nmo, nocc = C.shape[1], mol.nelectron // 2
-    ri = RIFactors(mol, mf, auxbasis)
+    ri = RIFactors(mol, mf, auxbasis, numerics)
     e2, gamma, Gam = mp2_pieces(ri.B, mf.mo_energy, frozen, nocc, scaling)
     Y_extra = extra = None
     if excited is not None:
@@ -230,4 +232,4 @@ def mp2_force(mf, mol, frozen, auxbasis, excited=None, numerics=None, flags=None
         gamma, Gam = gamma + g1, Gam + G1
     fc, gam, asym = correlation_force(mol, mf, ri, gamma, Gam, frozen, Y_extra,
                                       numerics, flags)
-    return mean_field_skeleton_force(mf) + fc, (e2, gam, asym, extra)
+    return mean_field_skeleton_force(mf, numerics) + fc, (e2, gam, asym, extra)

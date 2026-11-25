@@ -39,6 +39,7 @@ from src.Base.numerics.constants import (ATOMIC_TIME_SECONDS,
                                          RATE_FC_LAMBDA_RATIO_MAX,
                                          RATE_LAMBDA_REMAINDER_MIN_MEV,
                                          RATE_MLJ_N_MAX,
+                                         RATE_PROMOTING_MODES_SHOWN,
                                          RATE_THERMAL_WINDOW_KT,
                                          SPEED_OF_LIGHT_AU, TRIPLET_SUBLEVELS)
 from src.properties.band_shape import vibronic_band_grid
@@ -62,7 +63,12 @@ class Minimum:
     dv_dq, omega_promoting: |d<emitter|H_SO|reservoir>/dq_k| on dimensionless
         modes at this geometry and those modes' frequencies, both Hartree;
         None for a Condon-only crossing.
-    dv_dq_paths: name -> |dV/dq_k| of each contribution, for the record only.
+    dv_dq_paths: name -> |dV/dq_k| of each contribution, for the record only
+        (the complete derivative's parts under herzberg_teller_model
+        'complete', else the second-order paths).
+    up_dv_dq, up_dv_dq_paths: the same of <emitter|H_SO|T(n+1)>, the triplet
+        above the reservoir (the T2 channel's element), on the same modes;
+        None: that channel is Condon only.
     emission, dipole, f_osc: the emitter's energy, transition dipole and
         oscillator strength here (the S1 minimum's are the emission's).
     e_ground: the ground state's total energy here, Hartree, on the surface
@@ -77,6 +83,9 @@ class Minimum:
     dv_dq: np.ndarray = None
     omega_promoting: np.ndarray = None
     dv_dq_paths: dict = None
+    up_dv_dq: np.ndarray = None
+    up_dv_dq_paths: dict = None
+    ht_model: str = None
     emission: float = None
     dipole: np.ndarray = None
     f_osc: float = None
@@ -225,7 +234,8 @@ def spin_vibronic_rate(delta_e, v0, dv_dq, omega_promoting, rho_fc,
     rho_fc: callable dE -> Hartree^-1. Pass `fc_weighted_dos` bound to the
     spectrum, or a Marcus/MLJ rho if that is the comparison being made.
 
-    Returns (k_total, k_condon, k_herzberg_teller) in s^-1.
+    Returns (k_total, k_condon, k_herzberg_teller) in s^-1; each promoting
+    mode's part of k_herzberg_teller is `ht_by_mode`'s.
     """
     kt = thermal_energy(1.0, temperature)
     dv = np.atleast_1d(np.asarray(dv_dq, float))
@@ -242,6 +252,21 @@ def spin_vibronic_rate(delta_e, v0, dv_dq, omega_promoting, rho_fc,
         k_ht += golden_rule(dvk * np.sqrt(0.5 * nk),
                             rho_fc(float(delta_e) - float(wk)))
     return k_c + k_ht, k_c, k_ht
+
+
+def ht_by_mode(delta_e, dv_dq, omega_promoting, rho_fc, temperature):
+    """Each promoting mode's part of the Herzberg-Teller rate of
+    `spin_vibronic_rate` (its two one-quantum channels), s^-1, (nmode,)."""
+    kt = thermal_energy(1.0, temperature)
+    dv = np.atleast_1d(np.asarray(dv_dq, float))
+    w = np.atleast_1d(np.asarray(omega_promoting, float))
+    n = bose(w, kt)
+    return np.array([
+        golden_rule(dvk * np.sqrt(0.5 * (nk + 1.0)),
+                    rho_fc(float(delta_e) + float(wk)))
+        + golden_rule(dvk * np.sqrt(0.5 * nk),
+                      rho_fc(float(delta_e) - float(wk)))
+        for dvk, wk, nk in zip(dv, w, n)])
 
 
 def internal_conversion_rate(delta_e, d_modes, omega, rho_fc, temperature):
@@ -571,7 +596,9 @@ def manifold_crossings(at, initial, final, e_initial, e_final, rho,
     states within RATE_THERMAL_WINDOW_KT k_B T of the lowest are Boltzmann
     populated; every final state up to that window above the higher of
     e_initial and e_final is a channel, Condon only with its own
-    <S_n|H_SO|T_m> at `at`. 'complete' is False where a computed root of that
+    <S_n|H_SO|T_m> at `at`, but for the emitter and the triplet above the
+    reservoir, which takes its Herzberg-Teller term too where `at` carries
+    its derivative (`Minimum.up_dv_dq`). 'complete' is False where a computed root of that
     spin lies within its window bound and the next, uncomputed one could too,
     or where a state has no level under the rule: the sum is then a lower
     bound.
@@ -587,6 +614,10 @@ def manifold_crossings(at, initial, final, e_initial, e_final, rho,
             return None
         return abs(float(socme[row, col]))
 
+    # the emitter and the triplet above the reservoir: Herzberg-Teller too
+    # where `at` carries that element's derivative (`Minimum.up_dv_dq`)
+    up = f'T{_root_number(at.reservoir) + 1}'
+    up_ht = at.up_dv_dq is not None
     lev_i, skip_i = state_levels(at, initial, e_initial, gaps)
     lev_f, skip_f = state_levels(at, final, e_final, gaps)
     up_i = {lab: e - e_initial for lab, e in lev_i.items()}
@@ -607,15 +638,22 @@ def manifold_crossings(at, initial, final, e_initial, e_final, rho,
             if v is None:
                 missing.append(f'{a}->{b}')
                 continue
+            up_pair = up_ht and {a, b} == {at.emitter, up}
             if (a, b) == (initial, final):
                 k = k_reference
+            elif up_pair:
+                k = spin_vibronic_rate(
+                    de, v / np.sqrt(average),
+                    np.asarray(at.up_dv_dq, float) / np.sqrt(average),
+                    at.omega_promoting, rho, temperature)[0]
             else:
                 k = spin_vibronic_rate(de, v / np.sqrt(average), [], [], rho,
                                        temperature)[0]
             pairs.append({'pair': f'{a}->{b}', 'p_initial': weight[a] / z,
                           'dE_eV': de * HARTREE_TO_EV,
                           'v_cm': v * HARTREE_TO_CM,
-                          'herzberg_teller': (a, b) == (initial, final),
+                          'herzberg_teller': ((a, b) == (initial, final)
+                                              or up_pair),
                           'k': k})
             k_eff += weight[a] / z * k
     return {'window_kT': RATE_THERMAL_WINDOW_KT, 'gap_rule': gaps.rule,
@@ -756,7 +794,60 @@ def rate_table(s1, t1, e0, omega, s_isc, temperature, lambda_env, s_ic=None,
                          temperature))
     out['numerical_flags'] = ({'fc_integrand_not_decayed': dens.not_decayed}
                               if dens.not_decayed else {})
+    out['channel_models'] = CHANNEL_MODELS
+    out['herzberg_teller_model'] = herzberg_teller_model(s1.ht_model, t1.ht_model)
     return out
+
+
+#: What every Herzberg-Teller term of the table is, written into it: the
+#: derivative of a spin-orbit element as a sum over two second-order paths
+#: (`spin_vibronic.spin_vibronic_coupling`), which is the derivative only
+#: where one path state lies close to its partner; elsewhere the paths left
+#: out can cancel much of it, so the Condon and Condon + Herzberg-Teller
+#: rates stand side by side.
+HT_MODEL = ('two-path truncated: the derivative of the element through the next '
+            'singlet and the next triplet only, unconverged where no path '
+            'state is near-degenerate (the Condon rate stands beside it)')
+
+#: The same where both minima hold the elements' complete derivatives
+#: (`spin_vibronic.complete_derivatives`): the amplitude response over the
+#: whole pair space, the orbitals' and the operator's terms.
+HT_MODEL_COMPLETE = ('complete: the element\'s own nuclear derivative (the '
+                     'amplitude response over the whole pair space, the '
+                     'orbital and the operator terms, the operator\'s a '
+                     'Richardson difference at the fixed density; the Condon '
+                     'rate stands beside it)')
+
+
+def herzberg_teller_model(*models):
+    """`HT_MODEL_COMPLETE` where every minimum's derivative model is
+    'complete', `HT_MODEL` otherwise (a minimum with none, or the two-path
+    sums)."""
+    return (HT_MODEL_COMPLETE if models and all(m == 'complete' for m in models)
+            else HT_MODEL)
+
+#: What each rate of `rate_table` is built from, written into every table:
+#: the S1 <-> T1 and S1 <-> T2 crossings carry a Herzberg-Teller term where
+#: the minima hold the derivatives; the other manifold pairs and T1 -> S0 are
+#: Condon only.
+CHANNEL_MODELS = {
+    'ISC S1->T1': 'Condon + Herzberg-Teller, <S1|H_SO|T1> and its derivative '
+                  'at the S1 minimum',
+    'RISC T1->S1': 'Condon + Herzberg-Teller, <S1|H_SO|T1> and its '
+                   'derivative at the T1 minimum, averaged over the T1 '
+                   'sublevels',
+    'k_risc_t2, k_isc_t2': 'Condon + Herzberg-Teller, <S1|H_SO|T2> and its '
+                           'derivative (through S2 and T1) at the T1 '
+                           'minimum (RISC, averaged over the T2 sublevels) '
+                           'and at the S1 minimum (ISC)',
+    'manifold': 'Condon + Herzberg-Teller for S1 <-> T1 and S1 <-> T2, '
+                'Condon only for every other pair',
+    'k_nr_t1': 'Condon only, <S0|H_SO|T1> at the T1 minimum (no '
+               'Herzberg-Teller term)',
+    'k_ic': 'the S0-S1 derivative coupling at the S1 minimum, every mode '
+            'promoting',
+    'k_r': 'Condon, the emission energy and transition dipole at the S1 '
+           'minimum'}
 
 
 class _Densities:
@@ -805,9 +896,13 @@ def _crossing_rows(crossings, rho, lam_rule, s_sum, om_eff, temperature):
         k_ht, k_c, k_h = spin_vibronic_rate(
             de, v / np.sqrt(average), dv / np.sqrt(average),
             [] if condon else at.omega_promoting, rho, temperature)
+        # the modes of a Herzberg-Teller rate that is there to rank
+        top = (None if condon or not k_h > 0.0 else promoting_modes(
+            ht_by_mode(de, dv / np.sqrt(average), at.omega_promoting, rho,
+                       temperature), at.omega_promoting, k_h))
         fc = fc_lambda_guard(lam_rule, lam)
         if fc['status'] == 'refused':
-            k_ht = k_c = k_h = None
+            k_ht = k_c = k_h = top = None
         channels[name] = {
             'v_condon_cm': v * HARTREE_TO_CM,
             'initial_sublevel_average': average,
@@ -817,8 +912,20 @@ def _crossing_rows(crossings, rho, lam_rule, s_sum, om_eff, temperature):
             **marcus_rows(v / np.sqrt(average), de, lam, s_sum, om_eff,
                           temperature),
             'fc_lambda': fc,
-            'A3_fc_condon': k_c, 'A4_fc_condon_ht': k_ht, 'A4_ht_part': k_h}
+            'A3_fc_condon': k_c, 'A4_fc_condon_ht': k_ht, 'A4_ht_part': k_h,
+            'ht_promoting_modes': top}
     return channels
+
+
+def promoting_modes(per_mode, omega, k_ht, n_top=RATE_PROMOTING_MODES_SHOWN):
+    """The `n_top` modes that carry most of a Herzberg-Teller rate `k_ht`:
+    [{'omega_cm', 'share'}] by `per_mode` part, largest first (share of
+    k_ht; None where k_ht is zero)."""
+    per_mode = np.asarray(per_mode, float)
+    order = np.argsort(-per_mode, kind='stable')[:n_top]
+    return [{'omega_cm': float(np.asarray(omega, float)[k] * HARTREE_TO_CM),
+             'share': (float(per_mode[k] / k_ht) if k_ht > 0 else None)}
+            for k in order]
 
 
 #: The entries of `_decay_rows` the kinetics read and the table does not keep.
@@ -843,7 +950,7 @@ def _decay_rows(s1, t1, e0, e_s1, e_t1, col_t, omega, dens, s_ic, d_ic, s_t,
                 e0 - e_s1, d_ic, omega, dens.rho_of(s_ic, 'S0-S1'),
                 temperature)
             top = [float(omega[k] * HARTREE_TO_CM)
-                   for k in np.argsort(-per_mode)[:3]]
+                   for k in np.argsort(-per_mode)[:RATE_PROMOTING_MODES_SHOWN]]
     v_t0 = abs(float(np.asarray(t1.socme)[0, col_t]))
     k_nr_t, t0_fc = None, None
     if s_t is not None:
@@ -864,10 +971,15 @@ def _t2_rows(s1, t1, e_s1, e_t1, row_s, col_s, row_t, col_t, channels, rho,
              temperature):
     """T2 at the T1 minimum (vertically above T1 there), on the S1 <-> T1
     Franck-Condon spectrum: the thermally activated channel, refused with
-    either crossing's Franck-Condon row; 'de_t2t1' (Hartree) is what the
-    kinetics read."""
+    either crossing's Franck-Condon row. Each direction reads its element at
+    its initial minimum (RISC T2 -> S1 at the T1 minimum, averaged over the
+    T2 sublevels; ISC S1 -> T2 at the S1 minimum), Condon plus the
+    Herzberg-Teller term of the element's derivative where the minimum
+    carries one (`Minimum.up_dv_dq`), with its promoting modes;
+    'de_t2t1' (Hartree) is what the kinetics read."""
     t2_name = f'T{col_t + 2}'
     de_t2t1 = v_s1t2_t = k_risc_t2 = k_isc_t2 = None
+    rows = {}
     t2_refused = [name for name, ch in channels.items()
                   if ch['fc_lambda']['status'] == 'refused']
     if t2_name in t1.energy:
@@ -876,16 +988,33 @@ def _t2_rows(s1, t1, e_s1, e_t1, row_s, col_s, row_t, col_t, channels, rho,
         v_s1t2_t = abs(float(np.asarray(t1.socme)[row_t, col_t + 1]))
         v_s1t2_s = abs(float(np.asarray(s1.socme)[row_s, col_s + 1]))
     if t2_name in t1.energy and not t2_refused:
-        k_risc_t2 = spin_vibronic_rate(
-            e_s1 - e_t2, v_s1t2_t / np.sqrt(TRIPLET_SUBLEVELS), [], [], rho,
-            temperature)[0]
-        k_isc_t2 = spin_vibronic_rate(e_t2 - e_s1, v_s1t2_s, [], [], rho,
-                                      temperature)[0]
+        for name, at, de, v, average in (
+                ('RISC T2->S1', t1, e_s1 - e_t2, v_s1t2_t, TRIPLET_SUBLEVELS),
+                ('ISC S1->T2', s1, e_t2 - e_s1, v_s1t2_s, 1)):
+            condon = at.up_dv_dq is None
+            dv = [] if condon else np.asarray(at.up_dv_dq, float)
+            k, k_c, k_h = spin_vibronic_rate(
+                de, v / np.sqrt(average), dv / np.sqrt(average),
+                [] if condon else at.omega_promoting, rho, temperature)
+            rows[name] = {
+                'v_condon_cm': v * HARTREE_TO_CM, 'dE_eV': de * HARTREE_TO_EV,
+                'initial_sublevel_average': average,
+                'dv_dq_rms_cm': None if condon else rms_cm(dv),
+                'dv_dq_rms_by_path_cm': {
+                    path: rms_cm(x) for path, x in
+                    (at.up_dv_dq_paths or {}).items()},
+                'condon': k_c, 'condon_ht': k, 'ht_part': k_h,
+                'ht_promoting_modes': (None if condon or not k_h > 0.0
+                                       else promoting_modes(
+                    ht_by_mode(de, dv / np.sqrt(average), at.omega_promoting,
+                               rho, temperature), at.omega_promoting, k_h))}
+        k_risc_t2 = rows['RISC T2->S1']['condon_ht']
+        k_isc_t2 = rows['ISC S1->T2']['condon_ht']
     return dict(
         dE_T2T1_vertical_eV=(None if de_t2t1 is None
                              else de_t2t1 * HARTREE_TO_EV),
         v_s1t2_cm=None if v_s1t2_t is None else v_s1t2_t * HARTREE_TO_CM,
-        k_risc_t2=k_risc_t2, k_isc_t2=k_isc_t2,
+        k_risc_t2=k_risc_t2, k_isc_t2=k_isc_t2, t2_channels=rows,
         t2_status=('absent' if t2_name not in t1.energy
                    else 'refused' if t2_refused else 'computed'),
         t2_refused_by=t2_refused, de_t2t1=de_t2t1)

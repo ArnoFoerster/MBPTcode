@@ -176,16 +176,16 @@ def twice(rounds_of):
 
 
 def wrong_owner(ranges_of):
-    """A round's rows sent one rank along: rank j gets frequency j + 1's."""
-    def planted(n, nrows, size):
-        ranges = ranges_of(n, nrows, size)
-        return ranges[1:n] + ranges[:1] + ranges[n:]
+    """A round's rows sent one owner along: the owner of slot j gets slot
+    j + 1's frequency."""
+    def planted(owners, nrows, size):
+        return ranges_of(owners[-1:] + owners[:-1], nrows, size)
     return planted
 
 
 @pytest.mark.parametrize('name, plant', [
     ('frequency_rounds', skip_one), ('frequency_rounds', twice),
-    ('round_ranges', wrong_owner)])
+    ('slot_ranges', wrong_owner)])
 def test_a_planted_round_defect_fails(water, monkeypatch, name, plant):
     """The forward's roots and wc move, or the root search refuses the
     screening it was handed (`ResidueRefused`, `QPRootNotConverged`: no

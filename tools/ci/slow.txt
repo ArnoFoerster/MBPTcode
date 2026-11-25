@@ -1,10 +1,12 @@
 pytest test_adaptive_qp_set.py
 script test_adc3.py
 pytest test_adjoint_grid_tiles.py
+pytest test_qp_set_by_rows.py
 pytest test_ao_product_isdf_k.py
 pytest test_autograd_oracle.py   # torch oracle, skips without torch
 pytest test_band_shape.py
 pytest test_body_fixed_frames.py
+pytest test_linear_frames.py
 pytest test_bse_force_residual_quick.py
 pytest test_bse_force_residual_tolerance.py
 pytest test_bse_grid_adjoint.py
@@ -17,6 +19,7 @@ pytest test_chain_row_fit_adjoint.py
 pytest test_chain_sliced_factors.py
 pytest test_conformer_space.py
 pytest test_conformers.py
+pytest test_coupling_gap_undefined.py
 pytest test_davidson_preconditioner.py
 pytest test_dense_qp_roots.py
 pytest test_dense_surfaces.py
@@ -83,7 +86,9 @@ script test_pbc_self_energy.py
 pytest test_pbc_solvent_screening.py
 pytest test_pbc_wav.py
 pytest test_pcm_bilinear_gradient.py
-pytest test_photophysics_scheme_b_run.py
+pytest test_photophysics_scheme_b_forces.py
+pytest test_photophysics_scheme_b_saddle.py
+pytest test_photophysics_scheme_b_stages.py
 pytest test_polarizable_sites_shift.py
 pytest test_probe_after_davidson.py
 pytest test_production_walk_gate.py
@@ -91,11 +96,13 @@ pytest test_properties.py
 pytest test_qp_energy_assembly.py
 pytest test_qp_energy_assembly_quick.py
 pytest test_qp_solve_memory.py
+pytest test_explicit_residues_over_ranks.py
 pytest test_qp_states_over_ranks.py
 pytest test_quasiparticle_character.py
 pytest test_range_separated_exchange.py
 pytest test_rpa_bse_surface.py
 pytest test_rpa_ground_state.py
+pytest test_s0_declared_ground.py
 pytest test_scf_convergence.py
 pytest test_scf_frozen_pair_layout.py
 pytest test_separable_factors_grid_keywords.py
@@ -109,6 +116,7 @@ pytest test_solvated_chain.py
 pytest test_solvated_rpa_energy.py
 pytest test_sop_force_follows_its_energy.py
 pytest test_sop_force_quick.py
+pytest test_span_count_held.py
 pytest test_spin_vibronic_formaldehyde.py
 pytest test_state_pair_force_distributed_ks.py
 pytest test_surface_comm.py
@@ -134,6 +142,7 @@ pytest test_davidson_warm_start.py
 # Placed by the 60 s rule on full-suite wall times on a cluster node (2 threads per lane): 60 s or more
 pytest test_ee_adc_fold_block.py
 pytest test_qp_hamiltonian.py
+pytest test_qp_root_hidden_d34.py
 pytest test_walk_checkpoint.py
 # test_classical_state_specific: 59 s on a cluster node (on the line), 72 s on a workstation, so slow
 pytest test_classical_state_specific.py
@@ -163,6 +172,8 @@ pytest test_host_medium_loops.py
 pytest test_scs_adc2_solvation.py
 # the ADC(2) solvent arms (ss+lr, ss): FD forces, stationarity, arm checks (about 85 s on the workstation)
 pytest test_adc2_lr_arms.py
+# the solvated driver's T1 walk from a given start reaches the S0-nudge minimum (formaldehyde ADC(2) cc-pVDZ, gas and toluene)
+pytest test_solvated_walk_start_walks.py
 pytest test_generated_committed.py   # regenerates the committed CC, MPn and QDPT modules (pdaggerq; ~8 min)
 # Faddeev-ADC(4): slow by the 60 s rule (workstation: test_faddeev_adc4 ~4 min, test_faddeev_adc4_restricted ~3 min and test_adc4_scale_walls ~2 min on LiH/STO-3G; the complete settings are the _full twins in heavy.txt)
 pytest test_faddeev_adc4.py
@@ -171,6 +182,7 @@ pytest test_adc4_scale_walls.py
 pytest test_distributed_fit.py
 pytest test_tadf_rank_paths.py
 pytest test_isdf_mean_field_gradient.py
+pytest test_isdfk_jkfit_heavy_core.py  # ISDF-K on -jkfit: Se/S def2-TZVPP SCFs and finite differences, about 4 min
 pytest test_one_fit_adjoint.py
 pytest test_adc5_archive_pins.py  # needs the ADC(5) runtime; skips without it
 pytest test_adc5_decoupling_laplace.py  # needs the ADC(5) runtime; skips without it
@@ -181,3 +193,14 @@ script test_ee_dbse2_ri_fold.py
 script test_ee_dbse2_fold.py
 # Placed by the 60 s rule on workstation wall times (2 threads): test_ee_ri_flip 136 s
 script test_ee_ri_flip.py
+pytest test_qp_offdiagonal_window.py
+pytest test_qp_blend_pair_unit.py
+pytest test_b_vertical_at_input.py
+pytest test_qp_switch.py
+pytest test_qp_switched_pair_tie.py
+pytest test_df_factorization.py
+pytest test_df_space_time.py
+pytest test_df_quasiparticle.py
+pytest test_df_frequency_chi0.py
+pytest test_df_bse.py
+pytest test_df_excited_state.py

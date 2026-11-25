@@ -8,10 +8,11 @@ geometry -- explicit inside the window, the scissor outside it. The bare
 mean-field eigenvalue outside the set (`outside='mean-field'`) and the
 mean-field diagonal (`at_mean_field`) are refused.
 
-WHAT THE SCISSOR IS. Water/cc-pVDZ, RHF/cc-pVDZ-ri, the default window
-(qp_set 3-6, so orbitals 0-2 and 7-23 outside). `calibrate_scissor` gives every
-outside orbital the correction of the explicit orbital nearest it in orbital
-energy, which on this set is two tiers:
+WHAT THE SCISSOR IS. Water/cc-pVDZ, RHF/cc-pVDZ-ri, the pinned set
+(`pinned_set`: qp_set 3-6, so orbitals 0-2 and 7-23 outside).
+`calibrate_scissor` gives every outside orbital the correction of the
+explicit orbital nearest it in orbital energy, which on this set is two
+tiers:
 
     occupied outside (0, 1, 2)     +0.9796 eV
     virtual outside (7 ... 23)     -0.3168 eV
@@ -45,7 +46,7 @@ from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
 from src.gradients.gwbse.surface_factory import potential_energy_surface
 from tests.pins import assert_pin, assert_same, recorded_blas
-from tests.isdf_test_grid import g1_numerics, g1_numerics_kw
+from tests.isdf_test_grid import g1_numerics, g1_numerics_d, g1_numerics_kw
 
 #: The directory holding the recorded baseline and the pins this file reads.
 GATES = pathlib.Path(__file__).resolve().parent
@@ -72,6 +73,15 @@ RECORD_BLAS = recorded_blas(BASELINE)
 PINS = json.loads(
     (GATES / 'one_fit_pins.json').read_text())['outside_scissor']
 PINS_BLAS = recorded_blas(GATES / 'one_fit_pins.json')
+
+
+def pinned_set(mol):
+    """The explicit set the pins and the two tiers were recorded on, HOMO-1
+    to LUMO+1: the gates here are about the scissor outside a set, not about
+    which set, so they hold one set fixed instead of the chain's default; on
+    the explicit residues and the diagonal scheme D they were recorded on."""
+    nocc = mol.nelectron // 2
+    return g1_numerics_d(mol, Numerics(qp={'window': tuple(range(nocc - 2, nocc + 2))}))
 
 
 def scf_factory(mol):
@@ -127,7 +137,7 @@ def test_the_chain_is_its_scissor_surface_bitwise(name, spin):
     assert recorded['status'] == 'ok'
     pins = PINS[f'{name}-{spin}']
     mol = molecule(name)
-    chain = ExcitedStateChain(mol, scf_factory, spin=spin, numerics=g1_numerics(mol))
+    chain = ExcitedStateChain(mol, scf_factory, spin=spin, numerics=pinned_set(mol))
     for label, entry in recorded['geometries'].items():
         pin = pins[label]
         at = mol if label == 'R0' else at_coords(mol, entry['atom_coords_bohr'])
@@ -153,10 +163,10 @@ def test_with_every_orbital_explicit_the_scissor_is_the_mean_field(water):
     mol, mf = water
     sciss = ExcitedStateChain(
         mol, scf_factory, mf=mf, numerics=g1_numerics(mol, Numerics(qp={'window': 'all'})))
-    shared = sciss.forward(mol, mf)[0]
+    shared = sciss.follower.forward(mol, mf)[0]
     assert sciss.resolved.outside_shift == {}
     # a second forward solves the roots again: to a few ulp, not bitwise
-    assert_same(sciss.forward(mol, mf)[0].eps_qp, shared.eps_qp,
+    assert_same(sciss.follower.forward(mol, mf)[0].eps_qp, shared.eps_qp,
                 quantity='energy', label='eps_qp')
 
 
@@ -170,8 +180,8 @@ def test_the_outside_orbitals_carry_the_calibrated_shift(water, spin):
     tiers are in this module's docstring.
     """
     mol, mf = water
-    sciss = ExcitedStateChain(mol, scf_factory, mf=mf, spin=spin, numerics=g1_numerics(mol))
-    shared = sciss.forward(mol, mf)[0]
+    sciss = ExcitedStateChain(mol, scf_factory, mf=mf, spin=spin, numerics=pinned_set(mol))
+    shared = sciss.follower.forward(mol, mf)[0]
     eps, eps_qp = shared.eps, shared.eps_qp
     qp_set = [int(p) for p in sciss.resolved.qp_set]
     roots = {p: float(eps_qp[p]) for p in qp_set}
@@ -273,12 +283,12 @@ def test_the_entry_point_asks_for_the_scissor_and_records_it(water):
     surface = potential_energy_surface(mol, scf_factory,
                                        ground_state=GroundState('dft', 'hf'),
                                        excitation=Excitation('singlet'),
-                                       chi0='space-time')
+                                       chi0='space-time', numerics=Numerics())
     assert surface.realization.outside_treatment == 'scissor'
     direct = ExcitedStateChain(
         mol, scf_factory, spin='singlet', state=0,
         numerics=g1_numerics(mol, Numerics(isdf={'counts': surface.counts, 'n_start': surface.n_start},
-                                           qp={'window': surface.realization.qp_explicit, 'scissor': 'calibrate', 'residue_route': 'explicit'},
+                                           qp={'window': surface.realization.qp_explicit, 'scissor': 'calibrate', 'residue_route': 'sop'},
                                            bse={'solver': 'dense'})))
     assert_same(surface.total_energy(), direct.total_energy(),
                 quantity='energy', label='total energy')

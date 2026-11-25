@@ -21,6 +21,7 @@ from src.properties.excitations import (SurfaceSpec, adiabatic_energy,
                                         ground_surface_of, surface_of)
 from src.gradients.gwbse.surface_factory import potential_energy_surface
 from tests.reference_scf import rhf_df_differentiable
+from src.Base.numerics.numerics import Numerics
 
 BASIS = 'cc-pvdz'
 NTAU_W = 14
@@ -29,7 +30,9 @@ NTAU_W = 14
 def spec(ntau_w):
     return SurfaceSpec(GroundState('rpa', 'hf'), chi0='space-time',
                        factorization='isdf', qp_states=QPStates('all'),
-                       numerics=numerics_of({'grid_accuracy': 'G1', 'ntau_w': ntau_w}))
+                       residues='explicit',
+                       numerics=numerics_of({'grid_accuracy': 'G1', 'ntau_w': ntau_w,
+                                             'qp_hamiltonian': False, 'qp_switch': None}))
 
 
 @pytest.fixture(scope='module')
@@ -63,14 +66,16 @@ def test_adiabatic_energy_refuses_a_ground_surface_of_other_numerics(
 def test_a_mean_field_ground_surface_holds_no_numerics_and_is_not_refused(h2):
     dft = SurfaceSpec(GroundState('dft', 'hf'), chi0='space-time',
                       factorization='isdf', qp_states=QPStates('all'),
-                      numerics=numerics_of({'grid_accuracy': 'G1'}))
+                      residues='explicit',
+                      numerics=numerics_of({'grid_accuracy': 'G1',
+                                            'qp_hamiltonian': False, 'qp_switch': None}))
     excited = surface_of(dft, Excitation('singlet'), h2, rhf_df_differentiable)
     ground = ground_surface_of(dft, excited, h2, rhf_df_differentiable)
     assert numerics_identity(ground) is None
     excitations.refuse_other_numerics(excited, ground)
     with pytest.raises(TypeError, match='does not stand on a given Numerics'):
         potential_energy_surface(h2, rhf_df_differentiable, ground_state=GroundState('dft', 'hf'),
-                                 settings=surface_numerics(excited))
+                                 settings=surface_numerics(excited), numerics=Numerics())
 
 
 def test_a_given_numerics_on_another_grid_than_the_keywords_is_refused(

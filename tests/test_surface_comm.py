@@ -102,7 +102,7 @@ from src.gradients.surface import evaluate
 from tests.pins import assert_pin, assert_same, recorded_blas
 from src.gradients.gwbse.surface_factory import (potential_energy_surface,
                                                  reference_mean_field)
-from tests.isdf_test_grid import g1, g1_numerics, DUCHEMIN_BLASE_FIT, duchemin_blase
+from tests.isdf_test_grid import g1, g1_numerics, g1_numerics_d, DUCHEMIN_BLASE_FIT, duchemin_blase
 from tests.threads_helper import pyscf_one_thread  # noqa: F401  (fixture)
 from tests.molecules import WATER_ROUNDED
 
@@ -130,6 +130,10 @@ RECORD_MOVE = (1e-4, 3e-4)
 #: -75.94855664 Ha, the pin bitwise. The record sits 3.3e-4 Ha above it, over
 #: RECORD_MOVE, so it cannot be held.
 RETIRED_IN_RECORD = ('RPABSESurface[singlet]',)
+#: The explicit set the RPABSESurface[singlet] pin was recorded on (water,
+#: nocc 5: HOMO-1 to LUMO+1). The baseline is about the realization, not the
+#: set, so it holds one set fixed instead of the chain's default.
+PINNED_SET = (3, 4, 5, 6)
 
 BASIS = 'cc-pvdz'
 H2O = WATER_ROUNDED
@@ -228,8 +232,9 @@ def _r0(baseline, label):
 @pytest.mark.parametrize('label,build', [
     ('RPAGroundStateChain', lambda mol, f: RPAGroundStateChain(mol, f, numerics=Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'counts': g1(mol)}))),
     ('RPABSESurface[singlet]',
-     lambda mol, f: RPABSESurface(mol, f, spin='singlet', numerics=duchemin_blase(g1_numerics(mol)))),
-    ('RPAQPSurface', lambda mol, f: RPAQPSurface(mol, f, numerics=duchemin_blase(g1_numerics(mol))))])
+     lambda mol, f: RPABSESurface(mol, f, spin='singlet', numerics=duchemin_blase(g1_numerics_d(
+         mol, Numerics(qp={'window': PINNED_SET}))))),
+    ('RPAQPSurface', lambda mol, f: RPAQPSurface(mol, f, numerics=duchemin_blase(g1_numerics_d(mol))))])
 def test_serially_every_surface_is_the_baseline(baseline, baseline_water,
                                                 baseline_scf, label, build):
     recorded, pin = _r0(baseline, label), PINS[label]
@@ -290,7 +295,7 @@ def test_the_entry_point_builds_the_direct_surface_inside_the_context():
     def one_rank(comm):
         mol = own_water()
         dispatched = potential_energy_surface(
-            mol, chain_scf, ground_state=ground, excitation=excitation)
+            mol, chain_scf, ground_state=ground, excitation=excitation, numerics=Numerics())
         ex, gr = dispatched.excited, dispatched.ground
         direct = RPABSESurface(
             mol, chain_scf, spin='singlet', state=0, mf=gr.mf0,
@@ -318,7 +323,7 @@ def test_the_entry_point_refuses_a_comm_keyword(chi0, factorization):
         potential_energy_surface(own_water(), chain_scf,
                                  ground_state=GroundState('rpa', 'hf'),
                                  excitation=Excitation('singlet'), chi0=chi0,
-                                 factorization=factorization, comm=object())
+                                 factorization=factorization, comm=object(), numerics=Numerics())
 
 
 # --------------------------------------------------------------------- (d)
@@ -437,12 +442,12 @@ def chain_mean_field_elsewhere():
 
 
 def entry_point_reference():
-    return reference_mean_field(own_water(), perturbed_scf, None)
+    return reference_mean_field(own_water(), perturbed_scf, None, Numerics())
 
 
 def mean_field_surface():
     mol = own_water()
-    return MeanFieldSurface(mol, perturbed_scf).mean_field(mol)[1]
+    return MeanFieldSurface(mol, perturbed_scf, numerics=Numerics()).mean_field(mol)[1]
 
 
 @pytest.mark.parametrize('accept', [chain_given_mf, chain_mean_field_elsewhere,

@@ -93,6 +93,8 @@ import numpy as np
 from src.Base.numerics.constants import (EXCITED_SPIN_FACTOR, GROUND_SPIN_FACTOR,
                                          NUCLEAR_FD_STEP)
 from src.Base.geometry.geometry import displaced
+from src.Base.utils.finite_difference import (central_difference,
+                                              displaced_values)
 from src.Base.orbital_spaces import occupied_count
 from src.SingleReference.LinearResponse.linear_response import check_normalization
 from src.gradients.state_identity import (aligned_overlap, mo_overlap,
@@ -251,7 +253,7 @@ def derivative_couplings(source, mol=None, states=(0, 1), step=NUCLEAR_FD_STEP,
         """One displaced solve, aligned against the FIXED reference: nothing
         carries from one displacement to the next, so the 6 natm of them are
         independent and `map_fn` may spread them over a process pool."""
-        atom, axis, sign = job
+        (atom, axis), sign = job
         delta = np.zeros((mol.natm, 3))
         delta[atom, axis] = sign * step
         mfd, om, xd, yd = solve(displaced(mol, delta, crd))
@@ -262,21 +264,22 @@ def derivative_couplings(source, mol=None, states=(0, 1), step=NUCLEAR_FD_STEP,
         # swapped pair differenced by index is a gradient of neither.
         return s, np.asarray(om, float)[order], w, order
 
-    jobs = [(atom, axis, sign) for atom in range(mol.natm) for axis in range(3)
-            for sign in (-1.0, 1.0)]
-    runner = map if map_fn is None else map_fn
-    side = dict(zip(jobs, runner(displaced_side, jobs)))
+    side = displaced_values(
+        displaced_side,
+        [(atom, axis) for atom in range(mol.natm) for axis in range(3)],
+        signs=(-1.0, 1.0), runner=map if map_fn is None else map_fn)
     for atom in range(mol.natm):
         for axis in range(3):
             sides, energies = [], []
             for sign in (-1.0, 1.0):
-                s, om_tracked, w, order = side[(atom, axis, sign)]
+                s, om_tracked, w, order = side[((atom, axis), sign)]
                 weight = min(weight, w)
                 swaps += int(np.any(order != np.arange(nstates)))
                 sides.append(s)
                 energies.append(om_tracked)
-            d[:, :, atom, axis] = (sides[1] - sides[0]) / (2.0 * step)
-            d_omega[:, atom, axis] = (energies[1] - energies[0]) / (2.0 * step)
+            d[:, :, atom, axis] = central_difference(sides[1], sides[0], step)
+            d_omega[:, atom, axis] = central_difference(energies[1],
+                                                        energies[0], step)
 
     t_ref = mo_overlap(mol, mf0.mo_coeff, mol, mf0.mo_coeff)
     s_ref = state_overlap(t_ref, nocc, x_ref, y_ref, x_ref, y_ref)

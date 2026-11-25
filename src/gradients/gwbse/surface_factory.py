@@ -32,16 +32,20 @@ import numpy as np
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.numerics.constants import (BSE_SOLVERS, CONTINUATION_ROUTE,
                                          RESIDUE_ROUTES_ALL,
+                                         ISDF_AO_PRODUCTS,
+                                         ISDF_DEFAULT_TEST_SET,
                                          OUTSIDE_TREATMENTS,
                                          SURFACE_GRID_ACCURACY)
-from src.Base.numerics.numerics import (SECTIONS, Numerics, numerics_or_default,
-                                        require_same_section)
+from src.Base.numerics.numerics import (SECTIONS, Numerics, QPNumerics,
+                                        require_same_section,
+                                        required_numerics)
 from src.Base.declaration import (ChargedExcitation, Excitation,
                                   PhysicsMismatch, QPStates, SurfacePhysics)
 from src.environments.environment import environment_label
 from src.Base.environment_seam import NoEnvironment, resolve_environment
 from src.Base.geometry.geometry import elements_of
 from src.Base.orbital_spaces import occupied_count
+from src.Base.factorization.ao_product_fit import level_pivot_floor
 from src.Base.factorization.separable_ri import resolve_isdf_grid
 from src.Base.utils.parallel.mpi_grid import lockstep_mean_field
 from src.SingleReference.GW.qp_states import resolve_qp_states
@@ -51,13 +55,15 @@ from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state
                                                            ground_state_energy)
 from src.gradients.gwbse.dense_surfaces import (DenseBSESurface, DenseRPASurface,
                                                 QuasiparticleSurface)
+from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.reference_mean_field import converged_factory
 from src.gradients.gwbse.rpa_bse_surface import (MeanFieldQPSurface, RPABSESurface,
                                                  RPAQPSurface)
+from src.gradients.rpa.factor_chain import FrozenFactorization
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.mean_field_surface import MeanFieldSurface
-from src.gradients.surface import provides
+from src.gradients.surface import driven_chain, ground_half, provides
 
 #: How the polarizability is built. 'space-time' is the cubic imaginary-time
 #: route, 'dense-qb' the quasi-boson route that holds the whole (pq|rs),
@@ -114,7 +120,7 @@ EXCITED_READS = frozenset({'quadrature.ntau_gw', 'quadrature.ntau_w',
 #: (resolved here from the `solver` axis), the Davidson's cycle cap, guess
 #: count and preconditioner, and `bse.track` -- None follows a BSE state's
 #: root INDEX, a mode of ROOT_FOLLOWING the state
-#: (`ExcitedStateChain.tracked_state`).
+#: (`StateFollower.tracked_state`).
 CASIDA_READS = frozenset({'bse.solver', 'bse.max_cycle', 'bse.guess_factor',
                           'bse.preconditioner', 'bse.track'})
 
@@ -128,6 +134,13 @@ RPA_GROUND_READS = frozenset({'quadrature.ntau_rpa', 'quadrature.nfreq_rpa'})
 #: a neutral excitation's.
 CHAIN_QP_READS = GRID_READS | EXCITED_READS | WALK_READS
 CHAIN_BSE_READS = CHAIN_QP_READS | CASIDA_READS
+#: What the density-fitted excited-state row reads: the cubic row's choices
+#: without a grid, and the auxiliary basis it fits in.
+DF_CHAIN_BSE_READS = ((CHAIN_BSE_READS - GRID_READS)
+                      | frozenset({'isdf.auxbasis', 'isdf.basis'}))
+#: The density-fitted excited-state rows' chi0 axis, by the chain's mode:
+#: chi0 on the separable chain's time grid, or summed in frequency.
+DF_CHI0_MODES = {'space-time': 'time_grid', 'imagfrequency': 'frequency'}
 
 #: The fields this entry point resolves for the chain from its own axes
 #: (`residues`, `solver`, `qp_states`): a caller's object may hold them at
@@ -258,6 +271,7 @@ def realizing_classes():
     return {'DenseBSESurface': DenseBSESurface,
             'DenseRPASurface': DenseRPASurface,
             'ExcitedStateChain': ExcitedStateChain,
+            'DFExcitedStateChain': DFExcitedStateChain,
             'MeanFieldQPSurface': MeanFieldQPSurface,
             'MeanFieldSurface': MeanFieldSurface,
             'QuasiparticleSurface': QuasiparticleSurface,
@@ -383,8 +397,11 @@ def reads_field(row, where):
 
 def excited_kwargs(setup, row):
     """The keywords `ExcitedStateChain` takes this entry point's realization
-    through: its one `Numerics` (`chain_numerics`), and a partition an
-    earlier stage froze.
+    through: its one `Numerics` (`chain_numerics`), a partition an earlier
+    stage froze, and its factorization on the floor of its default pivot
+    count (`pivot_floor_of`, `FrozenFactorization`): the count an earlier
+    chain of the same walk grew to, so it is not grown again, or the floor
+    the declared accuracy level carries.
 
     The explicit quasiparticle set goes in as `qp.window`, which accepts a
     sequence of orbital indices: the declaration resolved once, on the
@@ -409,7 +426,32 @@ def excited_kwargs(setup, row):
     kw = {'numerics': chain_numerics(setup, row, route)}
     if 'qp_partition' in setup.options:
         kw['qp_partition'] = setup.options['qp_partition']
+    floor = pivot_floor_of(setup, row)
+    if floor is not None:
+        kw['factorization'] = FrozenFactorization(
+            setup.mol, kw['numerics'], pivot_floor=floor)
     return kw
+
+
+def pivot_floor_of(setup, row):
+    """The default pivot count the chain's factorization starts from: the
+    count an earlier chain of the same walk grew to (option 'pivot_floor'),
+    raised to the floor a named accuracy level carries
+    (`ao_product_fit.level_pivot_floor`). `chain_numerics` hands the chain
+    the level resolved to its counts, which carry no floor, so the declared
+    level's floor travels here. Only a row with an ISDF grid fitting the
+    AO products on the default count takes the level's floor: explicit
+    counts, an explicit pivot count and a density-fitted factor take none.
+    None where neither applies."""
+    grown = setup.options.get('pivot_floor')
+    isdf = setup.numerics.isdf
+    level = (level_pivot_floor(setup.mol, isdf.level)
+             if row.isdf_grid and isdf.pivot_points is None
+             and (isdf.test_set or ISDF_DEFAULT_TEST_SET) == ISDF_AO_PRODUCTS
+             else None)
+    if grown is None and level is None:
+        return None
+    return max(int(grown or 0), int(level or 0))
 
 
 def excited_numerics(chain):
@@ -426,10 +468,18 @@ def excited_numerics(chain):
         out['track'] = chain.track
     if chain.probe is not True:
         out['probe'] = chain.probe
-    if getattr(chain, 'outside_scissor', 'tiers') != 'tiers':
+    if chain.outside_scissor != 'tiers':
         out['outside_scissor'] = chain.outside_scissor
-    if getattr(chain, 'qp_hamiltonian', False):
+    if chain.qp_beyond_reach != 'explicit':
+        out['qp_beyond_reach'] = chain.qp_beyond_reach
+    if chain.qp_hamiltonian:
         out['qp_hamiltonian'] = True
+    if chain.qp_offdiagonal is not None:
+        out['qp_offdiagonal'] = chain.qp_offdiagonal
+        out['qp_offdiagonal_eta'] = chain.qp_offdiagonal_eta
+    if chain.qp_switch is not None:
+        out['qp_switch'] = list(chain.qp_switch)
+        out['qp_offdiagonal_eta'] = chain.qp_offdiagonal_eta
     return out
 
 
@@ -494,11 +544,34 @@ def build_excited_chain(row, setup):
     return chain, excited_numerics(chain)
 
 
+def build_df_excited_chain(row, setup):
+    """E_KS + Omega on the density-fitted factor (`DFExcitedStateChain`), chi0
+    on the row's axis (`DF_CHI0_MODES`). A factorization an earlier chain
+    grew (`pivot_floor`) is the separable chain's and is refused."""
+    if setup.options.get('pivot_floor') is not None:
+        raise ValueError('pivot_floor is the separable chain\'s grown pivot '
+                         'count; the density-fitted factor has no grid')
+    chain = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
+                    environment=setup.environment,
+                    state=setup.excitation.root - 1,
+                    spin=setup.excitation.spin,
+                    bse_tda=setup.excitation.kernel == 'bse-tda',
+                    chi0=DF_CHI0_MODES[row.chi0],
+                    **excited_kwargs(setup, row))
+    return chain, excited_numerics(chain)
+
+
 def build_dense_rpa(row, setup):
     """E_HF + E_c^dRPA on the dense quasi-boson route. It holds no settings
-    but the orbital-response solve of its force (`numerics_read_by`)."""
+    but the orbital-response solve of its force (`numerics_read_by`) and, on
+    the 'df' row, the auxiliary basis, read as `build_dense_bse` reads it, so
+    E_0 and the excited surface above it fit in one basis."""
+    kw = {}
+    if reads_field(row, 'isdf.auxbasis') \
+            and setup.numerics.isdf.auxbasis is not None:
+        kw['auxbasis'] = setup.numerics.isdf.auxbasis
     return row.cls(setup.mol, setup.scf_factory,
-                   numerics=numerics_read_by(row, setup.numerics)), {}
+                   numerics=numerics_read_by(row, setup.numerics), **kw), {}
 
 
 def build_dense_bse(row, setup):
@@ -532,10 +605,14 @@ def build_dense_qp(row, setup):
             'gas-phase surface, and an equilibrium-solvated ion needs a '
             "continuum; use the isdf row, ('rpa', 'ChargedExcitation', "
             "'space-time', 'isdf').")
+    kw = {}
+    if reads_field(row, 'isdf.auxbasis') \
+            and setup.numerics.isdf.auxbasis is not None:
+        kw['auxbasis'] = setup.numerics.isdf.auxbasis
     surface = row.cls(setup.mol, setup.scf_factory,
                       charge_change=setup.excitation.charge_change,
                       screening='rpa', orbital=setup.excitation.orbital,
-                      numerics=numerics_read_by(row, setup.numerics))
+                      numerics=numerics_read_by(row, setup.numerics), **kw)
     return surface, {}
 
 
@@ -549,7 +626,8 @@ def build_mean_field(row, setup):
     """
     own = isinstance(resolve_environment(setup.environment), NoEnvironment)
     return row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
-                   environment=setup.environment, own=own), {}
+                   environment=setup.environment, own=own,
+                   numerics=setup.numerics), {}
 
 
 @functools.lru_cache(maxsize=1)
@@ -568,10 +646,11 @@ def dispatch_table():
         Row('rpa', NO_EXCITATION, 'dense-qb', 'four-index',
             cls['DenseRPASurface'], frozenset(), build_dense_rpa),
         Row('rpa', NO_EXCITATION, 'dense-qb', 'df',
-            cls['DenseRPASurface'], frozenset(), build_dense_rpa),
+            cls['DenseRPASurface'], frozenset({'isdf.auxbasis'}),
+            build_dense_rpa),
         Row('rpa', 'Excitation', 'space-time', 'isdf',
             cls['RPABSESurface'], CHAIN_BSE_READS,
-            build_rpa_bse, options=frozenset({'qp_partition'}),
+            build_rpa_bse, options=frozenset({'qp_partition', 'pivot_floor'}),
             qp_keyword='qp_window', outside_treatment='scissor',
             reads_solver=True, reads_residues=True, isdf_grid=True),
         Row('rpa', 'Excitation', 'dense-qb', 'four-index',
@@ -593,17 +672,28 @@ def dispatch_table():
             cls['QuasiparticleSurface'], frozenset(), build_dense_qp,
             outside_treatment='mean-field'),
         Row('rpa', 'ChargedExcitation', 'dense-qb', 'df',
-            cls['QuasiparticleSurface'], frozenset(), build_dense_qp,
-            outside_treatment='mean-field'),
+            cls['QuasiparticleSurface'], frozenset({'isdf.auxbasis'}),
+            build_dense_qp, outside_treatment='mean-field'),
         Row('dft', NO_EXCITATION, '*', '*',
             cls['MeanFieldSurface'], frozenset(), build_mean_field,
             post_scf=False),
         Row('dft', 'Excitation', 'space-time', 'isdf',
             cls['ExcitedStateChain'], CHAIN_BSE_READS,
-            build_excited_chain, options=frozenset({'qp_partition'}),
+            build_excited_chain,
+            options=frozenset({'qp_partition', 'pivot_floor'}),
             qp_keyword='qp_window',
             outside_treatment='scissor', reads_solver=True,
             reads_residues=True, isdf_grid=True),
+        Row('dft', 'Excitation', 'space-time', 'df',
+            cls['DFExcitedStateChain'], DF_CHAIN_BSE_READS,
+            build_df_excited_chain, options=frozenset({'qp_partition'}),
+            qp_keyword='qp_window', outside_treatment='scissor',
+            reads_solver=True, reads_residues=True),
+        Row('dft', 'Excitation', 'imagfrequency', 'df',
+            cls['DFExcitedStateChain'], DF_CHAIN_BSE_READS,
+            build_df_excited_chain, options=frozenset({'qp_partition'}),
+            qp_keyword='qp_window', outside_treatment='scissor',
+            reads_solver=True, reads_residues=True),
         Row('dft', 'ChargedExcitation', 'space-time', 'isdf',
             cls['MeanFieldQPSurface'], CHAIN_QP_READS,
             build_dft_qp, options=frozenset({'qp_partition'}),
@@ -650,8 +740,10 @@ def find_row(ground_state, excitation, chi0, factorization):
         f'factorization). The combinations that have a class:\n{rows}')
 
 
-def refuse_missing_adjoints(excitation, chi0):
-    """evGW and the imaginary-frequency chi0 have no adjoint, and are refused here.
+def refuse_missing_adjoints(excitation, chi0, factorization=None):
+    """evGW and the imaginary-frequency chi0 on the separable factors have no
+    adjoint, and are refused here; on the density-fitted factor chi0 summed in
+    frequency has one (`df_space_time_adjoint.df_chi0_direct_backward`).
 
     Neither is answered with a finite difference: a gradient that quietly costs
     6N energies and carries the step size as an error is a different object
@@ -663,12 +755,13 @@ def refuse_missing_adjoints(excitation, chi0):
             'consistent quasiparticle energies re-enter the screening, and no '
             'reverse pass in src/gradients differentiates that fixed point. '
             "Only qp='g0w0' has one.")
-    if chi0 == 'imagfrequency':
+    if chi0 == 'imagfrequency' and factorization != 'df':
         raise NotImplementedError(
             "chi0='imagfrequency' has no adjoint: the reverse pass in "
             'src/gradients/rpa/space_time_adjoint.py differentiates the '
             'imaginary-TIME polarizability, and the analytically continued '
-            "imaginary-frequency chi0 has none. Use chi0='space-time'.")
+            "imaginary-frequency chi0 has none. Use chi0='space-time', or "
+            "factorization='df', on which chi0 summed in frequency has one.")
 
 
 def refuse_residues_outside_validity(residues, states, eps, nocc):
@@ -807,7 +900,10 @@ def resolve_solver(solver, row, mf, excitation):
 
 
 def resolve_residues(residues, row):
-    """The residue backend the row will run, or None where it has none."""
+    """The residue backend the row will run, or None where it has none;
+    `residues` None is `QPNumerics`' default route."""
+    if residues is None:
+        return QPNumerics.residue_route if row.reads_residues else None
     if residues not in RESIDUE_ROUTES:
         raise ValueError(f'residues {residues!r} not in {RESIDUE_ROUTES}')
     if residues == CONTINUATION_ROUTE and row.excitation != 'Excitation':
@@ -826,14 +922,18 @@ def resolve_residues(residues, row):
     return None
 
 
-def resolve_states(qp_states, row, mol, mf, numerics, excitation):
+def resolve_states(qp_states, row, mol, mf, numerics, excitation,
+                   carried=None):
     """(the spec the row honours, its explicit orbitals) at the reference spectrum.
 
     The set is decided once, here, on the reference mean field, and handed to
     the class as indices, so two routes that resolve the same declaration
     cannot run two different windows under one name. A row that has no
     set (a ground state, a single charged state) refuses a declaration it
-    cannot honour rather than dropping it.
+    cannot honour rather than dropping it. carried: the declaration's set
+    resolved at another surface of the calculation and matched to this mean
+    field's orbitals, taken as it is (an adaptive set is selected, never
+    carried); None resolves it here.
     """
     if row.qp_keyword is None:
         if qp_states != QPStates():
@@ -850,6 +950,12 @@ def resolve_states(qp_states, row, mol, mf, numerics, excitation):
             f'analytic continuation on the cubic chain; {row.cls.__name__} '
             f'({row.key()}) is a reference route, and the reference solves '
             f'every state of its set explicitly.')
+    if carried is not None:
+        if qp_states.kind == 'adaptive':
+            raise ValueError(
+                "QPStates(kind='adaptive') is selected where its chain is "
+                'built; a carried set is a resolved declaration')
+        return qp_states, tuple(sorted(int(p) for p in carried))
     eps = np.asarray(mf.mo_energy, float)
     nocc = occupied_count(mf)
     resolved = resolve_qp_states(qp_states, eps, nocc, mol=mol,
@@ -857,7 +963,7 @@ def resolve_states(qp_states, row, mol, mf, numerics, excitation):
     return qp_states, resolved.explicit
 
 
-def reference_mean_field(mol, scf_factory, environment):
+def reference_mean_field(mol, scf_factory, environment, numerics):
     """The mean field every resolution above reads, built once, in the environment.
 
     A surface standing in an environment has the environment's ground state for
@@ -868,10 +974,12 @@ def reference_mean_field(mol, scf_factory, environment):
     field built but not run is converged here as well as inside the chain,
     over the same ranks (`converged_factory`). Under ranks its spectrum is
     locked to rank 0's before anything is decided from it, since a factory
-    that converges its own does so on each rank alone.
+    that converges its own does so on each rank alone. numerics: the run's
+    Numerics, which the SCF is converged on.
     """
+    numerics = required_numerics(numerics, 'reference_mean_field')
     mf = resolve_environment(environment, None).mean_field(
-        mol, converged_factory(scf_factory))
+        mol, converged_factory(scf_factory, numerics), numerics)
     return lockstep_mean_field(mf)
 
 
@@ -901,14 +1009,9 @@ def correlation_energy(surface):
     same reference.
     """
     mol, mf = surface.mean_field()
-    chain = getattr(surface, 'ground', surface)
-    reported = getattr(chain, 'correlation_energy', None)
-    if reported is not None:
-        return float(reported(mol, mf))
-    solve = getattr(surface, '_solve', None)
-    if solve is not None:
-        return float(solve(mol, mf)[0].qp.qb.e_corr())
-    return float(surface._build(mol, mf)[3].qb.e_corr())
+    ground = ground_half(surface)
+    chain = surface if ground is None else ground
+    return float(chain.correlation_energy(mol, mf))
 
 
 def ground_state_terms(surface):
@@ -954,10 +1057,10 @@ def describe(surface):
 
 def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
                              environment=None, chi0='space-time',
-                             residues='explicit', solver='auto',
+                             residues=None, solver='auto',
                              factorization='isdf', qp_states=QPStates(),
                              numerics=None, mf=None, settings=None,
-                             **options):
+                             qp_explicit=None, **options):
     """The one way to build a potential-energy surface with its physics declared.
 
     ground_state/excitation/environment are the physics
@@ -966,8 +1069,11 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         agree up to the excitation, which is what a gap or an IP is.
     chi0/residues/solver/factorization/qp_states are the realization: how the
         polarizability is built, how the self-energy's real-axis residues are
-        taken, which eigensolver runs, how (pq|rs) is represented, and which
-        orbitals carry an explicitly solved quasiparticle energy.
+        taken (None: the route `numerics.qp.residue_route` names, by default
+        the pole model of the scheme A_sw, where the row takes residues),
+        which eigensolver runs, how
+        (pq|rs) is represented, and which orbitals carry an explicitly solved
+        quasiparticle energy.
     numerics: the one `Numerics` of the calculation (None: every choice at
         its default), handed whole to the realizing class as the part of it
         the row reads (`numerics_read_by`), with the grid and the route this
@@ -987,6 +1093,11 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         for a ground row that has a chain (`Row.reads_settings`); the chain
         stands on that object and not on one rebuilt from keywords. Any other
         row is a TypeError.
+    qp_explicit: the explicit orbitals (indices of `mf`) of the `qp_states`
+        declaration resolved at another surface of one calculation and
+        carried here by overlap (a scheme-B run, `photophysics.chain.
+        CarriedQPSet`), in place of resolving it on this spectrum; None
+        resolves it here.
 
     Returns the realizing class's own instance, carrying `physics`,
     `realization`, `numerics` and `describe()`. It carries no communicator:
@@ -999,10 +1110,10 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         raise ValueError(f'factorization {factorization!r} not in {FACTORIZATIONS}')
     physics = SurfacePhysics(ground_state, excitation,
                              environment_label(environment))
-    refuse_missing_adjoints(excitation, chi0)
+    refuse_missing_adjoints(excitation, chi0, factorization)
     refuse_undeclared_state(excitation, mol)
     row = find_row(ground_state, excitation, chi0, factorization)
-    numerics = numerics_or_default(numerics)
+    numerics = required_numerics(numerics, 'potential_energy_surface')
     if not isinstance(numerics, Numerics):
         raise TypeError(f'numerics is one Numerics, not a '
                         f'{type(numerics).__name__}: build it with Numerics(...) '
@@ -1012,20 +1123,36 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         raise TypeError(f'{row.cls.__name__} does not stand on a given '
                         f'Numerics: only the dRPA ground chain does')
     if mf is None:
-        mf = reference_mean_field(mol, scf_factory, environment)
+        mf = reference_mean_field(mol, scf_factory, environment, numerics)
     refuse_undeclared_functional(ground_state, mf)
     used_solver = resolve_solver(solver, row, mf, excitation)
+    if residues is None and row.reads_residues:
+        # the route the caller's numerics names (its default the pole model)
+        residues = numerics.qp.residue_route
     used_residues = resolve_residues(residues, row)
-    spec, explicit = resolve_states(qp_states, row, mol, mf, numerics, excitation)
-    refuse_residues_outside_validity(used_residues, explicit or (),
-                                     mf.mo_energy,
-                                     occupied_count(mf))
+    spec, explicit = resolve_states(qp_states, row, mol, mf, numerics, excitation,
+                                    carried=qp_explicit)
+    if qp_explicit is None:
+        # a declared set is refused beyond the pole model's reach; a carried
+        # one is the set of another surface of the calculation, and a member
+        # the model no longer admits here takes the fallback route, as on a
+        # refreeze (`qp_space_time.pole_model_route`)
+        refuse_residues_outside_validity(used_residues, explicit or (),
+                                         mf.mo_energy,
+                                         occupied_count(mf))
     counts, n_start, grid = (resolve_grid(mol, numerics) if row.isdf_grid
                              else (None, None, None))
     setup = Setup(mol, scf_factory, mf, environment, excitation, numerics,
                   options, counts, n_start, explicit, used_solver, used_residues,
                   qp_states=spec, settings=settings)
     surface, resolved = row.build(row, setup)
+    if spec is not None and spec.kind == 'admitted' and qp_explicit is None:
+        # an admitted set is named before anything is solved: the reference
+        # moves out what it finds no quasiparticle for (`demote_low_weight`);
+        # a carried set was decided at its own reference and is solved as named
+        held = driven_chain(surface)
+        if hasattr(held, 'qp_low_weight_outside'):
+            held.qp_low_weight_outside = True
     declare_physics(surface, physics)
     surface.realization = Realization(
         chi0=chi0 if row.post_scf else None, residues=used_residues,

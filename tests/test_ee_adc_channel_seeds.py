@@ -31,6 +31,7 @@ from pyscf import gto, scf
 from src.SingleReference.ADC.eeADC.ee_driver import _open_seeds
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 from src.Solvers.davidson import solve_symmetric
+from src.Base.numerics.numerics import Numerics
 
 HARTREE_TO_EV = 27.211386245988
 REFERENCE_EV = np.array([5.4443, 6.8020, 7.6729])
@@ -87,7 +88,7 @@ def check_benzene_singlets():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         e, _, parity = solve_ee_adc(mf, level='adc2', nroots=3, spin='singlet',
-                                    frozen=ncore, df=True, return_parity=True)
+                                    frozen=ncore, df=True, return_parity=True, numerics=Numerics())
     warned = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     e_ev = np.sort(np.asarray(e)) * HARTREE_TO_EV
     d = np.abs(e_ev - REFERENCE_EV).max()

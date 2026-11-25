@@ -66,10 +66,11 @@ def test_two_environments_do_not_share_a_gauge(mol):
     DIFFERENT environments must get different D, and each must equal what it
     would get standing alone. If this ever fails, a solvated calculation is
     silently using someone else's screening."""
-    shared = FrozenFactorization(mol, Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'basis': BASIS, 'auxbasis': BASIS + '-ri', 'counts': g1(mol)}))
+    numerics = Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'basis': BASIS, 'auxbasis': BASIS + '-ri', 'counts': g1(mol)})
+    shared = FrozenFactorization(mol, numerics)
     auxmol, crd = shared.auxmol(mol), shared.coords(mol)
-    gas = RPAGroundStateChain(mol, rhf, factorization=shared)
-    sol = RPAGroundStateChain(mol, rhf, factorization=shared,
+    gas = RPAGroundStateChain(mol, rhf, factorization=shared, numerics=numerics)
+    sol = RPAGroundStateChain(mol, rhf, factorization=shared, numerics=numerics,
                               environment=SolventScreening(mol, solvent='toluene'))
     _, d_gas = gas.factors(mol, auxmol, crd)
     _, d_sol = sol.factors(mol, auxmol, crd)

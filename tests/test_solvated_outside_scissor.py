@@ -61,7 +61,7 @@ def chain(mol, mf, environment=None):
     """The frontier set, the frozen scissor outside it, SOP residues."""
     return ExcitedStateChain(
         mol, scf_factory, mf=mf, environment=environment,
-        numerics=g1_numerics(mol, Numerics(qp={'window': 2, 'residue_route': 'sop'})))
+        numerics=g1_numerics(mol, Numerics(qp={'window': 'admitted', 'residue_route': 'sop'})))
 
 
 @pytest.fixture(scope='module')

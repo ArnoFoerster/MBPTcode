@@ -87,7 +87,7 @@ def water():
     warnings.simplefilter('ignore')
     mol = gto.M(atom=WATER, basis=BASIS, verbose=0)
     env = SolventScreening(mol, solvent=SOLVENT)
-    solvated = attach_environment(env.mean_field(mol, rhf), env)
+    solvated = attach_environment(env.mean_field(mol, rhf, Numerics()), env)
     gas = rhf(mol)
     # built here, serially: pyscf's PCM solver is one object the simulated
     # ranks' threads would otherwise enter at once

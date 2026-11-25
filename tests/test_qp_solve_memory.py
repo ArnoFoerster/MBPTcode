@@ -18,8 +18,9 @@ compared with what the solve is built to hold:
     into the integral term's projbar one tau slice at a time -- and one sweep;
     on the explicit route C_ov, at most one Cov_bar, freed after its state,
     and the product each push forms before adding it;
-  * the explicit route is refused above `EXPLICIT_RESIDUE_MAX_GB` with a
-    message naming the route and the block's size, and runs at the limit;
+  * the explicit route is refused where a rank's share does not fit what is
+    left of its max_memory (`explicit_residue_gb`), with a message naming the
+    route, the need and the block, and runs where it fits exactly;
   * no (ntau, naux, naux) temporary: every tensordot of the reverse pass
     returns at most one auxiliary row's worth, (max(nfreq, ntau), naux) --
     the fold of each frequency block into projbar is one row at a time
@@ -46,10 +47,11 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
+import src.gradients.gwbse.qp_factors as qp_factors
 import src.gradients.gwbse.qp_space_time as qp_space_time
 import src.gradients.rpa.space_time_adjoint as space_time_adjoint
 from src.Base.numerics.numerics import Numerics
-from src.Base.numerics.constants import (EXPLICIT_RESIDUE_MAX_GB,
+from src.Base.numerics.constants import (MB_PER_GB,
                                          SCF_DIFFERENTIABLE_GRAD_TOL,
                                          SCF_TIGHT_CONV_TOL)
 from src.Base.utils.parallel.mpi_grid import contiguous_block
@@ -202,10 +204,16 @@ SOLVE_FILES = frozenset(m.__file__ for m in (qp_space_time, space_time_adjoint,
 def system(request):
     mol = gto.M(atom=MOLS[request.param], basis=BASIS, verbose=0)
     mf = scf_factory(mol)
+    # an explicit set, HOMO-1 to LUMO+1: the gates are about what the solve
+    # holds, not which set; the admitted set reaches an orbital the laplace
+    # route's tau grid refuses (ResidueRefused), a route gate of its own
+    nocc = mol.nelectron // 2
     ch = ExcitedStateChain(
-        mol, scf_factory, mf=mf, numerics=g1_numerics(mol, Numerics(bse={'solver': 'davidson', 'nroots': 5})))
+        mol, scf_factory, mf=mf, numerics=g1_numerics(mol, Numerics(
+            bse={'solver': 'davidson', 'nroots': 5},
+            qp={'window': tuple(range(nocc - 2, nocc + 2))})))
     x_mo, d, eps = ch.factors_at(mol, mf)[:3]
-    nocc = ch.nocc
+    assert ch.nocc == nocc
     states = np.union1d(ch.resolved.qp_set, [nocc - 3])
     return dict(x_mo=x_mo, d=d, eps=eps, nocc=nocc, states=states,
                 grid=ch.conventions.gw_grid, nu=ch.conventions.nu, wt=ch.conventions.wt,
@@ -236,13 +244,15 @@ def counted(s, route, weights, monkeypatch):
     census = Census((s['grid'].ntau, naux, naux),
                     {(naux, nocc * nvir), (naux, nocc, nvir)})
     calls = []
-    sweep = qp_space_time.polarizability_backward
+    # the pass reads the separable factors through its factor interface,
+    # which runs the sweep (`qp_factors.SeparableFactors.proj_backward`)
+    sweep = qp_factors.polarizability_backward
 
     def counting_sweep(*args, **kwargs):
         calls.append(1)
         return sweep(*args, **kwargs)
 
-    monkeypatch.setattr(qp_space_time, 'polarizability_backward',
+    monkeypatch.setattr(qp_factors, 'polarizability_backward',
                         counting_sweep)
     sys.settrace(census.tracer)
     try:
@@ -284,35 +294,38 @@ def test_reverse_holds_one_projbar_whatever_the_set(system, route,
         assert peak['ov'] == 0, (route, peak)
 
 
-def test_explicit_route_refused_above_the_limit(system, monkeypatch):
-    """Refused just above C_ov's size, with the route and the size named;
-    run at exactly the limit."""
+def test_explicit_route_refused_where_a_rank_share_does_not_fit(system,
+                                                                monkeypatch):
+    """Refused just below what one rank needs (`explicit_residue_gb`), with
+    the route, the need and what is left named; run where it fits exactly."""
     naux, nocc = system['d'].shape[1], system['nocc']
-    nvir = system['x_mo'].shape[1] - nocc
-    block_gb = naux * nocc * nvir * 8 / 1e9
-    assert block_gb < EXPLICIT_RESIDUE_MAX_GB
+    n_ov = nocc * (system['x_mo'].shape[1] - nocc)
+    need = qp_space_time.explicit_residue_gb(naux, n_ov, 1)
     weights = np.ones(len(system['states']))
     s = system
     single = (s['x_mo'], s['d'], s['eps'], nocc, s['grid'], s['nu'], s['wt'],
               nocc - 2)
-    monkeypatch.setattr(qp_space_time, 'EXPLICIT_RESIDUE_MAX_GB',
-                        block_gb * (1.0 - 1e-9))
-    for run in (lambda: qp_set_gradient(s, 'explicit', weights),
+    monkeypatch.setattr(qp_space_time, 'left_mb',
+                        lambda max_memory: need * (1.0 - 1e-9) * MB_PER_GB)
+    for run in (lambda: qp_set_gradient(s, 'explicit', weights,
+                                        max_memory=1),
                 lambda: qp_space_time.qp_gradient_space_time(
-                    *single, mu=s['mu'], residue_route='explicit')):
+                    *single, mu=s['mu'], residue_route='explicit',
+                    max_memory=1)):
         with pytest.raises(MemoryError) as err:
             run()
         message = str(err.value)
-        assert ("'explicit'" in message
-                and f'{block_gb:.3g} GB' in message), message
-        assert "'laplace'" in message and "'sop'" in message, message
-    monkeypatch.setattr(qp_space_time, 'EXPLICIT_RESIDUE_MAX_GB', block_gb)
-    out, ro = qp_set_gradient(s, 'explicit', weights)
+        assert ("'explicit'" in message and f'{need:.3g} GB' in message
+                and f'({naux}, {n_ov})' in message), message
+        assert "'sop'" in message and '--max-memory' in message, message
+    monkeypatch.setattr(qp_space_time, 'left_mb',
+                        lambda max_memory: need * MB_PER_GB)
+    out, ro = qp_set_gradient(s, 'explicit', weights, max_memory=1)
     assert 'explicit' in ro['routes'].values()
     ro = {}
     qp_space_time.qp_gradient_space_time(*single, mu=s['mu'],
                                          residue_route='explicit',
-                                         route_out=ro)
+                                         route_out=ro, max_memory=1)
     assert ro['residue_route'] == 'explicit'
 
 
@@ -371,20 +384,21 @@ def test_ranks_hold_their_rows_alone(system, route, size):
 
 
 def test_the_census_finds_proj_held_whole(system, monkeypatch):
-    """Planted: every rank keeps the whole sweep beside its rows."""
+    """Planted: every rank keeps the whole sweep beside its rows. Over ranks
+    proj(tau) is the grid tiles' sweep (`SeparableFactors._proj_by_tiles`),
+    so the plant sits there."""
     s = system
-    rows = qp_space_time.polarizability_projected_rows
+    by_tiles = qp_factors.SeparableFactors._proj_by_tiles
 
-    def whole_on_every_rank(X, D, eps, nocc, tau_points, mu=None,
-                            tile_memory_gb=None, comm=None):
-        proj = rows(X, D, eps, nocc, tau_points, mu=mu,
-                    tile_memory_gb=tile_memory_gb, comm=comm)
+    def whole_on_every_rank(fac, eps, nocc, tau_points, mu, comm=None):
+        proj = by_tiles(fac, eps, nocc, tau_points, mu, comm)
         proj.whole = polarizability_projected_sweep(
-            X, D, eps, nocc, tau_points, mu=mu,
-            tile_memory_gb=tile_memory_gb)
+            qp_factors.whole_factor(fac.X_in, 'X_mo'),
+            qp_factors.whole_factor(fac.D_in, 'D'), eps, nocc, tau_points,
+            mu=mu, tile_memory_gb=fac.tile_gb)
         return proj
 
-    monkeypatch.setattr(qp_space_time, 'polarizability_projected_rows',
+    monkeypatch.setattr(qp_factors.SeparableFactors, '_proj_by_tiles',
                         whole_on_every_rank)
     peaks = census_over_ranks(s, 'sop', np.linspace(0.4, 1.3,
                                                     len(s['states'])), 2)

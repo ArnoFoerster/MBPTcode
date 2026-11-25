@@ -6,17 +6,20 @@ backward, and the scissor or curve the orbitals outside the window carry.
 `ExcitedStateChain` inherits these methods; they read the chain's settings
 and frozen conventions through `self`.
 """
-import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
-from src.Base.factorization.sliced_factors import SlicedFactors
+from src.Base import progress
 from src.Base.step_failed import StepFailed
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (QP_BLOCK_CORRECTION_TOL, QP_HAMILTONIAN_WINDOW,
+from src.Base.orbital_spaces import ov_energies
+from src.Base.numerics.constants import (HARTREE_TO_EV,
+                                         QP_BLOCK_CORRECTION_TOL, QP_HAMILTONIAN_WINDOW,
                                          QP_SUBSPACE_PROBE_STEPS, CD_NFREQ,
-                                         CD_NFREQ_SOP, CONTINUATION_ROUTE)
+                                         CD_NFREQ_SOP, CONTINUATION_ROUTE,
+                                         QP_DEGENERACY_TOL,
+                                         QP_OFFDIAGONAL_CUT, QP_WINDOW_Z_MIN)
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.SingleReference.GW.contour_deformation import (cd_frequency_grid,
                                                         cd_grid_range,
@@ -24,21 +27,26 @@ from src.SingleReference.GW.contour_deformation import (cd_frequency_grid,
 from src.SingleReference.GW.qp_selection import (ac_quasiparticle_roots,
                                                  ac_quasiparticle_shifts,
                                                  contiguous_runs,
+                                                 degenerate_blocks,
                                                  merged_blocks,
                                                  true_degenerate_blocks,
                                                  window_blocks,
                                                  window_edge_holes)
+from src.Base.declaration import QPStates
 from src.SingleReference.GW.qp_states import (calibrate_scissor,
+                                              resolve_qp_states,
                                               calibrate_scissor_tiers,
                                               curve_sides, fit_outside_curve,
-                                              frontier_qp_states,
                                               is_quasiparticle_root,
-                                              nearest_probe)
+                                              gap_side, nearest_probe,
+                                              same_side_probes,
+                                              sides_without_probes)
 from src.gradients.gwbse.static_correction import qp_xc_correction_matrix
 from src.SingleReference.GW.qp_solve import add_reaction_field
 from src.SingleReference.GW.reaction_field import (offdiagonal_reaction_field,
                                                    pair_densities)
-from src.SingleReference.GW.sum_over_poles import (pole_denominators,
+from src.SingleReference.GW.sum_over_poles import (initial_poles,
+                                                   pole_denominators,
                                                    sop_from_wc,
                                                    subspace_hamiltonian,
                                                    subspace_pole_strengths,
@@ -46,8 +54,131 @@ from src.SingleReference.GW.sum_over_poles import (pole_denominators,
 from src.gradients.gwbse.sum_over_poles_adjoint import (
     subspace_hamiltonian_backward, subspace_residues_backward)
 from src.gradients.gwbse.qp_space_time import (carried_analytically,
-                                               pair_contractions, qp_set_gradient)
+                                               fit_window_poles,
+                                               pair_contractions,
+                                               qp_set_gradient, window_cut)
+from src.gradients.gwbse.qp_window import (WindowCoupling, attach_amplitudes,
+                                           build_units, cross_pairs,
+                                           gap_distance, window_members)
+from src.gradients.gwbse.qp_switch import (SwitchedCoupling, chained,
+                                           scissor_blend, unit_links)
 from src.Solvers.qp_equation import quasiparticle_weight
+from src.Base.factorization.factor_storage import is_sliced
+
+
+def held_groups(conventions, view):
+    """The quasiparticle-Hamiltonian groups the set holds for a convention,
+    as index sets of `view`: absorbed into one, promoted into one (the hole
+    with its group), or carried from the surface refrozen from."""
+    groups = [tuple(g) for g in (conventions.absorbed or ())]
+    groups += [(h,) + tuple(g)
+               for h, g in (conventions.group_promoted or {}).items()]
+    groups += [tuple(g) for g in (conventions.carried_subspaces or ())]
+    return [{view.index(s) for s in g} for g in groups if len(g)]
+
+
+def grown_with_groups(cut, members, groups, eps, nocc, kept=()):
+    """`cut` (indices of set `members` leaving it) grown until closed: a
+    group with a member in it leaves whole, and on each side of the gap
+    every member beyond the innermost one leaving leaves too. `kept`
+    (`frontier_kept`) never leaves, whatever the rules above say, and a group
+    holding a kept member is no unit any more: each of its other members
+    leaves or stays by the window rule alone."""
+    eps = np.asarray(eps, float)
+    kept = set(int(p) for p in kept)
+    cut, members = set(int(p) for p in cut) - kept, [int(p) for p in members]
+    while True:
+        grown = set(cut)
+        for g in groups:
+            if g & grown and not g & kept:
+                grown |= g & set(members)
+        grown -= kept
+        occ = [p for p in grown if p < nocc]
+        vir = [p for p in grown if p >= nocc]
+        if occ:
+            top = max(eps[p] for p in occ)
+            grown |= {p for p in members if p < nocc and eps[p] <= top}
+        if vir:
+            low = min(eps[p] for p in vir)
+            grown |= {p for p in members if p >= nocc and eps[p] >= low}
+        grown -= kept
+        if grown == cut:
+            return cut
+        cut = grown
+
+
+def frontier_kept(cut, members, nocc, eps):
+    """The members a cut of the set keeps whatever it says: the HOMO and the
+    LUMO where `cut` would take either, each with the members degenerate with
+    it on its side of the gap (`degenerate_blocks` at QP_DEGENERACY_TOL: a
+    pi pair of a linear molecule is kept whole, never one partner), and
+    nothing else. Every excitation
+    energy stands on the gap, so a frontier orbital moved to the outside
+    treatment takes a borrowed correction instead of its own root; this is
+    the one exception to the one-way cut, warned about and flagged
+    'frontier_kept_explicit'. A frontier orbital the pole condition does not
+    admit takes the explicit residues (`ExplicitResidueMember`), so only the
+    frontier blocks of a walk do; every other member of its group follows the
+    window rule and leaves for the outside treatment where it is not
+    admitted (`grown_with_groups`)."""
+    members, cut, nocc = ({int(p) for p in members}, {int(p) for p in cut},
+                          int(nocc))
+    kept = set()
+    for side, edge in (({p for p in members if p < nocc}, nocc - 1),
+                       ({p for p in members if p >= nocc}, nocc)):
+        if edge not in side & cut:
+            continue
+        for block in degenerate_blocks(eps, side, QP_DEGENERACY_TOL):
+            if edge in block:
+                kept |= set(block) & cut
+    return kept
+
+
+def degenerate_partners_leave(low, members, eps, z, roots, routes, held):
+    """`low` ({orbital: record}, the members the low-weight cut takes)
+    closed over the degenerate blocks of `members` (`degenerate_blocks` at
+    QP_DEGENERACY_TOL): a level is one quasiparticle, so the partners of a
+    member with none leave with it, each recorded with the member it
+    follows. A block with a member `held` for a convention stays whole.
+    One partner of a pi pair cut alone leaves the pair split between the
+    explicit set and the outside treatment, and at any bend of the linear
+    molecule the two rotate into each other across that line."""
+    out = dict(low)
+    for block in degenerate_blocks(eps, members, QP_DEGENERACY_TOL):
+        cut = [p for p in block if p in low]
+        if not cut or len(cut) == len(block):
+            continue
+        if set(block) & set(held):
+            for p in cut:
+                out.pop(p)
+            continue
+        for p in block:
+            if p not in out:
+                out[p] = {'z': float(z[p]), 'root': float(roots[p]),
+                          'route': routes.get(p),
+                          'reason': f'degenerate with orbital {cut[0]}, '
+                                    f'which has no quasiparticle'}
+    return dict(sorted(out.items()))
+
+
+def flag_frontier_kept(kept, cut, why):
+    """Warn that the cut `cut` would have taken `kept` (`frontier_kept`)."""
+    flag('frontier_kept_explicit',
+         f'{why} would move the frontier orbital(s) '
+         f'{sorted(set(kept) & set(cut))} out of the explicit set; '
+         f'{sorted(kept)} stay explicit (the HOMO and the LUMO are never '
+         f'cut)', RuntimeWarning, stacklevel=3)
+
+
+def flag_side_carried(sides, orbitals):
+    """Warn that `sides` of the gap had no explicit root and carried their
+    outside treatment from the last valid placement."""
+    flag('scissor_side_carried',
+         f'no explicit orbital on the {" and ".join(sides)} side of the gap '
+         f'to calibrate the outside treatment from: orbital(s) {orbitals} '
+         f'carry that side\'s curve or shift from the surface this one was '
+         f'refrozen from, never a shift lent across the gap',
+         RuntimeWarning, stacklevel=3)
 
 
 @dataclass(eq=False)
@@ -87,12 +218,18 @@ class QPHamiltonian:
     into each other. Its diagonal is the members' eps^QP; `h` is (norb, norb)
     with H's off-diagonal elements inside the groups and zero elsewhere;
     `pairs` lists (i, j, p, q), i, j positions into the set and p < q
-    orbitals of one group.
+    orbitals of one group. With an off-diagonal window (`window`, a
+    `WindowCoupling`) `h` also holds the elements between orbitals of
+    different units of the window and `pairs` lists those pairs after the
+    groups'. With switched pairs (`switch`, a `SwitchedCoupling`) `window`
+    holds their elements unscaled and `h` the scaled ones.
     """
 
     h: np.ndarray
     pairs: list
     groups: list
+    window: object = None
+    switch: object = None
 
     def one_body(self, nocc):
         """((o, H_oo), (v, H_vv)) for the Casida action (`with_one_body`):
@@ -175,7 +312,9 @@ class QuasiparticleRootLost(StepFailed):
     displaced geometry: it lost members before its poles or seed were
     frozen, or its Newton ended on a non-finite H. A pole strength outside
     (0, 1] or a Newton that stopped short of QP_SUBSPACE_TOL on a finite H is
-    not one: warned about and logged (`qp_hamiltonian_log`)."""
+    not one: warned about and logged (`qp_hamiltonian_log`); at the geometry
+    the seed is frozen at, also flagged 'qp_subspace_refused'
+    (`QuasiparticleSet._flag_group_at_freeze`)."""
 
 
 def _group_solve(e0, amp, d, seed, **kw):
@@ -208,15 +347,14 @@ class QuasiparticleSet:
         ntau_gw defaults to CD_NTAU: a residue's cosh transform reaches below
         the gap, where the imaginary axis alone would be converged at fewer
         points (see CD_NTAU)."""
-        self.chain.conventions.nfreq_cd = int(nfreq_cd)
         # the range the tau axis is fitted on, recorded beside the grid it
         # built: an audit reads the range a surface was frozen at
-        grid = self.chain.conventions
-        grid.e_min_gw, grid.e_max = cd_grid_range(eps, self.chain.nocc,
-                                                  self.chain.e_min_below_gap)
-        grid.nu, grid.wt, grid.gw_grid, grid.w0_cd = cd_frequency_grid(
-            eps, self.chain.nocc, ntau=self.chain.ntau_gw, nfreq_cd=grid.nfreq_cd,
-            e_min_below_gap=self.chain.e_min_below_gap)
+        self.chain.conventions.freeze_quadrature(
+            cd_grid_range(eps, self.chain.nocc, self.chain.e_min_below_gap),
+            cd_frequency_grid(
+                eps, self.chain.nocc, ntau=self.chain.ntau_gw,
+                nfreq_cd=int(nfreq_cd),
+                e_min_below_gap=self.chain.e_min_below_gap))
 
     def fix_cd_grid(self, states, eps):
         """Fix the contour-deformation grid for the set, once: `CD_NFREQ_SOP`
@@ -242,25 +380,38 @@ class QuasiparticleSet:
                     self.chain.conventions.nfreq_cd_floor)
         if self.chain.conventions.nfreq_cd != nfreq:
             self.build_cd_grid(nfreq, eps)
-        self.chain.conventions.cd_sized = True
+        self.chain.conventions.quadrature_sized()
 
     @staticmethod
     def resolve_qp_set(eps, nocc, window, tol):
         """The quasiparticle set: a SEQUENCE of orbital indices -- the set a
-        `QPStates` declaration resolved to -- taken as given, else the
-        frontier set of half-width `window` (or 'all') widened over
-        degenerate blocks (`frontier_qp_states`)."""
+        `QPStates` declaration resolved to -- taken as given; 'all' every
+        orbital; 'admitted' the pole condition on this spectrum
+        (`resolve_qp_states` of `QPStates()`)."""
         if np.ndim(window) == 1:
             return np.sort(np.asarray(window, int))
-        return frontier_qp_states(eps, nocc, window, tol)
+        if window == 'all':
+            return np.arange(len(eps))
+        if window != 'admitted':
+            raise ValueError(
+                f'qp window {window!r}: a set is a sequence of orbital indices, '
+                "'admitted' or 'all'; a half-width around the gap is the "
+                'retired frontier set')
+        return np.asarray(resolve_qp_states(QPStates(), eps, nocc,
+                                            degeneracy_tol=tol).explicit, int)
 
     def _log_qp_branches(self, view, route_out):
         """Warn about, and log in `qp_branch_log`, each followed root whose
         branch the largest weight has left at this geometry (`QPRoot.flipped`),
-        once per orbital (by slot) and geometry: the walk keeps the branch."""
+        once per orbital (by slot) and geometry: the walk keeps the branch;
+        and each followed root that lost the quasiparticle to another root
+        (`QPRoot.switched`): the walk keeps and follows that root."""
         weights, roots = route_out.get('weights', {}), route_out.get('roots', {})
         log = self.chain.__dict__.setdefault('qp_branch_log', [])
         for p, branch in sorted(route_out.get('branches', {}).items()):
+            if branch.get('switched') is not None:
+                self._log_qp_switch(view, log, p, branch, roots, weights)
+                continue
             if not branch.get('flipped'):
                 continue
             largest = branch.get('largest')
@@ -278,7 +429,7 @@ class QuasiparticleSet:
                    for e in log):
                 continue
             log.append(entry)
-            warnings.warn(
+            flag('qp_branch_flipped',
                 f'quasiparticle {p} (slot {entry["orbital"]}): '
                 + ('the followed branch has gone; the root of largest weight '
                    'is kept again, ' if not entry['followed'] else
@@ -291,6 +442,47 @@ class QuasiparticleSet:
                    '; no quasiparticle by weight')
                 + f' (geometry {str(view.geometry)[:12]}). The walk goes on '
                   f'on this branch.', RuntimeWarning, stacklevel=3)
+
+    def _log_qp_switch(self, view, log, p, branch, roots, weights):
+        """Warn about, and log in `qp_branch_log` (once per orbital and
+        geometry), orbital p's followed root that lost the quasiparticle to
+        the root kept: Z before and after, the root's move and the surface.
+        No convention is refrozen: the reference root was the quasiparticle,
+        and the root kept is it again; the surface steps by the move."""
+        w0, z0 = branch['switched']
+        chain = self.chain
+        pinned = view.slot(p) in getattr(
+            getattr(chain, 'conventions', None), 'qp_pinned', ())
+        entry = {'orbital': view.slot(p), 'index': int(p),
+                 'geometry': view.geometry, 'switched': True,
+                 'pinned': bool(pinned),
+                 'root': float(roots[p]), 'z': float(weights[p]),
+                 'quasiparticle': quasiparticle_weight(weights[p]),
+                 'followed': True,
+                 'left_root': float(w0), 'left_z': float(z0),
+                 'jump_meV': float((roots[p] - w0) * 1e3 * HARTREE_TO_EV),
+                 'surface': {'spin': getattr(chain, 'spin', None),
+                             'state': getattr(chain, 'state', None),
+                             'tda': getattr(chain, 'bse_tda', None)},
+                 'largest_root': float(roots[p]),
+                 'largest_z': float(weights[p])}
+        if any(e['orbital'] == entry['orbital']
+               and e['geometry'] == entry['geometry'] for e in log):
+            return
+        log.append(entry)
+        surface = entry['surface']
+        flag('qp_root_switched',
+             f'quasiparticle {p} (slot {entry["orbital"]}): the followed root '
+             f'{w0:.10f} Ha has Z = {z0:.4f}, no quasiparticle'
+             + (' (a pinned branch: its root is a satellite, so the pin is '
+                'left)' if pinned else '') + '; the '
+             f'quasiparticle has passed to {entry["root"]:.10f} Ha '
+             f'(Z = {entry["z"]:.4f}), which is kept and followed from here: '
+             f'the root moves by {entry["jump_meV"]:+.1f} meV '
+             f'({surface["spin"]} state {surface["state"]}'
+             f'{" TDA" if surface["tda"] else ""}, geometry '
+             f'{str(view.geometry)[:12]}). No convention is refrozen.',
+             RuntimeWarning, stacklevel=4)
 
     def qp_kw(self):
         # plain dicts: the kernels audit their inputs across ranks
@@ -305,6 +497,9 @@ class QuasiparticleSet:
               'scissor': dict(view.scissor_map) or self.chain.scissor}
         if self.chain.tile_gb is not None:
             kw['tile_gb'] = self.chain.tile_gb
+        # the budget a rank's share of the explicit residues is checked against
+        kw['max_memory'] = getattr(getattr(self.chain, 'mf0', None),
+                                   'max_memory', None)
         return kw
 
     def freeze_qp_branch(self, route_out, eps, xc_correction, states):
@@ -321,7 +516,8 @@ class QuasiparticleSet:
         solve's roots are held for `commit` (`hold_qp_branch`), and a
         followed root the largest weight has left is warned about and logged
         once per orbital and geometry (`_log_qp_branches`): the walk goes on
-        on its branch, whatever its weight.
+        on its branch while it is a quasiparticle or no root is, and on the
+        quasiparticle where that has passed to another root (`find_qp_root`).
 
         THE REFERENCE ROOT IS THE ONE ITS FOLLOWED BRANCH REACHES. The first
         solve selects by the largest Z over every bracket; every later one at
@@ -346,9 +542,18 @@ class QuasiparticleSet:
         view = self.chain.resolved
         roots = route_out.get('roots', {})
         labels = route_out.get('labels', {})
+        weights = route_out.get('weights', {})
+        sop_poles = route_out.get('sop_poles', {})
+        refit = self._refit_lost_quasiparticles(view, route_out, eps)
+        if refit:
+            # the solve's roots on the replaced poles are satellites: none is
+            # frozen, and the repeat solves on the poles frozen here
+            sop_poles = {**sop_poles, **refit}
+            roots = {p: w for p, w in roots.items() if int(p) not in refit}
+            weights = {p: z for p, z in weights.items() if int(p) not in refit}
+            labels = {p: b for p, b in labels.items() if int(p) not in refit}
         froze = self.chain.conventions.freeze_qp_branch(
-            view, route_out.get('weights', {}), roots,
-            route_out.get('sop_poles', {}), labels)
+            view, weights, roots, sop_poles, labels) or bool(refit)
         self.chain.conventions.hold_qp_branch(view, roots, labels)
         self._log_qp_branches(view, route_out)
         # the shifts are read on the pole-model route alone (`scissor_route`)
@@ -367,6 +572,42 @@ class QuasiparticleSet:
                 view, p, float(roots[p]) - float(eps[p] + static[p]))
             grew = True
         return grew or froze
+
+    def _refit_lost_quasiparticles(self, view, route_out, eps):
+        """{orbital: log-spaced start poles} for every orbital whose pole
+        model was fitted in this solve (no poles frozen for its slot yet)
+        and whose root of largest weight -- the reference selects by weight,
+        so no root of the model carries more -- has pole strength below
+        `qp.sop_refit_z_min`: the fit has lost the quasiparticle, not the
+        physics, and the orbital is frozen on the fit's start, `qp.n_poles`
+        log-spaced on the particle-hole range, without relocation
+        (`initial_poles`), decided once
+        here, warned about and flagged 'sop_qp_root_refit'. The same on
+        every rank: it reads the gathered roots and eps alone."""
+        z_min = float(getattr(self.chain, 'sop_refit_z_min', 0.0))
+        fitted = route_out.get('sop_poles') or {}
+        routes = route_out.get('routes') or {}
+        weights = route_out.get('weights') or {}
+        held = self.chain.conventions.sop_poles
+        lost = lockstep(sorted(
+            int(p) for p in fitted
+            if routes.get(p) == 'sop' and view.slot(int(p)) not in held
+            and p in weights and np.isfinite(weights[p])
+            and float(weights[p]) < z_min))
+        if not lost:
+            return {}
+        d = ov_energies(eps, self.chain.nocc)
+        start = initial_poles(int(self.chain.n_poles), float(d.min()),
+                              float(d.max()))
+        out = {p: start.copy() for p in lost}
+        flag('sop_qp_root_refit',
+             f'the pole model fitted at the reference leaves orbital(s) {lost} '
+             f'no root of pole strength {z_min} or more (largest '
+             f'{[round(float(weights[p]), 4) for p in lost]} at '
+             f'{[round(float(route_out["roots"][p]), 6) for p in lost]} Ha): '
+             f'each is frozen on the log-spaced start poles instead of the '
+             f'fitted ones, decided here once', RuntimeWarning, stacklevel=4)
+        return out
 
     def _flag_z_outside(self, route_out, states):
         """Warn about, and at the reference geometry record, the roots of the
@@ -396,7 +637,7 @@ class QuasiparticleSet:
                    if not is_quasiparticle_root(z)}
         roots = route_out.get('roots', {})
         if self.chain.conventions.qp_set_settled and self.chain.resolved.qp_subspaces:
-            grouped = {p for b in self.chain.resolved.qp_subspaces[1] for p in b}
+            grouped = {p for b in self.chain.resolved.qp_coupled for p in b}
             flagged = {p: z for p, z in flagged.items() if p not in grouped}
         if not flagged:
             return
@@ -408,7 +649,7 @@ class QuasiparticleSet:
                 self.chain.conventions.flag_z_outside(self.chain.resolved, p, {
                     'reason': 'pole strength Z outside (0, 1]', 'z': z,
                     'root': float(roots[p]), 'route': routes.get(p)})
-        warnings.warn(
+        flag('z_outside',
             f'quasiparticle roots with a pole strength outside (0, 1] at '
             f'{where}, orbital: Z {flagged}, roots (Ha) '
             f'{ {p: roots.get(p) for p in flagged} }. They are kept as '
@@ -475,9 +716,20 @@ class QuasiparticleSet:
         is listed in `qp_subspace_record['cut']` with the orbitals between.
 
         Decided at the first forward of a set, the reference geometry's, and
-        frozen with it. Generous on purpose: inside a subspace H is invariant
-        to how its orbitals rotate into each other, and a pair that does not
-        mix keeps its own corrections to second order in Sigma_pq / gap.
+        frozen with it. Inside a subspace H is invariant to how its orbitals
+        rotate into each other.
+
+        THE HAMILTONIAN COUPLES THE WINDOW'S PAIRS ALONE. A carried or
+        absorbed member (`ExcitedStateChain.absorb_groups`, the window it
+        fills included) is matched with its group, but H couples only the
+        window's groups at this freeze (`qp_coupled`), drawn on the explicit
+        set without the orbitals absorbing added to it (`absorbed_added`), as
+        close as those lie; every other member keeps its own diagonal root. An element Sigma_pq - v_xc,pq of H is not
+        second order in the BSE: the kernel adds it between i->p and i->q,
+        and a state with amplitude on both moves at first order in it. Water
+        aug-cc-pVDZ, LRC-wPBEh: the LUMO coupled to an orbital 3.7 eV above it
+        (H_pq -236 meV) moves S1 up by 151 meV, which the diagonal roots of
+        every orbital do not.
 
         Sigma^c_pq exists only on the pole model, so a member whose root took
         another route at this forward (`routes`, {orbital: route}) is dropped
@@ -514,8 +766,40 @@ class QuasiparticleSet:
                                 'between': [p for p in range(pole[0], pole[-1])
                                             if p not in pole]})
                 kept += runs
+            # the window's groups alone are coupled (docstring), drawn without
+            # the orbitals absorbing added and cut to the members a group kept
+            added = set(int(p) for p in self.chain.resolved.absorbed_added)
+            own = [p for p in key if p not in added]
+            window = [set(w) for side in (
+                [p for p in own if p < self.chain.nocc],
+                [p for p in own if p >= self.chain.nocc])
+                for w in window_blocks(eps, side, QP_HAMILTONIAN_WINDOW)]
+            coupled = [r for b in kept for w in window
+                       for r in contiguous_runs(tuple(p for p in b if p in w))
+                       if len(r) > 1]
+            # a switched pair absorbed at a tie is coupled as the pair alone,
+            # on its group poles, whatever the window: which of the two
+            # carries which slot then changes nothing
+            # (`FrozenConventions._matched`). Never the orbitals between the
+            # two, never joined with a group of the window: a pair one of
+            # whose orbitals the window couples here stays apart, flagged
+            windowed = {p for b in coupled for p in b}
+            tied, apart = [], []
+            for t in self.chain.resolved.tied:
+                pair = tuple(sorted(int(p) for p in t))
+                if not all(p in set(key) and routes.get(p) == 'sop'
+                           for p in pair):
+                    continue
+                (apart if windowed & set(pair) else tied).append(pair)
+            if apart:
+                flag('qp_switched_pair_grouped_unavailable',
+                     f'quasiparticle Hamiltonian: the tied pairs {apart} '
+                     f'lie in groups of the window here, which a tied pair '
+                     f'never joins; each keeps its own diagonal root',
+                     RuntimeWarning, stacklevel=3)
+            coupled = list(coupled) + tied
             if dropped:
-                warnings.warn(
+                flag('qp_subspace_dropped',
                     f'quasiparticle Hamiltonian: orbitals '
                     f'{[d["orbital"] for d in dropped]} leave their '
                     f'subspaces {[d["subspace"] for d in dropped]} at this '
@@ -532,8 +816,11 @@ class QuasiparticleSet:
                 'spans_Ha': [float(max(eps[p] for p in b) - min(eps[p] for p in b))
                              for b in kept],
                 'subspaces': [list(b) for b in kept],
+                'coupled': [list(b) for b in coupled],
+                'diagonal': sorted(p for b in kept for p in b
+                                   if not any(p in c for c in coupled)),
                 'carried': [list(b) for b in self.chain.resolved.carried_subspaces],
-                'dropped': dropped, 'cut': cut})
+                'dropped': dropped, 'cut': cut}, coupled=tuple(coupled))
         return self.chain.resolved.qp_subspaces[1]
 
     def _window_subspaces(self, key, eps):
@@ -560,20 +847,409 @@ class QuasiparticleSet:
         so every pair `qp_hamiltonian` forms is one of these. None without a
         quasiparticle Hamiltonian, or for a solve of part of the set."""
         key = tuple(int(p) for p in self.chain.resolved.qp_set)
-        if (not self.chain.qp_hamiltonian
+        offdiagonal = self.chain.qp_offdiagonal is not None
+        if ((not self.chain.qp_hamiltonian and not offdiagonal)
                 or tuple(int(p) for p in states) != key):
             return ()
-        frozen = self.chain.resolved.qp_subspaces
-        subspaces = (frozen[1] if frozen is not None and frozen[0] == key
-                     else self._window_subspaces(key, eps))
-        pos = {p: i for i, p in enumerate(key)}
-        return [(pos[p], pos[q]) for b in subspaces
-                for a, p in enumerate(b) for q in b[a + 1:]]
+        pos = {p: i for i, p in enumerate(
+            key + self.passive_orbitals(eps, states))}
+        out = []
+        if self.chain.qp_hamiltonian:
+            frozen = self.chain.resolved.qp_subspaces
+            subspaces = (frozen[1] if frozen is not None and frozen[0] == key
+                         else self._window_subspaces(key, eps))
+            out = [(pos[p], pos[q]) for b in subspaces
+                   for a, p in enumerate(b) for q in b[a + 1:]]
+        if offdiagonal:
+            # every pair on one side of the window's orbitals and the groups'
+            # members: the window's cross pairs are among them
+            window = self._window_orbitals(eps)
+            grouped = {p for i, j in out for p in (key[i], key[j])}
+            held = set(out)
+            members = sorted(set(window) | grouped)
+            out += [(pos[a], pos[b]) for i, a in enumerate(members)
+                    for b in members[i + 1:]
+                    if (a < self.chain.nocc) == (b < self.chain.nocc)
+                    and (pos[a], pos[b]) not in held]
+        return out
 
-    def qp_hamiltonian(self, mf, eps, ws, route_out, continuum=None):
-        """The `QPHamiltonian` of this forward, or None where the set has no
-        group of two: each frozen group's H solved to self-consistency
-        (`subspace_hamiltonian`) on the group's common poles.
+    def _window_orbitals(self, eps):
+        """The orbitals of the off-diagonal window at this forward: the ones
+        frozen with the set once its window is frozen, before that every
+        orbital with |eps - mu| < qp.offdiagonal, mu mid-gap."""
+        key = tuple(int(p) for p in self.chain.resolved.qp_set)
+        frozen = self.chain.resolved.qp_offdiagonal
+        if frozen is not None and frozen[0] == key:
+            return tuple(int(p) for p in frozen[1])
+        return window_members(eps, self.chain.nocc, self.chain.qp_offdiagonal)
+
+    def passive_orbitals(self, eps, states):
+        """The window's orbitals outside the set, in orbital order: a solve
+        of the whole set takes their slices and contractions beside its own
+        (`qp_set_gradient`'s passive) and solves no root for them; () without
+        a window or for a solve of part of the set."""
+        key = tuple(int(p) for p in self.chain.resolved.qp_set)
+        if (self.chain.qp_offdiagonal is None
+                or tuple(int(p) for p in states) != key):
+            return ()
+        inside = set(key)
+        return tuple(p for p in self._window_orbitals(eps) if p not in inside)
+
+    def _frozen_offdiagonal(self, eps, poles_of, tape, pos, energy, grouped):
+        """(orbitals, {orbital: poles fitted for the window}) of the
+        off-diagonal window, decided at the first forward of the set (the
+        reference geometry's) and frozen with it: every orbital with
+        |eps - mu| < qp.offdiagonal, mu mid-gap.
+
+        A member the pole model carries (`poles_of`, the set's frozen poles)
+        takes its elements on its own poles. Every other one -- a member of
+        the set on the residue route or a frozen scissor, and every orbital
+        of the window outside the set -- gets poles fitted here to its own
+        diagonal contraction wc_pp (`fit_window_poles`, on the tape's
+        `wcs`), frozen beside the window and used for its off-diagonal
+        elements alone; its diagonal is its root, or outside the set its
+        scissored energy. Water aug-cc-pVDZ, LRC-wPBEh, TDA, the set the 14
+        orbitals the pole model admits: a 2 Ha window (27 orbitals) moves the
+        lowest singlet and triplet by +355 / +485 meV over the diagonal
+        roots, against +356 / +474 meV with every orbital on its own root on
+        explicit residues, and +297 / +347 meV coupling the 14 alone.
+
+        A lone member whose energy (`energy`, its root or scissored energy;
+        `grouped`, the members a group holds instead) lies within eta of a
+        pole of its own model has elements that change on the scale of eta
+        along a coordinate: a feature of the surface, which the force
+        follows. The record keeps each scissored member's distance to its
+        nearest pole ('pole_distance_Ha') and the members within eta
+        ('within_eta'), flagged once here.
+
+        Fitted poles hold an orbital's elements within QP_OFFDIAGONAL_CUT
+        (20 eV) of mid-gap and not beyond it, and the window leaves every
+        farther orbital uncoupled: both are warned about once here
+        ('qp_offdiagonal_window_cut') and recorded ('cut_Ha', 'left_out',
+        'fitted_beyond_cut')."""
+        key = tuple(int(p) for p in self.chain.resolved.qp_set)
+        frozen = self.chain.resolved.qp_offdiagonal
+        if frozen is None or frozen[0] != key:
+            window = window_members(eps, self.chain.nocc,
+                                    self.chain.qp_offdiagonal)
+            inside = set(key)
+            fitted = [p for p in window if p not in poles_of]
+            poles = fit_window_poles(
+                [tape.wcs[pos[p]] for p in fitted], fitted,
+                self.chain.conventions.nu, eps, self.chain.nocc,
+                self.chain.settings.qp)
+            eta = float(self.chain.qp_offdiagonal_eta)
+            distance = {}
+            for p in window:
+                if p in grouped:
+                    continue
+                d = pole_denominators(
+                    poles_of[p] if p in poles_of else poles[p], eps,
+                    self.chain.nocc)
+                distance[p] = float(np.abs(energy(p) - d).min())
+            near = [p for p in window if distance.get(p, eta) < eta]
+            if near:
+                flag('qp_offdiagonal_pole_hit',
+                    f'off-diagonal window: orbitals {near} lie within eta = '
+                    f'{eta:.4g} Ha of a pole of their own model (nearest '
+                    f'{[round(distance[p], 6) for p in near]} Ha); their '
+                    f'elements change on the scale of eta along a coordinate',
+                    RuntimeWarning, stacklevel=4)
+            cut = self.window_cut(eps, fitted)
+            self.chain.conventions.freeze_offdiagonal(
+                self.chain.resolved, key, window, {
+                    'rule': '|eps - mu| < window, mu mid-gap, at the '
+                            'reference geometry',
+                    'window_Ha': float(self.chain.qp_offdiagonal),
+                    'eta_Ha': float(self.chain.qp_offdiagonal_eta),
+                    'members': list(window),
+                    'own_poles': [p for p in window if p in poles_of],
+                    'fitted_poles': fitted,
+                    'scissored': [p for p in window if p not in inside],
+                    'pole_distance_Ha': {p: distance[p] for p in window
+                                         if p not in inside and p in distance},
+                    'within_eta': near, **cut},
+                poles)
+        return (self.chain.resolved.qp_offdiagonal[1],
+                self.chain.resolved.qp_offdiagonal_poles)
+
+    def window_cut(self, eps, fitted):
+        """The window's cut, as recorded: 'cut_Ha' (QP_OFFDIAGONAL_CUT),
+        'left_out' (how many orbitals lie at or past the window and stay
+        uncoupled) and 'fitted_beyond_cut' (members on fitted poles at or
+        past the cut, whose elements those poles miss); warned about
+        ('qp_offdiagonal_window_cut') when either is not empty."""
+        window = float(self.chain.qp_offdiagonal)
+        distance = gap_distance(eps, self.chain.nocc)
+        left_out = int((distance >= window).sum())
+        beyond = [int(p) for p in fitted
+                  if distance[p] >= QP_OFFDIAGONAL_CUT]
+        if left_out or beyond:
+            past = (f'; {len(beyond)} members past the cut take their '
+                    f'elements on fitted poles, which miss them by hundreds '
+                    f'of meV: {beyond}' if beyond else '')
+            flag('qp_offdiagonal_window_cut',
+                 f'off-diagonal window: {window * HARTREE_TO_EV:.4g} eV of '
+                 f'mid-gap (the cut is '
+                 f'{QP_OFFDIAGONAL_CUT * HARTREE_TO_EV:.4g} eV); {left_out} '
+                 f'orbitals past it keep their diagonal energies, uncoupled'
+                 f'{past}', RuntimeWarning, stacklevel=5)
+        return {'cut_Ha': float(QP_OFFDIAGONAL_CUT), 'left_out': left_out,
+                'fitted_beyond_cut': beyond}
+
+    def _flag_far_crossings(self, eps, scissored):
+        """Flag two scissored window orbitals on one side of the gap closer
+        than the degeneracy tolerance at this forward. They lie in the
+        conventions' shared outside block, which is not tracked orbital by
+        orbital, so each keeps the poles fitted for the orbital at its index
+        at the reference: where two of them cross, the poles pass to the
+        other orbital and the elements step (small: about the difference of
+        the two orbitals' fits)."""
+        tol = float(self.chain.degeneracy_tol)
+        nocc = self.chain.nocc
+        close = [(p, q) for i, p in enumerate(scissored)
+                 for q in scissored[i + 1:]
+                 if (p < nocc) == (q < nocc) and abs(eps[p] - eps[q]) < tol]
+        if close:
+            flag('qp_offdiagonal_far_crossing',
+                f'off-diagonal window: scissored orbitals {close} lie within '
+                f'{tol:.3g} Ha of each other here; their poles are held by '
+                f'index, so where they cross the elements step',
+                RuntimeWarning, stacklevel=3)
+
+    def window_hamiltonian(self, qp_h, mf, eps, ws, route_out, eps_qp,
+                           continuum=None):
+        """`qp_h` (None, or the groups' `QPHamiltonian`) with the
+        off-diagonal window's elements added (`qp_window`): between every two
+        units on one side of the gap, a unit being a group with a member in
+        the window or a window orbital outside every group,
+
+            H_UV = <U|Sigma_x - v_xc|V> + 1/2 [S_U(H_U)_UV + S_V(H_V)_VU^T]
+
+        (+ <U|Sigma^env|V> in a continuum, added after as on the groups),
+        S_U(H_U) = Re sum_x (H_U - d_x + i eta)^-1 A^U_x on the unit's poles
+        (`_frozen_offdiagonal`): a group's common ones at its solved H, a
+        lone orbital's at its root without the reaction field, or, outside
+        the set, at its scissored energy (`eps_qp`, this forward's
+        quasiparticle energies before the reaction field outside the set)."""
+        nocc = self.chain.nocc
+        key = tuple(int(p) for p in self.chain.resolved.qp_set)
+        passive = self.passive_orbitals(eps, key)
+        pos = {int(p): i for i, p in enumerate(key + passive)}
+        own = route_out.get('sop_poles') or {}
+        inside = set(key)
+        shift = None if continuum is None else np.asarray(continuum[4], float)
+
+        def energy(p):
+            if p in inside:
+                return float(ws[pos[p]]) - (0.0 if shift is None
+                                            else float(shift[p]))
+            return float(eps_qp[p])
+
+        groups = [] if qp_h is None else list(qp_h.groups)
+        members, fitted = self._frozen_offdiagonal(
+            eps, own, route_out['tape'], pos, energy,
+            {int(p) for g in groups for p in g.orbitals})
+        poles_of = {p: (own[p] if p in own else fitted[p]) for p in members}
+        self._flag_far_crossings(eps, [p for p in members if p not in inside])
+        roots = {p: energy(p) for p in members}
+        units = build_units(set(members), groups, poles_of, roots, eps, nocc,
+                            self.chain.conventions.nu)
+        pairs = cross_pairs([u.orbitals for u in units], nocc)
+        if not pairs:
+            return qp_h
+        wcs = pair_contractions(route_out['tape'],
+                                self.chain.conventions.gw_grid,
+                                [(pos[a], pos[b]) for a, b in pairs],
+                                self.chain.tile_gb)
+        attach_amplitudes(units, dict(zip(pairs, wcs)), nocc)
+        del wcs
+        coupling = WindowCoupling(
+            tuple(members), units, [(pos[a], pos[b], a, b) for a, b in pairs],
+            float(self.chain.qp_offdiagonal_eta))
+        orbitals = sorted(p for u in units for p in u.orbitals)
+        static = np.zeros((len(eps), len(eps)))
+        if self.chain.is_ks:
+            static[np.ix_(orbitals, orbitals)] = qp_xc_correction_matrix(
+                mf, orbitals)
+        h = (np.zeros((len(eps), len(eps))) if qp_h is None
+             else np.array(qp_h.h, float))
+        for (a, b), v in coupling.elements(static).items():
+            h[a, b] = h[b, a] = v
+        if continuum is not None:
+            x_mo, d, d_bare, screening, _ = continuum
+            env = offdiagonal_reaction_field(
+                screening, [pair_densities(x_mo, f, pairs)
+                            for f in (d, d_bare)], pairs, nocc)
+            for (a, b), e in zip(pairs, env):
+                h[a, b] += e
+                h[b, a] += e
+        return QPHamiltonian(h, ([] if qp_h is None else list(qp_h.pairs))
+                             + coupling.pairs, groups, window=coupling)
+
+    def switched_hamiltonian(self, qp_h, mf, eps, ws, route_out,
+                             continuum=None):
+        """`qp_h` (None, or the groups' `QPHamiltonian`) with the switched
+        pairs' elements added (`qp_switch`): between every two units on one
+        side of the gap with s > 0, a unit being a coupled group of this
+        forward or a set member on the pole model in no group,
+
+            H_ab = s_UV (H0_ab [+ <a|Sigma^env|b>]),
+
+        H0 the off-diagonal window's element (`window_hamiltonian`) on the
+        units' poles at their roots and solved H. A set member on the inside
+        scissor has no Sigma_pq: it is a unit for the chains, and two of
+        them blend their frozen shifts (`ScissorBlend`) and take s times the
+        static part of their block between them (`_blend_elements`). The units chained
+        by every pair with s > 0 are held for the frozen conventions'
+        matching (`FrozenConventions.hold_switched`). Where no two units are
+        closer than Delta2 this is `qp_h` itself."""
+        nocc = self.chain.nocc
+        d1, d2 = self.chain.qp_switch
+        routes = self._routes_taken(route_out)
+        poles_of = route_out.get('sop_poles') or {}
+        key = [int(p) for p in self.chain.resolved.qp_set]
+        pos = {p: i for i, p in enumerate(key)}
+        groups = [] if qp_h is None else list(qp_h.groups)
+        grouped = {int(p) for g in groups for p in g.orbitals}
+        lone = [p for p in key if p not in grouped
+                and routes.get(p) == 'sop' and poles_of.get(p) is not None]
+        units, vectors = [], []
+        for g in groups:
+            e, u = np.linalg.eigh(np.asarray(g.hamiltonian, float))
+            units.append((tuple(int(p) for p in g.orbitals), e))
+            vectors.append(u)
+        for p in lone:
+            units.append(((p,), np.array([float(ws[pos[p]])])))
+            vectors.append(np.ones((1, 1)))
+        # set members on the inside scissor: chained for identity, their
+        # frozen shifts blended inside a chain and two of them coupled by
+        # their static block alone (no Sigma_pq)
+        scissor = [p for p in key if p not in grouped
+                   and routes.get(p) == 'scissor']
+        for p in scissor:
+            units.append(((p,), np.array([float(ws[pos[p]])])))
+            vectors.append(np.ones((1, 1)))
+        coupled_units = len(units) - len(scissor)
+        energies = lockstep(np.concatenate([e for _, e in units])
+                            if units else np.zeros(0))
+        at, units = 0, list(units)
+        for k, (orbitals, e) in enumerate(units):
+            units[k] = (orbitals, energies[at:at + len(e)])
+            at += len(e)
+        every = unit_links(units, nocc, d1, d2)
+        self.chain.conventions.hold_switched(self.chain.resolved,
+                                             chained(units, every))
+        links = [l for l in every if l[1] < coupled_units]
+        blend_links = [l for l in every if l[0] >= coupled_units]
+        blend = scissor_blend(units, blend_links,
+                              self.chain.resolved.scissor_map)
+        self.chain.qp_switch_links = [
+            {'units': [list(units[i][0]), list(units[j][0])], 's': float(s)}
+            for i, j, s, _, _ in links]
+        self.chain.qp_switch_blends = blend.record()
+        # a blended pair's static block: s <p|Sigma_x - v_xc|q> (+ the
+        # reaction field's) beside the diagonals each member carries, so at
+        # s = 1 the pair is one block, invariant to how p and q rotate into
+        # each other where they cross (`qp_switch`)
+        blend_full = self._blend_elements(mf, units, blend_links, continuum)
+        blend_pairs = [(pos[a], pos[b], a, b) for a, b in sorted(blend_full)]
+        if not links:
+            if not blend.delta:
+                return qp_h
+            base = (QPHamiltonian(np.zeros((len(eps), len(eps))), [], [])
+                    if qp_h is None else qp_h)
+            switched = SwitchedCoupling(units, vectors, blend_links,
+                                        blend_full, blend,
+                                        tuple(sorted(blend_full)))
+            h = np.array(base.h, float)
+            for (a, b), s_ab in switched.scale().items():
+                h[a, b] = h[b, a] = s_ab * blend_full[(a, b)]
+            return QPHamiltonian(h, list(base.pairs) + blend_pairs,
+                                 list(base.groups), window=base.window,
+                                 switch=switched)
+        shift = None if continuum is None else np.asarray(continuum[4], float)
+        roots = {p: float(ws[pos[p]]) - (0.0 if shift is None
+                                         else float(shift[p]))
+                 for p in lone}
+        linked = sorted({k for i, j, *_ in links for k in (i, j)})
+        members = {p for k in linked for p in units[k][0]}
+        w_units = build_units(members, groups, poles_of, roots, eps, nocc,
+                              self.chain.conventions.nu)
+        partners = {}
+        for i, j, *_ in links:
+            for a, b in ((i, j), (j, i)):
+                partners.setdefault(units[a][0], set()).update(units[b][0])
+        pairs = sorted({(min(a, b), max(a, b)) for i, j, *_ in links
+                        for a in units[i][0] for b in units[j][0]})
+        wcs = pair_contractions(route_out['tape'],
+                                self.chain.conventions.gw_grid,
+                                [(pos[a], pos[b]) for a, b in pairs],
+                                self.chain.tile_gb)
+        attach_amplitudes(w_units, dict(zip(pairs, wcs)), nocc,
+                          partners=partners)
+        del wcs
+        coupling = WindowCoupling(
+            tuple(sorted(members)), w_units,
+            [(pos[a], pos[b], a, b) for a, b in pairs],
+            float(self.chain.qp_offdiagonal_eta))
+        orbitals = sorted(members)
+        static = np.zeros((len(eps), len(eps)))
+        if self.chain.is_ks:
+            static[np.ix_(orbitals, orbitals)] = qp_xc_correction_matrix(
+                mf, orbitals)
+        full = coupling.elements(static)
+        if continuum is not None:
+            x_mo, d, d_bare, screening, _ = continuum
+            env = offdiagonal_reaction_field(
+                screening, [pair_densities(x_mo, f, pairs)
+                            for f in (d, d_bare)], pairs, nocc)
+            for ab, e in zip(pairs, env):
+                full[ab] += e
+        full.update(blend_full)
+        switched = SwitchedCoupling(units, vectors, links + blend_links, full,
+                                    blend, tuple(sorted(blend_full)))
+        h = (np.zeros((len(eps), len(eps))) if qp_h is None
+             else np.array(qp_h.h, float))
+        for (a, b), s_ab in switched.scale().items():
+            h[a, b] = h[b, a] = s_ab * full[(a, b)]
+        return QPHamiltonian(h, ([] if qp_h is None else list(qp_h.pairs))
+                             + coupling.pairs + blend_pairs, groups,
+                             window=coupling, switch=switched)
+
+    def _blend_elements(self, mf, units, blend_links, continuum):
+        """{(p, q): <p|Sigma_x - v_xc|q> [+ <p|Sigma^env|q>]}, p < q, of
+        the inside-scissor pairs `blend_links` chains: the static part of
+        their block, which the diagonal each member carries (eps_p + its
+        static term + its blended shift) leaves out. Zero on Hartree-Fock
+        in the gas phase."""
+        pairs = sorted({(min(units[i][0][0], units[j][0][0]),
+                         max(units[i][0][0], units[j][0][0]))
+                        for i, j, *_ in blend_links})
+        if not pairs:
+            return {}
+        out = {ab: 0.0 for ab in pairs}
+        if self.chain.is_ks:
+            orbitals = sorted({p for ab in pairs for p in ab})
+            at = {p: k for k, p in enumerate(orbitals)}
+            static = qp_xc_correction_matrix(mf, orbitals)
+            for a, b in pairs:
+                out[(a, b)] = float(static[at[a], at[b]])
+        if continuum is not None:
+            x_mo, d, d_bare, screening, _ = continuum
+            env = offdiagonal_reaction_field(
+                screening, [pair_densities(x_mo, f, pairs)
+                            for f in (d, d_bare)], pairs, self.chain.nocc)
+            for ab, e in zip(pairs, env):
+                out[ab] += float(e)
+        return out
+
+    def grouped_hamiltonian(self, mf, eps, ws, route_out, continuum=None):
+        """The groups' `QPHamiltonian` of this forward, or None where the
+        set has no coupled group of two: each frozen coupled group's H solved to
+        self-consistency (`subspace_hamiltonian`) on the group's common poles;
+        the rest of a group keeps its diagonal roots
+        (`_frozen_qp_subspaces`).
 
         H = e0 + Sigma^c[H] with e0 = diag(eps_p + <p|Sigma_x - v_xc|p>)
         plus the off-diagonal <p|Sigma_x - v_xc|q>, and Sigma^c
@@ -598,7 +1274,8 @@ class QuasiparticleSet:
         order in a rotation, so there H is invariant to first order only.
         """
         routes = self._routes_taken(route_out)
-        frozen = self._frozen_qp_subspaces(eps, routes)
+        self._frozen_qp_subspaces(eps, routes)
+        frozen = self.chain.resolved.qp_coupled
         self.chain.qp_subspace_drops = {
             'coords': np.array(mf.mol.atom_coords(), float), 'dropped': []}
         if not frozen:
@@ -654,6 +1331,9 @@ class QuasiparticleSet:
             np.fill_diagonal(e0, [float(eps[p]) + static_term(xc, pos[p])
                                   for p in idx])
             env_g = env[np.ix_(idx, idx)]
+            fresh = (tuple(f) == tuple(b)
+                     and self.chain.resolved.group_seed(f) is None)
+            self._group_converged = True
             hg, it = self._group_newton(
                 b, e0, amp, d_x,
                 [ws[pos[p]] - env_g[i, i] for i, p in enumerate(idx)], of=f)
@@ -663,6 +1343,11 @@ class QuasiparticleSet:
                 # (the policy: refuse inputs, warn numerics)
                 self._log_qp_hamiltonian(
                     'z_outside', b, f, z=[float(v) for v in z], newton_steps=it)
+            z_min = float(getattr(self.chain, 'sop_refit_z_min', 0.0))
+            converged = self._group_converged
+            lost = any(not (np.isfinite(v) and v > z_min) for v in z)
+            if fresh and lockstep(np.array([lost or not converged]))[0]:
+                self._flag_group_at_freeze(b, z, converged, z_min, it)
             h[np.ix_(idx, idx)] = hg + env_g
             groups.append(QPGroup(tuple(idx), tuple(pos[p] for p in idx), hg,
                                   amp, d_x, poles, sorted(wc), z, it, env_g))
@@ -702,7 +1387,7 @@ class QuasiparticleSet:
                               and not is_quasiparticle_root(d['z']))
         bad = [(d['orbital'], d['z']) for d in dropped if d['z_outside']]
         self.chain.qp_subspace_drops['dropped'] = dropped
-        warnings.warn(
+        flag('qp_subspace_dropped',
             f'quasiparticle Hamiltonian: orbitals '
             f'{[d["orbital"] for d in dropped]} leave their frozen subspaces '
             f'{[d["subspace"] for d in dropped]} at this geometry (routes '
@@ -769,7 +1454,35 @@ class QuasiparticleSet:
             h, it, ok = _group_solve(e0, amp, d, h)
         if not ok:
             self._unconverged_group(group, group, e0, amp, d, h, it)
+        # read by `grouped_hamiltonian` at the geometry the seed is frozen at
+        self._group_converged = bool(ok)
         return h, it
+
+    def _flag_group_at_freeze(self, group, z, converged, z_min, it):
+        """Warn about, flag 'qp_subspace_refused' and log
+        (`qp_hamiltonian_log`, kind 'at_freeze') a group that, at the
+        geometry its seed is frozen at, has no Newton converged from that
+        seed or an eigenvector of pole strength at or below `z_min` (not
+        finite included). Kept as solved (the policy: refuse inputs, warn
+        numerics); the flag reaches the stage record's `numerical_flags`, so
+        a leg standing on the group can be told apart without the log."""
+        z = [float(v) for v in z]
+        lost = [v for v in z if not (np.isfinite(v) and v > z_min)]
+        why = ([] if converged else
+               [f'no self-consistency after {it} Newton steps from the '
+                f'frozen seed'])
+        if lost:
+            why.append(f'pole strength(s) {np.round(lost, 4).tolist()} at or '
+                       f'below qp.sop_refit_z_min = {z_min}')
+        self._log_qp_hamiltonian('at_freeze', group, group, z=z,
+                                 newton_steps=int(it), converged=converged)
+        flag('qp_subspace_refused',
+             f'the quasiparticle Hamiltonian of group {list(group)} '
+             f'(orbitals {[int(p) for p in group]}) at the geometry its seed '
+             f'is frozen at: {"; ".join(why)}; pole strengths '
+             f'{np.round(z, 4).tolist()}. Kept as solved: its eigenvectors '
+             f'need not be the quasiparticles the walk follows',
+             RuntimeWarning, stacklevel=3)
 
     def _unconverged_group(self, group, of, e0, amp, d, h, it):
         """A group's Newton that ended above QP_SUBSPACE_TOL: on a finite H a
@@ -792,7 +1505,9 @@ class QuasiparticleSet:
         """Warn about, and log in `qp_hamiltonian_log`, a numerical event of
         one quasiparticle-Hamiltonian group at this geometry, once per kind,
         group and geometry: 'z_outside' (eigenvectors of pole strength
-        outside (0, 1], kept as solved) or 'not_self_consistent' (its Newton
+        outside (0, 1], kept as solved), 'at_freeze' (logged only: the
+        group's defect at the geometry its seed is frozen at, which
+        `_flag_group_at_freeze` warns about) or 'not_self_consistent' (its Newton
         stopped above QP_SUBSPACE_TOL; `last_step`, the largest element of
         one more Newton step, says by how much). `of`: the frozen group
         `group` is what remains of."""
@@ -805,18 +1520,24 @@ class QuasiparticleSet:
                and e['geometry'] == geometry for e in log):
             return
         log.append(entry)
+        if kind == 'at_freeze':
+            # warned and flagged by `_flag_group_at_freeze`
+            return
         detail = (f'eigenvectors of pole strength '
                   f'{np.round(what["z"], 4).tolist()} outside (0, 1], kept'
                   if kind == 'z_outside' else
                   f'no self-consistency after {what["newton_steps"]} Newton '
                   f'steps (the next step {what["last_step"]:.2e} Ha), '
                   f'carried on as it ended')
-        warnings.warn(
-            f'the quasiparticle Hamiltonian of group {entry["orbitals"]}'
-            + ('' if entry['of'] == entry['orbitals'] else
-               f' (left of {entry["of"]})')
-            + f': {detail} (geometry {str(geometry)[:12]})',
-            RuntimeWarning, stacklevel=3)
+        text = (f'the quasiparticle Hamiltonian of group {entry["orbitals"]}'
+                + ('' if entry['of'] == entry['orbitals'] else
+                   f' (left of {entry["of"]})')
+                + f': {detail} (geometry {str(geometry)[:12]})')
+        if kind == 'z_outside':
+            flag('qp_subspace_z_outside', text, RuntimeWarning, stacklevel=3)
+        else:
+            flag('qp_subspace_not_self_consistent', text, RuntimeWarning,
+                 stacklevel=3)
 
     def one_body_seed(self, shared, solution, n, m=None):
         """(norb, norb) adjoint of Omega_n (of <m|dH|n>) on the quasiparticle
@@ -838,9 +1559,20 @@ class QuasiparticleSet:
 
     def qp_hamiltonian_backward(self, qp_h, h_bar, eqp_bar, eps):
         """(positions of the groups' members in the set, eps_bar, pair
-        adjoints for `qp_set_gradient`, Lambda) of the BSE's adjoints on the
-        groups: eqp_bar on each H's diagonal and h_bar (`one_body_seed`, or
-        None) on its off-diagonal elements.
+        adjoints for `qp_set_gradient`, Lambda, seeds on the set's roots or
+        None, seeds on the scissored energies outside the set (norb,) or
+        None) of the BSE's adjoints on the groups: eqp_bar on each H's
+        diagonal and h_bar (`one_body_seed`, or None) on its off-diagonal
+        elements.
+
+        An off-diagonal window (`qp_h.window`) goes first: its elements'
+        adjoint (`WindowCoupling.backward`) lands on their contractions, on
+        eps through the poles' positions, on <p|Sigma_x - v_xc|q> (Lambda),
+        on each group's H (added to the group's seed below) and on each lone
+        orbital's root: a seed on the root alone, which the reaction field
+        added after the solve does not see; outside the set, on the
+        scissored energy the orbital entered at, again without the reaction
+        field.
 
         Through each group's fixed point (`subspace_hamiltonian_backward`):
         Lambda = (1 - J^T)^-1 H_bar is the adjoint on e0 -- eps on its
@@ -854,11 +1586,39 @@ class QuasiparticleSet:
         eps_bar = np.zeros(len(eps))
         lam = np.zeros((len(eps), len(eps)))
         pairs, members = [], []
-        for g in qp_h.groups:
+        roots, outside, extra = None, None, {}
+        if qp_h.window is not None and h_bar is not None:
+            wc_bar, eps_w, seeds, lam_w = qp_h.window.backward(
+                h_bar, eps, self.chain.nocc)
+            eps_bar += eps_w
+            lam += lam_w
+            key = tuple(int(p) for p in self.chain.resolved.qp_set)
+            pos = {int(p): i for i, p in enumerate(
+                key + self.passive_orbitals(eps, key))}
+            pairs += [(pos[a], pos[b], w) for (a, b), w in wc_bar.items()]
+            roots = np.zeros(len(key))
+            outside = np.zeros(len(eps))
+            for u, seed in zip(qp_h.window.units, seeds):
+                p = u.orbitals[0]
+                if u.group is not None:
+                    extra[u.group] = seed
+                elif pos[p] < len(key):
+                    roots[pos[p]] += seed[0, 0]
+                else:
+                    outside[p] += seed[0, 0]
+        if qp_h.switch is not None and h_bar is not None:
+            # a blended inside-scissor pair's element is static alone
+            # (`_blend_elements`): its adjoint is <p|Sigma_x - v_xc|q>'s
+            for a, b in qp_h.switch.static_pairs:
+                lam[a, b] += h_bar[a, b]
+                lam[b, a] += h_bar[b, a]
+        for k, g in enumerate(qp_h.groups):
             idx = list(g.orbitals)
             seed = (np.zeros((len(idx), len(idx))) if h_bar is None
                     else np.array(h_bar[np.ix_(idx, idx)], float))
             np.fill_diagonal(seed, eqp_bar[idx])
+            if k in extra:
+                seed = seed + extra[k]
             e0_bar, amp_bar, d_bar = subspace_hamiltonian_backward(
                 g.h, g.amp, g.d, seed)
             lam[np.ix_(idx, idx)] += e0_bar
@@ -868,7 +1628,7 @@ class QuasiparticleSet:
                     amp_bar, g.poles, self.chain.conventions.nu, g.pairs).items():
                 pairs.append((g.positions[a], g.positions[b], w))
             members += list(g.positions)
-        return members, eps_bar, pairs, lam
+        return members, eps_bar, pairs, lam, roots, outside
 
     def block_shared(self, eps, ws):
         """eps^QP over the set with ONE correction per truly degenerate block.
@@ -920,33 +1680,50 @@ class QuasiparticleSet:
 
         A solve of the whole set (states=None) settles it; a root whose pole
         strength lies outside (0, 1] is kept, warned about and, at the
-        reference geometry, recorded (`_flag_z_outside`).
+        reference geometry, recorded (`_flag_z_outside`). The first such
+        solve of the reference moves out of the set every orbital it finds no
+        quasiparticle for and solves the rest again (`demote_low_weight`).
         route_out['xc_correction'] is the correction the returned roots were
         solved with.
         """
         whole_set = states is None
-        states = self.chain.resolved.qp_set if whole_set else states
-        self.fix_cd_grid(states, eps)
+        with progress.stage('gw/qp'):
+            return self._qp_set_solve(x_mo, d_sigma, eps, mu, xc_correction,
+                                      weights, states, tape, rows_block, pairs,
+                                      whole_set)
+
+    def _qp_set_solve(self, x_mo, d_sigma, eps, mu, xc_correction, weights,
+                      states, tape, rows_block, pairs, whole_set):
+        """`qp_set_solve` inside its progress stage."""
+        settling = (whole_set and not self.chain.conventions.qp_set_settled
+                    and self.chain.conventions.qp_low_weight is None)
+        if settling:
+            before = [int(p) for p in self.chain.resolved.qp_set]
+            if self.demote_beyond_reach(eps):
+                pos = {p: i for i, p in enumerate(before)}
+                keep = [pos[int(p)] for p in self.chain.resolved.qp_set]
+                xc_correction = (np.asarray(xc_correction, float)[keep]
+                                 if np.ndim(xc_correction) else xc_correction)
+                weights = np.asarray(weights, float)[keep]
         while True:
-            route_out = {}
-            grid = self.chain.conventions
-            out = qp_set_gradient(
-                x_mo, d_sigma, eps, self.chain.nocc, grid.gw_grid, grid.nu,
-                grid.wt, states, weights, mu=mu,
-                xc_correction=xc_correction, route_out=route_out,
-                tape=tape, rows_block=rows_block, timer=self.chain.timer,
-                pairs=pairs, wc_pairs=self._forward_pairs(eps, states),
-                **self.qp_kw())
-            tape = route_out.get('tape', tape)
-            if whole_set:
-                self._flag_z_outside(route_out, states)
-            # A root frozen here, or a calibrated shift, is read by the solve
-            # AFTER the one that froze it, so either triggers one repeat.
-            if not self.freeze_qp_branch(route_out, eps, xc_correction,
-                                          states):
+            states = self.chain.resolved.qp_set if whole_set else states
+            out, route_out, tape = self._solve_states(
+                x_mo, d_sigma, eps, mu, xc_correction, weights, states, tape,
+                rows_block, pairs, whole_set)
+            if not (settling and self.demote_low_weight(route_out, eps)):
                 break
+            settling = False
+            if tape is not None:
+                tape.release()
+            tape = None
+            # the set shrank: the static term of the orbitals kept
+            pos = {int(p): i for i, p in enumerate(states)}
+            keep = [pos[int(p)] for p in self.chain.resolved.qp_set]
+            xc_correction = (np.asarray(xc_correction, float)[keep]
+                             if np.ndim(xc_correction) else xc_correction)
+            weights = np.asarray(weights, float)[keep]
         if whole_set:
-            self.chain.conventions.qp_set_settled = True
+            self.chain.conventions.settle_qp_set()
         if route_out.get('tape') is not None:
             route_out['tape'].drop_residues()
         route_out['xc_correction'] = xc_correction
@@ -959,6 +1736,140 @@ class QuasiparticleSet:
             'z': None if z_of is None else
             {int(p): float(z) for p, z in zip(states, z_of)}}
         return out, route_out
+
+    def _solve_states(self, x_mo, d_sigma, eps, mu, xc_correction, weights,
+                      states, tape, rows_block, pairs, whole_set):
+        """(out, route_out, tape) of `qp_set_solve`'s solve of `states`,
+        repeated while a root or a calibrated shift is frozen here."""
+        self.fix_cd_grid(states, eps)
+        solves = 0
+        while True:
+            solves += 1
+            progress.tick('gw/qp', solves, f'{len(states)} states')
+            route_out = {}
+            grid = self.chain.conventions
+            out = qp_set_gradient(
+                x_mo, d_sigma, eps, self.chain.nocc, grid.gw_grid, grid.nu,
+                grid.wt, states, weights, mu=mu,
+                xc_correction=xc_correction, route_out=route_out,
+                tape=tape, rows_block=rows_block, timer=self.chain.timer,
+                pairs=pairs, wc_pairs=self._forward_pairs(eps, states),
+                passive=self.passive_orbitals(eps, states), **self.qp_kw())
+            tape = route_out.get('tape', tape)
+            if whole_set:
+                self._flag_z_outside(route_out, states)
+            # A root frozen here, or a calibrated shift, is read by the solve
+            # AFTER the one that froze it, so either triggers one repeat.
+            if not self.freeze_qp_branch(route_out, eps, xc_correction,
+                                          states):
+                break
+        return out, route_out, tape
+
+    def demote_beyond_reach(self, eps):
+        """Before the reference's first solve of the whole set, with
+        qp.beyond_reach 'outside' on the pole model: every member the pole
+        condition (Eq. (27)) does not admit at its start point, which the
+        solve would send to the fallback residue route (`pole_model_route`),
+        leaves the set for the outside treatment (the outside curve beyond
+        the window, or its nearest solved orbital's frozen scissor), decided
+        once here, so nothing of the set is solved on the real axis. The set
+        is cut as a window (`window_cut`): every member beyond the first one
+        cut, counted from the gap, leaves with it. A quasiparticle-Hamiltonian
+        group the set holds (absorbed into one, promoted into one, or carried
+        from the surface refrozen from) leaves WHOLE where one of its members
+        leaves, with every member beyond it, so a group is never split
+        between the pole model and the outside scissor and none of it is
+        solved on the real axis; like every cut it is decided once, at the
+        reference, and the surface carries it from there. The one exception:
+        the HOMO and the LUMO are never cut (`frontier_kept`), even where
+        the pole condition does not admit them; their group is then no unit,
+        and each of its other members stays or leaves by the window rule."""
+        if (getattr(self.chain, 'qp_beyond_reach', 'explicit') != 'outside'
+                or self.chain.residue_route != 'sop'):
+            return []
+        view = self.chain.resolved
+        kw = self.qp_kw()
+        members = [int(p) for p in view.qp_set]
+        out = set(p for p, _ in window_cut(
+            members, eps, self.chain.nocc, kw['scissor'], kw['w0'],
+            kw['sop_poles']))
+        groups = held_groups(self.chain.conventions, view)
+        whole = grown_with_groups(out, members, groups, eps, self.chain.nocc)
+        kept = frontier_kept(whole, members, self.chain.nocc, eps)
+        out = lockstep(sorted(grown_with_groups(
+            out, members, groups, eps, self.chain.nocc, kept=kept)))
+        if kept:
+            flag_frontier_kept(kept, whole, 'the pole condition at the '
+                               'reference')
+        if not out:
+            return []
+        keep = [p for p in members if p not in set(out)]
+        self.chain.conventions.reopen(view, keep)
+        flag('qp_beyond_reach_outside',
+             f'the pole condition does not admit explicit orbital(s) {out} '
+             f'at the reference (a group whole where one member leaves): each '
+             f'leaves the explicit set for the outside treatment '
+             f'({self.chain.outside_scissor}), decided here once, instead of '
+             f'the explicit residues', RuntimeWarning, stacklevel=3)
+        return out
+
+    def demote_low_weight(self, route_out, eps):
+        """After the reference's first solve of the whole set: every
+        explicit orbital whose root has pole strength at or below
+        QP_WINDOW_Z_MIN -- the root of largest weight, so no root of the
+        orbital carries more, its weight split over roots -- has no
+        quasiparticle and leaves the set for the outside treatment (the
+        frozen scissor of its nearest solved orbital, or the outside curve
+        beyond the window), decided once here, so no walk steps on it, and
+        the members degenerate with it leave with it
+        (`degenerate_partners_leave`). Each
+        is recorded (`qp_low_weight`: Z, root, route, reason), warned about
+        and flagged 'qp_low_weight_outside'. A root of Z outside (0, 1]
+        stays as solved (`_flag_z_outside`), as does a member on a frozen
+        scissor already, and one the set holds for a convention: absorbed
+        into a group (`absorbed`), carried by a grow-only refreeze
+        (`qp_floor`) or promoted into a group (`group_promoted`), and the
+        HOMO and the LUMO, which are never cut (`frontier_kept`).
+        Only an admitted set (`qp_low_weight_outside`, which the surface
+        factory sets): an explicit window or 'all' is solved as named, and an
+        adaptive set keeps its own selection. True when the set shrank
+        and is solved again from cold (`FrozenConventions.reopen`)."""
+        if (not getattr(self.chain, 'qp_low_weight_outside', False)
+                or getattr(self.chain, 'qp_select', None) is not None):
+            return False
+        view = self.chain.resolved
+        weights, roots = route_out.get('weights', {}), route_out.get('roots', {})
+        routes = self._routes_taken(route_out)
+        z = lockstep({int(p): float(v) for p, v in weights.items()})
+        c = self.chain.conventions
+        held = ({int(p) for g in (c.absorbed or ()) for p in g}
+                | {int(p) for p in (c.qp_floor or ())}
+                | {int(p) for p in (c.group_promoted or {})})
+        z = {p: v for p, v in z.items() if view.slot(p) not in held}
+        low = {p: {'z': v, 'root': float(roots[p]), 'route': routes.get(p),
+                   'reason': f'no root of pole strength above '
+                             f'QP_WINDOW_Z_MIN = {QP_WINDOW_Z_MIN}'}
+               for p, v in sorted(z.items())
+               if routes.get(p) != 'scissor' and 0.0 < v <= QP_WINDOW_Z_MIN}
+        low = degenerate_partners_leave(low, view.qp_set, eps, z, roots,
+                                        routes, {view.index(s) for s in held})
+        kept = frontier_kept(low, view.qp_set, self.chain.nocc, eps)
+        if kept:
+            flag_frontier_kept(kept, low, 'a pole strength at or below '
+                               f'QP_WINDOW_Z_MIN = {QP_WINDOW_Z_MIN}')
+            low = {p: r for p, r in low.items() if p not in kept}
+        keep = [int(p) for p in view.qp_set if int(p) not in low]
+        self.chain.conventions.demote_low_weight(view, low, keep)
+        if not low:
+            return False
+        # the quadrature is sized again for the set kept (`fix_cd_grid`)
+        flag('qp_low_weight_outside',
+             f'the reference finds no quasiparticle (pole strength at or '
+             f'below {QP_WINDOW_Z_MIN}) for explicit orbital(s) '
+             f'{ {p: round(r["z"], 4) for p, r in low.items()} }: each leaves '
+             f'the explicit set for the outside treatment, decided here once',
+             RuntimeWarning, stacklevel=3)
+        return True
 
     def continued_set_solve(self, mol, mf, x_mo, d_sigma, eps, xc_correction,
                             env):
@@ -988,7 +1899,7 @@ class QuasiparticleSet:
         with self.chain.phase('qp_continuation'):
             xc_all = (np.asarray(xc_correction, float) if solved is states
                       else self.chain.xc_correction(mf, solved, env))
-            factors = (d_sigma if isinstance(d_sigma, SlicedFactors)
+            factors = (d_sigma if is_sliced(d_sigma)
                        else (x_mo, d_sigma))
             failed = {}
             roots, z = ac_quasiparticle_roots(
@@ -1030,7 +1941,7 @@ class QuasiparticleSet:
         kept = [i for i, p in enumerate(states) if int(p) not in failed]
         self._flag_z_outside({'z': z[kept], 'roots': route_out['roots'],
                               'routes': route_out['routes']}, states[kept])
-        self.chain.conventions.qp_set_settled = True
+        self.chain.conventions.settle_qp_set()
         self.chain.qp_diagnostics = {
             'routes': dict(route_out['routes']),
             'z': {int(p): float(v) for p, v in zip(states, z)},
@@ -1054,8 +1965,10 @@ class QuasiparticleSet:
         `calibrate_scissor` gives every outside orbital the quasiparticle
         correction of the explicitly solved orbital NEAREST it in orbital
         energy, so the occupied ones take an occupied probe's shift and the
-        virtual ones a virtual probe's -- two tiers, which is where the
-        sensitivity splits: a 20 eV error on a core state moves a frontier
+        virtual ones a virtual probe's, never one across the gap (a side
+        with no explicit root carries its last valid placement,
+        `carried_outside`) -- two tiers, which is where the sensitivity
+        splits: a 20 eV error on a core state moves a frontier
         quasiparticle by 0.05 meV, the inner valence by 3.6-10 meV per eV.
 
         Frozen at the FIRST forward, which is the reference geometry's in
@@ -1092,22 +2005,56 @@ class QuasiparticleSet:
             outside = np.array([p for p in outside if int(p) not in on_curve],
                                int)
         part = self.chain.resolved.qp_partition
-        # the probes each orbital takes its shift from, frozen beside it
-        probes = {int(p): (nearest_probe(eps, free, p),) for p in outside}
+        nocc = self.chain.nocc
+        lent = [int(p) for p in outside
+                if part is None or not part.tier_of or int(p) not in part.tier_of]
+        bare = sides_without_probes(nocc, free, lent)
+        carried = self.carried_outside(eps, bare, lent) if bare else None
+        # the probes each orbital takes its shift from, frozen beside it; a
+        # carried shift has none here
+        probes = {int(p): ((nearest_probe(eps, free, p, nocc),)
+                           if same_side_probes(nocc, free, p) else ())
+                  for p in outside}
         if part is None or not part.tier_of:
             self.chain.conventions.freeze_outside_shift(
-                self.chain.resolved, calibrate_scissor(eps, self.chain.nocc, free,
-                                                 outside), probes)
+                self.chain.resolved, calibrate_scissor(eps, nocc, free,
+                                                 outside, carried=carried),
+                probes)
             return
         # Beyond the window the nearest explicit orbital, which is a window
         # edge; inside it each hole's frozen probe (`calibrate_scissor_tiers`).
         holes = {p: b for p, b in part.tier_of.items() if p in set(outside)}
         probes.update({int(p): tuple(int(q) for q in np.atleast_1d(b))
                        for p, b in holes.items()})
-        shift = calibrate_scissor(eps, self.chain.nocc, free,
-                                  [p for p in outside if int(p) not in holes])
+        shift = calibrate_scissor(eps, nocc, free,
+                                  [p for p in outside if int(p) not in holes],
+                                  carried=carried)
         shift.update(calibrate_scissor_tiers(eps, free, holes))
         self.chain.conventions.freeze_outside_shift(self.chain.resolved, shift, probes)
+
+    def carried_outside(self, eps, sides, outside):
+        """{orbital: shift} of the `outside` orbitals on `sides` (sides of
+        the gap with no explicit root to calibrate from), each from that
+        side's last valid placement, the surface this one was refrozen from:
+        its outside curve read at the orbital's eigenvalue here, else its
+        frozen shift. Warned about and flagged 'scissor_side_carried'; an
+        orbital with neither is left out, and `calibrate_scissor` refuses it
+        rather than lend a shift across the gap."""
+        c = self.chain.conventions
+        curves = c.outside_curve_before or {}
+        shifts = c.outside_shift_before or {}
+        out = {}
+        for p in outside:
+            side = gap_side(self.chain.nocc, p)
+            if side not in sides:
+                continue
+            if side in curves:
+                out[int(p)] = float(curves[side](float(eps[p]))[0])
+            elif int(p) in shifts:
+                out[int(p)] = float(shifts[int(p)])
+        if out:
+            flag_side_carried(sides, sorted(out))
+        return out
 
     def freeze_outside_curve(self, mol, mf, x_mo, d_sigma, eps, eps_qp,
                               env):
@@ -1129,7 +2076,7 @@ class QuasiparticleSet:
                                            self.chain.degeneracy_tol))
         outside = [int(p) for p in outside if int(p) not in holes]
         sides = curve_sides(eps, self.chain.nocc, self.chain.resolved.qp_set, outside)
-        curves = {}
+        curves = self.carried_curves(eps, sides, outside)
         if not sides:
             self.chain.conventions.freeze_outside_curves(self.chain.resolved, curves)
             return
@@ -1144,8 +2091,34 @@ class QuasiparticleSet:
             curves[side] = fit_outside_curve(
                 eps, side, edge, edge_shift, members,
                 {p: free[p] for p in mine}, {p: z[p] for p in mine},
-                failures=failed)
+                failures=failed, core=self.chain.qp_curve_core)
         self.chain.conventions.freeze_outside_curves(self.chain.resolved, curves)
+
+    def carried_curves(self, eps, sides, outside):
+        """{side: `OutsideCurve`} for each side of the gap with outside
+        orbitals but no explicit orbital to anchor a curve on (no entry in
+        `sides`, `curve_sides`): the curve of that side's last valid
+        placement, the surface this one was refrozen from, its knots as they
+        were and its members the side's outside orbitals here, warned about
+        and flagged 'scissor_side_carried'. A side the surface refrozen from
+        had no curve on is left to `freeze_outside_shift`."""
+        before = self.chain.conventions.outside_curve_before or {}
+        nocc = self.chain.nocc
+        explicit = [int(p) for p in self.chain.resolved.qp_set]
+        out = {}
+        for side in ('occupied', 'virtual'):
+            if side in sides or side not in before:
+                continue
+            if any(gap_side(nocc, p) == side for p in explicit):
+                continue
+            members = tuple(sorted(int(p) for p in outside
+                                   if gap_side(nocc, p) == side))
+            if members:
+                out[side] = replace(before[side], members=members)
+        if out:
+            flag_side_carried(sorted(out),
+                              sorted(p for c in out.values() for p in c.members))
+        return out
 
     def continuation_shifts(self, mol, mf, x_mo, d_sigma, states, env, phase):
         """({p: a_p}, {p: Z_p}, {p: 'Class: message'}) of the
@@ -1159,8 +2132,10 @@ class QuasiparticleSet:
             return held.shifts(states, mf)
         with self.chain.phase(phase):
             xc = self.chain.xc_correction(mf, np.asarray(states, int), env)
-            # W_solv would count the continuum again beside Eq. (18)
-            factors = (d_sigma if isinstance(d_sigma, SlicedFactors)
+            # W_solv would count the continuum again beside Eq. (18); the
+            # density-fitted factor is handed over as its own handle
+            factors = (x_mo if getattr(x_mo, 'density_fitted', False)
+                       else d_sigma if is_sliced(d_sigma)
                        else (x_mo, d_sigma))
             failed = {}
             a, z = ac_quasiparticle_shifts(mf, mol, self.chain.nocc, states,

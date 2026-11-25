@@ -9,7 +9,9 @@ factors, which the tiled ADC(2) force reads) must hand the force the same
 bits, so the B_ia, B_ij and B_ab chunks of the two builds are compared as
 bytes, on every rank, with and without a frozen core, at the default chunk
 width and at a small one that gives every rank several chunks. Also: the
-frozen core's factors of both providers, the refusal of auxbasis None, and a
+frozen core's factors of both providers (within `same_bar` of the serial
+build: over the ranks they are built on rank 0's metric factor in fixed
+blocks), the refusal of auxbasis None, and a
 control that the comparison fails on a one-ulp difference. Every rank's
 verdict is gathered.
 """
@@ -27,6 +29,7 @@ from src.SingleReference.ADC.eeADC import ee_ri_fold         # noqa: E402
 from src.SingleReference.ADC.eeADC.ee_relaxed_density import core_factors  # noqa: E402
 from src.gradients import df_factors                         # noqa: E402
 from tests.adc_common import ground_fold                     # noqa: E402
+from tests.pins import same_bar                              # noqa: E402
 from tests.test_distributed_fit_mpi import Gate, bitwise     # noqa: E402
 
 AUX = 'cc-pvdz-ri'
@@ -66,9 +69,23 @@ def main(comm):
                            and sorted(prov.f.bvv_chunks) == prov.my_chunks,
                            'the provider\'s chunks and owners are aux_chunks\'')
                 if frozen:
-                    gate.check(bitwise([prov.core_factors(mol, mf, frozen, AUX)],
-                                       [core_factors(mol, mf, frozen, AUX)]),
-                               'the frozen core\'s factors are the fold\'s, bitwise')
+                    # over the ranks the frozen core's factors are built on
+                    # rank 0's metric factor in fixed column blocks, the
+                    # serial ones in pyscf's own memory-sized blocks: the same
+                    # arithmetic, re-associated by the BLAS, within `same_bar`
+                    # (PIN_SAME_ULPS ulp of the larger magnitude, at least 1)
+                    got = prov.core_factors(mol, mf, frozen, AUX)
+                    want = core_factors(mol, mf, frozen, AUX)
+                    gap = np.abs(got - want)
+                    worst = np.unravel_index(int(np.argmax(gap)), gap.shape)
+                    scale = max(1.0, float(np.abs(got).max()),
+                                float(np.abs(want).max()))
+                    gate.check(gap[worst] <= same_bar(got, want, unit='1'),
+                               'the frozen core\'s factors are the fold\'s, '
+                               'within same_bar',
+                               f'max |d| {gap[worst]:.3e} at {tuple(map(int, worst))}, '
+                               f'scale {scale:.4g}, '
+                               f'{gap[worst] / (np.finfo(float).eps * scale):.2f} ulp of it')
                     gnd = ground_fold(mol, mf, frozen, AUX, comm=comm,
                                       aux_chunk=width)
                     gate.check(same_build(gnd.f, prov.f),

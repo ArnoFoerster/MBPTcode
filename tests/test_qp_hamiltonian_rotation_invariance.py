@@ -78,7 +78,8 @@ def chain(mol, mf, qp_hamiltonian=False):
     warnings.simplefilter('ignore')
     return ExcitedStateChain(
         mol, rhf_df_jkfit_differentiable_checked, mf=mf,
-        numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop', 'hamiltonian': qp_hamiltonian},
+        numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop', 'hamiltonian': qp_hamiltonian,
+                                                   'switch': None},
                                            bse={'solver': 'dense'})))
 
 

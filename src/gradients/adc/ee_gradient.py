@@ -49,7 +49,7 @@ from src.SingleReference.ADC.eeADC.ee_follow import (flag_unconverged, pick_foll
 from src.Solvers.davidson import overlap_pick, solve_symmetric
 
 
-def _lr_terms(pc, env, mol, C, nf, nocc, nmo, t1):
+def lr_terms(pc, env, mol, C, nf, nocc, nmo, t1):
     """(Y_extra, rho_t) of the LR term (module docstring), (None, None)
     without one."""
     if pc.lr is None:
@@ -79,7 +79,7 @@ def adc2_pieces(op, y, omega, t1, spin, nf, nocc, nmo, rf=None, env=None,
     Gam[o, v] = pc.GL.reshape(no, nv, naux)
     Gam[o, o] = pc.Goo
     Gam[v, v] = np.einsum('ka,kbP->abP', pc.y, pc.Xvv.reshape(no, nv, naux))
-    Y_extra, rho_t = _lr_terms(pc, env, mol, C, nf, nocc, nmo, t1)
+    Y_extra, rho_t = lr_terms(pc, env, mol, C, nf, nocc, nmo, t1)
     return t1 * gamma, t1 * Gam, Y_extra, rho_t
 
 
@@ -257,7 +257,7 @@ def tiled_force(mf, mol, op, frozen, auxbasis, root=None, env=None,
 
         def excited(d, C, nocc, nmo):
             pc = erd.tiled_pieces(op, y, omega, tile_gb)
-            Y_extra, rho_t = _lr_terms(pc, env, mol, C, frozen, nocc, nmo, t1)
+            Y_extra, rho_t = lr_terms(pc, env, mol, C, frozen, nocc, nmo, t1)
             return d.plus(t1, pc), Y_extra, rho_t
     F, (e2, gam, asym, rho_t) = tcf.force(mf, mol, df_factors.DFFactors.of_fold(op), frozen,
                                           auxbasis, excited, tile_gb, block_gb, width,

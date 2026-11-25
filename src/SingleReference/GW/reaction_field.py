@@ -34,11 +34,12 @@ from src.Base.pyscf.pyscf_interface import (get_orbital_energies,
                                             require_closed_shell_or_unrestricted)
 from src.Base.factorization.separable_ri import (aux_metric_sqrt,
                                                  rows_transpose_product)
-from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
+from src.Base.factorization.sliced_factors import GridTileRows
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
 from src.SingleReference.LinearResponse.space_time import dyson_screening
+from src.Base.factorization.factor_storage import is_sliced, whole_shape
 
 #: Each mean field's Eq. (18) shifts by (inputs, continuum), held weakly so an
 #: entry dies with its mean field (`environment_quasiparticle_shift`).
@@ -106,7 +107,7 @@ def sliced_density(x_mo, d, rho_rows, what, block=None):
     over the grid of row products in fixed tiles of `block` points
     (`separable_ri.rows_transpose_product`), so no rank holds X_mo or D whole
     and A is the same bits at every rank count."""
-    if not isinstance(d, SlicedFactors) or d.rows != x_mo.rows:
+    if not is_sliced(d) or d.rows != x_mo.rows:
         raise ValueError(f'the {what} on sliced factors need D as rows of the '
                          f'same layout as X_mo')
     comm = x_mo.require(current_comm()).comm
@@ -124,7 +125,7 @@ def density_projection(x_mo, d, block=None):
 def orbital_densities(x_mo, d_mo):
     """A = D^T X_mo^2, (naux, nmo), the orbital densities Eq. (18) contracts:
     one product of whole arrays, or the tiled grid sum on `SlicedFactors`."""
-    if isinstance(x_mo, SlicedFactors):
+    if is_sliced(x_mo):
         return density_projection(x_mo, d_mo)
     return d_mo.T @ (x_mo ** 2)
 
@@ -135,7 +136,7 @@ def pair_densities(x_mo, d_mo, pairs, block=None):
     tiled grid sum on `SlicedFactors`."""
     p = [int(a) for a, _ in pairs]
     q = [int(b) for _, b in pairs]
-    if not isinstance(x_mo, SlicedFactors):
+    if not is_sliced(x_mo):
         return d_mo.T @ (x_mo[:, p] * x_mo[:, q])
     return sliced_density(x_mo, d_mo, x_mo.X_mo[:, p] * x_mo.X_mo[:, q],
                           'pair densities', block)
@@ -210,8 +211,7 @@ def separable_quasiparticle_shift(x_mo, d_mo, w_dressed, transform, nocc):
     d_mo is the rows of the same layout (`density_projection`).
     """
     if transform is None:
-        return np.zeros(x_mo.nmo if isinstance(x_mo, SlicedFactors)
-                        else x_mo.shape[1])
+        return np.zeros(whole_shape(x_mo, 'X_mo')[1])
     return congruent_quasiparticle_shift(orbital_densities(x_mo, d_mo),
                                          w_dressed, transform, nocc)
 

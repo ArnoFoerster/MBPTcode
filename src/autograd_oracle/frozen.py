@@ -52,7 +52,7 @@ def frozen_conventions_of(chain, mol, mf, target, qp_orb):
     from src.Base.numerics.constants import KAPPA
     from src.SingleReference.GW.qp_states import frozen_scissor
     from src.SingleReference.GW.real_screening import residue_set
-    shared, solution = chain.forward(mol, mf)
+    shared, solution = chain.follower.forward(mol, mf)
     nocc, norb = chain.nocc, len(mf.mo_energy)
     eps, shift = shared.eps, shared.shift
     d_sigma = shared.d if shared.d_bare is None else shared.d_bare

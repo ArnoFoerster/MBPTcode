@@ -279,7 +279,7 @@ class LinearResponseOnly(ClassicalStateSpecific):
         raise ValueError('inside a solvation loop the state-specific field is '
                          "the loop's; there is no first-order E_SS")
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         mf = scf_factory(mol)
         if hasattr(mf, 'with_solvent'):
             raise ValueError('inside a solvation loop the mean field carries '

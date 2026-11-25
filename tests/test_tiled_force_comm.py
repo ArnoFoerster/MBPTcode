@@ -57,10 +57,10 @@ def test_the_mean_field_addend_runs_over_the_factors_ranks(monkeypatch):
     mol, mf = water()
     seen, own = [], tcf.mean_field_skeleton_force
 
-    def recorded(m):
+    def recorded(m, numerics=None):
         comm = current_comm()
         seen.append(1 if comm is None else comm.Get_size())
-        return own(m)
+        return own(m, numerics)
     monkeypatch.setattr(tcf, 'mean_field_skeleton_force', recorded)
 
     def run(comm):

@@ -209,3 +209,63 @@ def test_an_uncalibrated_surface_repeats_only_the_freezing_solve(
     del calls[:]
     surface.quasiparticles.qp_set_solve(None, None, EPS, 0.0, np.zeros(2), np.zeros(2))
     assert len(calls) == 1
+
+
+def test_a_shift_is_never_lent_across_the_gap():
+    """The LUMO lies nearer the HOMO's probe than the virtual probe, and still
+    takes the virtual's shift: an occupied correction would lower it and drop
+    every excitation into it by eV."""
+    eps = np.array([-11.0, -1.35, -1.20, -0.62, -0.35, -0.10, 0.90])
+    roots = {4: -0.50, 6: 1.00}
+    shifts = calibrate_scissor(eps, NOCC, roots, excluded=[5])
+    assert shifts[5] == pytest.approx(0.10)
+
+
+def test_a_side_without_a_probe_carries_or_is_refused():
+    roots = {3: -0.80, 4: -0.50}
+    with pytest.raises(ValueError, match='never lent across the gap'):
+        calibrate_scissor(EPS, NOCC, roots, excluded=[5, 6])
+    shifts = calibrate_scissor(EPS, NOCC, roots, excluded=[2, 5, 6],
+                               carried={5: 0.07, 6: 0.09})
+    assert shifts == pytest.approx({2: -0.18, 5: 0.07, 6: 0.09})
+
+
+def test_the_frontier_is_never_cut():
+    """A cut reaching the LUMO's group keeps the LUMO alone explicit: the
+    group is then no unit, its other members leave where the window rule
+    takes them, and a cut away from the gap is unchanged."""
+    from src.gradients.gwbse.qp_set import frontier_kept, grown_with_groups
+    eps = np.linspace(-1.0, 1.0, 18)
+    members, nocc, groups = list(range(6, 18)), 12, [{12, 13, 14}]
+    cut = set(range(13, 18))          # a window cut from orbital 13 outward
+    whole = grown_with_groups(cut, members, groups, eps, nocc)
+    assert whole == set(range(12, 18))
+    kept = frontier_kept(whole, members, nocc, eps)
+    assert kept == {12}
+    assert grown_with_groups(cut, members, groups, eps, nocc,
+                             kept=kept) == set(range(13, 18))
+    # the LUMO not admitted: it alone stays, every virtual beyond it leaves
+    cut = set(range(12, 18))
+    kept = frontier_kept(grown_with_groups(cut, members, groups, eps, nocc),
+                         members, nocc, eps)
+    assert kept == {12}
+    assert grown_with_groups(cut, members, groups, eps, nocc,
+                             kept=kept) == set(range(13, 18))
+    # a group with no frontier orbital in it still leaves whole
+    assert grown_with_groups({9}, members, [{9, 10}], eps, nocc,
+                             kept={11}) == set(range(6, 11))
+    assert frontier_kept({6, 7}, members, nocc, eps) == set()
+
+
+def test_a_degenerate_frontier_pair_is_kept_whole():
+    """A linear molecule's pi HOMO and pi* LUMO pairs: a cut reaching
+    either keeps both partners of that pair, never one, and nothing else."""
+    from src.gradients.gwbse.qp_set import frontier_kept, grown_with_groups
+    eps = np.array([-1.0, -0.8, -0.6, -0.4, -0.4, 0.1, 0.1, 0.3, 0.5, 0.7])
+    members, nocc = list(range(10)), 5
+    assert frontier_kept(set(range(5, 10)), members, nocc, eps) == {5, 6}
+    assert frontier_kept({0, 1, 2, 3, 4}, members, nocc, eps) == {3, 4}
+    assert frontier_kept({4, 5}, members, nocc, eps) == {4, 5}
+    kept = frontier_kept(set(range(5, 10)), members, nocc, eps)
+    assert grown_with_groups(set(range(5, 10)), members, [], eps, nocc,
+                             kept=kept) == {7, 8, 9}

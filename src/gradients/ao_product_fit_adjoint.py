@@ -83,6 +83,8 @@ from src.Base.utils.parallel.mpi_grid import (allgather_ranges, broadcast_rows,
                                               ordered_sum,
                                               reduce_sum)
 from src.Base.factorization.test_sets import is_ao_products
+from src.Base.factorization.df_distribution import distributed_handles
+from src.Base.factorization.distributed_isdf_jk import DistributedISDFJK
 from src.gradients.isdf_fit_adjoint import (centre_forces, collocation_rows,
                                             fit_rows_adjoints,
                                             adjoint_inputs, closed_adjoints,
@@ -276,21 +278,25 @@ def _projection_adjoint(mol, auxmol, X, E_bar, X_bar, numerics):
 
 
 def row_fit_adjoints(test_set, mol, auxmol, coords, layout, targets,
-                     numerics=None, comm=None, block=None):
+                     numerics=None, comm=None, block=None, eigensystems=None):
     """[RowFitAdjoint] of `targets` (`AdjointSeeds`) on the row fit of
     `test_set` (`test_sets.row_fit`): `ao_product_fit_rows_adjoints`, or
     `isdf_fit_adjoint.fit_rows_adjoints` on the pair `layout` the
-    Duchemin-Blase fit kept (None on the AO-product test set)."""
+    Duchemin-Blase fit kept (None on the AO-product test set).
+    eigensystems: the forward fit's `separable_ri.MetricEigensystems`, read
+    instead of decomposing its metrics again, or None."""
     if is_ao_products(test_set):
         return ao_product_fit_rows_adjoints(mol, auxmol, coords, targets,
                                             numerics=numerics, comm=comm,
-                                            block=block)
+                                            block=block,
+                                            eigensystems=eigensystems)
     return fit_rows_adjoints(mol, auxmol, coords, layout, targets,
-                             numerics=numerics, comm=comm, block=block)
+                             numerics=numerics, comm=comm, block=block,
+                             eigensystems=eigensystems)
 
 
 def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
-                                 comm=None, block=None):
+                                 comm=None, block=None, eigensystems=None):
     """[RowFitAdjoint], one per target: the nuclear adjoint of the AO-product
     row fit's factor D = M^T V^1/2 on `coords` (the module docstring's row
     fit), every target's in one pass. A target is an
@@ -308,6 +314,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
     and per target of MT_bar, W, E_bar and X_bar, (rows, naux) or
     (rows, nao) each, beside the forward's F^T, Z and M^T; one run's
     integrals and the one it receives; and the metric's sums on rank 0.
+    The metric roots and their eigensystems are those `eigensystems` (a
+    `separable_ri.MetricEigensystems`) holds where it holds them.
     """
     regularization, block_memory_gb = fit_settings(
         numerics, 'regularization', 'block_memory_gb')
@@ -345,7 +353,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
     S, d, X_own, _ = product_gram_tiles(mol, coords, tiles, owners, rank,
                                         numerics, (0, 0), hold)
     d_tiles, x_tiles, g_tiles, rooted, MTb = adjoint_inputs(
-        targets, tiles, mine, block, nk, naux, auxmol, rank, comm, hold)
+        targets, tiles, mine, block, nk, naux, auxmol, rank, comm, hold,
+        eigensystems)
 
     # W = G^-1 d MT_bar: the forward substitution in the factorization sweep
     W = [{t: mtb[t] * d[rows(t), None] for t in mine} for mtb in MTb]
@@ -475,7 +484,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
             allgather_ranges(coll_points[g], point_ranges, comm)
     return closed_adjoints(targets, Vhbar, VbarF, Rbar, auxmol, block, rank,
                            nranks, comm, hold, held, fit_tile, fit_points,
-                           coll_tile, coll_points, three, with_coll)
+                           coll_tile, coll_points, three, with_coll,
+                           eigensystems)
 
 
 def _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles, owners,
@@ -597,13 +607,29 @@ def exchange_skeleton(mf, dm, dm_other, prefactor, channels):
     mol = with_df.mol
     auxmol = auxmol_of(mf)
     coords = with_df.coords
-    if coords is None:
+    handles = distributed_handles(mf)
+    held = (handles[0].coords if handles is not None
+            and isinstance(handles[0], DistributedISDFJK) else None)
+    if coords is None and held is not None and with_df.selection is not None:
+        # a mean field on distributed slices, their selection handed over
+        coords = held
+    elif coords is None:
         coords = lockstep(with_df.place_grid()[0])
+        if held is not None and not np.allclose(coords, held, rtol=0.0,
+                                                atol=1e-10):
+            raise RuntimeError(
+                "the points this mean field places are not the ones its "
+                "distributed slices were fitted on, so its point chain "
+                "would differentiate another fit")
     if with_df.selection is not None:
         pts_local, owner = with_df.selection
     else:
         pts_local, owner = point_layout(mol, with_df.grid_radii,
                                         with_df.grid_origins)
+    if len(owner) != len(coords):
+        raise RuntimeError(
+            f'the mean field\'s fit holds {len(coords)} points and its point '
+            f'chain {len(owner)}: the chain would differentiate another fit')
     chain = mean_field_point_chain(with_df, mol, pts_local, owner)
 
     def seeds(X, M, V):

@@ -65,6 +65,7 @@ from pyscf.tdscf._lr_eig import (TDDFT_subspace_eigen_solver, _asym_dot,
 
 from src.Base.numerics.constants import (DAVIDSON_ACTION_SYMMETRY_TOL, DAVIDSON_LINDEP,
                                          DAVIDSON_PAIR_TILE,
+                                         DAVIDSON_INDEFINITE_TOL,
                                          DAVIDSON_SUBSPACE_RESIDUAL_TOL)
 from src.Base.utils.parallel.mpi_grid import (allgather_ranges, contiguous_block,
                                               lockstep, ordered_sum)
@@ -227,10 +228,20 @@ def subspace_eigen(a, b, sigma, pi, n_lowest):
     |H z - omega M z| above DAVIDSON_SUBSPACE_RESIDUAL_TOL of max |H| max |z|,
     the pencil is solved again as the symmetric-definite M z = (1/omega) H z
     (`scipy.linalg.eigh`), whose error grows with cond(H) alone, each vector
-    signed as pyscf's; `refined` says which one came back. H not positive definite (an unstable
-    reference) raises LinAlgError there, as pyscf's Cholesky does."""
-    omega, x, y = TDDFT_subspace_eigen_solver(a, b, sigma, pi, n_lowest)
+    signed as pyscf's; `refined` says which one came back. H with an
+    eigenvalue below -DAVIDSON_INDEFINITE_TOL max |H| (an unstable problem:
+    an imaginary root, or an unstable reference) raises LinAlgError before
+    anything is solved, as pyscf's Cholesky does where it meets one; the
+    roots it keeps are the positive ones, which would skip the imaginary."""
     h = np.block([[a, b], [b, a]])
+    # a trial vector with a negative Rayleigh quotient proves the Casida
+    # Hessian indefinite: the roots kept below would skip an imaginary one
+    lowest = np.linalg.eigvalsh(h)[0] if h.size else 0.0
+    if lowest < -DAVIDSON_INDEFINITE_TOL * np.abs(h).max():
+        raise np.linalg.LinAlgError(
+            f'the projected Casida Hessian has an eigenvalue {lowest:.3e} '
+            f'below zero: (A - B) or (A + B) is not positive definite')
+    omega, x, y = TDDFT_subspace_eigen_solver(a, b, sigma, pi, n_lowest)
     metric = np.block([[sigma, pi], [-pi, -sigma]])
     z = np.vstack([x, y])
     if z.shape[1] == 0:

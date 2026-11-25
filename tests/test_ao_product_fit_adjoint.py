@@ -195,7 +195,11 @@ def test_the_production_force_on_an_augmented_basis(residues):
         residues=residues, solver='davidson', factorization='isdf',
         qp_states=QPStates('admitted'),
         numerics=numerics_of({'grid_accuracy': 'G1', 'nroots': 4,
-                              'test_set': 'ao_products', 'pivot_points': 400}))
+                              'test_set': 'ao_products', 'pivot_points': 400,
+                              # the explicit residues carry no switched pairs:
+                              # the diagonal scheme D there
+                              **({} if residues == 'sop' else
+                                 {'qp_hamiltonian': False, 'qp_switch': None})}))
     surface = surface_of(spec, Excitation('singlet'), mol, augmented_rhf)
     key = (('singlet', 0),)
     g = StateManifold(surface, states=key).evaluate(mol, gradients=key).gradient[key[0]]

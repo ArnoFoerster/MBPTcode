@@ -34,6 +34,7 @@ from pyscf import gto, scf
 from pyscf import solvent as pyscf_solvent
 
 from src.environments.solvent_screening import SolventScreening
+from src.Base.numerics.numerics import Numerics
 from tests.molecules import WATER_ROUNDED
 
 
@@ -60,7 +61,7 @@ def pcm_at(mf, eps, env=None):
 def check_a_pcm_at_another_constant_is_refused(mol, base_mf, water):
     """The wrong ground state must be named, not adopted."""
     try:
-        water.mean_field(mol, lambda _mol: pcm_at(base_mf, 20.0, water))
+        water.mean_field(mol, lambda _mol: pcm_at(base_mf, 20.0, water), Numerics())
         return check(False, 'a PCM at another constant is refused')
     except ValueError as exc:
         return check('20.0' in str(exc) and '78.39' in str(exc),
@@ -71,7 +72,7 @@ def check_a_pcm_at_another_constant_is_refused(mol, base_mf, water):
 def check_a_pcm_at_eps_static_is_returned_untouched(mol, base_mf, water):
     """One reaction field, applied once."""
     solvated = pcm_at(base_mf, water.eps_static, water)
-    return check(water.mean_field(mol, lambda _mol: solvated) is solvated,
+    return check(water.mean_field(mol, lambda _mol: solvated, Numerics()) is solvated,
                  'a PCM already at eps_static is passed straight through')
 
 
@@ -79,7 +80,7 @@ def check_a_pcm_on_another_cavity_is_refused(mol, base_mf, water):
     """The right constant on the wrong cavity is still another ground state:
     pyscf's default Lebedev order (29) against this environment's."""
     try:
-        water.mean_field(mol, lambda _mol: pcm_at(base_mf, water.eps_static))
+        water.mean_field(mol, lambda _mol: pcm_at(base_mf, water.eps_static), Numerics())
         return check(False, 'a PCM on another cavity is refused')
     except ValueError as exc:
         return check('lebedev_order' in str(exc) or 'method' in str(exc),
@@ -89,7 +90,7 @@ def check_a_pcm_on_another_cavity_is_refused(mol, base_mf, water):
 
 def check_a_bare_factory_is_wrapped_at_eps_static(mol, base_mf, water):
     """Nothing attached yet: the SCF is put inside PCM(eps_static) here."""
-    wrapped = water.mean_field(mol, lambda _mol: base_mf)
+    wrapped = water.mean_field(mol, lambda _mol: base_mf, Numerics())
     return check(wrapped is not base_mf and wrapped.converged
                  and wrapped.with_solvent.eps == water.eps_static,
                  'a bare factory is wrapped and re-converged at eps_static',

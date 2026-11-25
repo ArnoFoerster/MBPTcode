@@ -22,6 +22,8 @@ augmented basis, on points pivoted from the parent grid of the
 --grid-accuracy level (required: no ISDF grid is a default), --pivot-points
 of them (omitted, the default count), fitted by rows over the ranks; the
 Duchemin-Blase set on the tabulated grid is --isdf-test-set duchemin_blase.
+A density-fitted --realization reads no ISDF grid: these three options are
+ignored there with a note.
 On augmented bases the mean field is best density-fitted (--scf df, J and K
 on <basis>-jkfit):
 
@@ -54,7 +56,7 @@ scheme-B run of the AO-product route:
     srun --mpi=pmi2 -n 8 python -m src.photophysics --xyz emitter.xyz \\
         --basis aug-cc-pvdz --environment toluene --solvent-scheme scheme-b-eq \\
         --relaxed-solvation equilibrium --df-check 0 --no-far-start ... \\
-        --tda --qp-states frontier --scf df --grid-accuracy G3 \\
+        --tda --qp-states admitted --scf df --grid-accuracy G3 \\
         --isdf-test-set ao_products --pivot-points 5000 \\
         --scf-conv-tol 1e-10 --scf-grad-tol 1e-9 \\
         --hessian external --hessian-file s0.hess --out tadf --distribute
@@ -74,6 +76,22 @@ frame), recorded by the s0 stage with no SCF:
         --scf-pivot-points 60000 --grid-accuracy G3 --pivot-points 60000 \\
         --r0 input --stages vert --out tadf --distribute
 
+A named recipe fixes a set of choices whole (`recipes`). A run whose stages
+go beyond the single points s0 and vert (a walk, or hess, rate or vib on
+a walk's store) takes the walk recipe unless it names
+another: the ISDF-K mean field on the production XC grid, the pole model on
+the admitted set, the quasiparticle Hamiltonian with switched pairs, the
+outside curve, members the pole condition no longer admits moved to that
+curve instead of the explicit residues (--qp-beyond-reach outside), and
+refreeze 1 (so --refreeze may be left out). An option it fixes, given with
+another value, is refused by name; --recipe none opts out (a reference or
+benchmark walk, every option as given):
+
+    srun --mpi=pmi2 -n 4 python -m src.photophysics --xyz emitter.xyz \\
+        --basis aug-cc-pvdz --environment toluene \\
+        --solvent-scheme scheme-b-eq --tda --scf-grid G3 --grid-accuracy G3 \\
+        ... --out tadf --distribute
+
 The S0 Hessian may come from elsewhere (--hessian external): an ORCA .hess
 file at R0, the geometry the s0 stage writes to s0.xyz; another geometry is
 refused.
@@ -84,36 +102,43 @@ import.
 """
 import argparse
 import pathlib
+import sys
 
 from src.Base.numerics.constants import (HESSIAN_SCF_GRAD_TOL,
                                          ISDF_TEST_SETS, LOOP_FORCE_FRACTION,
                                          LOOP_SOLVER_TOL_FRACTION,
                                          PHOTOPHYSICS_LOOP_TOL_ENERGY,
-                                         PHOTOPHYSICS_LOOP_TOL_Q,
+                                         PHOTOPHYSICS_LOOP_TOL_Q, QP_OFFDIAGONAL_CUT,
                                          SCF_OPTIMIZATION_CONV_TOL,
                                          SCF_OPTIMIZATION_GRAD_TOL, TADF_ALLOCATION_MB,
                                          TADF_N_STATES,
-                                         TADF_NROOTS, TADF_OUTSIDE_SCISSOR,
-                                         TADF_QP_HALF_WIDTH, TADF_REFERENCE,
+                                         QP_BEYOND_REACH_MODES,
+                                         TADF_NROOTS,
+                                         TADF_OUTSIDE_SCISSOR,
+                                         TADF_REFERENCE,
                                          TADF_THREADS, UISC_BLOCKS, UISC_DQ,
                                          UISC_LAMBDA_SAMANTA_EV, UISC_N_MODES)
 from src.Base.basis.basis_map import molecule_basis, parse_basis_for
 from src.Base.declaration import QPStates
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics, qp_scheme_name
 from src.Base.utils.parallel.memory import allocation_max_memory_mb
 from src.Base.utils.parallel.mpi_grid import distributed, grid_comm
 from src.environments.solvent_vocabulary import GAS, SCHEME_B, SOLVENT_SCHEMES
 from src.photophysics.declaration import (ENGINES, GROUNDS,
                                           HESSIAN_ROUTES, RELAXED_SOLVATION,
                                           PROPERTY_SETS, R0_ROUTES, RESIDUES,
-                                          SCF_FINISH,
+                                          SCF_FINISH, T1_STARTS,
                                           SCF_ROUTES,
                                           Declaration,
                                           ExternalHessian, FarStart, Policies,
                                           System, TadfModel, TdaMinimum,
                                           UiscModel)
-from src.photophysics.stages import run_tadf
+from src.photophysics.recipes import (REALIZATIONS, RECIPES, WALK_DEFAULT,
+                                      apply_recipe,
+                                      recipe_for)
+from src.photophysics.stages import run_tadf, stages_of
 from src.photophysics.rates import MANIFOLD_GAP_RULES
+from src.photophysics.records import log
 from src.photophysics.store import Store
 
 #: The --span word for the full basis; any other value is a declared cut.
@@ -121,11 +146,57 @@ SPAN_FULL = 'full'
 
 
 # ------------------------------------------------------------- arguments
+class Parser(argparse.ArgumentParser):
+    """An argument parser whose namespace also says which options the
+    command line gave (`given`, a set of dests), so a recipe can tell an
+    option asked for from one left at its default (`recipes.apply_recipe`)."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        ns, rest = super().parse_known_args(args, namespace)
+        ns.given = self._given(sys.argv[1:] if args is None else list(args))
+        # --refreeze is a policy with no default, unless the recipe sets it
+        if (getattr(ns, 'refreeze', 0) is None
+                and recipe_of(ns) != WALK_DEFAULT):
+            self.error('the following arguments are required: --refreeze')
+        return ns, rest
+
+    def _given(self, argv):
+        held = [(a, a.default, a.required) for a in self._actions]
+        groups = [(g, g.required) for g in self._mutually_exclusive_groups]
+        try:
+            for a in self._actions:
+                a.default, a.required = argparse.SUPPRESS, False
+            for g, _ in groups:
+                g.required = False
+            got, _ = argparse.ArgumentParser.parse_known_args(
+                self, argv, argparse.Namespace())
+        finally:
+            for a, default, required in held:
+                a.default, a.required = default, required
+            for g, required in groups:
+                g.required = required
+        return set(vars(got))
+
+    def defaults(self):
+        """{dest: default} of every option."""
+        return {a.dest: a.default for a in self._actions}
+
+
 def parser():
     """The command line's arguments."""
-    ap = argparse.ArgumentParser(
+    ap = Parser(
         prog='python -m src.photophysics', description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--recipe', default=None, choices=tuple(RECIPES),
+                    help="a named set of choices the run takes whole "
+                         "(`recipes`): 'walk' is ISDF-K on the production XC "
+                         "grid, residues sop, the admitted set, the "
+                         "quasiparticle Hamiltonian with switched pairs, the "
+                         "outside curve, members beyond the pole condition "
+                         "to that curve, refreeze 1; an option given with "
+                         "another value is refused. Omitted: 'walk' when a "
+                         "stage lies beyond s0 and vert, else none; "
+                         "'none' opts out (every option as given)")
     add_system(ap)
     add_policies(ap)
     add_physics(ap)
@@ -175,7 +246,7 @@ def add_policies(ap):
                           '(its t1.xyz), where the T1 single point is taken '
                           'when the full kernel\'s triplet walk stops at the '
                           'instability')
-    add_walk_policies(pol)
+    add_walk_policies(pol, refreeze_required=False)
     pol.add_argument('--df-check', type=int, choices=(0, 1), required=True)
     pol.add_argument('--hessian', choices=HESSIAN_ROUTES, required=True)
     pol.add_argument('--hessian-file', metavar='HESS', default=None,
@@ -201,12 +272,17 @@ def add_policies(ap):
                          "state (the s0 stage), 'input' takes the input "
                          'geometry as it is (a film or trajectory frame); '
                          'the s0 stage then only records it')
+    ap.add_argument('--t1-start', default='s1', choices=T1_STARTS,
+                    help="where the T1 walk starts: 's1' the S1 minimum on "
+                         "the S1 walk's Hessian (run s1 first), 'r0' R0, "
+                         'nudged as the S1 walk is, with no S1 walk')
     ap.add_argument('--properties', default='all', choices=PROPERTY_SETS,
-                    help="what the vertical stage computes besides the "
-                         "energies: 'all' (every property a rate reads) or "
-                         "'energies' (the energies, oscillator strengths and "
-                         'transition dipoles; no spin-orbit table, no '
-                         'coupling; only the stages s0, hess and vert)')
+                    help="what the vertical stage and the walks' minima "
+                         "compute besides the energies: 'all' (every "
+                         "property a rate reads) or 'energies' (the "
+                         'energies, oscillator strengths and transition '
+                         'dipoles; no spin-orbit table, no coupling; only '
+                         'the stages s0, hess, vert, s1 and t1)')
 
 
 def add_physics(ap):
@@ -221,15 +297,14 @@ def add_physics(ap):
     ap.add_argument('--n-states', type=int, default=TADF_N_STATES)
     ap.add_argument('--ground', default='dft', choices=GROUNDS,
                     help="E_0: E_KS ('dft', default) or E_HF + E_c^dRPA "
-                         "('rpa')")
+                         "('rpa'), the energy the s0 stage relaxes and the "
+                         "excited states sit on")
     ap.add_argument('--qp-states', default='adaptive',
                     choices=('admitted', 'frontier', 'valence', 'all',
                              'adaptive'))
     ap.add_argument('--qp-tol-mev', type=float, default=None,
                     help='the adaptive set\'s budget; omitted is '
                          'ADAPTIVE_QP_TOL_MEV')
-    ap.add_argument('--qp-window', type=int, default=TADF_QP_HALF_WIDTH,
-                    help='the frontier set\'s half-width')
     ap.add_argument('--residues', default='sop', choices=RESIDUES,
                     help='how Sigma reaches the real axis: the pole model, '
                          'the explicit residues, or the analytic (Pade) '
@@ -246,10 +321,22 @@ def add_numerics(ap):
     """The numerics, at the production chain's values."""
     num = ap.add_argument_group('numerics (production defaults)')
     num.add_argument('--scf', default='isdf', choices=SCF_ROUTES)
+    num.add_argument('--realization', default='isdf', choices=REALIZATIONS,
+                     help='how the excited-state surface is realized: isdf '
+                          '(default) the separable chain on an ISDF-K mean '
+                          'field; df the density-fitted factor on a '
+                          'density-fitted mean field, chi0 summed in '
+                          'frequency (closed for now: refused, see its '
+                          'message); df_tau the density-fitted factor with '
+                          'chi0 on the separable chain\'s imaginary-time '
+                          'grid, which exists to benchmark ISDF against '
+                          'density fitting. The walk recipe sets --scf from '
+                          'it; a density-fitted realization is gas-phase')
     num.add_argument('--scf-grid', default=None,
                      help='the ISDF-K mean field\'s grid level; required '
                           'with --scf isdf (no ISDF grid is a default)')
-    add_factor_options(num)
+    # required by the separable chain alone (`separable_numerics_of`)
+    add_factor_options(num, required=False)
     num.add_argument('--scf-isdf-test-set', default=None,
                      choices=ISDF_TEST_SETS,
                      help='the ISDF-K mean field\'s own fit, apart from the '
@@ -266,15 +353,59 @@ def add_numerics(ap):
                           'default)')
     num.add_argument('--nroots', type=int, default=TADF_NROOTS)
     num.add_argument('--track', default='overlap',
-                     choices=('overlap', 'index'))
+                     choices=('overlap', 'anchor', 'index'),
+                     help='how a walk follows its excited state: by overlap '
+                          'with the last accepted step (overlap), with the '
+                          'state it started on (anchor), or by root index')
     num.add_argument('--qp-hamiltonian', action=argparse.BooleanOptionalAction,
                      default=None,
                      help='solve the quasiparticle set\'s near-degenerate '
-                          'groups as one Hamiltonian; omitted is on under '
-                          'a scheme-b-* solvent scheme (the loop moves the '
-                          'charges under which a near-degenerate explicit '
-                          'pair mixes) and off otherwise')
+                          'groups as one Hamiltonian; omitted is on, in the '
+                          'gas phase and in every medium (the scheme A_sw, '
+                          'with the switched pairs); --no-qp-hamiltonian is '
+                          'the diagonal scheme D (no groups and no switched '
+                          'pairs)')
+    num.add_argument('--qp-offdiagonal', type=float, default=None,
+                     nargs='?', const=QP_OFFDIAGONAL_CUT, metavar='HA',
+                     help='couple every two orbitals on one side of the gap '
+                          'with |eps - mu| below HA (alone: the 20 eV cut, '
+                          'past which fitted poles miss the elements) by '
+                          'the off-diagonal '
+                          'self-energy at their own roots, or at their '
+                          'scissored energies outside the quasiparticle set '
+                          '(residues sop only); omitted is diagonal')
+    num.add_argument('--qp-switch', type=float, nargs=2, default=None,
+                     metavar=('DELTA1', 'DELTA2'),
+                     help='couple every two units of the quasiparticle '
+                          'Hamiltonian on one side of the gap (a group, or '
+                          'a lone orbital on the pole model) by the '
+                          'off-diagonal self-energy at their own roots, '
+                          'scaled by a switch of their quasiparticle gap: '
+                          'whole below DELTA1, none above DELTA2 (Ha); '
+                          'omitted is QP_SWITCH (the scheme A_sw), which '
+                          'residues sop alone carry: --residues explicit or '
+                          'laplace, and --qp-offdiagonal, take '
+                          '--no-qp-switch')
+    num.add_argument('--no-qp-switch', action='store_true',
+                     help='no switched pairs (the groups alone)')
+    num.add_argument('--qp-offdiagonal-eta', type=float, default=None,
+                     metavar='HA',
+                     help='the broadening of those elements; omitted is '
+                          'QP_OFFDIAGONAL_ETA (0.1 eV)')
     num.add_argument('--outside-scissor', default=TADF_OUTSIDE_SCISSOR)
+    num.add_argument('--qp-curve-core', type=float, default=None,
+                     metavar='HA',
+                     help='with --outside-scissor curve, an orbital below this '
+                          'energy (Ha) is a core level and no knot of the '
+                          'outside curve; omitted keeps every probe (the walk '
+                          'recipe sets OUTSIDE_CURVE_CORE_HA, -2 Ha)')
+    num.add_argument('--qp-beyond-reach', default=None,
+                     choices=QP_BEYOND_REACH_MODES,
+                     help='where a member of the quasiparticle set the pole '
+                          "condition does not admit at a fresh reference goes: "
+                          "'explicit' (the explicit residues, the default) or "
+                          "'outside' (the outside scissor, never the real "
+                          'axis)')
     num.add_argument('--bse-conv-tol', type=float, default=None,
                      help='omitted is BSE_DAVIDSON_CONV_TOL')
     num.add_argument('--no-probe', action='store_true')
@@ -302,6 +433,12 @@ def add_launch(ap):
                          f'{TADF_ALLOCATION_MB}')
     ap.add_argument('--out', required=True, help='the store\'s root')
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--fresh-conventions-on-resume', action='store_true',
+                    help='resume a scheme-B walk whose checkpoint keeps no '
+                         'surface record (written before scheme-B surfaces kept '
+                         'one) on conventions frozen afresh where it resumes; '
+                         'flagged walk_resumed_on_fresh_conventions. Without it '
+                         'such a resume is refused')
 
 
 # ------------------------------------------- options the drivers share
@@ -349,8 +486,10 @@ def add_factor_options(ap, required=True):
                          'set on the tabulated grid, by name')
     ap.add_argument('--pivot-points', type=int, default=None,
                     help='the AO-product fit\'s points pivoted from the '
-                         '--grid-accuracy level\'s parent grid; omitted is '
-                         'ao_product_fit.pivot_count')
+                         '--grid-accuracy level\'s parent grid, refused '
+                         'where its factors miss an orbital density; omitted '
+                         'is ao_product_fit.pivot_count, grown where they '
+                         'miss one')
 
 
 def add_xc_grid_option(ap):
@@ -375,8 +514,9 @@ def add_walk_policies(ap, refreeze_required=True):
 
 
 def add_loop_options(ap):
-    """The state-specific loop's tolerances: --loop-tol-q, --loop-tol-energy
-    and --loop-tolerance, each omitted for the run's default."""
+    """The state-specific loop's tolerances and starts: --loop-tol-q,
+    --loop-tol-energy, --loop-tolerance and --loop-starts, each omitted for
+    the run's default."""
     ap.add_argument('--loop-tol-q', type=float, default=None,
                     help='the loop\'s largest charge change (e) at '
                          'convergence; omitted is PHOTOPHYSICS_LOOP_TOL_Q')
@@ -392,6 +532,11 @@ def add_loop_options(ap):
                          'error is LOOP_FORCE_FRACTION of the walk\'s '
                          'gradient (the first gradient of each surface and '
                          'the converged one at the tolerances above)')
+    ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
+                    help='a vertical\'s equilibrium loop in a solvent from '
+                         'S0\'s charges and the other spin\'s equilibrium '
+                         'charges there, the lowest G kept (multi, the '
+                         'default), or from S0\'s alone (single)')
 
 
 # ----------------------------------------------------------- declaration
@@ -406,7 +551,7 @@ def production_numerics(args):
     tolerance (`Numerics.solved_for_the_loop`; a --bse-conv-tol above that
     bar is refused)."""
     bse = {'nroots': args.nroots, 'adjoint': 'grid',
-           'track': 'overlap' if args.track == 'overlap' else None}
+           'track': None if args.track == 'index' else args.track}
     if args.bse_conv_tol is not None:
         bse['conv_tol'] = args.bse_conv_tol
     if args.no_probe:
@@ -419,8 +564,7 @@ def production_numerics(args):
                              f'{bar:g}, LOOP_SOLVER_TOL_FRACTION of the loop\'s charge '
                              'tolerance: the loop could not converge its charges')
     numerics = Numerics(
-        isdf=isdf_numerics_of(args),
-        layout={'sliced': True},
+        **separable_numerics_of(args),
         scf={'route': args.scf,
              'grid_level': None if args.scf == 'df' else scf_grid_of(args),
              'conv_tol': scf_conv_tol_of(args),
@@ -431,12 +575,41 @@ def production_numerics(args):
              **scf_fit_of(args)},
         span={'cut': span_cut_of(args)},
         qp={'outside_scissor': args.outside_scissor,
-            'hamiltonian': (args.solvent_scheme in SCHEME_B
-                            if args.qp_hamiltonian is None
-                            else args.qp_hamiltonian),
-            'residue_route': args.residues},
+            **({} if getattr(args, 'qp_beyond_reach', None) is None
+               else {'beyond_reach': args.qp_beyond_reach}),
+            **({} if getattr(args, 'qp_curve_core', None) is None
+               else {'curve_core': args.qp_curve_core}),
+            'residue_route': args.residues,
+            'offdiagonal': args.qp_offdiagonal,
+            **qp_scheme_of(args),
+            **({} if args.qp_offdiagonal_eta is None
+               else {'offdiagonal_eta': args.qp_offdiagonal_eta})},
         bse=bse, **loop)
     return numerics.solved_for_the_loop('bse') if loop else numerics
+
+
+def qp_scheme_of(args):
+    """{'hamiltonian', 'switch'} the flags name, the rest left at
+    `QPNumerics`' defaults (the scheme A_sw): --no-qp-hamiltonian is the
+    diagonal scheme D (QP_SCHEME_D), --no-qp-switch the groups alone,
+    --qp-switch its own (Delta1, Delta2), and --qp-offdiagonal without
+    --qp-switch the off-diagonal window, which couples its pairs whole and
+    takes no switched pairs (named both, the chain refuses the two)."""
+    if args.no_qp_switch and args.qp_switch is not None:
+        raise SystemExit('--qp-switch with --no-qp-switch: take one')
+    if args.qp_hamiltonian is False:
+        if args.qp_switch is not None:
+            raise SystemExit('--qp-switch with --no-qp-hamiltonian: the '
+                             'switched pairs couple the quasiparticle '
+                             'Hamiltonian\'s units; take one')
+        return dict(QP_SCHEME_D)
+    if args.no_qp_switch:
+        return {'switch': None}
+    if args.qp_switch is not None:
+        return {'switch': tuple(args.qp_switch)}
+    if args.qp_offdiagonal is not None:
+        return {'switch': None}
+    return {}
 
 
 def scf_grid_of(args):
@@ -453,9 +626,11 @@ def loop_numerics_of(args):
     """{'solvent': the loop's tolerances} under a scheme-b-* --solvent-scheme
     (omitted: PHOTOPHYSICS_LOOP_TOL_Q, and the larger of
     PHOTOPHYSICS_LOOP_TOL_ENERGY and the SCF's conv_tol; a walk's loop tied
-    to its gradient by --loop-tolerance gradient-tied), else nothing:
+    to its gradient by --loop-tolerance gradient-tied; several starts unless
+    --loop-starts single), else nothing:
     another scheme runs no loop, and a tolerance given to it is refused."""
-    given = [o for o in ('loop_tol_q', 'loop_tol_energy', 'loop_tolerance')
+    given = [o for o in ('loop_tol_q', 'loop_tol_energy', 'loop_tolerance',
+                         'loop_starts')
              if getattr(args, o) is not None]
     if args.solvent_scheme not in SCHEME_B:
         if given:
@@ -471,7 +646,8 @@ def loop_numerics_of(args):
                             else args.loop_tol_energy),
         'loop_force_fraction': (LOOP_FORCE_FRACTION
                                 if args.loop_tolerance == 'gradient-tied'
-                                else None)}}
+                                else None),
+        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single'}}
 
 
 def scf_conv_tol_of(args):
@@ -505,6 +681,28 @@ def scf_fit_of(args):
         raise SystemExit('--scf-isdf-test-set and --scf-pivot-points are the '
                          'ISDF-K mean field\'s fit; --scf df has none')
     return fit
+
+
+def separable_numerics_of(args):
+    """The separable factors' fit and row layout (`isdf_numerics_of`, the
+    rows sliced) under realization isdf, where --grid-accuracy is required;
+    none under a density-fitted realization, whose factor reads no ISDF
+    grid: --grid-accuracy, --isdf-test-set and --pivot-points are ignored
+    there with a note, as --scf-grid is under --scf df."""
+    if getattr(args, 'realization', 'isdf') == 'isdf':
+        if args.grid_accuracy is None:
+            raise SystemExit('the following arguments are required: '
+                             '--grid-accuracy (no ISDF grid is a default)')
+        return {'isdf': isdf_numerics_of(args), 'layout': {'sliced': True}}
+    given = [opt for opt, value in (
+        ('--grid-accuracy', args.grid_accuracy),
+        ('--isdf-test-set', args.isdf_test_set),
+        ('--pivot-points', args.pivot_points)) if value is not None]
+    if given:
+        log(f'note: {", ".join(given)} ignored: realization '
+            f'{args.realization!r} reads the density-fitted factor, no ISDF '
+            'grid')
+    return {}
 
 
 def isdf_numerics_of(args):
@@ -609,19 +807,24 @@ def policies_of(args):
                           else ExternalHessian.of(args.hessian_file)),
         tda_t1_minimum=(None if args.tda_t1_minimum is None else TdaMinimum(
             xyz_atoms(pathlib.Path(args.tda_t1_minimum).read_text()))),
-        r0=args.r0, properties=args.properties)
+        r0=args.r0, properties=args.properties, t1_start=args.t1_start)
 
 
 def qp_states_of(args):
     """The `QPStates` of --qp-states: an adaptive set's targets are the
-    followed singlet and triplet, a frontier set's half-width --qp-window."""
+    followed singlet and triplet. 'frontier' is retired and refused."""
+    if args.qp_states == 'frontier':
+        raise SystemExit(
+            '--qp-states frontier is retired: a half-width around the gap '
+            'leaves out orbitals the lowest excitations need on their '
+            'diagonal; declare admitted (the pole condition), valence or all')
     if args.qp_tol_mev is not None and args.qp_states != 'adaptive':
         raise SystemExit('--qp-tol-mev is the budget of --qp-states adaptive')
     if args.qp_states == 'adaptive':
         return QPStates('adaptive', tol_meV=args.qp_tol_mev,
                         targets=(('singlet', args.singlet - 1),
                                  ('triplet', args.triplet - 1)))
-    return QPStates(kind=args.qp_states, half_width=args.qp_window)
+    return QPStates(kind=args.qp_states)
 
 
 def rate_model_of(args):
@@ -633,8 +836,25 @@ def rate_model_of(args):
                      lambda_samanta=UISC_LAMBDA_SAMANTA_EV)
 
 
+def stages_asked(args):
+    """The stages --stages names, else every stage of the rate model."""
+    if getattr(args, 'stages', None) is None:
+        return stages_of(rate_model_of(args))
+    return tuple(s.strip() for s in args.stages.split(',') if s.strip())
+
+
+def recipe_of(args):
+    """The recipe the run takes: --recipe, else 'walk' where a stage asked
+    lies beyond s0 and vert, else None (`recipes.recipe_for`)."""
+    return recipe_for(getattr(args, 'recipe', None), stages_asked(args))
+
+
 def declaration_of(args):
-    """The `Declaration` the parsed command line `args` says."""
+    """The `Declaration` the parsed command line `args` says, with the
+    recipe it takes filled in (`recipe_of`, `recipes.apply_recipe`)."""
+    recipe = recipe_of(args)
+    args = apply_recipe(args, recipe, parser().defaults(),
+                        getattr(args, 'given', None))
     numerics = production_numerics(args)
     environment = environment_of(args)
     return Declaration(
@@ -647,7 +867,8 @@ def declaration_of(args):
         hessian_numerics=hessian_numerics_of(args, numerics),
         policies=policies_of(args), temperature=args.temperature,
         lambda_env_ev=args.lambda_env, rate_model=rate_model_of(args),
-        manifold_gaps=args.manifold_gaps)
+        manifold_gaps=args.manifold_gaps, recipe=recipe,
+        realization=args.realization)
 
 
 def xyz_atoms(text):
@@ -672,6 +893,9 @@ def main(argv=None):
               tuple(s.strip() for s in args.stages.split(',') if s.strip()))
     with distributed(comm):
         store = Store(args.out, declaration)
+        log(f'quasiparticle scheme: '
+            f'{qp_scheme_name(declaration.numerics.qp)}')
         run_tadf(declaration, store, stages=stages, max_memory=max_memory,
-                 dry_run=args.dry_run)
+                 dry_run=args.dry_run,
+                 fresh_conventions=args.fresh_conventions_on_resume)
     return 0

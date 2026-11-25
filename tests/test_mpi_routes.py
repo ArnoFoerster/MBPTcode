@@ -305,10 +305,10 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 #: One hydrogen 0.03 A along y, where a surface fits and differentiates anew.
 WATER_DISPLACED = 'O 0 0 0.1173; H 0 0.7872 -0.4692; H 0 -0.7572 -0.4692'
 #: The whole-array gathers of one composed force on sliced factors: the dRPA
-#: sweep and assembly, then the quasiparticle solve, the Davidson, the BSE
-#: cache and adjoint, the quasiparticle and chi0 adjoints and the excited
-#: assembly, one each; the static W reads the grid tiles and gathers none.
-SLICED_CHAIN_GATHERS = {'X_mo': 7, 'D': 7, 'X_o': 2, 'X_v': 1}
+#: sweep and assembly, the Davidson, the BSE cache and adjoint and the excited
+#: assembly, one each; the static W, its chi0 adjoint, the quasiparticle
+#: solve and its adjoint read the grid tiles and gather none.
+SLICED_CHAIN_GATHERS = {'X_mo': 5, 'D': 4, 'X_o': 1}
 #: The row fit's tile edge here: water's 444 points in 7 tiles, so every rank
 #: count owns a different set of them and the tiled Cholesky crosses ranks.
 ROW_FIT_BLOCK = 64
@@ -1552,7 +1552,7 @@ def sliced_chain_routes(gate, mol):
         g, e, diags = surface.total_gradient(here, mf_here)           # context
         # the reference's rows, which live as long as its mean field
         ex = surface.excited
-        ex.forward(ex.mol0, ex.mf0)
+        ex.follower.forward(ex.mol0, ex.mf0)
         out[tag] = (np.asarray(g), e, diags, ex)
     pyscf_threads_back(gate, threads)
     g_w, e_w, d_w, _ = out['whole']

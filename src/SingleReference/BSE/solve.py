@@ -44,7 +44,7 @@ from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
                                             get_orbital_energies,
                                             get_two_electron_integrals_chemist,
                                             require_closed_shell_or_unrestricted)
-from src.Base.factorization.sliced_factors import SlicedFactors, unpack_factors
+from src.Base.factorization.sliced_factors import unpack_factors
 from src.Base.utils.parallel.memory import allocation_max_memory_mb
 from src.Base.utils.parallel.mpi_grid import (current_comm, grid_comm,
                                               lockstep_mean_field, replicate)
@@ -68,6 +68,7 @@ from src.SingleReference.LinearResponse.linear_response import (
 from src.SingleReference.LinearResponse.probe import lowest_amb_eigenvalue
 from src.SingleReference.LinearResponse.space_time import (
     static_screening_grid, static_screening_matrix)
+from src.Base.factorization.factor_storage import is_sliced, whole_shape
 
 INTEGRALS = ('isdf', 'df', 'full')
 
@@ -817,8 +818,7 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     # same grid, so a second sweep would repeat it bit for bit.
     w_shared = gw_extras.get('w_static')
     if W_aux is not None:
-        naux = (factors.naux if isinstance(factors, SlicedFactors)
-                else factors[1].shape[1])
+        naux = whole_shape(factors, 'D')[1]
         if np.shape(W_aux) != (naux, naux):
             raise ValueError(f'W_aux has shape {np.shape(W_aux)}; the factors '
                              f'screen in naux = {naux}.')
@@ -925,7 +925,7 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     Eq. (18) inside the GW route, whose self-energy screens with the bare
     interaction. Both halves of the reaction field, the ground-state one at
     eps_static and the response at eps_inf, are the caller's two calls on one
-    environment object: `env.mean_field(mol, factory)` then
+    environment object: `env.mean_field(mol, factory, numerics)` then
     `attach_environment(mf, env)`.
 
     Inside a `distributed` region every rank runs the whole route: the DF
@@ -1111,7 +1111,7 @@ def isdf_bse_factors(mf, mol, nocc, eps=None,
                                       numerics=numerics))
     if nranks > 1:
         replicate_factors(factors, mpi_comm)
-    sliced = isinstance(factors, SlicedFactors)
+    sliced = is_sliced(factors)
     if sliced:
         factors.require(mpi_comm)
         if screening == 'df':

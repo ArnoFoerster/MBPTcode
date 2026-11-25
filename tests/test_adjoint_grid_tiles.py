@@ -252,7 +252,7 @@ def ladder_chain(mol):
     spec = SurfaceSpec(GroundState('dft', 'hf'), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
                        factorization='isdf',
-                       qp_states=QPStates(kind='frontier'),
+                       qp_states=QPStates(),
                        numerics=numerics_of({'test_set': DUCHEMIN_BLASE_FIT, 'sliced': True, 'fit': 'rows',
                                  'fit_block': CHAIN_BLOCK,
                                  'tile_gb': CHAIN_TILE_GB,
@@ -265,13 +265,13 @@ def tau_split_path(chain):
     """The chain on the tau-split ranked path: whole adjoints, the tau-split
     sweeps, no tape."""
     chain.reverse.adjoint_rows = lambda x_mo: None
-    forward = chain.forward
+    forward = chain.follower.forward
 
     def untaped(mol, mf):
         shared, solution = forward(mol, mf)
         return dataclasses.replace(shared, qp_tape=None), solution
 
-    chain.forward = untaped
+    chain.follower.forward = untaped
     return chain
 
 
@@ -290,7 +290,7 @@ def test_the_tape_is_read_back_bitwise():
         mol = water()
         chain = ladder_chain(mol)
         mf = chain.mf0
-        sh = chain.forward(mol, mf)[0]
+        sh = chain.follower.forward(mol, mf)[0]
         x_mo, d, eps, mu, tape = sh.x_mo, sh.d, sh.eps, sh.mu, sh.qp_tape
         xc = chain.xc_correction(mf, chain.resolved.qp_set, None)
         weights = np.linspace(0.3, 1.0, len(chain.resolved.qp_set))
@@ -478,7 +478,7 @@ def test_no_rank_holds_a_whole_adjoint_or_a_grid_square(size):
         mol = water()
         chain = ladder_chain(mol)
         mf = chain.mf0
-        shared, solution = chain.forward(mol, mf)
+        shared, solution = chain.follower.forward(mol, mf)
         x_mo = shared.x_mo
         eps = np.asarray(mf.mo_energy)
         nocc = chain.nocc
@@ -508,7 +508,7 @@ def test_the_reverse_pass_holds_less_than_the_tau_split_path():
             chain = ladder_chain(mol)
             if tau_split:
                 tau_split_path(chain)
-            shared, solution = chain.forward(mol, chain.mf0)
+            shared, solution = chain.follower.forward(mol, chain.mf0)
             comm.allgather(None)
             if comm.Get_rank() == 0:
                 tracemalloc.reset_peak()

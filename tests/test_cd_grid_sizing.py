@@ -67,10 +67,13 @@ def water():
 
 
 def chain_on(water, nfreq_cd=None, **route):
-    """(chain, the arguments of a forward set solve on its factors)."""
+    """(chain, the arguments of a forward set solve on its factors), on the
+    diagonal quasiparticle scheme D: the grid is sized per set member."""
     mol, mf = water
     chain = ExcitedStateChain(mol, factory, mf=mf,
-                              numerics=g1_numerics(mol, numerics_of({**route, 'nfreq_cd': nfreq_cd})))
+                              numerics=g1_numerics(mol, numerics_of({
+                                  **route, 'nfreq_cd': nfreq_cd,
+                                  'qp_hamiltonian': False, 'qp_switch': None})))
     x_mo, d, eps, mu = chain.factors_for(mol, mf)[:4]
     return chain, (x_mo, d, eps, mu, 0.0, np.zeros(len(chain.resolved.qp_set)))
 

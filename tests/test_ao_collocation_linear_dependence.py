@@ -101,6 +101,6 @@ def test_the_curve_chain_places_both_curves(water):
     chain = ExcitedStateChain(
         mol, factory, mf=mf,
         numerics=g1_numerics(mol, Numerics(qp={'outside_scissor': 'curve'})))
-    om = chain.forward(mol, mf)[1].omega
+    om = chain.follower.forward(mol, mf)[1].omega
     assert np.all(np.isfinite(om))
     assert set(chain.resolved.outside_curve) == {'occupied', 'virtual'}

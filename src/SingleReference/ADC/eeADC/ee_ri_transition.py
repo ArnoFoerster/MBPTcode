@@ -126,12 +126,12 @@ def _tt_terms(tau, ts, p1_oo, p1_vv, slr):
     return oo_v, vv_v, vv_o
 
 
-def _p1(left, right):
+def singles_density(left, right):
     """(p1_oo, p1_vv) alpha blocks of the singles of <left| |right>."""
     return -right.x @ left.x.T, left.x.T @ right.x
 
 
-class _Job:
+class TransitionJob:
     """The roots, pairs and ground kets of one call, and its tiling."""
 
     def __init__(self, roots, pairs, grounds, tile_gb):
@@ -165,7 +165,7 @@ class _Job:
         self.mine = [(t, kk) for t, kk in enumerate(tiles) if t % self.ranks == self.rank]
 
 
-def _pass_amplitudes(job):
+def pass_amplitudes(job):
     """Pass 1, on the operator's own tiles (whose p0_ov numerator its B_vv
     chunk owners back-transform): r_n per root, the p0 blocks and the
     pairs' tt terms."""
@@ -173,7 +173,7 @@ def _pass_amplitudes(job):
     shapes = {'p0_oo': (no, no), 'p0_vv': (nv, nv), 'p0_ov': (no, nv)}
     for k in job.used:
         shapes[('r', k)] = (no, nv)
-    p1s = {p: _p1(job.roots[p[0]], job.roots[p[1]]) for p in job.pairs}
+    p1s = {p: singles_density(job.roots[p[0]], job.roots[p[1]]) for p in job.pairs}
     for p in job.pairs:
         shapes.update({('oo_tt_v', p): (no, no), ('vv_tt_v', p): (nv, nv),
                        ('vv_tt_o', p): (nv, nv)})
@@ -211,7 +211,7 @@ def _pass_amplitudes(job):
     return a
 
 
-def _pass_doubles(job):
+def pass_doubles(job):
     """Pass 2, the doubles of every root on this rank's tiles: the pairs' dd
     blocks and q vectors, and TU_oo, TU_vv of every root."""
     no, nv, w = job.no, job.nv, job.w
@@ -260,7 +260,7 @@ def _pass_doubles(job):
     return acc.total()
 
 
-def _pass_t_products(job, vectors):
+def pass_t_products(job, vectors):
     """Pass 3: {name: T_p v} of vectors {name: (v, p)}, on this rank's tiles."""
     no, nv = job.no, job.nv
     acc = Pass(job.op, {name: (no, nv) for name in vectors})
@@ -283,7 +283,7 @@ def _pass_virtual_tiles(job):
     vtiles = tile_ranges(nv, 8.0 * no * nv * no * EE_RI_TRANSITION_VIRT_TILE_ARRAYS,
                          job.tile_gb, job.ranks)
     acc = Pass(job.op, {p: (no, no) for p in job.pairs})
-    p1s = {p: _p1(job.roots[p[0]], job.roots[p[1]])[0] for p in job.pairs}
+    p1s = {p: singles_density(job.roots[p[0]], job.roots[p[1]])[0] for p in job.pairs}
     L3 = f.L.reshape(no, nv, -1)
     for t, (d0, d1) in enumerate(vtiles):
         if t % job.ranks != job.rank:
@@ -421,7 +421,7 @@ def _pair_terms(job, p, a, b, c, tt_o):
     l, r = p
     L, R = job.roots[l], job.roots[r]
     p0 = {'oo': a['p0_oo'], 'vv': a['p0_vv'], 'ov': a['p0_ov']}
-    p1_oo, p1_vv = _p1(L, R)
+    p1_oo, p1_vv = singles_density(L, R)
     rl, rr = a[('r', l)], a[('r', r)]
     out = {'oo_ss0': p1_oo, 'vv_ss0': p1_vv,
            'oo_dd': b[('oo_dd', p)], 'vv_dd': b[('vv_dd', p)],
@@ -434,7 +434,7 @@ def _pair_terms(job, p, a, b, c, tt_o):
            'vv_tru': 0.5 * (c[('rr', l)].T @ R.x + L.x.T @ c[('rr', r)])}
     for side, (m, n) in (('ov', (l, r)), ('vo', (r, l))):
         M, N = job.roots[m], job.roots[n]
-        q1_oo, q1_vv = _p1(M, N)
+        q1_oo, q1_vv = singles_density(M, N)
         ov = {'sd': -2.0 * b[('q', n, m)],
               'tsd': 2.0 * c[('tq', m, n)],
               'p0v': -p0['ov'] @ q1_vv,
@@ -472,15 +472,15 @@ def transition_densities(roots, pairs=(), grounds=(), terms=False, tile_gb=EE_RI
     terms=True returns ({term: charge block}, {term: spin block}) per pair
     instead. A collective over the operators' ranks: every rank calls it with
     the same arguments and gets the same bits."""
-    job = _Job(roots, pairs, grounds, tile_gb)
-    a = _pass_amplitudes(job)
-    b = _pass_doubles(job)
+    job = TransitionJob(roots, pairs, grounds, tile_gb)
+    a = pass_amplitudes(job)
+    b = pass_doubles(job)
     vectors = {('rr', k): (a[('r', k)], job.roots[k].s) for k in job.used}
     for l, r in job.pairs:
         slr = job.roots[l].s * job.roots[r].s
         vectors[('tq', l, r)] = (b[('q', l, r)], slr)
         vectors[('tq', r, l)] = (b[('q', r, l)], slr)
-    c = _pass_t_products(job, vectors)
+    c = pass_t_products(job, vectors)
     tt_o = _pass_virtual_tiles(job) if job.pairs else {}
     g = _pass_second_order(job) if job.grounds else {}
     no, nv = job.no, job.nv

@@ -17,6 +17,8 @@ span above 1e-8, whose worst virtual density the (24, 15, 9, 3) aug-cc-pVDZ
 factors miss by 69 %.
 """
 
+import re
+
 import numpy as np
 import pytest
 from pyscf import df as pyscf_df, gto, scf
@@ -95,8 +97,8 @@ def scf_factory(mol):
 
 def test_separable_factors_refuse_unrepresented_orbitals(diffuse_water):
     """The front end every non-chain ISDF route builds its factors with
-    refuses them by default, naming the refused orbitals (all virtual here)
-    with their residuals."""
+    refuses them by default once the grown count reaches the whole parent,
+    naming the refused orbitals (all virtual here) with their residuals."""
     mol, auxmol, radii, mf = diffuse_water
     nocc = mol.nelectron // 2
     with pytest.raises(UnrepresentedOrbitals) as refused:
@@ -108,9 +110,15 @@ def test_separable_factors_refuse_unrepresented_orbitals(diffuse_water):
     assert exc.orbitals[0] == worst
     assert exc.residuals[worst] > 10 * ISDF_ORBITAL_RESIDUAL_TOL
     assert f'{worst} virtual' in str(exc) and 'Refused orbitals' in str(exc)
-    # the residuals are the measurement's own
+    # the default count grew to the whole parent before refusing
+    grown = re.search(r'grown to (\d+) points of the (\d+)-point parent',
+                      str(exc))
+    assert grown and grown.group(1) == grown.group(2)
+    # the residuals are the measurement's own, on the points it ended on
     X_mo, D, X_ao, _ = unrefused_separable_factors(
-        mf, mol, auxbasis='aug-cc-pvdz-ri', radii=radii)
+        mf, mol, numerics=Numerics(isdf={'auxbasis': 'aug-cc-pvdz-ri',
+                                         'radii': radii,
+                                         'pivot_points': int(grown.group(1))}))
     rel, _ = orbital_density_residual(mol, auxmol, mf.mo_coeff, X_ao, D)
     assert np.allclose(rel, exc.residuals, rtol=1e-8, atol=1e-14)
 

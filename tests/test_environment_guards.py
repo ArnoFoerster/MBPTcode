@@ -35,6 +35,7 @@ from src.SingleReference.CC.integrals import (build_restricted_integrals_from_mf
                                               build_spinorbital_integrals_from_mf)
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.SingleReference.GW.reaction_field import environment_quasiparticle_shift
+from src.Base.numerics.numerics import Numerics
 from tests.molecules import WATER_ROUNDED_LOW
 
 WATER = WATER_ROUNDED_LOW
@@ -97,7 +98,7 @@ def test_ground_state_and_screening_share_one_cavity():
     with pytest.raises(ValueError, match='lebedev_order'):
         attach_solvent_screening(pcm, eps=1.78)
     screening = SolventScreening(mol, eps=1.78, eps_static=78.355)
-    matched = screening.mean_field(mol, lambda m: scf.RHF(m).run())
+    matched = screening.mean_field(mol, lambda m: scf.RHF(m).run(), Numerics())
     attach_solvent_screening(matched, eps=1.78)       # one cavity: accepted
     detach_solvent_screening(matched)
 
@@ -106,9 +107,9 @@ def test_missing_eps_static_refuses():
     mol, _ = _water()
     screening = SolventScreening(mol, eps=1.78)
     with pytest.raises(ValueError, match='frozen-polarization'):
-        screening.mean_field(mol, lambda m: scf.RHF(m).run())
+        screening.mean_field(mol, lambda m: scf.RHF(m).run(), Numerics())
     declared = SolventScreening(mol, eps=1.78, frozen_polarization=True)
-    mf = declared.mean_field(mol, lambda m: scf.RHF(m).run())
+    mf = declared.mean_field(mol, lambda m: scf.RHF(m).run(), Numerics())
     assert not hasattr(mf, 'with_solvent')
     with pytest.raises(ValueError, match='frozen_polarization'):
         SolventScreening(mol, solvent='water', frozen_polarization=True)

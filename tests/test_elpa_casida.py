@@ -36,6 +36,7 @@ from src.SingleReference.ADC import solve as adc_solve
 from src.Base.utils.linear_algebra import diagonalization as _diag_backend
 from src.SingleReference.LinearResponse import casida as casida_mod
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
+from src.Base.numerics.numerics import Numerics
 
 
 def ranks_without_elpa():
@@ -109,9 +110,9 @@ routes = []
 _eigh_symmetric = _diag_backend.eigh_symmetric
 
 
-def recording_eigh_symmetric(M, threshold=5000, numerics=None):
+def recording_eigh_symmetric(M, numerics=None, local=False):
     """eigh_symmetric, noting in `routes` whether it ran distributed."""
-    out = _eigh_symmetric(M, threshold=threshold, numerics=numerics)
+    out = _eigh_symmetric(M, numerics=numerics, local=local)
     routes.append(out[2])
     return out
 
@@ -121,6 +122,11 @@ adc_solve.eigh_symmetric = recording_eigh_symmetric
 casida_mod.eigh_symmetric = recording_eigh_symmetric
 
 
+def at(threshold):
+    """The Numerics whose dense eigensolves distribute at `threshold` and above."""
+    return Numerics(layout={'eigh_distribute_min': threshold})
+
+
 def solve_all(threshold):
     """{case: (values, vectors, second block, distributed)} at `threshold`.
 
@@ -128,12 +134,12 @@ def solve_all(threshold):
     """
     out = {}
     for label, (A, B, tda) in cases.items():
-        r = CasidaSolver(A, B).solve(threshold=threshold, tda=tda)
+        r = CasidaSolver(A, B).solve(tda=tda, numerics=at(threshold))
         out[label] = (r[0], r[1], r[2], r.is_distributed)
-    e, Z, V = adc_solve.diag_dense(D + K, NORB, threshold=threshold)
+    e, Z, V = adc_solve.diag_dense(D + K, NORB, numerics=at(threshold))
     out['ADC diag_dense'] = (e, V, Z, routes[-1])
     e_ee, Z_ee = solve_ee_adc(_MF_EE, _MOL_EE, level='adc2', nroots=NROOTS_EE,
-                              matrix_free=False, threshold=threshold)
+                              matrix_free=False, numerics=at(threshold))
     # largest amplitude per root: a real quantity that must match between the
     # two routes, and sign-free, so it needs no column alignment
     top = None if Z_ee is None else np.max(np.abs(Z_ee), axis=0)
@@ -186,8 +192,8 @@ all_ok &= check(workers_ok, f"unserved, ranks > 0: eigenvalues, None otherwise {
 
 A, B, _ = cases['A-B full']
 kept, kept_ref = (CasidaSolver(A, B, keep_intermediates=True) for _ in range(2))
-first_ref = kept_ref.solve(threshold=10**9)
-first, second = kept.solve(threshold=10), kept.solve(threshold=10)
+first_ref = kept_ref.solve(numerics=at(10**9))
+first, second = kept.solve(numerics=at(10)), kept.solve(numerics=at(10))
 s = column_signs(kept_ref.Z, kept.Z)
 d_Z = np.max(np.abs(kept.Z * s - kept_ref.Z))
 d_2 = max(np.max(np.abs(second[0] - first_ref[0])),
@@ -199,8 +205,8 @@ all_ok &= check(d_Z < TOL and d_2 < TOL and (second.is_distributed or n_ranks ==
 
 G = rng.standard_normal((N, N)) * 0.02
 H = D + K + 1j * (G - G.T) / 2                        # Hermitian, not real
-w_ref = diagonalize_matrix(H, threshold=10**9)[0]
-w, _, distributed, _, _ = diagonalize_matrix(H, threshold=10)
+w_ref = diagonalize_matrix(H, numerics=at(10**9))[0]
+w, _, distributed, _, _ = diagonalize_matrix(H, numerics=at(10))
 d_w = np.max(np.abs(w - w_ref))
 all_ok &= check(not distributed and d_w < TOL,
                 f"complex Hermitian stays local: distributed={distributed}",

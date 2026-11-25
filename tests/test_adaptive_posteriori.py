@@ -86,7 +86,7 @@ def test_the_check_records_and_stays_quiet_inside_the_budget(walked):
 def test_posteriori_check_warns(walked, monkeypatch):
     chain, end = walked
     part = chain.resolved.qp_partition
-    solution = chain.forward(end, chain.mean_field(end)[1])[1]
+    solution = chain.follower.forward(end, chain.mean_field(end)[1])[1]
     n = first_order_weights(solution.x[:, 0], solution.y[:, 0], chain.nocc,
                             len(chain.mf0.mo_energy))
     hole = max(part.holes, key=lambda p: abs(n[p]))

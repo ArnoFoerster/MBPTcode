@@ -2,8 +2,8 @@
 
 Each file is self-contained and runnable: `python examples/01_adc3.py`.
 Most use H2O/cc-pVDZ, so the numbers are directly comparable. The others:
-`05` is cc-pVQZ, `06` the OH radical in STO-3G, `11` cc-pVTZ, `17` and `19`
-aug-cc-pVDZ; `14`, `15`, `17` and `20` are formaldehyde, and `18` is a
+`05` is cc-pVQZ, `06` the OH radical in STO-3G, `11` cc-pVTZ, `17`, `19` and `22`
+aug-cc-pVDZ; `14`, `15`, `17`, `20` and `22` are formaldehyde, and `18` is a
 periodic H2 slab.
 
 | file | what it shows |
@@ -29,6 +29,7 @@ periodic H2 slab.
 | `19_ee_adc.py` | electronic-excitation ADC(2)/ADC(3): spin-free, matrix-free, DF, and the singlet and triplet channels |
 | `20_vibronic_band_shape.py` | formaldehyde S1: both minima, Huang-Rhys factors by the gradient and the displacement route, and the absorption and emission bands at 300 K with their FWHM (eV, cm^-1, nm) and Stokes shift (`band_shape`) |
 | `21_ee_fold.py` | the folded EE solver: ADC(2), GF2 and the one-doubles-set BSE@GW of Monino and Loos (2023) solved on the singles space, one Davidson for every root at its own frequency with a Newton polish per root, the folded ADC(2) roots beside the full solve; `fold=True`, the tiled density-fitted fold for large molecules, in the gas phase and in toluene |
+| `22_gw_bse_many_nodes.py` | S1, T1 and Delta-E_ST by BSE@G0W0 the way a large molecule runs over many nodes: an LRC-wPBEh ISDF mean field, its fit reused for the GW and BSE factors, G0W0 on every orbital with the singlet BSE in one call, the triplet on the same W(0); the `srun` line and the environment for four nodes |
 | `22_rpa_downfolding.py` | downfolding onto the pi space of ethylene (2,2) and benzene (6,6): one low-level run per method and route, HF (CASCI) and RPA with bare, cRPA, cRPA_ph and mRPA screening, with and without the environment self-energy Sigma^E (`sigma='srg'`), on the casida, imaginary-frequency and space-time routes, the E_0 breakdown and the lowest singlet and triplet excitation energies |
 | `23_unrestricted_downfolding.py` | downfolding from an unrestricted reference: the OH radical on UHF/cc-pVDZ with one active space per spin, (N_alpha, N_beta) = (3, 2) in four orbitals; HF (UCASCI) and RPA with bare, cRPA, cRPA_ph and mRPA screening, cRPA with the environment self-energy of each spin, on the Casida, imaginary-frequency and space-time routes; the terms of E_0, the two lowest states from `fci.direct_uhf` and <S^2> of each from the alpha-beta overlaps |
 
@@ -116,6 +117,8 @@ only valid for the bare amplitude.
 19  adc2: S1 = 6.979 eV   T1 = 6.646 eV   E_ST = 0.333 eV
     adc3: S1 = 7.861 eV   T1 = 7.417 eV   E_ST = 0.444 eV
     (water/aug-cc-pVDZ, density-fitted)
+22  S1 = 3.565 eV   T1 = 2.782 eV   Delta-E_ST = 0.783 eV   (1 rank)
+    (formaldehyde/aug-cc-pVDZ, LRC-wPBEh, ISDF G3; the same on any rank count)
 ```
 
 ## Large systems
@@ -124,7 +127,8 @@ only valid for the bare amplitude.
 fitting: the SCF and the GW share ONE separable (ISDF) factorization, which is
 both the cheaper choice and the correct one — pairing factors from one fit with
 a screened interaction from another stays self-consistent and silently moves the
-spectrum. Pass `freq_block=` or `scratch_dir=` to `solve_qp_energy_space_time`
+spectrum. `22_gw_bse_many_nodes.py` is the same route for S1, T1 and Delta-E_ST
+spread over many nodes. Pass `freq_block=` or `scratch_dir=` to `solve_qp_energy_space_time`
 when even the frequency-axis W does not fit; the answer is unchanged.
 
 ## Periodic slabs

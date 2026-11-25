@@ -9,6 +9,7 @@ it at module level.
 import time
 
 import numpy as np
+from pyscf import lib
 
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep, reduce_sum
 
@@ -51,22 +52,56 @@ def lockstep_density(dms, comm, timings=None):
     return dms
 
 
-def reduce_parts(arrays, comm):
+def reduce_parts(arrays, comm, symmetric=None):
     """The ranks' partials added, in one reduction for the whole Fock piece.
 
     The sum is re-associated (rank boundaries first, then whatever order a
     rank used inside its own block), so the result differs from the serial
     one in the last bits. `reduce_sum` adds in rank order, so it differs in
     the same last bits on every rank and in every repeat.
+
+    symmetric: one flag per array, the same on every rank. A flagged array,
+    (..., n, n) and symmetric by its caller's contract (a hermi=1 J, K or
+    V_xc), travels as its lower triangles only and comes back symmetric,
+    each upper element its lower mirror: half the bytes. A partial whose
+    GEMM left its two triangles a last bit apart is symmetrized by that, so
+    the sum moves at round-off against the unpacked one; the SCF must still
+    converge in the same number of cycles within its tolerances. One rank reduces nothing and packs nothing: its arrays come
+    back as they went in.
     """
-    shapes = [np.shape(a) for a in arrays]
-    buf = np.concatenate([np.ravel(np.asarray(a, dtype=float))
-                          for a in arrays])
+    if comm is None or comm.Get_size() == 1 or symmetric is None:
+        symmetric = [False] * len(arrays)
+    arrays = [np.asarray(a, dtype=float) for a in arrays]
+    sizes = []
+    for a, packed in zip(arrays, symmetric):
+        if packed:
+            if a.ndim < 2 or a.shape[-2] != a.shape[-1]:
+                raise ValueError('a packed reduction takes square matrices, '
+                                 f'not shape {a.shape}')
+            n = a.shape[-1]
+            count = int(np.prod(a.shape[:-2], dtype=int))
+            sizes.append(count * n * (n + 1) // 2)
+        else:
+            sizes.append(a.size)
+    buf = np.empty(sum(sizes))
+    off = 0
+    for a, packed, n in zip(arrays, symmetric, sizes):
+        if packed:
+            # pyscf's C pack: row-major lower triangle, np.tril_indices order
+            m = a.shape[-1]
+            lib.pack_tril(a.reshape(-1, m, m), out=buf[off:off + n])
+        else:
+            buf[off:off + n] = np.ravel(a)
+        off += n
     reduce_sum(buf, comm)
     out, off = [], 0
-    for shape in shapes:
-        n = int(np.prod(shape, dtype=int))
-        out.append(buf[off:off + n].reshape(shape))
+    for a, packed, n in zip(arrays, symmetric, sizes):
+        if packed:
+            m = a.shape[-1]
+            low = buf[off:off + n].reshape(-1, m * (m + 1) // 2)
+            out.append(lib.unpack_tril(low, lib.HERMITIAN).reshape(a.shape))
+        else:
+            out.append(buf[off:off + n].reshape(a.shape))
         off += n
     return out
 

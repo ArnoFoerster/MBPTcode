@@ -8,7 +8,8 @@ and in windows: to a few ulp over simulated ranks, which add both in rank order,
 at that bar over MPI ranks, whose Reduce_scatter and Allreduce may add in
 different orders (tests/test_sliced_factors.py gates it under pytest).
 Moved through a staging buffer, as a communicator over several nodes moves
-them, the broadcasts keep their bits and the reductions agree to a few ulp.
+them, the broadcasts keep their bits and the reductions agree to a few ulp; a
+broadcast into a reused buffer, which skips the stage, keeps them too.
 The sliced ordered sum is the chained one bit for bit over MPI ranks too,
 owners in runs or round-robin, broadcast or kept by one root.
 
@@ -17,6 +18,7 @@ owners in runs or round-robin, broadcast or kept by one root.
 """
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -30,7 +32,7 @@ import src.Base.utils.parallel.mpi_grid as mpi_grid
 import src.SingleReference.LinearResponse.space_time as st
 from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.utils.parallel.mpi_grid import (
-    contiguous_block, grid_comm, ordered_chain_sum, ordered_sliced_sum, partition,
+    claimed, contiguous_block, grid_comm, ordered_chain_sum, ordered_sliced_sum, partition,
     reduce_scatter_rows, reduce_sum)
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.GW.space_time import (solve_qp_energy_space_time,
@@ -114,8 +116,8 @@ def staged(run):
 
 if size > 1:
     direct, through = staged(lambda: collectives(comm))
-    exact = ('broadcast_rows', 'lockstep.x', 'lockstep.y', 'replicate',
-             'reduce_max')
+    exact = ('broadcast_rows', 'broadcast_rows.reused', 'lockstep.x',
+             'lockstep.y', 'replicate', 'reduce_max')
     moved = [k for k in direct
              if not (np.array_equal(through[k], direct[k]) if k in exact else
                      matches(through[k], direct[k], RECORDING_BLAS, unit='1',
@@ -246,6 +248,45 @@ else:
     for s in (2, 3, 5):
         bad = [x for res in run_simulated(sliced_against_chain, s) for x in res if not x[2]]
         all_ok &= check(not bad, f'over {s} simulated ranks', f'differs: {bad}')
+
+if rank == 0:
+    print('\n-- claimed: every item taken once, each rank in claim order')
+
+
+def claims_cover(c):
+    """[items this rank took] for two claims in a row over 23 items, rank 1
+    slowed, so the counter is shared, freed and built again."""
+    r = 0 if c is None else c.Get_rank()
+    out = []
+    for _ in range(2):
+        mine = []
+        for item in claimed(range(100, 123), c):
+            mine.append(item)
+            if r == 1:
+                time.sleep(0.01)
+        out.append(mine)
+    return out
+
+
+def claims_ok(per_rank):
+    """Every pass: the ranks' items are 100..122 once each, each rank's in
+    increasing order."""
+    for p in range(2):
+        took = [x for own in per_rank for x in own[p]]
+        if sorted(took) != list(range(100, 123)):
+            return False
+        if any(own[p] != sorted(own[p]) for own in per_rank):
+            return False
+    return True
+
+
+if size > 1:
+    all_ok &= check(claims_ok(comm.allgather(claims_cover(comm))),
+                    f'over {size} MPI ranks')
+else:
+    for s in (2, 3, 5):
+        all_ok &= check(claims_ok(run_simulated(claims_cover, s)),
+                        f'over {s} simulated ranks')
 
 if rank == 0:
     print(f'\n-- QP energy, {size} rank(s)')

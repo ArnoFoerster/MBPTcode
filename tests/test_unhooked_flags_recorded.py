@@ -111,8 +111,8 @@ def test_the_spin_vibronic_coupling_returns_the_couplings_scf_flags(
         root={k: k[1] for k in (s1, s2, t1, t2)},
         spectrum={'singlet': (np.array([0.1, 0.2]), x, 0 * x),
                   'triplet': (np.array([0.05, 0.15]), x, 0 * x)},
-        coupling=lambda m, n: (np.zeros((natm, 3)),
-                               {'scf_flags': [dict(flag)]}))
+        coupling=lambda m, n, below_gap='refuse': (
+            np.zeros((natm, 3)), {'scf_flags': [dict(flag)]}))
     out = spin_vibronic.spin_vibronic_coupling(ev, None, s1, t1, (s2,), (t2,))
     assert out['scf_flags'] == [flag]
 

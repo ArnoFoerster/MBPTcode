@@ -27,6 +27,7 @@ READS = {'ntau_gw': 'quadrature.ntau_gw',
          'tile_gb': 'layout.tile_gb', 'qp_window': 'qp.window',
          'residue_route': 'qp.residue_route', 'scissor': 'qp.scissor',
          'outside_scissor': 'qp.outside_scissor',
+         'qp_beyond_reach': 'qp.beyond_reach',
          'qp_hamiltonian': 'qp.hamiltonian', 'solver': 'bse.solver',
          'bse_adjoint': 'bse.adjoint', 'track': 'bse.track'}
 
@@ -59,9 +60,10 @@ def test_every_flat_setting_reads_the_numerics(chain, name):
     follows the object, not a copy."""
     section, key = READS[name].split('.')
     n = chain.settings
-    other = {'qp.window': 3, 'qp.residue_route': 'laplace',
+    other = {'qp.window': 'all', 'qp.residue_route': 'laplace',
              'qp.scissor': 'calibrate', 'qp.outside_scissor': 'curve',
-             'qp.hamiltonian': True, 'bse.solver': 'dense',
+             'qp.beyond_reach': 'outside',
+             'qp.hamiltonian': False, 'bse.solver': 'dense',
              'bse.adjoint': 'grid', 'bse.track': None, 'bse.probe': 'sign',
              'layout.tile_gb': 1.5, 'quadrature.e_min_below_gap': 0.5,
              'qp.sop_stride': 4}.get(READS[name], 'unset')

@@ -93,9 +93,10 @@ from src.gradients.gwbse.state_manifold import StateManifold
 from src.gradients.gwbse.surface_factory import potential_energy_surface
 from tests.test_chain_sliced_factors import (BASIS, H2O, chain_scf,
                                              reachable_arrays)
-from tests.isdf_test_grid import g1_numerics
+from tests.isdf_test_grid import g1_numerics, g1_numerics_d
 from tests.chain_stages import casida_args
 from tests.pins import assert_same
+from tests.src_frames import in_src
 from tests.threads_helper import pyscf_one_thread  # noqa: F401  (fixture)
 
 ETHYLENE = ('C 0 0 0.6695; C 0 0 -0.6695; H 0 0.9289 1.2321; '
@@ -109,9 +110,6 @@ MOLECULES = {'water': H2O, 'ethylene': ETHYLENE, 'benzene': BENZENE}
 #: surface's own gate allows (tests/test_excited_state.py).
 FD_STEP = 1e-4
 FD_REL = 1e-6
-#: The package whose frames the scan traces.
-SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
-    __file__))), 'src') + os.sep
 
 
 def pbe0_scf(mol):
@@ -134,7 +132,7 @@ def casida_inputs(chain):
     """(X_mo, D, eps_qp, W_aux, nocc, cache, Xn, Yn) at the reference, the
     cache built as the explicit route builds it."""
     x, d, eq, w, no, cache, xn, yn = casida_args(
-        chain, *chain.forward(chain.mol0, chain.mf0))
+        chain, *chain.follower.forward(chain.mol0, chain.mf0))
     if not cache:
         cache = bse_cache(x, d, eq, no, spin=chain.spin,
                           bse_tda=chain.bse_tda)
@@ -176,7 +174,7 @@ class BlockScan:
         return self.local
 
     def enter(self, frame, event, arg):
-        return (self.local if frame.f_code.co_filename.startswith(SRC)
+        return (self.local if in_src(frame.f_code)
                 else None)
 
     def run(self, fn, *args, **kwargs):
@@ -464,7 +462,7 @@ def test_benzene_agreement_and_timing():
         numerics=g1_numerics(mol, Numerics(bse={'solver': 'davidson'})))
     chain.orbital_residuals_of = lambda *args: None
     x, d, eq, w, no, _, xn, yn = casida_args(chain,
-                                             *chain.forward(mol, chain.mf0))
+                                             *chain.follower.forward(mol, chain.mf0))
     t0 = time.perf_counter()
     cache = bse_cache(x, d, eq, no)
     ref = bse_backward(0, x, d, eq, w, no, cache, xn, yn)
@@ -513,11 +511,12 @@ def test_the_grid_force_is_the_default_force(pyscf_one_thread):
     chains = {}
     for solver in (None, 'davidson'):
         kw = {} if solver is None else {'solver': solver}
+        # on the diagonal scheme D, the bound the kernel derives is for
         default = ExcitedStateChain(mol, chain_scf, mf=mf,
-                                    numerics=g1_numerics(mol, numerics_of({**kw})))
+                                    numerics=g1_numerics_d(mol, numerics_of({**kw})))
         grid = ExcitedStateChain(
             mol, chain_scf, mf=mf,
-            numerics=g1_numerics(mol, numerics_of({'bse_adjoint': 'grid', **kw})))
+            numerics=g1_numerics_d(mol, numerics_of({'bse_adjoint': 'grid', **kw})))
         chains[solver] = (default, grid)
         calls = (captured(default), captured(grid))
         for element in ('excitation', 'interstate'):

@@ -43,6 +43,7 @@ from src.SingleReference.LinearResponse.imaginary_frequency import \
 from src.SingleReference.LinearResponse.space_time import (
     chi0_aux, dyson_screening, laplace_representation_error)
 from src.Base.orbital_spaces import particle_hole_window
+from src.Base.utils.grids.time_frequency import refuse_frequency_axis
 from src.Base.orbital_spaces import ov_energies
 
 
@@ -116,6 +117,7 @@ class LaplaceRealScreening:
 
     def __init__(self, proj_tau, grid, eps, nocc, tol=LAPLACE_SCREENING_TOL,
                  pair_energies=None):
+        refuse_frequency_axis(grid, 'the Laplace real-axis screening')
         self.proj_tau = proj_tau
         self.grid = grid
         self.eps = np.asarray(eps, float)

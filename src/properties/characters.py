@@ -32,13 +32,14 @@ The same localized set is the reference a geometry scan follows the orbital
 by (`orbital_fingerprint`, `track_orbital`), and `quasiparticle_order` says
 whether the orbital is the lowest-energy process at all.
 """
-import warnings
-
 import numpy as np
 from pyscf import lo, scf as pyscf_scf, symm
+from pyscf.symm.geom import PointGroupSymmetryError
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (CHARACTER_WINDOW, LOCALIZED_ASSIGNMENT_FLOOR,
-                                         PURITY_FLOOR, QP_ORDER_SEARCH)
+                                         PURITY_FLOOR, QP_ORDER_SEARCH,
+                                         SYMMETRY_BLOCK_TOL)
 from src.gradients.state_identity import (frontier_window, localized_window,
                                           orbital_channel)
 from src.gradients.surface import require
@@ -98,6 +99,11 @@ def root_irreps(mol, mo_coeff, nocc, X, Y):
     it is what the oscillator strength and the symmetry both read.
     """
     ids, names = orbital_irreps(mol, mo_coeff)
+    return _labelled(mol.groupname, ids, names, nocc, X, Y)
+
+
+def _labelled(groupname, ids, names, nocc, X, Y):
+    """`root_irreps` on orbitals labelled `ids`/`names` already."""
     nvirt = len(ids) - nocc
     # abelian groups only, where the direct product is an XOR of the ids
     channel = ids[:nocc, None] ^ ids[None, nocc:]
@@ -112,11 +118,151 @@ def root_irreps(mol, mo_coeff, nocc, X, Y):
         k = labels[weights.argmax()]
         i, a = np.unravel_index(np.abs(amp).argmax(), amp.shape)
         out.append(dict(
-            irrep=symm.irrep_id2name(mol.groupname, int(k)),
+            irrep=symm.irrep_id2name(groupname, int(k)),
             purity=float(weights.max() / total) if total > 0 else 0.0,
             occ=int(i), virt=int(nocc + a),
             occ_irrep=names[i], virt_irrep=names[nocc + a],
             weight=float(abs(amp[i, a]))))
+    return out
+
+
+#: the abelian subgroup a linear molecule or an atom is labelled in
+LINEAR_SUBGROUPS = {'Dooh': 'D2h', 'Coov': 'C2v', 'SO3': 'D2h'}
+
+
+def symmetric_copy(mol):
+    """`mol` built with its point-group symmetry, in pyscf's largest abelian
+    subgroup (D2h or C2v for a linear molecule or an atom), in the SAME frame
+    as `mol` (pyscf keeps the input orientation and expresses its
+    symmetry-adapted orbitals there), or None where the geometry has none."""
+    sym = mol.copy()
+    sym.symmetry, sym.verbose, sym.output = True, 0, None
+    try:
+        sym.build(False, False)
+    except PointGroupSymmetryError:
+        return None
+    if sym.groupname in LINEAR_SUBGROUPS:
+        sym.symmetry_subgroup = LINEAR_SUBGROUPS[sym.groupname]
+        sym.build(False, False)
+    if sym.groupname == 'C1':
+        return None
+    assert np.array_equal(sym.atom_coords(), mol.atom_coords())
+    return sym
+
+
+def _irrep_weights(sym, mo_coeff, s):
+    """(n_irrep, nmo): each orbital's weight on each irrep, summing to 1 for
+    an orbital inside the basis."""
+    out = []
+    for c in sym.symm_orb:
+        csc = c.T @ s @ mo_coeff
+        out.append(np.einsum('ij,ij->j', csc, np.linalg.solve(c.T @ s @ c, csc)))
+    return np.array(out)
+
+
+def _adapting_rotation(sym, mo_coeff, mo_energy, s, part):
+    """U on the orbitals `part` (a slice): within every run of orbitals whose
+    neighbouring energies are closer than SYMMETRY_BLOCK_TOL, the rotation
+    that makes each irrep-pure; the identity elsewhere."""
+    idx = np.arange(len(mo_energy))[part]
+    u = np.eye(len(idx))
+    e = np.asarray(mo_energy)[idx]
+    cuts = np.flatnonzero(np.diff(e) >= SYMMETRY_BLOCK_TOL) + 1
+    for blk in np.split(np.arange(len(idx)), cuts):
+        if len(blk) < 2:
+            continue
+        cb = mo_coeff[:, idx[blk]]
+        label_op = np.zeros((len(blk), len(blk)))
+        for k, c in enumerate(sym.symm_orb):
+            csc = c.T @ s @ cb
+            label_op += k * (csc.T @ np.linalg.solve(c.T @ s @ c, csc))
+        u[np.ix_(blk, blk)] = np.linalg.eigh(label_op)[1]
+    return u
+
+
+def _adapted_roots(channel, omega, X, Y):
+    """(X, Y) with every run of roots whose neighbouring energies are closer
+    than SYMMETRY_BLOCK_TOL rotated among themselves into channel-pure roots:
+    a solver returns any rotation within a degenerate pair of roots (the Au
+    and B1u halves of a Delta_u)."""
+    X, Y = X.copy(), Y.copy()
+    order = np.argsort(omega)
+    om = np.asarray(omega)[order]
+    cuts = np.flatnonzero(np.diff(om) >= SYMMETRY_BLOCK_TOL) + 1
+    flat = channel.ravel()
+    for blk in np.split(order, cuts):
+        if len(blk) < 2:
+            continue
+        v = X[:, blk] + Y[:, blk]
+        label_op = sum(k * (v[flat == lab].T @ v[flat == lab])
+                       for k, lab in enumerate(np.unique(flat)))
+        u = np.linalg.eigh(label_op)[1]
+        X[:, blk], Y[:, blk] = X[:, blk] @ u, Y[:, blk] @ u
+    return X, Y
+
+
+def symmetry_labels(mol, mo_coeff, mo_energy, nocc, omega, X, Y):
+    """{'group', 'orbital_purity', 'roots'}: the `root_irreps` labels of the
+    roots (omega, X, Y) on the closed-shell mean field (mo_coeff, mo_energy) of
+    `mol`, a molecule built with or without symmetry; None where its geometry
+    has no point-group symmetry.
+
+    The orbitals are labelled by their largest irrep weight, after each
+    degenerate block of the occupied and of the virtual orbitals is rotated
+    into irrep-pure orbitals (`_adapting_rotation`) and the amplitudes with it,
+    X' = U_occ^T X U_virt; then each degenerate block of roots is rotated into
+    channel-pure roots (`_adapted_roots`). The dominant (occ, virt) pair is in
+    the rotated orbitals, which are the mean field's own outside degenerate
+    blocks.
+    'orbital_purity' is the smallest orbital's largest irrep weight: below
+    PURITY_FLOOR the geometry or the SCF breaks the symmetry and no label is
+    meaningful.
+    """
+    sym = symmetric_copy(mol)
+    if sym is None:
+        return None
+    mo_coeff = np.asarray(mo_coeff)
+    nmo = mo_coeff.shape[1]
+    s = mol.intor_symmetric('int1e_ovlp')
+    u_o = _adapting_rotation(sym, mo_coeff, mo_energy, s, slice(0, nocc))
+    u_v = _adapting_rotation(sym, mo_coeff, mo_energy, s, slice(nocc, nmo))
+    c = np.hstack([mo_coeff[:, :nocc] @ u_o, mo_coeff[:, nocc:] @ u_v])
+    w = _irrep_weights(sym, c, s)
+    ids = np.asarray(sym.irrep_id)[w.argmax(axis=0)]
+    names = [symm.irrep_id2name(sym.groupname, int(k)) for k in ids]
+    nvirt = nmo - nocc
+
+    def rotated(A):
+        A = np.asarray(A)
+        return np.stack([(u_o.T @ A[:, n].reshape(nocc, nvirt) @ u_v).ravel()
+                         for n in range(A.shape[1])], axis=1)
+    channel = ids[:nocc, None] ^ ids[None, nocc:]
+    X, Y = _adapted_roots(channel, omega, rotated(X), rotated(Y))
+    return {'group': sym.groupname,
+            'orbital_purity': float(w.max(axis=0).min()),
+            'roots': _labelled(sym.groupname, ids, names, nocc, X, Y)}
+
+
+def spectrum_symmetry(ev):
+    """The `symmetry_labels` of every spin's spectrum in the evaluation `ev`
+    (a `StateEvaluation`, closed shell), as a record: {'group',
+    'orbital_purity', spin: [{'omega' (Ha), 'irrep', 'purity', 'occ', 'virt',
+    'occ_irrep', 'virt_irrep', 'weight'}, ...] in the solver's root order};
+    None where the geometry has no point-group symmetry. Labels only: nothing
+    evaluated, nothing selected."""
+    mf = ev.mf
+    nocc = ev.mol.nelectron // 2
+    out = None
+    for spin in sorted(ev.spectrum):
+        omega, X, Y = ev.spectrum[spin]
+        got = symmetry_labels(ev.mol, mf.mo_coeff, mf.mo_energy, nocc,
+                              omega, X, Y)
+        if got is None:
+            return None
+        if out is None:
+            out = {'group': got['group'], 'orbital_purity': got['orbital_purity']}
+        out[spin] = [{'omega': float(w), **r}
+                     for w, r in zip(np.asarray(omega), got['roots'])]
     return out
 
 
@@ -258,7 +404,8 @@ def quasiparticle_order(mf, orbital, energies, window=QP_ORDER_SEARCH,
     lowest = pick(energies, key=energies.get)
     if lowest != int(orbital):
         kind = 'removal' if int(orbital) < nocc else 'attachment'
-        warnings.warn(
+        flag(
+            'qp_process_reordered',
             f'orbital {orbital} is not the lowest-energy {kind}: orbital '
             f'{lowest} is, at {energies[lowest]:.3f} eV against '
             f'{energies[int(orbital)]:.3f} eV. A surface following orbital '

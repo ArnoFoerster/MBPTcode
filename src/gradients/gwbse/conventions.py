@@ -65,7 +65,10 @@ ONE WRITE PATH. The view is read-only. A convention is written by a method of
 `FrozenConventions` that takes the view it was decided in, and only where
 that view's indices are the slots (`perm` None): a convention decided where
 an orbital holds another slot would be stored under the wrong orbital, so it
-is refused (`ConventionsWriteRefused`) instead.
+is refused (`ConventionsWriteRefused`) instead. What a chain sets before its
+first forward anchors the keys goes through `set_up`, refused once anchored;
+the quadrature and a settled set, which no slot carries, through their own
+methods.
 """
 import collections
 import copy
@@ -78,7 +81,8 @@ from scipy.optimize import linear_sum_assignment
 from src.Base.numerics.constants import (CONVENTION_SPAN_MIN, EVALUATION_CACHE_SIZE,
                                          HARTREE_TO_EV)
 from src.Base.geometry.geometry import molecule_at
-from src.Base.step_failed import StepFailed
+from src.Base.numerical_flags import flag
+from src.Base.step_failed import StepFailed, convention_events_answered
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.SingleReference.GW.qp_selection import AdaptivePartition, merged_blocks
 from src.gradients.evaluation import geometry_hash
@@ -116,6 +120,12 @@ class Unit:
     slots: tuple
 
 
+#: Fields a record leaves out while they are None, so conventions frozen
+#: without the option they belong to keep the record they had before it.
+UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
+                        'qp_offdiagonal_poles', 'qp_switched', 'tied')
+
+
 @dataclass(eq=False)
 class FrozenConventions:
     """The frozen conventions of one surface, per slot (module docstring).
@@ -133,6 +143,10 @@ class FrozenConventions:
     # explicit roots of pole strength outside (0, 1] at the reference, kept
     # as solved: {slot: record}
     qp_z_outside: dict = field(default_factory=dict)
+    # the explicit orbitals the reference's first solve found no
+    # quasiparticle for (pole strength at or below QP_WINDOW_Z_MIN), moved
+    # outside the set, {orbital: record}; None before that solve decided
+    qp_low_weight: dict = None
     qp_set_settled: bool = False
     # the adaptive partition (holes and probes) and how it was chosen
     qp_partition: object = None
@@ -148,6 +162,10 @@ class FrozenConventions:
     qp_seeds: dict = field(default_factory=dict)
     qp_seed_brackets: dict = field(default_factory=dict)
     qp_follow: dict = field(default_factory=dict)
+    # the slots whose followed branch a walk pinned after a switch to the
+    # quasiparticle at a trial geometry: followed without a switch
+    # (`pin_qp_branch`)
+    qp_pinned: set = field(default_factory=set)
     sop_poles: dict = field(default_factory=dict)
     # inside scissor: frozen shifts of set members Eq. (27) excludes
     scissor_map: dict = field(default_factory=dict)
@@ -157,8 +175,26 @@ class FrozenConventions:
     # (set key, groups) of the quasiparticle Hamiltonian, the groups carried
     # from the surface before, and the record
     qp_subspaces: tuple = None
+    # the parts of the groups the quasiparticle Hamiltonian couples, slot
+    # tuples: the window's (`QuasiparticleSet._frozen_qp_subspaces`); a member
+    # outside them is matched with its group and solved diagonally. None in
+    # conventions frozen before they were kept, which couple every group whole
+    qp_coupled: tuple = None
+    # slots `ExcitedStateChain.absorb_groups` added to the explicit set: no
+    # window couples them
+    absorbed_added: tuple = ()
     carried_subspaces: tuple = ()
     qp_subspace_record: dict = None
+    # (set key, members) of the off-diagonal window (`QPNumerics.offdiagonal`),
+    # its record and {orbital: poles} fitted for the members the pole model
+    # does not carry; None without one, and then left out of the record
+    qp_offdiagonal: tuple = None
+    qp_offdiagonal_record: dict = None
+    # slot tuples: the units the switched pairs (`QPNumerics.switch`) chain
+    # together at the keys' geometry, each matched as one unit; None without
+    # the switch, and then left out of the record
+    qp_switched: tuple = None
+    qp_offdiagonal_poles: dict = None
     # per group (slot tuple): its common poles and its frozen Newton seed
     group_poles: dict = field(default_factory=dict)
     group_seeds: dict = field(default_factory=dict)
@@ -202,17 +238,25 @@ class FrozenConventions:
     # slot tuples: units that mixed with orbitals outside them, each with
     # those orbitals, which a refreeze makes explicit and one group (`absorb`)
     absorbed: tuple = ()
+    # slot pairs absorbed from a switched pair at a tie (`_matched`): a
+    # refreeze couples each whole on its group poles, whatever the window
+    tied: tuple = None
 
     def __post_init__(self):
         # {geometry_hash: {slot: (w, labels)}}: the branch each solve kept at
         # the last geometries, until `commit` adopts one (`hold_qp_branch`)
         self._held_branch = collections.OrderedDict()
+        # {geometry_hash: slot tuples}: the switched units each forward
+        # chained at the last geometries, until `commit` adopts one
+        self._held_switched = collections.OrderedDict()
 
     def to_record(self):
         """Every field, the keys' molecule as its coordinates (Bohr): what
         `from_record` rebuilds this object from (`record_io` writes it)."""
         out = {f.name: copy.deepcopy(getattr(self, f.name))
-               for f in fields(self) if f.name != 'key_mol'}
+               for f in fields(self) if f.name != 'key_mol'
+               and not (f.name in UNRECORDED_WHEN_NONE
+                        and getattr(self, f.name) is None)}
         out['key_coords'] = (None if self.key_mol is None else
                              np.array(self.key_mol.atom_coords(), float))
         return out
@@ -281,6 +325,7 @@ class FrozenConventions:
         out = copy.copy(self)
         out.group_seeds = dict(self.group_seeds)
         out.qp_follow = dict(self.qp_follow)
+        out.qp_pinned = set(self.qp_pinned)
         out.moves = list(self.moves)
         return out
 
@@ -301,6 +346,8 @@ class FrozenConventions:
         if self._held_branch:
             self.qp_follow.update(
                 self._held_branch.get(view.geometry, {}))
+        if self._held_switched and view.geometry in self._held_switched:
+            self.qp_switched = self._held_switched[view.geometry]
         perm = view.permutation()
         for g, rot in view.rotations.items():
             if g in self.group_seeds and rot is not None:
@@ -313,6 +360,48 @@ class FrozenConventions:
         if view.perm is not None:
             self.moves.append({'step': self.commits, 'moved': {
                 int(s): int(p) for s, p in enumerate(perm) if s != p}})
+
+    # What a chain sets before its first forward anchors the keys -- at its
+    # construction, a refreeze's carry-over, a record read back -- and what a
+    # forward fixes that no slot carries (the quadrature, a settled set), is
+    # written by the two methods below and nowhere else.
+    def set_up(self, **values):
+        """Write `values` ({field: value}) before the first forward anchors
+        the keys; refused once anchored, where a convention is written by the
+        method that decides it in its view (module docstring)."""
+        if self.anchored:
+            raise ConventionsWriteRefused(
+                f'{sorted(values)}: these conventions are anchored at '
+                f'{self.anchored_at}; a chain is set up before its first '
+                f'forward')
+        names = {f.name for f in fields(self)}
+        for name, value in values.items():
+            if name not in names:
+                raise AttributeError(f'FrozenConventions has no field {name!r}')
+            setattr(self, name, value)
+
+    def freeze_quadrature(self, fitted_range, quadrature):
+        """The contour-deformation quadrature: `fitted_range` (e_min, e_max),
+        the range its tau axis is fitted on, and `quadrature`, the (points,
+        weights, imaginary-time grid, w0) `cd_frequency_grid` built, its
+        point count `nfreq_cd`; one convention of no slot, built at
+        construction and again where the first forward sizes or reopens it."""
+        self.e_min_gw, self.e_max = fitted_range
+        self.nu, self.wt, self.gw_grid, self.w0_cd = quadrature
+        self.nfreq_cd = len(self.nu)
+        if getattr(self, 'direct_chi0', False):
+            # a density-fitted chain summing chi0 directly reads it at the
+            # quadrature's own frequencies (`qp_factors.direct_frequency_grid`)
+            from src.gradients.gwbse.qp_factors import direct_frequency_grid
+            self.gw_grid = direct_frequency_grid(self.nu, self.wt)
+
+    def quadrature_sized(self):
+        """The first forward fixed the quadrature's size for the set."""
+        self.cd_sized = True
+
+    def settle_qp_set(self):
+        """The reference solve has settled the explicit set."""
+        self.qp_set_settled = True
 
     # Every write below takes the view it was decided in and stores by slot;
     # `_writable` admits only a view whose indices are the slots, so each
@@ -370,6 +459,40 @@ class FrozenConventions:
         while len(self._held_branch) > EVALUATION_CACHE_SIZE:
             self._held_branch.popitem(last=False)
 
+    def hold_switched(self, view, chains):
+        """Hold the units the switched pairs chain together at the geometry
+        of `view` (orbital tuples there), by slot, until `commit` makes them
+        the units the next geometries are matched in; the forwards at the
+        reference geometry, before any commit, set them. Like the branch, the
+        last EVALUATION_CACHE_SIZE geometries are held."""
+        slots = tuple(sorted(tuple(sorted(view.slot(p) for p in c))
+                             for c in chains))
+        at_keys = (self.commits == 0 and view.perm is None
+                   and self.key_mol is not None and view.geometry
+                   == geometry_hash(self.key_mol))
+        if self.qp_switched is None or at_keys:
+            self._writable(view, 'the switched units')
+            self.qp_switched = slots
+        if view.geometry is None:
+            return
+        self._held_switched[view.geometry] = slots
+        self._held_switched.move_to_end(view.geometry)
+        while len(self._held_switched) > EVALUATION_CACHE_SIZE:
+            self._held_switched.popitem(last=False)
+
+    def pin_qp_branch(self, geometry, slots):
+        """Follow from here, for each slot of `slots`, the root its solve
+        kept at `geometry` (a `geometry_hash` whose branches are held,
+        `hold_qp_branch`), without a switch: a walk's answer to a switch to
+        the quasiparticle at a trial geometry, which it evaluates its last
+        accepted geometry on. Returns the slots pinned, those held there."""
+        held = self._held_branch.get(geometry, {})
+        got = [int(s) for s in slots if int(s) in held]
+        for s in got:
+            self.qp_follow[s] = held[s]
+            self.qp_pinned.add(s)
+        return got
+
     def freeze_scissor(self, view, p, shift):
         """The inside scissor of set member `p`."""
         self._writable(view, f'the inside scissor of orbital {p}')
@@ -380,6 +503,15 @@ class FrozenConventions:
         outside (0, 1]; the root is kept."""
         self._writable(view, f'the pole-strength flag of orbital {p}')
         self.qp_z_outside[int(p)] = why
+
+    def demote_low_weight(self, view, demoted, explicit):
+        """Record the explicit orbitals of `view` the reference found no
+        quasiparticle for, {orbital: record} (empty: none), and reopen the
+        set `explicit` without them (`reopen`)."""
+        self._writable(view, f'the low-weight orbitals {sorted(demoted)}')
+        self.qp_low_weight = {int(p): dict(r) for p, r in demoted.items()}
+        if demoted:
+            self.reopen(view, explicit)
 
     def set_explicit(self, view, states):
         """The explicit set, as indices of `view`."""
@@ -397,11 +529,13 @@ class FrozenConventions:
         self.qp_block_record = record
         self.qp_blocks = (key, blocks)
 
-    def freeze_subspaces(self, view, key, groups, record):
-        """The quasiparticle-Hamiltonian groups of the set `key`."""
+    def freeze_subspaces(self, view, key, groups, record, coupled=None):
+        """The quasiparticle-Hamiltonian groups of the set `key`, and the
+        parts of them it couples (None: every group whole)."""
         self._writable(view, 'the quasiparticle-Hamiltonian groups')
         self.qp_subspace_record = record
         self.qp_subspaces = (key, groups)
+        self.qp_coupled = tuple(groups) if coupled is None else tuple(coupled)
 
     def record_groups(self, view, groups):
         """What each group was where the groups were decided, once."""
@@ -409,6 +543,15 @@ class FrozenConventions:
             return
         self._writable(view, 'the record of the groups')
         self.qp_subspace_record['groups'] = groups
+
+    def freeze_offdiagonal(self, view, key, members, record, poles):
+        """The orbitals the off-diagonal window of the set `key` couples,
+        and the poles fitted for those the pole model does not carry."""
+        self._writable(view, 'the off-diagonal window')
+        self.qp_offdiagonal = (key, tuple(int(p) for p in members))
+        self.qp_offdiagonal_record = record
+        self.qp_offdiagonal_poles = {int(p): np.array(v, float)
+                                     for p, v in poles.items()}
 
     def freeze_group_poles(self, view, group, poles):
         """The common poles of the group whose orbitals here are `group`."""
@@ -470,6 +613,7 @@ class FrozenConventions:
         self.qp_seeds.clear()
         self.qp_seed_brackets.clear()
         self.qp_follow.clear()
+        self.qp_pinned.clear()
         self._held_branch.clear()
         self.sop_poles.clear()
         self.group_poles.clear()
@@ -483,12 +627,25 @@ class FrozenConventions:
         (a slot, or a link between two absorbed tuples)."""
         new = [tuple(int(p) for p in u) + tuple(int(p) for p in q)
                for u, q in mixing if len(q)]
+        # a switched pair at a tie (`_matched`) is also kept as tied
+        pending = getattr(self, '_tie_pending', set())
+        ties = [tuple(sorted(b)) for b in new
+                if len(b) == 2 and tuple(sorted(b)) in pending]
+        if ties:
+            self.tied = tuple(sorted(set(self.tied or ()) | set(ties)))
         members = sorted({p for b in (*self.absorbed, *new) for p in b})
         out = tuple(b for b in merged_blocks(members, self.absorbed, new)
                     if len(b) > 1)
         grew = out != tuple(self.absorbed)
         self.absorbed = out
         return grew
+
+    def tied_at_keys(self):
+        """`tied` as orbital indices at the keys' geometry
+        (`absorbed_at_keys`)."""
+        at = (lambda s: int(s)) if self.key_index is None else (
+            lambda s: int(self.key_index[int(s)]))
+        return tuple(tuple(sorted(at(p) for p in g)) for g in (self.tied or ()))
 
     def absorbed_at_keys(self):
         """`absorbed` as orbital indices at the keys' geometry: what a chain
@@ -501,6 +658,14 @@ class FrozenConventions:
         """The quasiparticle-Hamiltonian groups, as slot tuples."""
         return tuple(self.qp_subspaces[1]) if self.qp_subspaces else ()
 
+    def coupled_slots(self):
+        """The parts of the groups the quasiparticle Hamiltonian couples, as
+        slot tuples: every group whole where they were not kept."""
+        if not self.qp_subspaces:
+            return ()
+        return (tuple(self.qp_subspaces[1]) if self.qp_coupled is None
+                else tuple(self.qp_coupled))
+
     def units(self):
         """The `Unit`s every orbital is matched in (module docstring)."""
         norb = self.key_mo.shape[1]
@@ -509,6 +674,11 @@ class FrozenConventions:
         if not groups and self.qp_blocks:
             key, blocks = self.qp_blocks
             groups = [tuple(key[i] for i in b) for b in blocks]
+        if self.qp_switched:
+            # a switched chain is one unit with every group it touches
+            groups = merged_blocks(
+                sorted({p for b in (*groups, *self.qp_switched) for p in b}),
+                groups, self.qp_switched)
         out = [Unit('group', tuple(g)) for g in groups if len(g) > 1]
         grouped = {p for u in out for p in u.slots}
         out += [Unit('explicit', (p,)) for p in explicit if p not in grouped]
@@ -537,7 +707,7 @@ class FrozenConventions:
         norb = t.shape[0]
         w = t ** 2
         perm = np.full(norb, -1)
-        lost, mixing = [], []
+        lost, mixing, tied = [], [], []
         every = self.units()
         for occupied in (True, False):
             cols = (np.arange(self.nocc) if occupied
@@ -557,6 +727,7 @@ class FrozenConventions:
                                                       weight[i])))
                     continue
                 perm[list(u.slots)] = _paired(u, got, w)
+                tied += self._flag_switched_mixed(u, perm, w)
         if lost:
             raise ConventionsLost(
                 'the frozen conventions cannot be matched at this geometry: '
@@ -566,7 +737,108 @@ class FrozenConventions:
                 f'left its group; shorten the step or refreeze here.',
                 mixing=[m for m in mixing if m[0] and len(m[1])
                         and _absorbable(m[0], self)], conventions=self)
+        if tied:
+            pairs = [(p, q) for (p, q, _, _) in tied]
+            self._tie_pending = set(pairs)
+            text = ', '.join(f'slots {p} and {q} (weights {a:.2f} and '
+                             f'{b:.2f} of their own slots)'
+                             for p, q, a, b in tied)
+            if not convention_events_answered():
+                # no caller here rebuilds the surface on the event (a
+                # finite-difference Hessian, a bare evaluation): matched as
+                # before, and the record says the tie stood apart
+                self._warn_switched_mixed(perm, w, sorted(
+                    {p for pq in pairs for p in pq}))
+                flag('qp_switched_pair_grouped_unavailable',
+                     f'switched pair coupling at a tie: {text}; no caller '
+                     f'here rebuilds the surface, so each pair stays apart '
+                     f'on its own slots\' roots and poles', RuntimeWarning,
+                     stacklevel=3)
+                return perm
+            flag('qp_switched_pair_grouped',
+                 f'switched pair coupling at a tie: {text}; each pair joins '
+                 f'one quasiparticle-Hamiltonian group on common poles, '
+                 f'decided here once and carried from here', RuntimeWarning,
+                 stacklevel=3)
+            raise ConventionsLost(
+                f'switched pairs at a tie join a group: {text}',
+                mixing=[((p,), (q,)) for p, q in pairs], conventions=self)
         return perm
+
+    def _flag_switched_mixed(self, unit, perm, w):
+        """The tied pairs of a switched chain (`qp_switched`): [(p, q, w_p,
+        w_q)], slots p < q of the chain, in no common group, where p is
+        carried by an orbital holding between 1 - CONVENTION_SPAN_MIN and
+        CONVENTION_SPAN_MIN of it, q is the slot that orbital holds next
+        most, and q's own orbital holds q within that band too. Where q's
+        orbital holds less of q, more than two slots share the orbitals: a
+        reshuffle, warned about as before ('qp_switch_mixed'), never a tie.
+        A tie joins the pair alone, never a group of the window: where p or
+        q is already coupled in one (`coupled_slots`), the pair stays apart,
+        warned 'qp_switch_mixed' and flagged
+        'qp_switched_pair_grouped_unavailable'.
+        Which of the two carries which slot turns over where their
+        weights are equal, a step of the size of the two pole models'
+        difference on the diagonal roots at any s; a tied pair therefore
+        joins one quasiparticle-Hamiltonian group on common poles
+        (`_matched`, `absorb`), whose roots do not depend on how the two
+        rotate into each other. A slot mixed only with slots it already
+        shares a group with is warned about as before
+        ('qp_switch_mixed')."""
+        if not self.qp_switched or not any(
+                set(unit.slots) & set(c) for c in self.qp_switched):
+            return []
+        slots = list(unit.slots)
+        own = w[slots, perm[slots]]
+        if own.min() >= CONVENTION_SPAN_MIN:
+            return []
+        together = [set(g) for g in (*self.group_slots(), *self.absorbed)]
+        def in_band(s):
+            return 1.0 - CONVENTION_SPAN_MIN <= w[s, perm[s]] < CONVENTION_SPAN_MIN
+
+        windowed = {int(s) for g in self.coupled_slots() if len(g) > 1
+                    for s in g}
+        tied, seen, apart = [], set(), []
+        for p in slots:
+            if not in_band(p):
+                continue
+            col = w[:, perm[p]]
+            q = max((s for s in slots if s != p), key=lambda s: col[s],
+                    default=None)
+            if q is None or not in_band(q) or any(
+                    {p, q} <= g for g in together):
+                continue
+            a, b = sorted((int(p), int(q)))
+            if (a, b) in seen:
+                continue
+            seen.add((a, b))
+            if a in windowed or b in windowed:
+                apart.append((a, b))
+                continue
+            tied.append((a, b, float(w[a, perm[a]]), float(w[b, perm[b]])))
+        if apart:
+            flag('qp_switched_pair_grouped_unavailable',
+                 f'switched pair coupling at a tie: slots '
+                 f'{", ".join(f"{a} and {b}" for a, b in apart)} lie in '
+                 f'groups of the quasiparticle Hamiltonian\'s window, which '
+                 f'a tied pair never joins; each stays apart on its own '
+                 f'slot\'s root and poles', RuntimeWarning, stacklevel=5)
+        if tied:
+            return tied
+        self._warn_switched_mixed(perm, w, [
+            p for p, v in zip(slots, own) if v < CONVENTION_SPAN_MIN])
+        return []
+
+    def _warn_switched_mixed(self, perm, w, slots):
+        """Warn 'qp_switch_mixed' for `slots`, each carried by an orbital
+        holding less than CONVENTION_SPAN_MIN of it."""
+        mixed = [(int(p), int(perm[p]), round(float(w[p, perm[p]]), 2))
+                 for p in slots]
+        flag('qp_switch_mixed',
+             f'switched pair coupling: slots carried by orbitals that hold '
+             f'less than {CONVENTION_SPAN_MIN} of them (slot, orbital here, '
+             f'weight): {mixed}; each keeps its slot\'s own root and poles',
+             RuntimeWarning, stacklevel=5)
 
     def rebuild(self, mol, mf):
         """What a surface rebuilt at (mol, mf) with the same settings starts
@@ -584,7 +856,9 @@ class FrozenConventions:
                                          else dict(view.outside_shift)),
                 'outside_curve_before': dict(view.outside_curve) or None,
                 'absorbed': tuple(tuple(sorted(view.index(p) for p in g))
-                                  for g in self.absorbed)}
+                                  for g in self.absorbed),
+                'tied': tuple(tuple(sorted(view.index(p) for p in g))
+                              for g in (self.tied or ()))}
 
     def outside_record(self):
         """What the orbitals outside the quasiparticle set carry, in eV, per
@@ -633,6 +907,7 @@ class FrozenConventions:
             'explicit': [int(p) for p in self.qp_set] if self.qp_set
             is not None else None,
             'groups': [list(g) for g in self.group_slots()],
+            'coupled': [list(g) for g in self.coupled_slots()],
             'group_n_poles': {str(list(g)): int(len(p))
                               for g, p in self.group_poles.items()},
             'group_promoted': {int(p): list(g)
@@ -643,6 +918,7 @@ class FrozenConventions:
             'commits': self.commits,
             'moves': list(self.moves),
             'absorbed': [list(g) for g in self.absorbed],
+            **({'tied': [list(g) for g in self.tied]} if self.tied else {}),
             'nfreq_cd': self.nfreq_cd, 'ntau_w': self.ntau_w}
 
 
@@ -712,12 +988,16 @@ class ResolvedConventions:
 
     @property
     def qp_follow(self):
-        """{orbital: (root, labels)}: the branch each state follows here,
+        """{orbital: (root, labels)}, (root, labels, True) where a walk pinned
+        the branch (`pin_qp_branch`): the branch each state follows here,
         the root the last accepted geometry kept, else the reference's."""
         c = self.conventions
         held = {p: (w, c.qp_seed_brackets.get(p))
                 for p, w in c.qp_seeds.items()}
         held.update(c.qp_follow)
+        for p in c.qp_pinned:
+            if p in held:
+                held[p] = tuple(held[p][:2]) + (True,)
         return self._keyed(held)
 
     @property
@@ -734,6 +1014,12 @@ class ResolvedConventions:
     def scissor_map(self):
         """{orbital: frozen inside scissor}."""
         return self._keyed(self.conventions.scissor_map)
+
+    @property
+    def qp_low_weight(self):
+        """{orbital: record} of the explicit orbitals the reference moved
+        outside the set for want of a quasiparticle; None before decided."""
+        return self._keyed(self.conventions.qp_low_weight)
 
     @property
     def qp_z_outside(self):
@@ -790,6 +1076,44 @@ class ResolvedConventions:
         key, groups = subspaces
         return (self._set_key(key),
                 tuple(self._set_key(g) for g in groups))
+
+    @property
+    def qp_offdiagonal(self):
+        """(set key, members) of the off-diagonal window, as indices."""
+        window = self.conventions.qp_offdiagonal
+        if self.perm is None or window is None:
+            return window
+        key, members = window
+        return (self._set_key(key), self._set_key(members))
+
+    @property
+    def qp_offdiagonal_poles(self):
+        """{orbital: poles fitted for the off-diagonal window}."""
+        return self._keyed(self.conventions.qp_offdiagonal_poles)
+
+    @property
+    def qp_coupled(self):
+        """The parts of the groups the quasiparticle Hamiltonian couples, as
+        indices (`FrozenConventions.coupled_slots`)."""
+        coupled = self.conventions.coupled_slots()
+        if self.perm is None:
+            return coupled
+        return tuple(self._set_key(g) for g in coupled)
+
+    @property
+    def tied(self):
+        """The switched pairs absorbed at a tie (`FrozenConventions.tied`),
+        as index tuples."""
+        return tuple(tuple(sorted(self.index(p) for p in g))
+                     for g in (self.conventions.tied or ()))
+
+    @property
+    def absorbed_added(self):
+        """The orbitals absorbing added to the explicit set, as indices."""
+        added = self.conventions.absorbed_added
+        if self.perm is None:
+            return added
+        return self._set_key(added)
 
     @property
     def carried_subspaces(self):

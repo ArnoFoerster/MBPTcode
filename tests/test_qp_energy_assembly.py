@@ -70,6 +70,7 @@ from src.SingleReference.GW.sum_over_poles import compressible
 from src.gradients.gwbse.dense_surfaces import QuasiparticleSurface
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.surface_factory import reference_mean_field
+from src.Base.numerics.numerics import Numerics
 from tests.isdf_test_grid import g1_numerics
 from tests.molecules import WATER_ROUNDED
 
@@ -166,12 +167,15 @@ def snapshot(chain, mol, mf):
 
 
 def build(kind, mol, factory, mf, env, window):
-    """One chain of the matrix, by the mechanism it exercises."""
+    """One chain of the matrix, by the mechanism it exercises, on the
+    diagonal quasiparticle scheme D (each member's own root)."""
 
     def chain(qp_partition=None, **route):
         return ExcitedStateChain(
             mol, factory, mf=mf, environment=env, qp_partition=qp_partition,
-            numerics=g1_numerics(mol, numerics_of({'solver': 'dense', **route})))
+            numerics=g1_numerics(mol, numerics_of({
+                'solver': 'dense', 'qp_hamiltonian': False, 'qp_switch': None,
+                **route})))
 
     if kind in ('window', 'plain'):
         return chain(qp_window=list(window), residue_route='sop',
@@ -198,7 +202,7 @@ def build(kind, mol, factory, mf, env, window):
         nocc = mol.nelectron // 2
         return chain(qp_window=[nocc + k for k in CD_STATES],
                      residue_route='explicit')
-    return chain(qp_window=2, residue_route='explicit')
+    return chain(qp_window='admitted', residue_route='explicit')
 
 
 CHAINS = ('window', 'plain', 'adaptive', 'partition', 'cd', 'explicit')
@@ -212,7 +216,7 @@ def build_column(name, reference, env_name):
     mol1 = displaced(mol)
     out = {'name': name, 'reference': reference, 'env': env_name}
     env = environment(mol, env_name)
-    mf = reference_mean_field(mol, factory, env)
+    mf = reference_mean_field(mol, factory, env, Numerics())
     for kind in CHAINS:
         chain = build(kind, mol, factory, mf, env, WINDOWS[name])
         chain.excitation()
@@ -381,7 +385,7 @@ def test_the_force_is_the_derivative_of_its_energy(reference, env_name):
     mol = molecule('formaldehyde')
     env = environment(mol, env_name)
     chain = build('window', mol, factory, reference_mean_field(
-        mol, factory, env), env, WINDOWS['formaldehyde'])
+        mol, factory, env, Numerics()), env, WINDOWS['formaldehyde'])
     analytic, _ = chain.excitation_gradient()
     routes = chain.qp_diagnostics['routes']
     assert 'scissor' in routes.values()

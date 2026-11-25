@@ -32,7 +32,10 @@ same J/K and quadrature the loop used -- under ranks the distributed
 handles, with every decision taken on lockstepped numbers. Newton converges
 quadratically, so the finish lands where DIIS would have, to the tolerance.
 """
+import os
 import time
+
+from src.Base import progress
 
 import numpy as np
 import scipy.linalg
@@ -46,7 +49,7 @@ from src.Base.numerics.constants import (SCF_HISTORY_GRAD_MARKS,
                                          SCF_NEWTON_MAX_STEPS, SCF_NEWTON_PRECOND_FLOOR,
                                          SCF_NEWTON_RESIDUAL_FRACTION,
                                          SCF_WARM_START_MAX_SHIFT)
-from src.Base.utils.parallel.mpi_grid import lockstep
+from src.Base.utils.parallel.mpi_grid import is_root, lockstep
 from src.Base.factorization.distributed_df import distributed_timings
 
 
@@ -90,6 +93,8 @@ class SCFHistory:
                               float(envs['norm_gorb']),
                               float(envs['norm_ddm']), seconds, now])
         run['converged'] = bool(envs.get('scf_conv', False))
+        progress.tick('scf', int(envs['cycle']) + 1,
+                      f'|g| {float(envs["norm_gorb"]):.1e}')
         if self.chained is not None:
             self.chained(envs)
 
@@ -169,6 +174,75 @@ class WarmStart:
         # tagged with the orbitals it is C n C^T of, which J/K builds read
         return lib.tag_array(self.dm.copy(), mo_coeff=self.mo_coeff,
                              mo_occ=self.mo_occ)
+
+
+def warm_start_record(holder):
+    """What a walk checkpoint keeps of the run's `WarmStart`: the density
+    and orbitals the next SCF starts from and the atoms they belong to;
+    None for no holder or one that holds nothing."""
+    if holder is None or holder.dm is None:
+        return None
+    return {'dm': np.array(holder.dm), 'mo_coeff': np.array(holder.mo_coeff),
+            'mo_occ': np.array(holder.mo_occ),
+            'charges': np.array(holder.charges), 'coords': np.array(holder.coords)}
+
+
+def restore_warm_start(holder, record):
+    """Put a `warm_start_record` back into `holder`, so a resumed walk's
+    next SCF starts where the walk's own next one would have."""
+    if holder is None or record is None:
+        return
+    holder.dm, holder.mo_coeff, holder.mo_occ = (
+        np.array(record['dm']), np.array(record['mo_coeff']),
+        np.array(record['mo_occ']))
+    holder.charges, holder.coords = (np.array(record['charges']),
+                                     np.array(record['coords']))
+
+
+class StoredWarmStart(WarmStart):
+    """A `WarmStart` kept on disk, so a relaunched run starts its SCF from the
+    density its last run converged instead of from pyscf's guess: the SCF of a
+    large cluster (26 h for 676 atoms) is then a few cycles that confirm it.
+
+    path: the .npz the converged density and orbitals are written to (rank 0,
+    through a temporary file and a rename, so a killed job leaves the last
+    whole one); key: the run's declaration (the caller's hash of what decides
+    the mean field), stored with it. A file whose key is another one is
+    refused (`StoredWarmStartMismatch`): the caller names the file by the
+    key, so a mismatch is a file put there by hand. `restored` says whether a
+    stored density was read. The geometry check of `WarmStart.guess` still
+    applies.
+    """
+
+    def __init__(self, path, key, max_shift=SCF_WARM_START_MAX_SHIFT):
+        super().__init__(max_shift)
+        self.path, self.key = os.fspath(path), str(key)
+        self.restored = False
+        if os.path.exists(self.path):
+            with np.load(self.path) as held:
+                if str(held['key']) != self.key:
+                    raise StoredWarmStartMismatch(
+                        f'{self.path} holds the mean field of key '
+                        f'{str(held["key"])!r}, not {self.key!r}')
+                self.dm, self.mo_coeff, self.mo_occ = (
+                    held['dm'], held['mo_coeff'], held['mo_occ'])
+                self.charges, self.coords = held['charges'], held['coords']
+            self.restored = True
+
+    def keep(self, mf):
+        """Hold `mf`'s converged density, and write it (rank 0)."""
+        super().keep(mf)
+        if not mf.converged or not is_root():
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        tmp = self.path + '.tmp.npz'
+        np.savez(tmp, key=self.key, dm=self.dm, mo_coeff=self.mo_coeff,
+                 mo_occ=self.mo_occ, charges=self.charges, coords=self.coords)
+        os.replace(tmp, self.path)
+
+
+class StoredWarmStartMismatch(ValueError):
+    """A stored mean field written for another declaration."""
 
 
 class WarmStarted:

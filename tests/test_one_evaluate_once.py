@@ -9,7 +9,7 @@ share. The roots go through the cache, highest first, so one forward pass
 solved for the highest root serves them all.
 
 The adaptive set's re-check on the production eigenvectors exists once
-(`ExcitedStateChain.verified`), not in a loop of the manifold.
+(`StateFollower.verified`), not in a loop of the manifold.
 
 H2/cc-pVDZ Hartree-Fock on the G1 grid, three singlet roots.
 """
@@ -85,12 +85,12 @@ def test_one_forward_solved_for_the_highest_root(h2, chain, monkeypatch):
 def test_the_manifold_rechecks_the_set_through_the_chain(h2, chain,
                                                          monkeypatch):
     calls = []
-    original = ExcitedStateChain.verified
+    original = StateFollower.verified
 
     def spy(self, *args):
         calls.append(type(self).__name__)
         return original(self, *args)
-    monkeypatch.setattr(ExcitedStateChain, 'verified', spy)
+    monkeypatch.setattr(StateFollower, 'verified', spy)
     chain.excitation(h2)
     StateManifold(chain, states=ROOTS).evaluate(h2)
     assert len(calls) == 2, calls

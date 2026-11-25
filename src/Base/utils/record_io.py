@@ -32,6 +32,7 @@ import warnings
 import numpy as np
 
 from src.Base.numerics.constants import GIT_PROVENANCE_TIMEOUT
+from src.Base.utils.record_compat import DATACLASS_ABSENT
 
 #: The package whose classes a record may hold.
 RECORD_PACKAGE = 'src.'
@@ -239,6 +240,9 @@ def _decode(tree, arrays):
     if '__dataclass__' in tree:
         cls = record_class(tree['__dataclass__'])
         values = {k: _decode(v, arrays) for k, v in tree['fields'].items()}
+        # a field the record lacks reads what its absence meant
+        for k, v in DATACLASS_ABSENT.get(cls.__name__, {}).items():
+            values.setdefault(k, v)
         init = {f.name for f in dataclasses.fields(cls) if f.init}
         out = cls(**{k: v for k, v in values.items() if k in init})
         for k, v in values.items():

@@ -208,7 +208,7 @@ def test_the_force_on_the_row_fit_adjoint(size, monkeypatch):
             branches, inputs, log = [], [], []
             surface = state_pair(bse_conv_tol=GATE_BSE_CONV_TOL, **row_kw())
             ex = surface.excited
-            ex.forward(ex.mol0, ex.mf0)        # the reference's rows
+            ex.follower.forward(ex.mol0, ex.mf0)        # the reference's rows
             record(surface, branches, inputs)
             if tag == 'rows' and comm.Get_size() > 1:
                 watch(surface, log, comm.Get_rank(), comm.Get_size())

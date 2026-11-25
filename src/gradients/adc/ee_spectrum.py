@@ -26,6 +26,15 @@ An unconverged root is warned about and flagged (`flags`, the fold's, the
 reference's and the roots' own: the policy refuse inputs, warn numerics); a
 root the solve did not return is flagged 'adc_root_missing' and asking for
 its density is refused.
+
+A spectrum is folded only on the communicator it was solved on: its operators
+hold that communicator's tiles and auxiliary chunks, and its collectives wait
+for that communicator's ranks. The spectrum records the solving layout
+(`solved_on`, (size, rank)); every fold over it (`require_solving_comm`: the
+transition densities, the derivative couplings, the spin-vibronic terms)
+refuses another layout before any collective, so a spectrum solved serially
+and folded over ranks, or solved over ranks and folded serially, raises
+instead of waiting for ranks that never call.
 """
 import numpy as np
 
@@ -37,16 +46,43 @@ from src.SingleReference.ADC.eeADC.ee_ri_fold import SPINS, bare_factors
 from src.gradients.adc.ee_gradient import solve_root
 
 
+def _layout():
+    """(size, rank) of the current communicator, (1, 0) without one."""
+    comm = current_comm()
+    return (1, 0) if comm is None else (int(comm.Get_size()), int(comm.Get_rank()))
+
+
+def require_solving_comm(spectrum, what):
+    """Refuse to fold `spectrum` for `what` on another communicator layout
+    than the one it was solved on (module docstring); call before any
+    collective."""
+    here = _layout()
+    if here != spectrum.solved_on:
+        raise ValueError(
+            f'{what} on a communicator of size {here[0]} (rank {here[1]}), but the '
+            f'ADC(2) spectrum was solved on size {spectrum.solved_on[0]} (rank '
+            f'{spectrum.solved_on[1]}): its operators and collectives belong to that '
+            'communicator; solve the spectrum again where it is folded')
+
+
 class ADC2Spectrum:
     """The roots of both spins at one geometry and their transition densities
     (module docstring). e0 (Hartree), omega {spin: (n,) Hartree, lowest
     first}, t1 {spin: (n,) singles weights}, flags, mol, mf, frozen, scaling
     ((c_os, c_ss) or None), method ('adc2' or 'scs-adc2') and numerics (the
     MP2 model's one Numerics, whose layout.tile_gb, None: EE_RI_TILE_GB, sizes
-    the density pass's RI tiles)."""
+    the density pass's RI tiles); auxbasis, force_route and lr_environment,
+    the MP2 model's correlation fit and force route and the singlets'
+    transition environment, which the derivative couplings read
+    (gradients.adc.ee_coupling); solved_on, the (size, rank) of the
+    communicator the roots were solved on, the only one they fold on."""
 
-    def __init__(self, mol, mf, frozen, e0, roots, flags, numerics, scaling=None):
+    def __init__(self, mol, mf, frozen, e0, roots, flags, numerics, scaling=None,
+                 auxbasis=None, force_route='auto', lr_environment=None, *, solved_on):
         self.mol, self.mf, self.frozen, self.e0 = mol, mf, int(frozen or 0), float(e0)
+        self.solved_on = (int(solved_on[0]), int(solved_on[1]))
+        self.auxbasis, self.force_route = auxbasis, force_route
+        self.lr_environment = lr_environment
         self._roots = roots
         self.omega = {s: np.asarray(roots[s][1]['omega'], float) for s in SPINS}
         self.t1 = {s: np.asarray(roots[s][1]['t1'], float) for s in SPINS}
@@ -57,6 +93,11 @@ class ADC2Spectrum:
         tile = numerics.layout.tile_gb
         self.tile_gb = EE_RI_TILE_GB if tile is None else tile
         self._done = {}
+
+    def root(self, key):
+        """(op, y (unit), omega, t1) of the excited state key = (spin, k): the
+        fold's operator of its spin and its root there."""
+        return self._root(key)
 
     def energy(self, spin, k):
         """E_0 + omega of root k of `spin` (Hartree)."""
@@ -85,7 +126,9 @@ class ADC2Spectrum:
         """{(bra, ket): (charge, spin)} (nmo, nmo) of <bra|a^dag_p a_q|ket>
         for every pair: bra ('ground', 0), ('singlet', k), or ('triplet', k)
         with a triplet ket; ket (spin, k) of an excited state. One pass over
-        the tiles serves every pair not computed before; a collective."""
+        the tiles serves every pair not computed before; a collective, on the
+        communicator the spectrum was solved on only."""
+        require_solving_comm(self, 'ADC(2) transition densities')
         excited, grounds, keys = [], [], set()
         for bra, ket in pairs:
             if ket[0] not in SPINS:
@@ -155,4 +198,6 @@ def adc2_spectrum(mp2, n_states, h=None, e=0.0, lr_environment=None):
         flag_unconverged(conv, f'ADC(2) {spin} spectrum', flags)
         root_missing(n_states - 1, omega.size, f'ADC(2) {spin} spectrum', flags)
         roots[spin] = (op, dict(omega=omega, y=y, t1=t1, converged=conv))
-    return ADC2Spectrum(mol, mf, mp2.frozen, r.energy, roots, flags, mp2.numerics, mp2.scaling)
+    return ADC2Spectrum(mol, mf, mp2.frozen, r.energy, roots, flags, mp2.numerics, mp2.scaling,
+                        mp2.auxbasis, mp2.force_route, lr_environment,
+                        solved_on=_layout())

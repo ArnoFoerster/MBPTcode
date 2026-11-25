@@ -9,7 +9,7 @@ computed with two, and off an evaluation's `interstate` the same bits again;
 `analytic_ground_coupling` off an evaluation is its own number on a fresh
 chain. Water/cc-pVDZ: the Hartree-Fock Davidson route with the grid adjoint,
 and the production surface (ISDF-K LRC-wPBEh, sum-over-poles residues,
-frontier set with the outside scissor, Davidson, grid adjoint).
+admitted set with the outside scissor, Davidson, grid adjoint).
 
 Beside them: `vibronic.relax_state` records the total and Omega at the
 minimum off ONE forward pass, the record bit for bit the two-pass one;
@@ -60,7 +60,7 @@ S0, S1, T0, T1 = ('singlet', 0), ('singlet', 1), ('triplet', 0), ('triplet', 1)
 PRODUCTION = SurfaceSpec(GroundState('dft', 'lrc-wpbeh'), environment=None,
                          chi0='space-time', residues='sop', solver='davidson',
                          factorization='isdf',
-                         qp_states=QPStates(kind='frontier'),
+                         qp_states=QPStates(),
                          numerics=numerics_of({'grid_accuracy': GRID_ACCURACY,
                                    'bse_adjoint': 'grid', 'nroots': 4}))
 
@@ -144,7 +144,7 @@ def coupling_before(chain, m, n):
     forward, then a second for the vectors."""
     mol, mf = chain.mean_field()
     num, diags = chain.interstate_gradient(m, n, mol=mol, mf=mf)
-    solution = chain.forward(mol, mf)[1]
+    solution = chain.follower.forward(mol, mf)[1]
     xn, yn = solution.x, solution.y
     goo, gvv = state_to_state_density(chain.nocc, xn[:, m], yn[:, m],
                                       xn[:, n], yn[:, n])
@@ -252,7 +252,7 @@ def test_track_reaches_the_production_surface():
     tracked_spec = SurfaceSpec(
         PRODUCTION.ground_state, chi0='space-time', residues='sop',
         solver='davidson', factorization='isdf',
-        qp_states=QPStates(kind='frontier'),
+        qp_states=QPStates(),
         numerics=PRODUCTION.numerics.derive('follow the state by overlap',
                                             bse={'track': 'overlap'}))
     surfaces = [surface_of(spec, Excitation('singlet', root=1), mol, factory,

@@ -108,7 +108,7 @@ def z_vector_contraction(mol, mf, nocc, w_f, w_s, numerics):
     omega = w_s + v + np.where(oo, 2.0 * (ghat_z - ghat), 0.0)
     return (one_electron_skeleton(mol, mf, [c @ theta @ c.T],
                                   [c @ omega @ c.T])[0]
-            + fock_partial_skeleton(mf, theta, nocc))
+            + fock_partial_skeleton(mf, theta, nocc, numerics=numerics))
 
 
 def _pair_matrix(block, nocc, norb):
@@ -147,14 +147,26 @@ def configuration_coupling(mol, mf, nocc, goo, gvv, numerics):
     does not, as `multipliers` refuses such a pair's right-hand side.
     numerics: the run's `Numerics` (the one Z-vector's solve), required.
     """
+    norb = np.asarray(mf.mo_energy).shape[0]
+    return weighted_configuration_coupling(
+        mol, mf, nocc, _transition_weight(goo, gvv, nocc, norb), numerics)
+
+
+def weighted_configuration_coupling(mol, mf, nocc, weight, numerics):
+    """(natm, 3) sum_pq W_pq A_pq over the occupied-occupied and the
+    virtual-virtual blocks of any weight W (norb, norb), canonical: the
+    construction of `configuration_coupling`, whose W is the state-to-state
+    density's (`_transition_weight`); the occupied-virtual blocks of W are
+    not read (`ov_coupling` takes those). A degenerate pair carrying weight
+    is refused as there; numerics: the one Z-vector's."""
     c = np.asarray(mf.mo_coeff, float)
     eps = np.asarray(mf.mo_energy, float)
     norb = len(eps)
-    gam = _transition_weight(goo, gvv, nocc, norb)
-
-    de = eps[None, :] - eps[:, None]
     block = np.zeros((norb, norb), bool)
     block[:nocc, :nocc] = block[nocc:, nocc:] = True
+    gam = np.where(block, np.asarray(weight, float), 0.0)
+
+    de = eps[None, :] - eps[:, None]
     np.fill_diagonal(block, False)
     degenerate = block & (np.abs(de) < ORBITAL_MULTIPLIER_DEGENERACY_TOL)
     if degenerate.any():
@@ -165,13 +177,15 @@ def configuration_coupling(mol, mf, nocc, goo, gvv, numerics):
                 f'{bad:.2e}: its canonical rotation is undefined, so the '
                 f'configuration term is too; symmetry-adapted treatment '
                 f'needed')
-    safe = np.where(degenerate, np.inf, de)
+    # inf off the pairs that divide (the diagonal, the ov blocks and the
+    # degenerate pairs), so no element divides by zero
+    safe = np.where(block & ~degenerate, de, np.inf)
     g = np.where(block, gam / safe, 0.0)
     w_f = 0.5 * (g + g.T)
     w_s = np.where(block, -g * eps[None, :] + 0.5 * gam, 0.0)
     w_s = 0.5 * (w_s + w_s.T)
     return (z_vector_contraction(mol, mf, nocc, w_f, w_s, numerics)
-            + symmetric_gauge_coupling(mol, mf, nocc, goo, gvv))
+            + sigma_contraction(mol, c, gam, True))
 
 
 def symmetric_gauge_coupling(mol, mf, nocc, goo, gvv):
@@ -212,3 +226,24 @@ def ov_coupling(mol, mf, nocc, w, numerics):
     w_sig[:nocc, nocc:] = w
     return (z_vector_contraction(mol, mf, nocc, w_f, w_s, numerics)
             + sigma_contraction(mol, mf.mo_coeff, w_sig, False))
+
+
+def rotation_contraction(mol, mf, nocc, weight, numerics):
+    """(natm, 3) sum_pq W_pq U_pq over every block, U the canonical
+    derivative of the mean field's coefficients (dC/dR = C U), for any
+    weight W (norb, norb): what an MO-basis matrix element of a fixed AO
+    operator, sum_pq G_pq h_pq with h = C^T h_AO C, gains from its
+    orbitals' motion, with W = h G^T + h^T G (h the MO-basis matrix).
+
+    A_pq = <phi_p | d phi_q / dR> = U_pq + Sigma_pq (Sigma the basis motion
+    at fixed coefficients, `sigma_contraction`), and A is antisymmetric, so
+    the occupied-virtual blocks enter as one (W_ia - W_ai) A_ia
+    (`ov_coupling`), the within-block ones as `weighted_configuration_coupling`,
+    and the basis motion is taken back out over every block. Two Z-vectors,
+    solved on `numerics`, the run's."""
+    w = np.asarray(weight, float)
+    c = np.asarray(mf.mo_coeff, float)
+    return (weighted_configuration_coupling(mol, mf, nocc, w, numerics)
+            + ov_coupling(mol, mf, nocc, w[:nocc, nocc:] - w[nocc:, :nocc].T,
+                          numerics)
+            - sigma_contraction(mol, c, w, False))

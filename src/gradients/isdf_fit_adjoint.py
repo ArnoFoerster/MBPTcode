@@ -31,7 +31,6 @@ import numpy as np
 import scipy.linalg
 
 from src.Base.numerics.constants import BYTES_PER_GB, THREE_CENTER_BLOCK_BYTES
-from src.Base.factorization.sliced_factors import GridTileRows
 from src.Base.factorization.shell_runs import function_atoms
 from src.gradients.isdf_adjoint_pieces import two_centre_rows
 from src.Base.utils.parallel.mpi_grid import (allgather_ranges, broadcast, broadcast_rows,
@@ -40,9 +39,11 @@ from src.Base.factorization.separable_ri import (ANGULAR_WEIGHTS, fit_settings, 
                                                  ao_l_labels, ao_blocks, gram_tiles,
                                                  block_coefficients, total_bytes, frozen_columns,
                                                  tile_collocation, root_slab, metric_root,
-                                                 metric_spectrum, cholesky_tiles,
+                                                 metric_eigenpairs, metric_spectrum,
+                                                 cholesky_tiles,
                                                  forward_tiles, backward_tiles,
                                                  Held, row_layout, tile_edge)
+from src.Base.factorization.factor_storage import is_tiled, copied
 
 
 class RowFitAdjoint:
@@ -153,7 +154,7 @@ def fit_rows_adjoint(mol, auxmol, coords, d_bar, layout, x_bar=None,
 
 
 def fit_rows_adjoints(mol, auxmol, coords, layout, targets, numerics=None,
-                      comm=None, block=None):
+                      comm=None, block=None, eigensystems=None):
     """[RowFitAdjoint], one per target: the nuclear adjoint of `fit_rows`'
     factor D = M^T V^1/2 on the frozen `layout`, in the forward fit's own
     tiles, every target's in one pass. A target is an `AdjointSeeds`, or a
@@ -286,7 +287,8 @@ def fit_rows_adjoints(mol, auxmol, coords, layout, targets, numerics=None,
     del B_own, P_own
 
     d_tiles, x_tiles, g_tiles, rooted, MTb = adjoint_inputs(
-        targets, tiles, mine, block, nk, naux, auxmol, rank, comm, hold)
+        targets, tiles, mine, block, nk, naux, auxmol, rank, comm, hold,
+        eigensystems)
 
     # W = G^-1 d MT_bar, the forward substitution in the factorization sweep
     Qb = [{t: mtb[t] * d[slice(*tiles[t]), None] for t in mine}
@@ -484,17 +486,19 @@ def fit_rows_adjoints(mol, auxmol, coords, layout, targets, numerics=None,
 
     return closed_adjoints(targets, Vhbar, VbarF, Rbar, auxmol, block, rank,
                            nranks, comm, hold, held, fit_tile, fit_points,
-                           coll_tile, coll_points, three, with_coll)
+                           coll_tile, coll_points, three, with_coll,
+                           eigensystems)
 
 
 def adjoint_inputs(targets, tiles, mine, block, nk, naux, auxmol, rank, comm,
-                   hold):
+                   hold, eigensystems=None):
     """(d_tiles, x_tiles, g_tiles, rooted, MT_bar) of a row fit's adjoint
     over `targets`: this rank's tiles of each target's D_bar, X_bar and
     dressed gauges' D_bar (`_adjoint_tiles`), the targets carrying a D_bar,
     and each target's MT_bar = D_bar V^1/2 (+ its own mt_bar) + sum_g
     D_bar_g R_g, the roots on rank 0 and streamed in slabs
-    (`_streamed_root`), the bare one first."""
+    (`_streamed_root`, reading those `eigensystems` holds), the bare one
+    first."""
     size_of = {t: tiles[t][1] - tiles[t][0] for t in range(len(tiles))}
     d_tiles = [_adjoint_tiles(s.d_bar, tiles, mine, block, nk)
                for s in targets]
@@ -516,7 +520,8 @@ def adjoint_inputs(targets, tiles, mine, block, nk, naux, auxmol, rank, comm,
                 for t in mine:
                     MTb[g][t][:, c0:c1] = d_tiles[g][t] @ slab.T
 
-        _streamed_root(auxmol, None, block, rank, comm, hold, assign)
+        _streamed_root(auxmol, None, block, rank, comm, hold, assign,
+                       eigensystems)
         for g in rooted:
             if targets[g].mt_bar is not None:
                 for t in mine:
@@ -536,7 +541,8 @@ def adjoint_inputs(targets, tiles, mine, block, nk, naux, auxmol, rank, comm,
                 for t in mine:
                     MTb[g][t][:, c0:c1] += g_tiles[g][j][t] @ slab.T
 
-        _streamed_root(auxmol, env, block, rank, comm, hold, add)
+        _streamed_root(auxmol, env, block, rank, comm, hold, add,
+                       eigensystems)
     hold('MT_bar_rows', sum(total_bytes(a.values()) for a in MTb))
     return d_tiles, x_tiles, g_tiles, rooted, MTb
 
@@ -552,7 +558,7 @@ def root_sums(targets, MT, d_tiles, g_tiles, rooted, tiles, rank, nranks,
     for g in rooted:
         Vhbar[g] = np.zeros((naux, naux)) if rank == 0 else None
         d_bar = targets[g].d_bar
-        rows_in = isinstance(d_bar, GridTileRows)
+        rows_in = is_tiled(d_bar)
         for t, got in tiles_at_root([MT, d_tiles[g]] if rows_in else [MT],
                                      tiles, rank, nranks, comm, hold):
             if got is not None:
@@ -563,7 +569,7 @@ def root_sums(targets, MT, d_tiles, g_tiles, rooted, tiles, rank, nranks,
     for g, s in enumerate(targets):
         for j, q in enumerate(s.gauges):
             Rbar[g][j] = np.zeros((naux, naux)) if rank == 0 else None
-            rows_in = isinstance(q.d_bar, GridTileRows)
+            rows_in = is_tiled(q.d_bar)
             for t, got in tiles_at_root([MT, g_tiles[g][j]] if rows_in
                                          else [MT], tiles, rank, nranks,
                                          comm, hold):
@@ -575,11 +581,12 @@ def root_sums(targets, MT, d_tiles, g_tiles, rooted, tiles, rank, nranks,
 
 def closed_adjoints(targets, Vhbar, VbarF, Rbar, auxmol, block, rank, nranks,
                     comm, hold, held, fit_tile, fit_points, coll_tile,
-                    coll_points, three, with_coll):
+                    coll_points, three, with_coll, eigensystems=None):
     """[RowFitAdjoint] of a row fit's adjoint from its parts: on rank 0 the
     metric's adjoint (the root's, `_metric_root_adjoint`, beside the fit's
     own grid sum VbarF), each dressed gauge's root adjoint and cavity
-    derivative and the targets' metric_bar; (P|Q)' by slab; then every
+    derivative and the targets' metric_bar, on the eigensystems
+    `eigensystems` holds where it holds them; (P|Q)' by slab; then every
     target's centre terms added in their fixed order (the tiles', the
     three-centre `three`, the two-centre and the cavity's)."""
     ntargets = len(targets)
@@ -600,13 +607,15 @@ def closed_adjoints(targets, Vhbar, VbarF, Rbar, auxmol, block, rank, nranks,
             del root
             Vhbar[g] = VbarF[g] = None
             V_bar[g] = (sums.pop('fit') if sums['root'] is None
-                        else _metric_root_adjoint(auxmol, sums, hold))
+                        else _metric_root_adjoint(auxmol, sums, hold,
+                                                  eigensystems))
             for j, q in enumerate(s.gauges):
                 # Y_g on V + vtilde_g reaches V and vtilde_g alike
                 rbar, Rbar[g][j] = Rbar[g][j], None
                 if q.root_bar is not None:
                     rbar += q.root_bar
-                Y = _dressed_root_adjoint(auxmol, q.environment, rbar, hold)
+                Y = _dressed_root_adjoint(auxmol, q.environment, rbar, hold,
+                                          eigensystems)
                 del rbar
                 V_bar[g] += Y
                 if q.kernel_bar is not None:
@@ -671,11 +680,7 @@ def summed_seeds(seeds):
                 for t in out:
                     out[t] += v[t]
             return out
-        if isinstance(first, GridTileRows):
-            out = GridTileRows(first.rows.copy(), first.npts, first.block,
-                               first.comm)
-        else:
-            out = np.array(first, copy=True)
+        out = copied(first)
         for v in values[1:]:
             out += v
         return out
@@ -707,7 +712,7 @@ def _adjoint_tiles(bar, tiles, mine, block, nk):
     `GridTileRows` of the same tiles (None stays None), views either way."""
     if bar is None:
         return None
-    if isinstance(bar, GridTileRows):
+    if is_tiled(bar):
         if bar.block != block or bar.npts != nk or bar.mine != list(mine):
             raise ValueError(f'the adjoint is held in tiles of {bar.block} of '
                              f'{bar.npts} points over {bar.size} ranks, the '
@@ -938,20 +943,18 @@ def _two_centre_rows_adjoints(auxmol, V_bars, block, rank, nranks, comm,
     return totals
 
 
-def _metric_root_adjoint(auxmol, sums, hold):
+def _metric_root_adjoint(auxmol, sums, hold, eigensystems=None):
     """V_bar = (V^1/2)'s adjoint of sums['root'] plus sums['fit'], both
     (naux, naux) and taken out of `sums` so that each is dropped as soon as
     it is read: at most four metric-sized arrays at once.
 
     The Frechet derivative of the root, `metric_root`'s, is the Hadamard
     multiplier 1 / (w_i^1/2 + w_j^1/2) in V's eigenbasis, self-adjoint,
-    over the spectrum `metric_spectrum` keeps.
+    over the spectrum `metric_spectrum` keeps. V's eigensystem is the one
+    `eigensystems` holds, else `metric_eigenpairs`'s here.
     """
-    V = np.asfortranarray(auxmol.intor('int2c2e', aosym='s1'))
-    w, Z = scipy.linalg.eigh(V, lower=True, overwrite_a=True,
-                             check_finite=False, driver='evr')
+    w, Z = _eigensystem(auxmol, None, eigensystems)
     hold('root_adjoint', 4 * Z.nbytes)
-    del V
     keep = metric_spectrum(w, False)
     root = np.where(keep, np.sqrt(np.where(keep, w, 0.0)), np.inf)
     E = Z.T @ sums.pop('root')
@@ -967,18 +970,16 @@ def _metric_root_adjoint(auxmol, sums, hold):
     return V_bar
 
 
-def _dressed_root_adjoint(auxmol, environment, root_bar, hold):
+def _dressed_root_adjoint(auxmol, environment, root_bar, hold,
+                          eigensystems=None):
     """Y = ((V + vtilde)^1/2)'s adjoint of `root_bar`, (naux, naux), the
     root `metric_root(auxmol, environment)` forms: the Hadamard multiplier
     1 / (w_i^1/2 + w_j^1/2) in the dressed metric's eigenbasis, over the
     spectrum `metric_spectrum` keeps. Y is the adjoint on V and on vtilde
-    alike."""
-    V = np.asfortranarray(auxmol.intor('int2c2e', aosym='s1'))
-    V += environment.aux_kernel(auxmol)
-    w, Z = scipy.linalg.eigh(V, lower=True, overwrite_a=True,
-                             check_finite=False, driver='evr')
+    alike. The eigensystem is the one `eigensystems` holds, else
+    `metric_eigenpairs`'s here."""
+    w, Z = _eigensystem(auxmol, environment, eigensystems)
     hold('root_adjoint', 4 * Z.nbytes)
-    del V
     keep = metric_spectrum(w, True)
     root = np.where(keep, np.sqrt(np.where(keep, w, 0.0)), np.inf)
     E = Z.T @ root_bar
@@ -992,15 +993,32 @@ def _dressed_root_adjoint(auxmol, environment, root_bar, hold):
     return Y
 
 
-def _streamed_root(auxmol, environment, block, rank, comm, hold, apply):
+def _eigensystem(auxmol, environment, eigensystems):
+    """(w, Z) of the metric dressed by `environment` (None: V): the one
+    `eigensystems` holds, else `metric_eigenpairs`'s, refused where a
+    dressed metric's environment dresses nothing."""
+    kept = (None if eigensystems is None
+            else eigensystems.get(auxmol, environment))
+    if kept is not None:
+        return kept[0], kept[1]
+    w, Z, dressed = metric_eigenpairs(auxmol, environment)
+    if environment is not None and not dressed:
+        raise ValueError(f'{environment!r} dresses no metric: there is no '
+                         'dressed root to differentiate')
+    return w, Z
+
+
+def _streamed_root(auxmol, environment, block, rank, comm, hold, apply,
+                   eigensystems=None):
     """`apply(c0, c1, slab)` for every slab of `block` rows of the metric
     root (V + vtilde)^1/2 of `environment` (V^1/2 for None), the root
-    formed on rank 0 alone (`metric_root`) and each slab sent from it."""
+    formed on rank 0 alone (`metric_root`, which reads and keeps it in
+    `eigensystems`) and each slab sent from it."""
     naux = auxmol.nao_nr()
     root, failure = None, None
     if rank == 0:
         try:
-            root, nbytes = metric_root(auxmol, environment)
+            root, nbytes = metric_root(auxmol, environment, eigensystems)
             hold('metric_root', nbytes)
         except (RuntimeError, np.linalg.LinAlgError) as err:
             failure = str(err)

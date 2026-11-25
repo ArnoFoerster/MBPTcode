@@ -54,7 +54,7 @@ def spec(environment):
     return SurfaceSpec(GroundState('dft', 'pbe0'), environment=environment,
                        chi0='space-time', residues='sop', solver='davidson',
                        factorization='isdf',
-                       qp_states=QPStates(kind='frontier'),
+                       qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': 'G3', 'bse_adjoint': 'grid',
                                  'nroots': 4}))
 

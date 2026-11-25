@@ -64,10 +64,10 @@ every displaced mean field inside `frozen_pair_layout`, the way a walk does.
 import json
 import os
 import pathlib
-import warnings
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, FD_LADDER_RATIO_FLOOR,
                                          HESSIAN_ASYMMETRY_WORST,
                                          HESSIAN_FD_ASYMMETRY_TOL,
@@ -78,6 +78,7 @@ from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, FD_LADDER_RATIO_FLOOR
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.factorization.isdf_jk import (FrozenFrames, frozen_frames,
                                             frozen_pair_layout, interpolated_exchange)
+from src.Base.utils.finite_difference import central_difference
 from src.Base.utils.record_io import record_hash
 from src.Base.geometry.geometry import displaced, grid_key
 from src.Base.factorization.separable_ri import (SHELL_ORDER, frame_turning_record,
@@ -313,10 +314,10 @@ def hessian_from_gradients(gradients, natm, step=NUCLEAR_FD_STEP, info=None):
     h = np.zeros((natm, natm, 3, 3))
     for ja in range(natm):
         for y in range(3):
-            gp = np.asarray(gradients[(ja, y, +1)])
-            gm = np.asarray(gradients[(ja, y, -1)])
             # the displaced atom is the SECOND index: one pair fills a column
-            h[:, ja, :, y] = (gp - gm) / (2.0 * step)
+            h[:, ja, :, y] = central_difference(
+                np.asarray(gradients[(ja, y, +1)]),
+                np.asarray(gradients[(ja, y, -1)]), step)
     flat = cartesian_hessian(h, natm)
     if info is not None:
         info['asymmetry'] = float(np.abs(flat - flat.T).max())
@@ -553,8 +554,8 @@ def check_hessian_noise(h, info, tol=HESSIAN_FD_ASYMMETRY_TOL, dump_dir=None):
             f'the scale of the step, which on an ISDF-K mean field means its grid '
             f'is too coarse. A Hessian built from them can put imaginary modes at '
             f'real minima; it is kept, symmetrized, and flagged')
-    info.setdefault('flags', []).append({'flag': 'hessian_asymmetric', 'message': text})
-    warnings.warn(text, HessianAsymmetric, stacklevel=2)
+    flag('hessian_asymmetric', text, HessianAsymmetric,
+         into=info.setdefault('flags', []))
 
 
 def writes():

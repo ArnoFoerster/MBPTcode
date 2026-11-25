@@ -45,6 +45,8 @@ from src.environments.solvent_vocabulary import (GAS, SCHEME_B, SCHEME_B_BARE,
 from src.Base.utils.record_io import record_hash
 from src.environments.medium import parse as parse_medium
 from src.photophysics.rates import MANIFOLD_GAP_RULES
+from src.photophysics.recipes import (CLOSED_REALIZATIONS, RECIPES,
+                                      REALIZATIONS, SCF_OF_REALIZATION)
 
 #: Where the relaxed states stand in a continuum.
 RELAXED_SOLVATION = ('equilibrium', 'nonequilibrium')
@@ -52,17 +54,22 @@ RELAXED_SOLVATION = ('equilibrium', 'nonequilibrium')
 #: central differences of the declared mean field's force, or a Hessian
 #: computed elsewhere at R0 and read from its file (`ExternalHessian`).
 HESSIAN_ROUTES = ('analytic-df', 'numerical', 'external')
-#: What the vertical stage computes besides the energies: 'all' (the
-#: oscillator strengths and transition dipoles, the spin-orbit table, the
-#: Condon element and every derivative coupling a rate reads) or 'energies'
-#: (the energies, oscillator strengths and transition dipoles alone).
+#: What the vertical stage and the walks' minima compute besides the
+#: energies: 'all' (the oscillator strengths and transition dipoles, the
+#: spin-orbit table, the Condon element and every derivative coupling a rate
+#: reads) or 'energies' (the energies, oscillator strengths and transition
+#: dipoles alone).
 PROPERTY_SETS = ('all', 'energies')
-#: The stages a run declaring properties 'energies' can take: the rest walk
-#: excited states for, or read, the couplings it does not compute.
-ENERGY_STAGES = ('s0', 'hess', 'vert')
+#: The stages a run declaring properties 'energies' can take: the walks keep
+#: the energies, oscillator strengths and dipoles at their minima; the rest
+#: read the spin-orbit table and the couplings it does not compute.
+ENERGY_STAGES = ('s0', 'hess', 'vert', 's1', 't1')
 #: Where R0 comes from: the ground-state walk from the input geometry, or the
 #: input geometry itself.
 R0_ROUTES = ('walk', 'input')
+#: Where the T1 walk starts: 's1' the S1 minimum, on the S1 walk's Hessian
+#: (the s1 stage runs first); 'r0' R0, as the S1 walk does, with no S1 walk.
+T1_STARTS = ('s1', 'r0')
 #: The geometry optimizers (`properties.optimize.relax`).
 ENGINES = ('auto', 'cartesian', 'geometric')
 #: How each SCF is finished.
@@ -87,7 +94,8 @@ CONTINUATION_STAGES = ('s0', 'hess', 'vert')
 SCF_ROUTES = ('isdf', 'df')
 #: The fields that admit None ('Class.field'); every other is required.
 OPTIONAL = ('Policies.far_start', 'Policies.external_hessian',
-            'Policies.tda_t1_minimum', 'Declaration.hessian_numerics')
+            'Policies.tda_t1_minimum', 'Declaration.hessian_numerics',
+            'Declaration.recipe')
 
 
 class DeclarationRefused(ValueError):
@@ -191,12 +199,17 @@ class Policies:
         density.
     engine: the walk's optimizer (ENGINES).
     scf_finish: 'diis', or second-order steps at the end ('newton').
-    properties: PROPERTY_SETS, what the vertical stage computes besides the
-        energies; 'energies' skips the spin-orbit table and every coupling
-        (a vertical of a large cluster, where the spin-orbit pass dominates).
+    properties: PROPERTY_SETS, what the vertical stage and the walks'
+        minima compute besides the energies; 'energies' skips the spin-orbit
+        table and every coupling (a vertical of a large cluster, where the
+        spin-orbit pass dominates; a molecule whose couplings are refused).
     r0: R0_ROUTES, where R0 comes from: 'walk' relaxes the ground state from
         the input geometry (the s0 stage), 'input' takes the input geometry
         as it is (a frame of a film or a trajectory), with no SCF.
+    t1_start: T1_STARTS, where the T1 walk starts: 's1' the S1 minimum,
+        on the S1 walk's final Hessian; 'r0' R0, nudged as the S1 walk is,
+        on no prior Hessian, and no S1 walk needed (a triplet's own
+        relaxation from the ground-state structure).
     """
     nudge_bohr: float
     far_start: Optional[FarStart]
@@ -212,6 +225,7 @@ class Policies:
     tda_t1_minimum: Optional[TdaMinimum]
     r0: str = 'walk'
     properties: str = 'all'
+    t1_start: str = 's1'
 
 
 @dataclass(frozen=True)
@@ -275,6 +289,18 @@ class Declaration:
         initial minimum; 'adiabatic', each state at its own minimum, which
         the run relaxes for S1 and T1 only (the manifold then holds those
         two and is marked incomplete).
+    recipe: the named recipe the run's choices were filled from
+        (`recipes`), 'none' for the opt-out, or None where it names none
+        (a run with a stage beyond s0 and vert then takes 'walk',
+        `recipes.resolved_declaration`). It names how the choices were
+        asked for, not a choice: the identity leaves it out.
+    realization: REALIZATIONS, how the excited-state surface is realized:
+        'isdf' the separable chain (the default); 'df' the density-fitted
+        factor, chi0 summed in frequency; 'df_tau' the density-fitted factor,
+        chi0 on the separable chain's time grid (the ISDF benchmark's). A
+        density-fitted realization stands in the gas phase on a
+        density-fitted mean field and fits in the basis's paired RI set; the
+        identity leaves the default out.
     """
     system: System
     ground: str
@@ -293,15 +319,22 @@ class Declaration:
     lambda_env_ev: float
     rate_model: object
     manifold_gaps: str
+    recipe: Optional[str] = None
+    realization: str = 'isdf'
 
     def __post_init__(self):
         refuse_missing(self)
+        refuse_realization(self)
+        if self.recipe is not None and self.recipe not in RECIPES:
+            raise DeclarationRefused(f'recipe {self.recipe!r} not in '
+                                     f'{tuple(RECIPES)}')
         refuse_choices(self)
         refuse_environment(self)
         refuse_states(self)
         refuse_grids(self)
         refuse_hessian_numerics(self)
         refuse_scheme(self)
+        refuse_ground_hessian(self)
 
     # --------------------------------------------------------------- reads
     @property
@@ -375,6 +408,11 @@ class Declaration:
         """sha256 of the whole declaration; the numerics by their identity
         (provenance is not a choice)."""
         out = self.to_record()
+        out.pop('recipe')
+        # the default realization leaves the identity what it was before
+        # the field existed
+        if out.get('realization') == 'isdf':
+            out.pop('realization')
         out['numerics'] = self.numerics.identity()
         out['hessian_numerics'] = (None if self.hessian_numerics is None
                                    else self.hessian_numerics.identity())
@@ -445,6 +483,7 @@ def refuse_choices(d):
     choose('policies.hessian', p.hessian, HESSIAN_ROUTES)
     choose('policies.engine', p.engine, ENGINES)
     choose('policies.r0', p.r0, R0_ROUTES)
+    choose('policies.t1_start', p.t1_start, T1_STARTS)
     choose('policies.properties', p.properties, PROPERTY_SETS)
     choose('policies.scf_finish', p.scf_finish, SCF_FINISH)
     choose('solvent_scheme', d.solvent_scheme, SOLVENT_SCHEMES)
@@ -496,10 +535,47 @@ def refuse_states(d):
         raise DeclarationRefused('singlet and triplet count from 1')
 
 
+def refuse_realization(d):
+    """Refuse a realization not in REALIZATIONS or closed
+    (`recipes.CLOSED_REALIZATIONS`), and a density-fitted one
+    outside the gas phase, on a mean field of another route than
+    SCF_OF_REALIZATION names, fitted in another auxiliary basis than the
+    basis's paired RI set, declaring an ISDF grid it would not read, or
+    asking for the ISDF-vs-DF check."""
+    if d.realization not in REALIZATIONS:
+        raise DeclarationRefused(f'realization {d.realization!r} not in '
+                                 f'{REALIZATIONS}')
+    if d.realization in CLOSED_REALIZATIONS:
+        raise DeclarationRefused(CLOSED_REALIZATIONS[d.realization])
+    if d.realization == 'isdf':
+        return
+    if d.environment != GAS:
+        raise DeclarationRefused(f'realization {d.realization!r} stands in '
+                                 'the gas phase')
+    want = SCF_OF_REALIZATION[d.realization]
+    if d.numerics.scf.route != want:
+        raise DeclarationRefused(
+            f'realization {d.realization!r} stands on a {want!r} mean field; '
+            f'numerics.scf.route is {d.numerics.scf.route!r}')
+    if d.numerics.isdf.auxbasis is not None:
+        raise DeclarationRefused(
+            f'realization {d.realization!r} fits in the basis\'s paired RI '
+            'set, the auxiliary basis the separable fit stands on; '
+            'numerics.isdf.auxbasis names another')
+    if d.numerics.isdf.level is not None:
+        raise DeclarationRefused(
+            f'realization {d.realization!r} reads the density-fitted factor '
+            'and no ISDF grid; numerics.isdf.level names one')
+    if d.policies.df_check:
+        raise DeclarationRefused(
+            f'policies.df_check checks the ISDF chain against density '
+            f'fitting; realization {d.realization!r} is density-fitted')
+
+
 def refuse_grids(d):
-    """Refuse a factor grid or an ISDF-K mean field not declared by its
-    level."""
-    if d.numerics.isdf.level is None:
+    """Refuse a factor grid (realization isdf) or an ISDF-K mean field not
+    declared by its level."""
+    if d.realization == 'isdf' and d.numerics.isdf.level is None:
         raise DeclarationRefused('numerics.isdf.level: the factors\' grid '
                                  'is declared by its level')
     if d.numerics.scf.route == 'isdf' and d.numerics.scf.grid_level is None:
@@ -536,12 +612,21 @@ def refuse_hessian_numerics(d):
             'parent is not numerics.identity())')
 
 
+def refuse_ground_hessian(d):
+    """Refuse the analytic Hessian of a ground state that has none: only E_KS
+    ('dft') has one (pyscf's, of a density-fitted twin); E_HF + E_c^dRPA takes
+    the central differences of its force or an external file."""
+    if d.policies.hessian == 'analytic-df' and d.ground != 'dft':
+        raise DeclarationRefused(
+            f'policies.hessian analytic-df: E_0 is {d.ground}, which has no '
+            f'analytic Hessian; take the numerical route (central differences '
+            f'of its force) or an external file')
+
+
 #: What scheme B does not run, each with the reason (`refuse_scheme`).
 SCHEME_B_REFUSES = (
     (lambda d: d.ground != 'dft',
      'ground: the loop\'s E_0 is the reference\'s energy in its charges (dft)'),
-    (lambda d: d.numerics.scf.route != 'df',
-     'numerics.scf.route: the loop converges a density-fitted mean field (df)'),
     (lambda d: d.numerics.span.cut is not None,
      'numerics.span.cut: the loop solves every SCF in the full basis'),
     (lambda d: d.numerics.scf.conv_tol_grad > STATE_MODEL_SCF_GRAD_TOL,
@@ -560,12 +645,11 @@ SCHEME_B_REFUSES = (
     (lambda d: d.policies.relaxed_solvation != SCHEME_B[d.solvent_scheme],
      'policies.relaxed_solvation: scheme-b-eq(-bare) declares the relaxed '
      'states in equilibrium, scheme-b-noneq(-bare) in non-equilibrium'),
-    (lambda d: d.qp_states.kind in ('admitted', 'adaptive')
-     or (d.qp_states.kind == 'valence' and d.qp_states.filter_z),
-     'qp_states: every scheme-B surface (each vertical, each refreeze) '
-     'builds its own chain, and a set selected at the geometry it is built '
-     'at differs from surface to surface; declare one fixed by orbital '
-     'index (frontier, valence without the Z filter, or all)'),
+    (lambda d: d.qp_states.kind == 'adaptive',
+     'qp_states: the adaptive set is selected by its own chain, where each '
+     'scheme-B surface (each vertical, each refreeze) builds one; the run '
+     'carries one resolved set over its surfaces (chain.CarriedQPSet): '
+     'declare admitted, valence or all'),
     (lambda d: not isinstance(d.rate_model, TadfModel),
      'rate_model: the UISC stage rebuilds chains outside the loop'),
     (lambda d: d.numerics.qp.residue_route == CONTINUATION_ROUTE,

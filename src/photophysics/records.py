@@ -32,9 +32,13 @@ def log(msg, t0=None):
     the seconds since `t0`."""
     if not is_root():
         return
-    print(f'[{time.strftime("%H:%M:%S")}] {msg}'
-          + ('' if t0 is None else f'   [{time.time() - t0:.1f} s]'),
-          flush=True)
+    stamped(msg + ('' if t0 is None else f'   [{time.time() - t0:.1f} s]'))
+
+
+def stamped(msg):
+    """`msg` printed as a time-stamped line, on whichever rank calls it
+    (`log` is the rank-0 one)."""
+    print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
 
 
 def walk_fields(info):

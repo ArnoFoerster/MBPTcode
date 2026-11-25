@@ -86,7 +86,10 @@ def ethylene_case():
                        residues='sop', factorization='isdf',
                        qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': 'G3', 'n_poles': N_POLES,
-                                 'nfreq_cd': NFREQ_CD}))
+                                 'nfreq_cd': NFREQ_CD,
+                                 # each member on its own root: the diagonal
+                                 # scheme D the demotion is recorded on
+                                 'qp_hamiltonian': False, 'qp_switch': None}))
     surface = surface_of(spec, Excitation('singlet', root=1), mol, factory)
     return mol, surface, driven_chain(surface)
 

@@ -28,6 +28,7 @@ from src.Solvers.davidson import overlap_pick, solve_symmetric
 from src.SingleReference.ADC import ADCSolver
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 from tests.adc_common import ee_numerics
+from src.Base.numerics.numerics import Numerics
 
 H2O = 'O 0 0 0.117; H 0 0.755 -0.471; H 0 -0.755 -0.471'
 
@@ -135,7 +136,7 @@ def check_ee_matrix_free_matches_dense():
         mf = scf.RHF(mol).run()
         with warnings.catch_warnings(record=True) as rec:
             warnings.simplefilter('always')
-            e_dense, _ = solve_ee_adc(mf, mol, nroots=4, matrix_free=False, **kw)
+            e_dense, _ = solve_ee_adc(mf, mol, nroots=4, matrix_free=False, **kw, numerics=Numerics())
             e_iter, _ = solve_ee_adc(mf, mol, nroots=4, matrix_free=True,
                                      numerics=ee_numerics(dense_limit=0, conv_tol=1e-8), **kw)
         stalled = [r for r in rec if issubclass(r.category, RuntimeWarning)]

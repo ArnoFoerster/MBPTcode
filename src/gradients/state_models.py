@@ -54,18 +54,35 @@ linearly dependent AO combinations (nmo < nao).
 Over MPI ranks (src.Base.utils.parallel.mpi_grid.current_comm) every rank calls the
 model with the same field; every call and force returns rank 0's bits on every
 rank (lockstep), the mean field included (lockstep_mean_field), so the loop
-above takes one decision on all ranks. The replicated pieces (the SCF and the
-dense reference) run on every rank; serially the locksteps are no-ops.
+above takes one decision on all ranks. The SCF in the field is divided over
+the ranks (`distributed_df.distributed_mean_field`: each rank's rows of the
+fitted tensor, or its tiles of an ISDF-K grid, and its block of the
+quadrature), so no rank holds a whole three-centre tensor; serially that is
+the mean field's own `kernel(dm0)`, bit for bit. The slices depend on the
+nuclei alone, not on the field: every HFState of one SCF factory at one
+geometry converges on the same ones (built by the first, handed to the
+others), and they are released when an HFState of the calculation converges
+at other nuclei, so a walk holds one geometry's slices at a time. The dense
+reference is replicated on every rank; serially the locksteps are no-ops.
 """
-import warnings
+import threading
 
 import numpy as np
 from pyscf import lib
 from pyscf.dft.rks import KohnShamDFT
 
+from src.Base.factorization.distributed_df import (distributed_mean_field,
+                                                  release_distributed,
+                                                  share_distributed)
+from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
+from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout,
+                                            interpolated_exchange,
+                                            reference_frames)
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (EE_FORCE_DENSE_MAX_NAO, EE_RI_TILE_GB,
                                          STATE_MODEL_SCF_GRAD_TOL)
 from src.Base.utils.record_io import record_hash
+from src.Base.utils.timing import stage
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed, lockstep,
                                               lockstep_mean_field)
 from src.gradients import df_correlation_force as dcf
@@ -86,15 +103,102 @@ class StateResult:
         self.energy, self.dm_eff, self.info = float(energy), dm_eff, info or {}
 
 
+class SurfaceFrames:
+    """The conventions an ISDF-K mean field's fit is placed on along one
+    surface of state models: the atomic frames and pivoted points
+    (`isdf_jk.FrozenFrames`) and the pair layout of the surface's first SCF,
+    its reference, which every HFState handed this object places its fit on
+    at any other geometry (`isdf_jk.frozen_frames`, `frozen_pair_layout`),
+    as a factor chain's reference mean field does
+    (`reference_mean_field.ReferenceMeanField`). Re-taken at every geometry,
+    the pivots are a discrete choice and the covariant frames turn at 1/gap
+    near a degenerate neighbour tensor, so the energy is not one smooth
+    function of the nuclei. At the reference the frozen frames are the
+    covariant ones bit for bit. Nothing to freeze on a density-fitted mean
+    field: `frames` and `layout` stay None."""
+
+    def __init__(self):
+        self.captured = False
+        self.frames = self.layout = None
+
+    def place(self, mf):
+        """Before `mf`'s first SCF: its fit on the surface's frames and
+        layout, once the reference has fixed them (`ISDFJK.fit_frames` and
+        `fit_layout` keep what the blocks hold, without building)."""
+        if not self.captured or not interpolated_exchange(mf):
+            return
+        with frozen_pair_layout(self.layout), frozen_frames(self.frames):
+            mf.with_df.fit_layout()
+            mf.with_df.fit_frames()
+
+    def capture(self, mf):
+        """After the surface's first SCF: its frames and layout are the
+        surface's (and its own force turns its points with them). A first
+        SCF already placed on frozen frames -- the surface evaluated inside an
+        enclosing `frozen_frames` block, as a finite-difference Hessian's
+        stencil -- gives the surface those frames."""
+        if self.captured:
+            return
+        held = (mf.with_df.frozen_frames if interpolated_exchange(mf)
+                else None)
+        self.frames = held if held is not None else reference_frames(mf)
+        self.layout = scf_pair_layout(mf)
+        self.captured = True
+
+
+#: The mean field holding the slices of the geometry an HFState converged at
+#: last, per thread (a simulated rank is a thread), and what they were built
+#: for (`_geometry_slices`).
+_SLICES = threading.local()
+
+
+def _slices_key(state, comm):
+    """What the distributed slices of an HFState's SCF are built for: its
+    factory, the communicator, the frames its fit is placed on, and the
+    molecule's nuclei, basis, charge and spin (the slices of the J/K fit and
+    of the quadrature do not read the field)."""
+    mol = state.mol
+    frames = None if state.frames is None else state.frames.frames
+    return (state.make_scf, comm, frames,
+            np.asarray(mol.atom_coords(), float).tobytes(),
+            record_hash(mol._basis), int(mol.charge), int(mol.spin))
+
+
+def _same_key(a, b):
+    return (a is not None and b is not None and all(x is y for x, y in
+                                                    zip(a[:3], b[:3]))
+            and a[3:] == b[3:])
+
+
+def _geometry_slices(mf, key):
+    """Before `mf` converges over the ranks: hand it the slices held for
+    `key` (module docstring), or release the ones held for another geometry
+    first, so two geometries' slices are never held at once."""
+    held = getattr(_SLICES, 'held', None)
+    if held is not None and _same_key(held[0], key):
+        if held[1] is not mf:
+            share_distributed(held[1], mf)
+        return
+    if held is not None:
+        release_distributed(held[1])
+        _SLICES.held = None
+
+
 class HFState:
     """Closed-shell mean field in an external field. make_scf(mol) -> a
     configured, unconverged pyscf RHF or RKS (density fitting, tolerances,
     conv_tol_grad at most STATE_MODEL_SCF_GRAD_TOL) in the gas phase; its core
-    Hamiltonian is replaced by h_vac + h on each call."""
+    Hamiltonian is replaced by h_vac + h on each call. frames: the
+    `SurfaceFrames` of the surface this state is a point of (None: an ISDF-K
+    fit placed on its own geometry's frames)."""
 
-    def __init__(self, mol, make_scf):
+    def __init__(self, mol, make_scf, frames=None):
         self.mol = mol
+        self.make_scf = make_scf
+        self.frames = frames
         self.mf = make_scf(mol)
+        if frames is not None:
+            frames.place(self.mf)
         grad = getattr(self.mf, 'conv_tol_grad', None)
         if grad is None or grad > STATE_MODEL_SCF_GRAD_TOL:
             raise ValueError(f'the state model\'s SCF has conv_tol_grad {grad}: set it '
@@ -108,14 +212,26 @@ class HFState:
     def __call__(self, h, e):
         h1 = self._h0 + h
         self.mf.get_hcore = lambda *a, **k: h1
-        self.mf.kernel(dm0=self._dm)
+        comm = current_comm()
+        with stage(None, 'loop_scf'):
+            if comm is None or comm.Get_size() == 1:
+                self.mf.kernel(dm0=self._dm)
+            else:
+                _geometry_slices(self.mf, _slices_key(self, comm))
+                distributed_mean_field(self.mf, comm, dm0=self._dm)
         lockstep_mean_field(self.mf)
+        if self.frames is not None:
+            self.frames.capture(self.mf)
+        if comm is not None and comm.Get_size() > 1 and \
+                getattr(self.mf, '_distributed', None) is not None:
+            # keyed after the capture: at the reference the frames it fixes
+            # are the ones these slices were placed on
+            _SLICES.held = (_slices_key(self, comm), self.mf)
         # rank 0's mean field, converged flag included, on every rank
         flags = []
         if not self.mf.converged:
             text = 'the SCF in the external field did not converge; kept where it stopped'
-            warnings.warn(text, RuntimeWarning, stacklevel=2)
-            flags.append({'flag': 'scf_not_converged', 'message': text})
+            flag('scf_not_converged', text, RuntimeWarning, into=flags)
         self.flags = flags
         self._dm = self.mf.make_rdm1()
         return StateResult(self.mf.e_tot + e, self._dm,

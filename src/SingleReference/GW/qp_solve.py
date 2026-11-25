@@ -27,6 +27,7 @@ from src.Base.factorization.distributed_df import distributed_fock
 from src.Base.factorization.shell_runs import shell_ranges
 from src.Base.environment_seam import environment_of
 from src.Base.utils.grids.analytic_continuation import PadeFit
+from src.Base.utils.linear_algebra.diagonalization import lapack_safe_eigh
 from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (current_comm, lockstep,
                                               lockstep_mean_field, partition)
@@ -344,7 +345,7 @@ def _df_direct_exchange_diagonal(mol, auxbasis, mo_states, dm, block_memory_gb):
     B = np.einsum('Ppn,nk->Ppk', T, v[:, keep] * np.sqrt(n[keep]), optimize=True)
     del T
     V = auxmol.intor('int2c2e', aosym='s1')
-    w, u = np.linalg.eigh(V)
+    w, u = lapack_safe_eigh(V)
     kp = w > DF_EXCHANGE_METRIC_FLOOR * w.max()
     B = np.einsum('PQ,Qpk->Ppk', (u[:, kp] / np.sqrt(w[kp])) @ u[:, kp].T, B,
                   optimize=True)

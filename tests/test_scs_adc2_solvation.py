@@ -49,6 +49,7 @@ from src.gradients.state_models import HFState, MP2State
 from src.gradients.adc.ee_state_model import ADC2State
 from src.photophysics import solvated
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
+from src.Base.numerics.numerics import Numerics
 from tests.adc_common import (ee_numerics, ADC_TIGHT, ADC_NUMERICS, ATOMS, AUX, H2CO, JKFIT, NF, check,
                               five_point, make_scf_loop, make_scf_tight, molecule)
 from tests.pins import RECORDING_BLAS, matches
@@ -168,7 +169,7 @@ def _toluene_scf(mol):
         mf = scf.RHF(m).density_fit(auxbasis=JKFIT)
         mf.conv_tol, mf.conv_tol_grad, mf.verbose = 1e-13, 1e-10, 0
         return mf.run()
-    return env, env.mean_field(mol, factory)
+    return env, env.mean_field(mol, factory, Numerics())
 
 
 def test_one_shot_state_specific():

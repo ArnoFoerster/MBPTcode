@@ -160,6 +160,8 @@ def collectives(comm):
     out['allgather_ranges'] = allgather_ranges(a, ranges, comm)
     out['broadcast_rows'] = broadcast_rows(rank_array(rank, (NROWS, ROW), 4),
                                            size - 1, comm)
+    out['broadcast_rows.reused'] = broadcast_rows(
+        rank_array(rank, (NROWS, ROW), 4), size - 1, comm, reused=True)
     locked = lockstep({'x': rank_array(rank, (NROWS, ROW), 5),
                        'y': rank_array(rank, (7,), 6)}, comm)
     out['lockstep.x'], out['lockstep.y'] = locked['x'], locked['y']
@@ -217,6 +219,8 @@ def test_the_one_call_results(size):
                     label='reduce_sum')
         assert np.array_equal(res['broadcast_rows'],
                               rank_array(size - 1, (NROWS, ROW), 4))
+        assert np.array_equal(res['broadcast_rows.reused'],
+                              res['broadcast_rows'])
         r0, r1 = blocks[rank]
         assert np.array_equal(res['exchange_rows'], np.concatenate(
             [tau_slice(k)[r0:r1] for k in range(5)]))

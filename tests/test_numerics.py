@@ -12,7 +12,7 @@ import pytest
 
 from src.Base.declaration import QPStates
 from src.Base.numerics.numerics import (FLAT_FIELDS, IDENTITY_EXCLUDED, IDENTITY_FIELDS,
-                                        SECTIONS,
+                                        QP_SCHEME_D, SECTIONS,
                                         BSENumerics, IsdfNumerics, LayoutNumerics,
                                         Numerics, numerics_of)
 from src.Base.utils.record_io import record_hash
@@ -58,8 +58,12 @@ def test_every_choice_moves_the_identity(section, name):
         other = 'overlap'
     if (section, name) == ('qp', 'outside_scissor'):
         other = 'curve'
+    if (section, name) == ('qp', 'beyond_reach'):
+        other = 'outside'
     if (section, name) == ('qp', 'residue_route'):
-        other = 'sop'
+        other = 'explicit'
+    if (section, name) == ('qp', 'window'):
+        other = 'all'
     if (section, name) == ('isdf', 'fit'):
         other = 'rows'
     if (section, name) in (('isdf', 'test_set'), ('scf', 'test_set')):
@@ -80,8 +84,16 @@ def test_every_choice_moves_the_identity(section, name):
         other = 'amfi'
     if (section, name) == ('properties', 'soc_auxbasis'):
         other = 'cc-pvtz-jkfit'
+    if (section, name) == ('scf', 'prelude_tol'):
+        other = (1e-5, 1e-3)
     if (section, name) == ('properties', 'soc_one_electron'):
         other = 'breit-pauli'
+    if (section, name) == ('qp', 'offdiagonal'):
+        other = 2.0
+    if (section, name) == ('qp', 'switch'):
+        other = None
+    if (section, name) == ('qp', 'curve_core'):
+        other = -2.0
     if section == 'gwdensity':
         other = {'nfreq': 24, 'grid': 'gauss_legendre', 'w0_gl': 0.3}[name]
         if name == 'w0_gl':
@@ -165,9 +177,9 @@ def test_a_section_may_be_given_as_its_fields():
 
 def test_numerics_of_maps_the_flat_names():
     n = numerics_of({'solver': 'dense', 'bse_conv_tol': 1e-7,
-                     'qp_window': 3, 'sliced': True, 'ntau_w': 12})
+                     'qp_window': 'all', 'sliced': True, 'ntau_w': 12})
     assert n.bse.solver == 'dense' and n.bse.conv_tol == 1e-7
-    assert n.qp.window == 3 and n.layout.sliced
+    assert n.qp.window == 'all' and n.layout.sliced
     assert n.quadrature.ntau_w == 12
     for name, field in FLAT_FIELDS.items():
         section, key = field.split('.')
@@ -181,26 +193,39 @@ def test_a_bar_is_no_choice():
     assert not hasattr(IsdfNumerics(), 'orbital_tol')
 
 
-#: identities written before the orbital-response fields cphf_tol, cphf_max_cycle and cphf_refinements retired
+#: identities written before the orbital-response fields cphf_tol, cphf_max_cycle and cphf_refinements retired, at
+#: the scf prelude_tol default; and the same Numerics before prelude_tol existed (prelude_tol None), which a record
+#: without the field keeps
+#: (rewritten when the qp window default moved from the half-width 2, the retired frontier set, to 'admitted': a
+#: record holding window 2 is refused on read)
 RETIRED_FIELD_IDENTITIES = {
-    'default': ({}, 'e6f716b5f3c99e8f25935d7854b7b9fdfb2c65b763a46434d3722475d0a6ad5d'),
+    'default': ({}, '3ca130fbfb2c0753f8aae6d72ac4006ad505735ced90e56b27b7cfe6d56e5d6b',
+                '890cf6fccaa8a016520b4e4a0f89d27cb928ef2d3675972086e676e562bb8790'),
     'adc': (dict(adc={'conv_tol': 1e-12}, solvent={'loop_tol_q': 1e-9}),
-            '3ac19fe4ebc366ecfcc64768d8bd4cb694f1f76459630868595bca7b7bf25f27'),
+            'cf7477e05fdd9bc8d8657fb74b1fe9a5670e37a9f186323238508b956ca3a036',
+            '3c11ffb8996261fd5be7e9068602d0c3789c54d66c951da9e7ff6e000d1d692b'),
     'scf': (dict(scf={'conv_tol': 1e-10, 'multiplier_tol': 3e-9}),
-            'a6d42338baab7ac1337021c2a1fe0b2e7b49d9e0796e00660c3134572538517a'),
+            'f88e56b7c225108b376248e18ca40afe26b082d96363c54425e62e9f5398079c',
+            'dea41845d7687cc53bb4ab0d6d74cb85898eab3fd47076e2cd0fa3713ec486a8'),
 }
 
 
 @pytest.mark.parametrize('case', sorted(RETIRED_FIELD_IDENTITIES))
 def test_a_retired_field_keeps_every_identity(case):
     """A record written while the scf section held the cphf_* fields reads back to the same identity; one that
-    set a retired field to another value than it always held is refused."""
-    given, written = RETIRED_FIELD_IDENTITIES[case]
-    n = Numerics(**given)
+    set a retired field to another value than it always held is refused. A record written before the scf
+    prelude_tol existed reads it as None and keeps the identity it was written with."""
+    given, written, before_prelude = RETIRED_FIELD_IDENTITIES[case]
+    # the records of the time: D on the explicit residues, the default then
+    n = Numerics(**given).derive('the quasiparticle scheme of the time',
+                                 qp={'residue_route': 'explicit', **QP_SCHEME_D})
     assert n.identity() == written
     old = n.to_record()
     old['scf'].update(cphf_tol=1e-9, cphf_max_cycle=100, cphf_refinements=10)
     assert Numerics.from_record(old).identity() == written
+    del old['scf']['prelude_tol']
+    assert Numerics.from_record(old).scf.prelude_tol is None
+    assert Numerics.from_record(old).identity() == before_prelude
     old['scf']['cphf_tol'] = 1e-12
     with pytest.raises(ValueError, match='retired'):
         Numerics.from_record(old)

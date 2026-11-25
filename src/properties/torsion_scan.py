@@ -35,7 +35,8 @@ import numpy as np
 from src.Base.geometry.geometry import molecule_at
 from src.Base.numerics.constants import SCAN_MAX_HALVINGS, TORSION_RESTRAINT_K
 from src.Base.step_failed import StepFailed
-from src.gradients.surface import PotentialEnergySurface
+from src.gradients.surface import (PotentialEnergySurface, commit, protocol_member,
+                                   unwrapped)
 from src.properties.conformers import dihedral, rotate_torsion
 from src.properties.curvilinear import wilson_b
 from src.properties.optimize import relax
@@ -56,25 +57,51 @@ def dihedral_gradient(coords, tor):
 
 
 class TorsionRestrained(PotentialEnergySurface):
-    """`surface` plus k (phi - target)^2 on one torsion.
+    """`inner` plus k (phi - target)^2 on one torsion.
 
     Everything the protocol asks is the inner surface's with the restraint
     added; `refreeze` refreezes the inner surface and keeps the restraint, and
-    `surface` is the attribute a walk's `commit` reaches the state-following
-    half through. Any other attribute is the inner surface's.
+    what a walk asks of the state the inner surface follows (`follow_log`,
+    `commit`, `confirm`, ...) is forwarded to it. Any other attribute is the
+    inner surface's.
     """
 
     def __init__(self, surface, torsion, target_deg,
                  force_constant=TORSION_RESTRAINT_K):
-        self.surface = surface
+        self.inner = surface
         self.torsion = torsion
         self.target = float(target_deg)
         self.k = float(force_constant)
 
     def __getattr__(self, name):
-        if name == 'surface':
+        inner = self.__dict__.get('inner')
+        if inner is None:
             raise AttributeError(name)
-        return getattr(self.surface, name)
+        return getattr(inner, name)
+
+    @property
+    def follow_log(self):
+        return protocol_member(self.inner, 'follow_log')
+
+    @property
+    def follow_coords(self):
+        return protocol_member(self.inner, 'follow_coords')
+
+    @property
+    def qp_growth(self):
+        return protocol_member(self.inner, 'qp_growth')
+
+    def commit(self, mol):
+        commit(self.inner, mol)
+
+    def confirm(self, mol):
+        return protocol_member(self.inner, 'confirm')(mol)
+
+    def pin_qp_switches(self, mol):
+        return protocol_member(self.inner, 'pin_qp_switches')(mol)
+
+    def flags_at(self, mol):
+        return protocol_member(self.inner, 'flags_at')(mol)
 
     def restraint(self, mol):
         """(energy, gradient (natm, 3)) of the restraint at `mol`."""
@@ -85,32 +112,32 @@ class TorsionRestrained(PotentialEnergySurface):
                 2.0 * self.k * d * dihedral_gradient(x, t))
 
     def total_energy(self, mol=None, mf=None):
-        mol = self.surface.mol0 if mol is None else mol
-        return self.surface.total_energy(mol, mf) + self.restraint(mol)[0]
+        mol = self.inner.mol0 if mol is None else mol
+        return self.inner.total_energy(mol, mf) + self.restraint(mol)[0]
 
     def total_gradient(self, mol=None, mf=None):
-        mol = self.surface.mol0 if mol is None else mol
-        grad, e, diags = self.surface.total_gradient(mol, mf)
+        mol = self.inner.mol0 if mol is None else mol
+        grad, e, diags = self.inner.total_gradient(mol, mf)
         er, gr = self.restraint(mol)
         return np.asarray(grad) + gr, e + er, diags
 
     def refreeze(self, mol, mf=None):
-        return TorsionRestrained(self.surface.refreeze(mol, mf), self.torsion,
+        return TorsionRestrained(self.inner.refreeze(mol, mf), self.torsion,
                                  self.target, self.k)
 
     def label(self):
-        return (f'{self.surface.label()} + torsion {self.torsion.i}-'
+        return (f'{self.inner.label()} + torsion {self.torsion.i}-'
                 f'{self.torsion.j}-{self.torsion.k}-{self.torsion.l} held at '
                 f'{self.target:.1f} deg')
 
     def identity(self):
         t = self.torsion
-        return {'surface': self.surface.identity(),
+        return {'surface': self.inner.identity(),
                 'restraint': {'torsion': (t.i, t.j, t.k, t.l),
                               'target_deg': self.target, 'k': self.k}}
 
     def mean_field(self, mol=None, mf=None):
-        return self.surface.mean_field(mol, mf)
+        return self.inner.mean_field(mol, mf)
 
 
 @dataclass
@@ -150,7 +177,7 @@ def _relax_point(surface, mol, torsion, target, k, engine, refreeze,
     if info.get('energy') is None:
         return None, info.get('status', 'no energy')
     final = info.get('final_surface', held)
-    inner = getattr(final, 'surface', final)
+    inner = unwrapped(final)
     er = held.restraint(mol_opt)[0]
     t = torsion
     return ScanPoint(target=float(target),

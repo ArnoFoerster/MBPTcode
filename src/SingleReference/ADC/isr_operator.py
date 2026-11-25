@@ -29,14 +29,11 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from src.SingleReference.ADC.isr_assembly import norm_divide
+from src.Base.numerics.constants import ISR_DENSE_COLUMN_BLOCK
 
 
 def _as_map(A):
     return A if hasattr(A, 'rmatvec') else np.asarray(A, dtype=float)
-
-
-# columns of the identity applied per matmat call when a map is densified
-DENSE_COLUMN_BLOCK = 512
 
 
 def _apply_map(A, x, transpose):
@@ -51,12 +48,12 @@ def _apply_map(A, x, transpose):
 
 def dense_of(A, shape):
     """The array of a linear map, from its application on the smaller side, the
-    identity's columns in blocks of DENSE_COLUMN_BLOCK."""
+    identity's columns in blocks of ISR_DENSE_COLUMN_BLOCK."""
     n_out, n_in = shape
     d = min(shape)
     M = np.empty(shape)
-    for j0 in range(0, d, DENSE_COLUMN_BLOCK):
-        j1 = min(j0 + DENSE_COLUMN_BLOCK, d)
+    for j0 in range(0, d, ISR_DENSE_COLUMN_BLOCK):
+        j1 = min(j0 + ISR_DENSE_COLUMN_BLOCK, d)
         E = np.zeros((d, j1 - j0))
         E[np.arange(j0, j1), np.arange(j1 - j0)] = 1.0
         if n_in <= n_out:

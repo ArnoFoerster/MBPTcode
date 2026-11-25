@@ -19,6 +19,7 @@ from src.photophysics import stages, walks
 from src.Base.geometry.geometry import molecule_at
 from src.properties.optimize import nudge_vector, surface_record
 from src.gradients.gwbse.surface_factory import reference_mean_field
+from src.Base.numerics.numerics import Numerics
 from tests.photophysics_cases import Stop, declaration, refusing, run_at_r0
 
 #: Bohr: how far from R0 the stand-in minimum lies.
@@ -37,7 +38,8 @@ def frozen_surface(run):
     """The S1 surface at R0, its conventions frozen by one evaluation a
     little away from R0, and that geometry."""
     mol0 = run.mol0
-    mf0 = reference_mean_field(mol0, run.factory, run.relaxed_spec.environment)
+    mf0 = reference_mean_field(mol0, run.factory, run.relaxed_spec.environment,
+                               run.declaration.numerics)
     surface = run.excited_at(run.relaxed_spec, mol0, mf0)
     at = molecule_at(mol0, mol0.atom_coords()
                      + nudge_vector(mol0.atom_coords(), MOVE))

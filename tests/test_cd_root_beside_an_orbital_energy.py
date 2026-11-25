@@ -131,8 +131,11 @@ def test_a_residue_the_backend_refuses_is_skipped_or_raised():
 
 def test_the_satellite_loses_to_the_quasiparticle():
     """A satellite (Z = 1/11) beside the pole and the quasiparticle further
-    out: every root of the window is weighed, the largest Z returned, and the
-    satellite only by following it, with its weight saying what it is."""
+    out: every root of the window is weighed and the largest Z returned.
+    Followed, the satellite has lost the quasiparticle to that root, which
+    is kept and flagged ('qp_root_switched'); only with no search for the
+    largest weight beside it (rescan off) is the satellite returned, its
+    weight saying what it is."""
     f, fprime = model(**SATELLITE)
     a = MODEL_EPS[MODEL_P] + SATELLITE['s0']
     roots = every_root(f, fprime, a)
@@ -142,7 +145,12 @@ def test_the_satellite_loses_to_the_quasiparticle():
     assert (w, z) == best and z > QP_WINDOW_Z_MIN
     sat = min(roots, key=lambda rz: abs(rz[0] - 0.1525))
     assert 0.0 < sat[1] < QP_WINDOW_Z_MIN
-    w_s, z_s = solve_qp_equation_scan(f, fprime, a, follow=0.1525)
+    out = {}
+    w_q, z_q = solve_qp_equation_scan(f, fprime, a, follow=0.1525, out=out)
+    assert abs(w_q - best[0]) < 1e-10 and z_q > QP_WINDOW_Z_MIN
+    assert abs(out['switched'][0] - sat[0]) < 1e-10
+    w_s, z_s = solve_qp_equation_scan(f, fprime, a, follow=0.1525,
+                                      rescan=False)
     assert abs(w_s - sat[0]) < 1e-10 and not quasiparticle_weight(z_s)
 
 

@@ -43,6 +43,7 @@ from src.SingleReference.ADC.eeADC import ee_r_sigma, ee_r_sigma_df
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 from src.Solvers.davidson import solve_symmetric
 from tests.molecules import WATER_AT_ORIGIN
+from src.Base.numerics.numerics import Numerics
 
 HARTREE_TO_EV = 27.211386245988
 WATER = WATER_AT_ORIGIN
@@ -89,7 +90,7 @@ def solve(mf, **kw):
     """solve_ee_adc with its RuntimeWarnings recorded: (result, warnings)."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        out = solve_ee_adc(mf, **kw)
+        out = solve_ee_adc(mf, **kw, numerics=Numerics())
     return out, [w for w in caught if issubclass(w.category, RuntimeWarning)]
 
 
@@ -202,7 +203,7 @@ def check_variants(mol, mf):
                     f'{path}: a channel smaller than nroots is refused', raised)
     try:
         solve_ee_adc(mf, level='adc2', nroots=1, route='spinorbital',
-                     return_parity=True)
+                     return_parity=True, numerics=Numerics())
         raised = 'no error'
     except ValueError:
         raised = ''

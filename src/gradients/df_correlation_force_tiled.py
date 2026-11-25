@@ -65,7 +65,7 @@ from src.Base.numerics.constants import (BYTES_PER_GB, DF_FORCE_AUX_CHUNK, DF_FO
                                          DF_FORCE_BLOCK_GB, DF_FORCE_MP2_TILE_ARRAYS,
                                          DF_FORCE_PIECES_TILE_ARRAYS, EE_RI_AMPLITUDE_CACHE_GB,
                                          EE_RI_TILE_GB, MB_PER_GB)
-from src.Base.numerics.numerics import Numerics, numerics_or_default
+from src.Base.numerics.numerics import Numerics, required_numerics
 from src.Base.factorization.ao_product_fit import three_centre_block
 from src.Base.factorization.shell_runs import function_atoms, shell_ranges
 from src.gradients.isdf_adjoint_pieces import two_centre_adjoint
@@ -87,7 +87,8 @@ class FactoredDerivatives:
     """dE_c/df and dE_c/dB of a correlated energy on the fold's factors,
     active orbitals: g_oo (no, no), g_vv (nv, nv); GL (no nv, naux) =
     dE/dB^P_ia; Goo (no, no, naux) = dE/dB^P_ij or None; dE/dB^P_ab = sum_k
-    y_ka X[(k, b), P] with X (no nv, naux) and y (no, nv), or None."""
+    y_ka X[(k, b), P] with X (m nv, naux) and y (m, nv), or None: m = no
+    for one root, more for factors stacked from several (ee_pair_density)."""
 
     def __init__(self, g_oo, g_vv, GL, Goo=None, X=None, y=None):
         self.g_oo, self.g_vv, self.GL = g_oo, g_vv, GL
@@ -222,7 +223,7 @@ def orbital_gradient(factors, d, nf, Bc=None):
     nmo = nf + no + nv
     c, o, v = slice(0, nf), slice(nf, nf + no), slice(nf + no, nmo)
     GL3 = d.GL.reshape(no, nv, -1)
-    X3 = None if d.X is None else d.X.reshape(no, nv, -1)
+    X3 = None if d.X is None else d.X.reshape(d.y.shape[0], nv, -1)
     y = d.y
     terms = {}
     for ch in factors.my_chunks:
@@ -271,7 +272,7 @@ def metric_density(factors, d, Xw):
             n += f.BooP[p0:p1].reshape(pc, -1) @ d.Goo.reshape(no * no, naux)
         if d.X is not None:
             # sum_a y_ka B^S_ab as [S, (k, b)]
-            yB = (d.y @ f.bvv(ch, p0, p1).reshape(nv, -1)).reshape(no, pc, nv)
+            yB = (d.y @ f.bvv(ch, p0, p1).reshape(nv, -1)).reshape(-1, pc, nv)
             n += yB.transpose(1, 0, 2).reshape(pc, -1) @ d.X
         N[p0:p1] = 0.5 * n
     allgather_ranges(N, factors.chunk_ranges, factors.comm)
@@ -365,7 +366,7 @@ class _RIFit:
         self.X = None
         parts = [self.Co, self.Cv]
         if d.X is not None:
-            self.X = raw_basis(factors, d.X, Xw).reshape(naux, no, nv)
+            self.X = raw_basis(factors, d.X, Xw).reshape(naux, d.y.shape[0], nv)
             self.Cy = self.Cv @ d.y.T
             parts.append(self.Cy)
         self.Cbig = np.ascontiguousarray(np.hstack(parts))
@@ -465,7 +466,7 @@ def mp2_density_tiled(mf, mol, factors, frozen=0, auxbasis=None, numerics=None,
     relaxed density without its derivative integrals, d E_MP2 / d h_pq, a
     collective; the pieces in occupied tiles under the Numerics layout's
     tile_gb (None: EE_RI_TILE_GB), as the state model's force takes them."""
-    tile_gb = numerics_or_default(numerics).layout.tile_gb
+    tile_gb = required_numerics(numerics, 'mp2_density_tiled').layout.tile_gb
     e2, d = mp2_pieces(factors, EE_RI_TILE_GB if tile_gb is None else tile_gb,
                        scaling)
     Bc = factors.core_factors(mol, mf, frozen, auxbasis) if frozen else None
@@ -486,7 +487,7 @@ def correlation_force(mol, mf, factors, auxmol, d, nf, Bc=None, Y_extra=None,
     # the correlation fit: X = L^-1, or the eigen-replacement the factors'
     # fit took where the metric is not positive definite (X^T X = V^+)
     with distributed(comm):
-        _, Xw = dcf.whitening(auxmol)
+        _, Xw = dcf.whitening(auxmol, numerics)
     lockstep(Xw, comm)
     if Xw.shape != (factors.f.naux, auxmol.nao):
         raise ValueError(f'the factors hold {factors.f.naux} auxiliary rows, the '
@@ -509,7 +510,8 @@ def correlation_force(mol, mf, factors, auxmol, d, nf, Bc=None, Y_extra=None,
     auxjk = auxmol_of(mf, mol)
     Co = np.ascontiguousarray(C[:, :nocc])
     f2 += fitted_fock_skeleton(mol, auxjk, gamma_ao, 2.0 * Co @ Co.T,
-                               occ=np.sqrt(2.0) * Co, exchange=1.0, comm=comm)
+                               occ=np.sqrt(2.0) * Co, exchange=1.0, comm=comm,
+                               numerics=numerics)
     return lockstep(f1 + f2, comm), gamma, asym
 
 
@@ -552,9 +554,10 @@ def force(mf, mol, factors, frozen, auxbasis, excited=None, tile_gb=EE_RI_TILE_G
         # over the factors' ranks, the communicator the Z-vector and the
         # correlation force above run over
         with distributed(factors.comm):
-            F = mean_field_skeleton_force(mf) + fc
+            F = mean_field_skeleton_force(mf, numerics) + fc
     else:
-        F = on_root(lambda: (mean_field_skeleton_force(mf),), [(mol.natm, 3)],
+        F = on_root(lambda: (mean_field_skeleton_force(mf, numerics),),
+                    [(mol.natm, 3)],
                     factors.comm)[0] + fc
     return F, (e2, gam, asym, extra)
 

@@ -211,7 +211,7 @@ def kohn_sham_correlation_gradients(mol, mf, target_list, eri_mo, auxmol=None,
         three, two = zip(*(df_densities(G4, C, mol, auxmol) for G4 in four))
         G = two_electron_skeleton_df(mol, auxmol, three, two)
     G += lagrangian_skeleton(mol, mf, closed)
-    return [g + fock_partial_skeleton(mf, c.gamma, nocc)
+    return [g + fock_partial_skeleton(mf, c.gamma, nocc, numerics=numerics)
             for g, c in zip(G, closed)], diags
 
 

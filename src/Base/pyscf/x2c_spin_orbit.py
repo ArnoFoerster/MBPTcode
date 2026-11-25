@@ -7,9 +7,10 @@ integrals it starts from are under 1% of its time, so the step is not divided.
 Under a communicator rank 0 runs it and `lockstep` sends the (3, nao, nao)
 result to every rank, bit for bit. While it runs, rank 0's threads are spread
 over the cores of every rank on its node and those ranks wait without spinning
-(`mpi_grid.on_root_with_node_cpus`): the reduction to tridiagonal form is bound
-by memory bandwidth, so the other NUMA domains' memory controllers are what
-rank 0 gains, and the bits do not move, since its thread count does not.
+(`mpi_grid.on_root_with_node_cpus`), and the pages it fills are dealt over all
+of the node's memory nodes: the reduction to tridiagonal form is bound by
+memory bandwidth, so the other NUMA domains' memory controllers are what rank 0
+gains, and the bits do not move, since its thread count does not.
 Outside a communicator it is the plain serial build, the same bits.
 """
 import numpy as np

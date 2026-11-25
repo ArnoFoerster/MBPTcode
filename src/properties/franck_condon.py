@@ -7,11 +7,11 @@ generating function behind it gives the vibronic band shapes
 (`src.properties.band_shape`). Its integrand that has not decayed by the end
 of its time grid warns (`FCIntegrandNotDecayed`) and is recorded.
 """
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (BOLTZMANN_HARTREE_PER_KELVIN,
                                          FC_DECAYED_FRACTION, FC_DT_PER_PERIOD,
                                          FC_MAX_POINTS, FC_MIN_POINTS,
@@ -247,9 +247,10 @@ def real_axis_density(de, log_g, variance, lam_total, gamma, omega_max,
 
     (t, g), t_max, done = grown(integrate, t_max)
     if not done:
-        warnings.warn(f'the Franck-Condon integrand had not decayed at t_max '
-                      f'= {t_max:.3g} a.u.; rho may be truncated.',
-                      FCIntegrandNotDecayed)
+        flag('fc_integrand_not_decayed',
+             f'the Franck-Condon integrand had not decayed at t_max '
+             f'= {t_max:.3g} a.u.; rho may be truncated.',
+             FCIntegrandNotDecayed, stacklevel=1)
     h = t[1] - t[0]
     gw = g * h
     gw[0] *= 0.5
@@ -375,12 +376,13 @@ def fc_weighted_dos(delta_e, s_k, omega_k, temperature, lambda_classical=0.0,
         # quantum mode. A many-mode spectrum dephases and stops after one pass.
         value, t_max, done = grown(integrate, time_grid.t_decay / np.sqrt(f2))
         if not done:
-            warnings.warn(
+            flag(
+                'fc_integrand_not_decayed',
                 f'the Franck-Condon integrand had not decayed at t_max = '
                 f'{t_max:.3g} a.u. for dE = {e:.6g} Ha; rho may be truncated. '
                 f'A spectrum of one or two modes recurs forever without a '
                 f'bath -- give lambda_classical or broadening.',
-                FCIntegrandNotDecayed)
+                FCIntegrandNotDecayed, stacklevel=1)
         rho.ravel()[i] = np.exp(f0) * value
     rho = np.maximum(rho, 0.0)          # a density of states is non-negative
     return rho if np.ndim(delta_e) else float(rho[0])

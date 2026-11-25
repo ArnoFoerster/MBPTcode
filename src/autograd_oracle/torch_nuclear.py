@@ -54,6 +54,8 @@ class Constants:
         self.frames = g('frames')                       # (natm, 3, 3), rows are axes
         # the geometry the frames were frozen at, which they turn with
         self.ref_coords = g('ref_coords') if 'ref_coords' in z.files else None
+        # a linear reference's axis, which its frames turn with instead
+        self.ref_axis = g('ref_axis') if 'ref_axis' in z.files else None
         self.regularization = float(z['regularization'])
         self.D_ref = g('D_ref')
 
@@ -231,11 +233,32 @@ def kabsch(ref, coords):
     return u @ torch.diag(torch.tensor([1.0, 1.0, d])) @ vh
 
 
+def axis_rotation(u0, coords):
+    """Q with u0 Q = u, u the principal axis of `coords` signed toward u0:
+    the body frame of a linear reference (`body_frame.axis_rotation`)."""
+    x = coords - coords.mean(0)
+    _, w = torch.linalg.eigh(x.T @ x)
+    u = w[:, -1]
+    u = u if float(u @ u0) >= 0.0 else -u
+    c = u0 @ u
+    v = torch.linalg.cross(u0, u)
+    z = torch.zeros((), dtype=v.dtype)
+    vx = torch.stack([torch.stack([z, -v[2], v[1]]),
+                      torch.stack([v[2], z, -v[0]]),
+                      torch.stack([-v[1], v[0], z])])
+    m = c * torch.eye(3, dtype=v.dtype) + vx + torch.outer(v, v) / (1.0 + c)
+    return m.T
+
+
 def isdf_points(coords, c):
     """r_g = p_g F_i Q + R_i on the frozen local clouds and frames, Q the body
     frame of `coords` against the reference (`body_frame.BodyFrame`)."""
-    frames = c.frames if c.ref_coords is None \
-        else c.frames @ kabsch(c.ref_coords, coords)
+    if c.ref_coords is None:
+        frames = c.frames
+    elif getattr(c, 'ref_axis', None) is not None:
+        frames = c.frames @ axis_rotation(c.ref_axis, coords)
+    else:
+        frames = c.frames @ kabsch(c.ref_coords, coords)
     fr = frames[c.pt_owner]                          # (M, 3, 3)
     return torch.einsum('gk,gkl->gl', c.pts_local, fr) + coords[c.pt_owner]
 

@@ -16,7 +16,8 @@ its linear-response term (frozen 1, cc-pvdz-ri / cc-pvdz-jkfit), loops to
   3. the ground state's walk (Hartree-Fock) with the tied loop and with the
      fixed loop reach the same minimum within the walk's step tolerance, the
      tied one in fewer loop cycles, and every gradient's loop is logged (the
-     water singlet has no minimum to walk to).
+     water singlet has no minimum to walk to), the fixed walk's too, with the
+     same fields; a fixed loop logs as 'full' with its cycle count.
   4. refusals: a fraction outside (0, 1), and a tied surface without the
      walk's bar.
 
@@ -140,6 +141,22 @@ def test_an_untied_twin_runs_every_loop_to_its_tolerances():
                  "fully converged loop's", f'{miss:.1e} Ha/Bohr')
 
 
+LOG_FIELDS = {'coords', 'mode', 'cycles', 'bar', 'estimate', 'kappa', 'continued'}
+
+
+def test_a_fixed_loop_is_logged_at_every_gradient():
+    mol = molecule(ATOMS)
+    s = SolvatedSurface(mol, make_field, lambda m, f: HFState(m, make_scf_tight),
+                        label='S0 toluene', numerics=FIXED)
+    cycles = []
+    for m in (mol, molecule_at(mol, mol.atom_coords() + 0.01)):
+        s.total_gradient(m)
+        cycles.append(len(s.last['result'].history))
+    assert [set(e) for e in s.loop_log] == [LOG_FIELDS] * 2
+    assert [e['mode'] for e in s.loop_log] == ['full', 'full']
+    assert [e['cycles'] for e in s.loop_log] == cycles and min(cycles) > 0
+
+
 def test_a_tied_walk_reaches_the_fixed_walks_minimum():
     mol = molecule(ATOMS)
     walks = {}
@@ -166,6 +183,9 @@ def test_a_tied_walk_reaches_the_fixed_walks_minimum():
     modes = [e['mode'] for e in walks['tied'][3].loop_log]
     print(f'minima differ by {dx:.1e} Bohr, {dG:.1e} Ha; tied modes {modes}')
     assert 'tied' in modes and modes[0] == 'calibration'
+    fixed_log = walks['fixed'][3].loop_log
+    assert fixed_log and {e['mode'] for e in fixed_log} == {'full'}
+    assert all(set(e) == LOG_FIELDS for e in fixed_log + walks['tied'][3].loop_log)
     assert check(dx < GEOM_OPT_CONV['step_max'], 'one minimum within the walk '
                  'tolerance', f'max |dR| {dx:.1e} Bohr, |dG| {dG:.1e} Ha')
     assert walks['tied'][2] < walks['fixed'][2]
@@ -187,4 +207,4 @@ def test_an_early_stop_keeps_no_checkpoint(tmp_path):
     field = make_field(mol)
     with pytest.raises(ValueError, match='checkpoint'):
         sl.equilibrate(HFState(mol, make_scf_tight), field,
-                       stop=lambda *a: True, checkpoint=str(tmp_path / 'c'))
+                       stop=lambda *a: True, checkpoint=str(tmp_path / 'c'), numerics=Numerics())

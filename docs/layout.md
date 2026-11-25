@@ -29,7 +29,8 @@ src/Base/                      the foundation
     pyscf/                     pyscf_interface.py (integrals, the mean field's
                                pieces), spin_orbit_mean_field.py (the
                                two-electron spin-orbit mean-field operator),
-                               scf_convergence.py, dispersion.py
+                               scf_convergence.py, scaled_diis.py (the SCF
+                               DIIS on its scaled DIIS matrix), dispersion.py
                                (empirical D3/D4), cphf.py (the CPHF /
                                Z-vector solve of the relaxed densities; the
                                gradient layer's multiplier solve is
@@ -41,7 +42,8 @@ src/Base/                      the foundation
                                Parrish et al. with Matthews' selection,
                                used as the ISDF fit),
                                isdf_jk.py (ISDF Coulomb and exchange for the
-                               SCF), the distributed DF and ISDF builds,
+                               SCF), the distributed DF and ISDF builds
+                               and the distributed DIIS,
                                sliced_factors.py, shell_runs.py (the
                                bounded runs of consecutive shells every
                                blocked integral pass is cut into),
@@ -57,6 +59,8 @@ src/Base/                      the foundation
                                grids, the time-frequency grid object,
                                finite-temperature (IR) grids, analytic
                                continuation
+    utils/finite_difference.py the central-difference stencil and the
+                               displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov
                                solvers, the distributed ELPA eigensolve
     utils/parallel/            the MPI region (mpi_grid.py), thread pools,
@@ -155,11 +159,14 @@ src/gradients/                 the method-neutral core: surface.py (the
     gwbse/                     GW-BSE forces: the excited-state chain, the
                                quasiparticle set, the adjoints of each
                                continuation, the state manifold, derivative
-                               couplings, the fragment BSE, and
+                               couplings, element_derivative.py (the
+                               amplitude response of an element between
+                               two roots), the fragment BSE, and
                                surface_factory.py, the one entry point
                                (potential_energy_surface)
-    adc/                       ADC(2) forces, the ADC(2) state model and the
-                               ADC(2) spectrum of one geometry
+    adc/                       ADC(2) forces, the ADC(2) state model, the
+                               ADC(2) spectrum of one geometry and the
+                               derivative couplings between its roots
 src/properties/                optimize.py (walks, refreeze), vibronic.py,
                                hessian.py, mode_hessian.py (force constants
                                along chosen normal modes), curvilinear.py
@@ -168,7 +175,9 @@ src/properties/                optimize.py (walks, refreeze), vibronic.py,
                                conformers.py, ring_conformers.py,
                                conformer_weights.py, torsion_scan.py,
                                spin_orbit.py,
-                               spin_vibronic.py, nonadiabatic.py,
+                               spin_vibronic.py, adc2_spin_vibronic.py
+                               (the ADC(2) derivative of a spin-orbit
+                               element), nonadiabatic.py,
                                characters.py, band_shape.py,
                                duschinsky.py (bands with Duschinsky
                                rotation and frequency change from two
@@ -186,7 +195,10 @@ src/photophysics/              rates.py (golden-rule and Marcus rates, the
                                transfer_rates.py (rates of triplet transfer
                                and triplet-triplet annihilation between
                                molecules) and the composite runs: the
-                               staged TADF run (`python -m src.photophysics`)
+                               staged TADF run (`python -m src.photophysics`,
+                               and `python -m src.photophysics rates` for a
+                               T1 walked in a store of its own, with
+                               duschinsky_rates.py beside the table)
                                and the gas and continuum absorption, emission
                                and adiabatic energies (`python -m
                                src.photophysics solvated`)

@@ -6,14 +6,16 @@ pass reads, and the root-following that keeps one excited state on one surface
 along a walk. `ExcitedStateChain` inherits these methods; `forward`,
 `shared_forward`, `solve_casida` and `tracked_root` are its public stages.
 """
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
-from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
+from src.Base import progress
+from src.Base.factorization.sliced_factors import GridTileRows
+from src.Base.numerical_flags import flag
 from src.Base.step_failed import StepFailed
 from src.Base.numerics.constants import (ROOT_FOLLOW_MARGIN_MIN,
+                                         ROOT_ANCHOR_MARGIN_MIN,
                                          ROOT_FOLLOW_RESOLVE_FACTOR,
                                          ROOT_FOLLOW_WEIGHT_MIN, BSE_FORCE_RESIDUAL_TOL,
                                          CASIDA_PHASE_TIE_TOL, CONTINUATION_ROUTE)
@@ -21,7 +23,9 @@ from src.Base.numerical_flags import collecting, gathered
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.GW.qp_solve import add_reaction_field
 from src.SingleReference.GW.qp_states import frozen_scissor
-from src.SingleReference.LinearResponse.davidson import solve_casida_davidson
+from src.SingleReference.LinearResponse.davidson import (casida_action,
+                                                    solve_casida_davidson,
+                                                    with_one_body)
 from src.gradients.gwbse.isdf_bse_adjoint import (
     isdf_bse_backward, isdf_bse_backward_rows, isdf_interstate_backward)
 from src.SingleReference.LinearResponse.linear_response import (
@@ -30,8 +34,13 @@ from src.gradients.gwbse.bse_isdf import (bse_backward, bse_blocks, bse_cache,
                                           bse_solve, interstate_backward)
 from src.gradients.evaluation import Evaluation
 from src.gradients.gwbse.reaction_field_adjoint import static_screening
+from src.gradients.gwbse.bse_df import (df_bse_backward, df_bse_blocks,
+                                        df_interstate_backward,
+                                        df_static_screening)
+from src.gradients.gwbse.qp_factors import is_density_fitted
 from src.gradients.state_identity import ORBITAL_IDENTITY
 from src.gradients.state_identity import follow_state, transported_overlap
+from src.Base.factorization.factor_storage import grid_size, paired_factors
 
 
 @dataclass(eq=False)
@@ -125,8 +134,15 @@ class StateFollower:
         n_ov = self.chain.nocc * (len(eps_qp) - self.chain.nocc)
         one_body = None if qp_h is None else qp_h.one_body(self.chain.nocc)
         if self.chain.solver_used(n_ov) == 'dense':
-            a, b, cache = bse_blocks(x_mo, d, eps_qp, w_aux, self.chain.nocc,
-                                     spin=self.chain.spin, bse_tda=self.chain.bse_tda)
+            blocks = df_bse_blocks if is_density_fitted(x_mo) else None
+            if blocks is not None:
+                a, b, cache = blocks(x_mo.B, eps_qp, w_aux, self.chain.nocc,
+                                     spin=self.chain.spin,
+                                     bse_tda=self.chain.bse_tda)
+            else:
+                a, b, cache = bse_blocks(x_mo, d, eps_qp, w_aux,
+                                         self.chain.nocc, spin=self.chain.spin,
+                                         bse_tda=self.chain.bse_tda)
             if one_body is not None:
                 a = dense_one_body(a, one_body, self.chain.nocc,
                                    len(eps_qp) - self.chain.nocc)
@@ -135,10 +151,17 @@ class StateFollower:
                                 else {})
         if self.chain.nroots <= self.chain.state:
             raise ValueError(f'nroots={self.chain.nroots} does not reach state {self.chain.state}')
-        lr = LinearResponseSolver(np.asarray(eps_qp, float), spin_mode='restricted')
-        # Sliced, the block action reads the rows themselves: D and X_o are
-        # gathered once per build, never per trial vector.
-        factors = x_mo if isinstance(x_mo, SlicedFactors) else (x_mo, d)
+        if is_density_fitted(x_mo):
+            # the density-fitted block action reads B as pyscf's factor
+            lr = LinearResponseSolver(np.asarray(eps_qp, float),
+                                      coeff_df=x_mo.B, spin_mode='restricted')
+            factors = None
+        else:
+            lr = LinearResponseSolver(np.asarray(eps_qp, float),
+                                      spin_mode='restricted')
+            # Sliced, the block action reads the rows themselves: D and X_o
+            # are gathered once per build, never per trial vector.
+            factors = paired_factors(x_mo, d)
         # Hellmann-Feynman reads the eigenvectors, so an unconverged root is a
         # wrong force by its residual -- but only a root the force reads (the
         # state and those below it, every root when the state is followed by
@@ -226,12 +249,14 @@ class StateFollower:
                 if kind == 'not_converged' else
                 'not confirmed as the lowest (an extra Ritz pair was still '
                 'unsettled)')
-            warnings.warn(
-                f'excited-state chain ({self.chain.spin}, state {self.chain.state}): the '
-                f'Casida roots {entry["roots"]} the force reads were {detail}; '
-                'kept as solved, so the energy and force carry their error, '
-                f'and logged in casida_log (geometry {str(geometry)[:12]})',
-                RuntimeWarning, stacklevel=3)
+            text = (f'excited-state chain ({self.chain.spin}, state {self.chain.state}): the '
+                    f'Casida roots {entry["roots"]} the force reads were {detail}; '
+                    'kept as solved, so the energy and force carry their error, '
+                    f'and logged in casida_log (geometry {str(geometry)[:12]})')
+            if kind == 'not_converged':
+                flag('chain_roots_not_converged', text, RuntimeWarning, stacklevel=3)
+            else:
+                flag('chain_roots_unconfirmed', text, RuntimeWarning, stacklevel=3)
 
     def forward(self, mol, mf):
         """(`SharedForward`, `CasidaSolution`) at `mol` on `mf`: the
@@ -281,9 +306,9 @@ class StateFollower:
         """One forward pass: the shared forward and this spin's Casida step,
         with an adaptive set checked on the production eigenvectors."""
         shared = self.chain.shared_forward(mol, mf)
-        shared, solved = self.chain.verified(
-            mol, mf, shared, {self.chain.spin: self.chain.solve_casida(shared)},
-            lambda fresh: {self.chain.spin: self.chain.solve_casida(fresh)})
+        shared, solved = self.chain.follower.verified(
+            mol, mf, shared, {self.chain.spin: self.chain.follower.solve_casida(shared)},
+            lambda fresh: {self.chain.spin: self.chain.follower.solve_casida(fresh)})
         return shared, solved[self.chain.spin]
 
     def verified(self, mol, mf, shared, solved, solve):
@@ -305,12 +330,57 @@ class StateFollower:
         geometry a walk committed (`_casida(at=)`); False solves cold, as a
         second spin read off another spin's forward does.
         """
-        with self.chain.phase('t_casida'):
+        with self.chain.phase('t_casida'), progress.stage(
+                'bse', f'{self.chain.nroots} roots'):
             om, xn, yn, cache = self._casida(
                 shared.x_mo, shared.d, shared.eps_qp, shared.w_aux,
                 **coupled(shared.qp_h),
                 at=(shared.mol, shared.mf) if warm else None)
         return CasidaSolution(om, xn, yn, cache)
+
+    def pair_action(self, shared):
+        """(apply, diag): the Tamm-Dancoff A of this chain's spin on `shared`,
+        apply(V) = A V on (n_ov, k) columns, and its diagonal (n_ov,): the
+        operator `_casida` solved, built the same way (dense: its matrix with
+        the one-body blocks; matrix-free: the Davidson's block action on the
+        same factors, W_aux and one-body blocks), solving nothing. Under
+        ranks the matrix-free action is collective and returns the same bits
+        on every rank. Full BSE is refused: its response needs the (A, B)
+        pair, not A."""
+        if not self.chain.bse_tda:
+            raise ValueError('the pair action is the Tamm-Dancoff A; this '
+                             'chain solves the full BSE')
+        x_mo, d, eps_qp, w_aux = shared.x_mo, shared.d, shared.eps_qp, shared.w_aux
+        no = self.chain.nocc
+        nv = len(eps_qp) - no
+        one_body = None if shared.qp_h is None else shared.qp_h.one_body(no)
+        if self.chain.solver_used(no * nv) == 'dense':
+            a = (df_bse_blocks(x_mo.B, eps_qp, w_aux, no, spin=self.chain.spin,
+                               bse_tda=True)[0] if is_density_fitted(x_mo)
+                 else bse_blocks(x_mo, d, eps_qp, w_aux, no,
+                                 spin=self.chain.spin, bse_tda=True)[0])
+            if one_body is not None:
+                a = dense_one_body(a, one_body, no, nv)
+            return (lambda v: a @ v), np.diag(a).copy()
+        comm = current_comm()
+        if is_density_fitted(x_mo):
+            lr = LinearResponseSolver(np.asarray(eps_qp, float),
+                                      coeff_df=x_mo.B, spin_mode='restricted')
+            pair = None
+        else:
+            lr = LinearResponseSolver(np.asarray(eps_qp, float),
+                                      spin_mode='restricted')
+            pair = paired_factors(x_mo, d)
+        apply_ab, diag = casida_action(lr, no, 'BSE', w_aux, pair,
+                                       self.chain.bse_conv_tol, spin=self.chain.spin,
+                                       comm=comm, tda=True)
+        apply_ab = with_one_body(apply_ab, one_body, comm)
+
+        def apply(v):
+            k = v.shape[1]
+            out = apply_ab(np.ascontiguousarray(np.asarray(v, float).T).reshape(k, no, nv))[0]
+            return np.asarray(out).reshape(k, no * nv).T
+        return apply, np.asarray(diag, float).ravel()
 
     def shared_forward(self, mol, mf):
         """The `SharedForward` at one geometry: everything before the Casida
@@ -324,7 +394,7 @@ class StateFollower:
         (`fragments.partition`) -- starts here, and so does its gradient
         (`fold_to_nuclei` reads nothing from the roots). With no roots there
         is no eigenvector check of an adaptive set (`verify_selection`)."""
-        self.anchored_first(mol, lambda: self.chain.forward(self.chain.mol0, self.chain.mf0))
+        self.anchored_first(mol, lambda: self.chain.follower.forward(self.chain.mol0, self.chain.mf0))
         resolved = self.chain.resolve_at(mol, mf)
         x_mo, d, eps, mu, auxmol, crd, _, d_bare = self.chain.factors_for(mol, mf)
         # A SPLIT EQUILIBRIUM continuum screens the density terms -- the
@@ -338,8 +408,14 @@ class StateFollower:
         # Eq. (18) are the same [1 - chi0(0)]^-1 on the same axis; the orbital
         # densities are Eq. (18)'s alone.
         with self.chain.phase('t_screening'):
-            dressed = static_screening(x_mo, d_w, eps, self.chain.nocc, self.chain.w_grid,
-                                       densities=d_bare is not None)
+            if is_density_fitted(x_mo):
+                # the gas phase: no orbital densities for Eq. (18)
+                dressed = (None, df_static_screening(
+                    x_mo.B, eps, self.chain.nocc, self.chain.static_grid))
+            else:
+                dressed = static_screening(x_mo, d_w, eps, self.chain.nocc,
+                                           self.chain.w_grid,
+                                           densities=d_bare is not None)
             w_aux = dressed[1]
             pair = (None if d_bare is None else
                     (dressed, static_screening(x_mo, d_bare, eps, self.chain.nocc,
@@ -381,11 +457,14 @@ class StateFollower:
         qp_tape = route_out.get('tape')
         eps_qp = eps.copy()
         eps_qp[self.chain.resolved.qp_set] = self.chain.quasiparticles.block_shared(eps, ws)
+        continuum = (None if shift is None
+                     else (x_mo, d_w, d_bare, screening, shift))
         if self.chain.qp_hamiltonian:
-            qp_h = self.chain.quasiparticles.qp_hamiltonian(
-                mf, eps, ws, route_out,
-                None if shift is None else (x_mo, d_w, d_bare, screening,
-                                            shift))
+            qp_h = self.chain.quasiparticles.grouped_hamiltonian(
+                mf, eps, ws, route_out, continuum)
+            if self.chain.qp_switch is not None:
+                qp_h = self.chain.quasiparticles.switched_hamiltonian(
+                    qp_h, mf, eps, ws, route_out, continuum)
         # inside a group the quasiparticle energy is H's diagonal
         ws = np.array(ws, float)
         pos = {int(p): i for i, p in enumerate(self.chain.resolved.qp_set)}
@@ -393,6 +472,10 @@ class StateFollower:
             diagonal = np.diag(group.hamiltonian)
             eps_qp[list(group.orbitals)] = diagonal
             ws[[pos[p] for p in group.orbitals]] = diagonal
+        # close inside-scissor members share their frozen shifts (`qp_switch`)
+        blend = None if qp_h is None or qp_h.switch is None else qp_h.switch.blend
+        for p, shared_shift in (blend.delta.items() if blend is not None else ()):
+            eps_qp[p] += shared_shift
         # OUTSIDE THE SET, THE FROZEN SCISSOR. Calibrated on these roots
         # at the reference geometry and spent unchanged afterwards; the
         # environment's static term below is added on top of it, not
@@ -408,6 +491,10 @@ class StateFollower:
         # beyond the window, Delta(eps_p) at this geometry's eps_p
         for idx, delta, _ in self.chain.quasiparticles.curve_at(eps):
             eps_qp[idx] = eps[idx] + delta
+        # the off-diagonal window, at the scissored energies outside the set
+        if self.chain.qp_offdiagonal is not None:
+            qp_h = self.chain.quasiparticles.window_hamiltonian(
+                qp_h, mf, eps, ws, route_out, eps_qp, continuum)
         env_outside = self.chain.quasiparticles.env_static_outside(shift, len(eps))
         if env_outside is not None:
             eps_qp = eps_qp + env_outside
@@ -436,8 +523,8 @@ class StateFollower:
         """(root, `SharedForward`, `CasidaSolution`) of the followed state at
         `mol` on `mf`, off the evaluation held there (`forward`); a wider
         re-solve (`tracked_root`) replaces the solution held."""
-        shared, solution = self.chain.forward(mol, mf)
-        root, wider = self.chain.tracked_root(mol, mf, shared, solution)
+        shared, solution = self.chain.follower.forward(mol, mf)
+        root, wider = self.chain.follower.tracked_root(mol, mf, shared, solution)
         held = self.held(mol, mf)
         if wider is not solution and held is not None:
             held.solution = wider
@@ -459,7 +546,7 @@ class StateFollower:
     def tracked_state(self, mol, mf, solution):
         """Which root of THIS geometry is the state being followed, among the
         roots `solution` holds; `tracked_root` without the wider re-solve."""
-        return self.chain.tracked_root(mol, mf, None, solution, widen=False)[0]
+        return self.chain.follower.tracked_root(mol, mf, None, solution, widen=False)[0]
 
     def tracked_root(self, mol, mf, shared, solution, widen=True):
         """(root, `CasidaSolution`): the state being followed at THIS
@@ -492,6 +579,25 @@ class StateFollower:
         overlap within ROOT_FOLLOW_MARGIN_MIN of the runner-up is two mixed
         roots: warned about, and flagged as 'mixed' in `follow_log`; the walk
         carries on.
+
+        `track='anchor'` decides by the ANCHOR instead, the state chosen at
+        the first evaluation (carried through a refreeze by `hand_over`): the
+        candidates are the roots whose overlap with it is within
+        ROOT_ANCHOR_MARGIN_MIN of the largest, and among them the one with the
+        largest overlap with the last committed step is the state. So a
+        crossing passed in small steps cannot ratchet the walk onto another
+        state, and where the starting character has spread over two roots
+        about evenly, the walk stays on the branch it is on rather than
+        alternating between them. The step overlap of the root taken is
+        logged (`step`, and `step_best` where the step's best root is
+        another; `anchor_best` where the anchor's is). Weight and margin are
+        the anchor's (the root taken, and the anchor's best minus its
+        runner-up): below ROOT_FOLLOW_WEIGHT_MIN the solve is widened and then
+        refused as above; a margin below ROOT_ANCHOR_MARGIN_MIN, a choice the
+        step decided, is warned about and flagged 'anchor_margin_small'. Overlaps between irreps of a point group the
+        geometry keeps vanish (the orbitals of both geometries are symmetry
+        adapted in the same frame), so the anchor holds the starting irrep, and
+        on a linear molecule its Lambda, wherever the walk keeps the symmetry.
         """
         xn = solution.x
         if self.chain.track is None:
@@ -507,39 +613,66 @@ class StateFollower:
                                         identity=ORBITAL_IDENTITY))
             self.chain.follow_coords.append(np.array(mol.atom_coords(), float))
             return self.chain.state, solution
-        index, weight, margin = self._match_followed(here, solution)
+        counted = self._orbital_count_change(here)
+        anchored = self.chain.track == 'anchor'
+        match = self._match_followed(here, solution)
+        index, weight, margin = match['decided']
         solved = xn.shape[1]
         if weight < ROOT_FOLLOW_WEIGHT_MIN and widen and solved < xn.shape[0]:
             solution = self._wider_solve(shared, solution)
-            index, weight, margin = self._match_followed(here, solution)
+            match = self._match_followed(here, solution)
+            index, weight, margin = match['decided']
         xn, yn = solution.x, solution.y
         if weight < ROOT_FOLLOW_WEIGHT_MIN:
+            against = 'the state it started on' if anchored else \
+                'its own previous step'
             raise RootFollowingLost(
-                f'the tracked state overlaps its own previous step by only '
+                f'the tracked state overlaps {against} by only '
                 f'{weight:.2f} among the {xn.shape[1]} roots solved here '
                 f'(first {solved}): it is not in the manifold, and the walk '
                 f'is refused rather than continued on another state. Shorten '
                 f'the step or raise nroots.')
-        mixed = bool(margin < ROOT_FOLLOW_MARGIN_MIN)
-        if mixed:
-            warnings.warn(
+        mixed = bool(margin < (ROOT_ANCHOR_MARGIN_MIN if anchored
+                               else ROOT_FOLLOW_MARGIN_MIN))
+        if mixed and anchored:
+            flag('anchor_margin_small',
+                f'two roots share the state the walk started on: their '
+                f'overlaps with it differ by only {margin:.2f}. They have '
+                f'mixed; the walk stays on the one that continues its last '
+                f'step, and the state carried past this geometry may not be '
+                f'the one asked for.', RuntimeWarning, stacklevel=2)
+        elif mixed:
+            flag('tracked_state_mixed',
                 f'two roots share the tracked state: overlaps differ by only '
                 f'{margin:.2f}. They have mixed, so which one is followed is '
                 f'decided by that difference and the state carried past this '
                 f'geometry may not be the one asked for.',
                 RuntimeWarning, stacklevel=2)
-        anchor = float(np.abs(transported_overlap(
-            self.chain.anchor[:2], here, self.chain.nocc, self.chain.anchor[2],
-            self.chain.anchor[3], xn[:, [index]], yn[:, [index]])[1, 1]))
+        if anchored:
+            anchor = float(match['anchor'][index])
+        else:
+            anchor = float(np.abs(transported_overlap(
+                self.chain.anchor[:2], here, self.chain.nocc,
+                self.chain.anchor[2], self.chain.anchor[3], xn[:, [index]],
+                yn[:, [index]])[1, 1]))
         self._matched_at(mol, mf, here + (xn[:, [index]].copy(),
                                           yn[:, [index]].copy()))
         step = dict(index=int(index), weight=weight, margin=margin,
                     anchor=anchor, omega=float(solution.omega[index]),
                     identity=ORBITAL_IDENTITY)
+        if anchored:
+            step['rule'] = 'anchor'
+            step['step'] = float(match['step'][index])
+            if match['step_best'] != index:
+                step['step_best'] = int(match['step_best'])
+            if match['anchor_best'] != index:
+                step['anchor_best'] = int(match['anchor_best'])
         if xn.shape[1] > solved:
             step['widened_to'] = int(xn.shape[1])
         if mixed:
             step['mixed'] = True
+        if counted is not None:
+            step['orbital_count'] = counted
         self.chain.follow_log.append(step)
         self.chain.follow_coords.append(np.array(mol.atom_coords(), float))
         return int(index), solution
@@ -595,16 +728,55 @@ class StateFollower:
         self.chain.followed = matched
         return True
 
+    def _orbital_count_change(self, here):
+        """[followed, here]: the orbital counts of the followed state and of
+        this geometry where they differ (a basis cut to another count of
+        overlap eigenvectors here), warned about and flagged
+        'orbital_count_changed'; None where they agree. The state is matched
+        in the space the two share (`state_overlap`)."""
+        before = int(np.shape(self.chain.followed[1])[-1])
+        now = int(np.shape(here[1])[-1])
+        if before == now:
+            return None
+        flag('orbital_count_changed',
+             f'the followed state was solved in {before} orbitals and this '
+             f'geometry has {now}: its basis was cut to another count of '
+             f'overlap eigenvectors here. The state is matched in the '
+             f'orbital space the two share.', RuntimeWarning, stacklevel=3)
+        return [before, now]
+
     def _match_followed(self, here, solution):
-        """(index, weight, margin) of the last committed state among the
-        roots of `solution` (`follow_state`) by the one rule for the same
-        state at another geometry (`transported_overlap`): its orbitals
-        matched by `body_overlap`, in which the core rides with its atoms,
-        relative to the overlap of the two reference determinants, which it
-        keeps near 1."""
-        mol0, mo0, x0, y0 = self.chain.followed
-        return follow_state(transported_overlap(
-            (mol0, mo0), here, self.chain.nocc, x0, y0, solution.x, solution.y), 0)
+        """{'decided': (index, weight, margin), 'anchor', 'step',
+        'step_best'}: the state among the roots of `solution` (`follow_state`)
+        by the one rule for the same state at another geometry
+        (`transported_overlap`): its orbitals matched by `body_overlap`, in
+        which the core rides with its atoms, relative to the overlap of the
+        two reference determinants, which it keeps near 1. 'decided' is read
+        off the last committed state (`track='overlap'`; 'anchor' and 'step'
+        None) or by the anchor rule of `tracked_root` (`track='anchor'`;
+        'anchor' and 'step' every root's |overlap| with the anchor and with the
+        last committed state, 'anchor_best' the anchor's best root);
+        'step_best' is the last committed state's best root."""
+        def against(held):
+            mol0, mo0, x0, y0 = held
+            return transported_overlap((mol0, mo0), here, self.chain.nocc,
+                                       x0, y0, solution.x, solution.y)
+        s_step = against(self.chain.followed)
+        by_step = follow_state(s_step, 0)
+        if self.chain.track != 'anchor':
+            return {'decided': by_step, 'step_best': by_step[0],
+                    'anchor': None, 'step': None}
+        s_anchor = s_step if self.chain.anchor is self.chain.followed \
+            else against(self.chain.anchor)
+        anchor = np.abs(np.asarray(s_anchor, float)[1, 1:])
+        step = np.abs(np.asarray(s_step, float)[1, 1:])
+        best, _, margin = follow_state(s_anchor, 0)
+        # the roots the anchor cannot tell apart; the step picks among them
+        tied = anchor >= anchor[best] - ROOT_ANCHOR_MARGIN_MIN
+        index = int(np.argmax(np.where(tied, step, -1.0)))
+        return {'decided': (index, float(anchor[index]), margin),
+                'step_best': by_step[0], 'anchor_best': int(best),
+                'anchor': anchor, 'step': step}
 
     def _wider_solve(self, shared, solution):
         """The `CasidaSolution` of the same forward's Casida step solved for
@@ -614,7 +786,7 @@ class StateFollower:
         nroots, self.chain.nroots = self.chain.nroots, min(
             ROOT_FOLLOW_RESOLVE_FACTOR * solved, solution.x.shape[0])
         try:
-            return self.chain.solve_casida(shared, warm=False)
+            return self.chain.follower.solve_casida(shared, warm=False)
         finally:
             self.chain.nroots = nroots
 
@@ -628,6 +800,17 @@ class StateFollower:
         """
         x_mo, d, eps_qp, w_aux = shared.x_mo, shared.d, shared.eps_qp, shared.w_aux
         nocc, cache, xn, yn = self.chain.nocc, solution.cache, solution.x, solution.y
+        if is_density_fitted(x_mo):
+            # Hellmann-Feynman onto B itself: one adjoint, no second factor
+            if m is None:
+                e_bar, b_bar, w_bar = df_bse_backward(
+                    n, x_mo.B, eps_qp, w_aux, nocc, xn, yn,
+                    spin=self.chain.spin)
+            else:
+                e_bar, b_bar, w_bar = df_interstate_backward(
+                    m, n, x_mo.B, eps_qp, w_aux, nocc, xn, yn,
+                    spin=self.chain.spin)
+            return e_bar, b_bar, None, w_bar
         block = self.chain.reverse.adjoint_rows(x_mo)
         if self.chain.bse_adjoint == 'grid' and block is not None:
             # the grid adjoint's own rows, moved into the adjoint's tiles:
@@ -636,8 +819,7 @@ class StateFollower:
             e_bar, x_rows, d_rows, w_bar = isdf_bse_backward_rows(
                 n, x_mo, d, eps_qp, w_aux, nocc, xn, yn, spin=self.chain.spin,
                 bse_tda=self.chain.bse_tda, bra=m, comm=comm)
-            npts = (x_mo.npts if isinstance(x_mo, SlicedFactors)
-                    else len(x_mo))
+            npts = grid_size(x_mo)
             return (e_bar,
                     GridTileRows.from_blocks(x_rows, npts, block, comm),
                     GridTileRows.from_blocks(d_rows, npts, block, comm),

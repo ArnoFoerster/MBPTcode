@@ -15,6 +15,8 @@ from typing import Optional
 
 import numpy as np
 
+from src.photophysics.records import key_of
+from src.properties.adc2_spin_vibronic import adc2_spin_vibronic
 from src.properties.transition_moments import spectrum_properties
 
 #: The method label of a GW-BSE minimum (a record without one is GW-BSE).
@@ -61,7 +63,8 @@ class StateMinimum:
     socme: (n_s + 1, n_t) |<S_I|H_SO|T_J>| here, rows S0, S1, ..., or None.
     soc_dv_cart: (natm, 3) the Cartesian derivative of the crossing's
         element <emitter|H_SO|reservoir> here, or None (Condon only);
-        soc_dv_paths: name -> such a derivative per contribution.
+        soc_dv_paths: name -> such a derivative per contribution (the
+        second-order paths, which the mixing model reads).
     dipole: (n, 3) the singlets' transition dipoles here, f_osc their
         oscillator strengths (row 0 = S1), or None.
     d_ground: (natm, 3) the derivative coupling <S0|d/dR|emitter> here, or
@@ -69,6 +72,17 @@ class StateMinimum:
     solvation: 'gas', 'equilibrium' or 'nonequilibrium'.
     provenance: anything the method wants recorded with it (its route,
         its SOC approximation).
+    soc_dv_up_cart: (natm, 3, 3) the Cartesian derivative of
+        <emitter|H_SO|T+1>, the triplet above the reservoir (the T2
+        channel's element), or None (that channel Condon only);
+        soc_dv_up_paths: name -> its part through each path state.
+    soc_dv_model: 'complete' where both derivatives are the elements' own
+        (`spin_vibronic.complete_derivatives`), None for the sums over the
+        two path states (the paths kept either way: the mixing model reads
+        them).
+    soc_dv_parts, soc_dv_up_parts: name -> the complete derivative's parts
+        (`spin_vibronic.COMPLETE_PARTS`), which the rate table records
+        beside it; None for the path sums.
     """
     method: str
     where: str
@@ -86,6 +100,11 @@ class StateMinimum:
     d_ground: Optional[np.ndarray]
     solvation: str
     provenance: dict = field(default_factory=dict)
+    soc_dv_up_cart: Optional[np.ndarray] = None
+    soc_dv_up_paths: Optional[dict] = None
+    soc_dv_model: Optional[str] = None
+    soc_dv_parts: Optional[dict] = None
+    soc_dv_up_parts: Optional[dict] = None
 
     def __post_init__(self):
         for name in ('method', 'where', 'emitter', 'reservoir', 'solvation'):
@@ -119,13 +138,24 @@ def from_gw_bse_record(record, where):
         f_osc=np.asarray(props['f_osc']),
         d_ground=np.asarray(props['d_ground']),
         solvation=record.get('solvation') or 'gas',
-        provenance={'kernel': record.get('kernel')})
+        provenance={'kernel': record.get('kernel')},
+        # a record written before the T2 channel had a derivative holds none
+        soc_dv_up_cart=(None if props.get('soc_dv_up_cart') is None
+                        else np.asarray(props['soc_dv_up_cart'])),
+        soc_dv_up_paths=(None if props.get('soc_dv_up_paths') is None
+                         else dict(props['soc_dv_up_paths'])),
+        soc_dv_model=('complete' if props.get('soc_dv_model') == 'complete'
+                      else None),
+        soc_dv_parts=(None if props.get('soc_dv_parts') is None
+                      else dict(props['soc_dv_parts'])),
+        soc_dv_up_parts=(None if props.get('soc_dv_up_parts') is None
+                         else dict(props['soc_dv_up_parts'])))
 
 
 def from_adc2(where, coords_bohr, e0, omega_singlet, omega_triplet,
               socme=None, dipole=None, f_osc=None, d_ground=None,
               soc_dv_cart=None, solvation='gas', emitter='S1',
-              reservoir='T1', provenance=None, method='adc2'):
+              reservoir='T1', provenance=None, method='adc2', soc_dv_paths=None):
     """The `StateMinimum` of an ADC(2) evaluation at one geometry: E_0 (the
     MP2 ground state there, or its solvated G), and the excitation energies
     of the singlets and triplets (Hartree, lowest first), which make every
@@ -136,7 +166,8 @@ def from_adc2(where, coords_bohr, e0, omega_singlet, omega_triplet,
     route of each (an SOC table of the ADC(2) singles block, a dipole of the
     unrelaxed transition density); `method` is 'adc2' or 'scs-adc2', and an
     SCS-ADC(2) minimum takes no spin-orbit table or derivative
-    (`SCS_SOC_REFUSAL`)."""
+    (`SCS_SOC_REFUSAL`). soc_dv_cart, soc_dv_paths: the derivative of the
+    crossing's element and its second-order paths, as GW-BSE records them."""
     if method not in ADC2_METHODS:
         raise ValueError(f'method={method!r}: one of {ADC2_METHODS}')
     if method == 'scs-adc2' and (socme is not None or soc_dv_cart is not None):
@@ -152,7 +183,8 @@ def from_adc2(where, coords_bohr, e0, omega_singlet, omega_triplet,
         energy=energy, omega=omega, emitter=emitter, reservoir=reservoir,
         socme=None if socme is None else np.asarray(socme, float),
         soc_dv_cart=None if soc_dv_cart is None else np.asarray(soc_dv_cart),
-        soc_dv_paths=None, dipole=None if dipole is None else np.asarray(
+        soc_dv_paths=None if soc_dv_paths is None else dict(soc_dv_paths),
+        dipole=None if dipole is None else np.asarray(
             dipole, float),
         f_osc=None if f_osc is None else np.asarray(f_osc, float),
         d_ground=None if d_ground is None else np.asarray(d_ground, float),
@@ -160,26 +192,49 @@ def from_adc2(where, coords_bohr, e0, omega_singlet, omega_triplet,
 
 
 def from_adc2_spectrum(spectrum, where, n_states, solvation='gas', emitter='S1',
-                       reservoir='T1', *, numerics):
+                       reservoir='T1', derivatives=True, *, numerics):
     """The `StateMinimum` of an ADC(2) spectrum at one geometry
     (`gradients.adc.ee_spectrum.ADC2Spectrum`): E_0, the n_states lowest
     roots of each spin, and the method's own spin-orbit table, transition
     dipoles and oscillator strengths from its ISR transition densities
     (`properties.transition_moments.spectrum_properties`, the spin-orbit
     operator `numerics` declares, named in the provenance's soc_term). The triplet sublevels follow from the Ms = 0
-    element by the Wigner-Eckart theorem, exact for ADC(2). An SCS-ADC(2)
+    element by the Wigner-Eckart theorem, exact for ADC(2). With derivatives
+    (the default) the derivative of <emitter|H_SO|reservoir> as GW-BSE
+    records it: soc_dv_cart the paths through the root above each of the two
+    states plus the remainder D, soc_dv_paths the two paths
+    (`properties.adc2_spin_vibronic`, the analytic ADC(2) couplings; n_states
+    of at least two); derivatives=False leaves both None (Condon only). No
+    S0-S1 coupling (d_ground None). An SCS-ADC(2)
     spectrum is refused (`SCS_SOC_REFUSAL`); its minimum comes from
     `from_adc2` without a table."""
     if spectrum.method != 'adc2':
         raise ValueError(f'spectrum method {spectrum.method!r}: {SCS_SOC_REFUSAL}')
     props = spectrum_properties(spectrum, n_states, numerics=numerics)
+    provenance = {'socme': 'ISR transition densities',
+                  'soc_term': props['soc_term'],
+                  'soc_sublevels': 'Ms = 0 element, Wigner-Eckart (exact)',
+                  'dipole': 'ISR ground-state transition density',
+                  'flags': props['flags'],
+                  'd_ground': 'not provided (no ADC(2) ground-state coupling)'}
+    dv = paths = None
+    if derivatives:
+        s_key, t_key = key_of(emitter), key_of(reservoir)
+        s_up, t_up = (s_key[0], s_key[1] + 1), (t_key[0], t_key[1] + 1)
+        if max(s_up[1], t_up[1]) >= n_states:
+            raise ValueError(f'the second-order paths run through {s_up!r} and {t_up!r}: '
+                             f'n_states={n_states} does not hold them')
+        # one property of the minimum's record: a pair below COUPLING_GAP_MIN
+        # is NaN and flagged, and a rate on it refuses there
+        sv = adc2_spin_vibronic(spectrum, s_key, t_key, (s_up,), (t_up,), numerics=numerics,
+                                below_gap='undefined')
+        dv, paths = sv['dv_cart'], sv['paths']
+        provenance.update(soc_dv='analytic ADC(2) derivative couplings (symmetric gauge), '
+                                 'paths through the next root of each spin, plus D',
+                          soc_dv_flags=sv['flags'])
     return from_adc2(where, spectrum.mol.atom_coords(), spectrum.e0,
                      spectrum.omega['singlet'][:n_states],
                      spectrum.omega['triplet'][:n_states], socme=props['socme'],
                      dipole=props['dipole'], f_osc=props['f_osc'],
                      solvation=solvation, emitter=emitter, reservoir=reservoir,
-                     provenance={'socme': 'ISR transition densities',
-                                 'soc_term': props['soc_term'],
-                                 'soc_sublevels': 'Ms = 0 element, Wigner-Eckart (exact)',
-                                 'dipole': 'ISR ground-state transition density',
-                                 'flags': props['flags']})
+                     soc_dv_cart=dv, soc_dv_paths=paths, provenance=provenance)

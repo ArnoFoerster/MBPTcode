@@ -52,7 +52,7 @@ excited-excited.
 """
 import numpy as np
 
-from src.Base.numerics.constants import COUPLING_GAP_MIN
+from src.gradients.coupling_gap import gap_rule
 from src.Base.numerics.numerics import (numerics_identity, require_same_identity,
                                         surface_numerics)
 from src.Base.orbital_spaces import occupied_count
@@ -108,17 +108,6 @@ def ground_state_coupling(mol, mf, nocc, xn, yn, numerics):
     return ov_coupling(mol, mf, nocc, GROUND_SPIN_FACTOR * (x - y), numerics)
 
 
-def require_coupling_gap(gap, m, n):
-    """Refuse a pair of roots closer than COUPLING_GAP_MIN: the amplitude
-    term divides by their gap, and two roots that close have no well-defined
-    pair of eigenvectors to differentiate."""
-    if not abs(gap) >= COUPLING_GAP_MIN:
-        raise RuntimeError(
-            f'roots {m!r} and {n!r} are {abs(gap):.2e} Ha apart, below '
-            f'COUPLING_GAP_MIN = {COUPLING_GAP_MIN:.0e}: their derivative '
-            f'coupling divides by that gap and is not defined there')
-
-
 def require_evaluation_of(chain, evaluation, where):
     """Refuse an evaluation taken on other numerics than `chain`'s: its
     vectors are roots of another Casida matrix. A chain of None (the
@@ -139,13 +128,17 @@ def evaluated_root(evaluation, key):
     return spin, evaluation.root[key], evaluation.spectrum[spin]
 
 
-def evaluated_coupling(evaluation, m, n):
+def evaluated_coupling(evaluation, m, n, below_gap='refuse'):
     """(d_mn, diagnostics) in 1/Bohr between two roots of one
     `StateEvaluation`, m and n its state keys: the interstate numerator it
     computed over Omega_n - Omega_m, plus the configuration term's one
     Z-vector, solved on the evaluation's `Numerics` (`numerics`). The
     numerator is symmetric in the pair, so either ordering held in
     `evaluation.interstate` serves, and d_nm = -d_mn.
+
+    below_gap: a pair closer than COUPLING_GAP_MIN is refused ('refuse'), or
+    its coupling is NaN, warned about and flagged ('undefined',
+    `coupling_gap.undefined_coupling`), with diagnostics 'gap' and 'undefined'.
     """
     pair = (m, n) if (m, n) in evaluation.interstate else (n, m)
     if pair not in evaluation.interstate:
@@ -159,8 +152,10 @@ def evaluated_coupling(evaluation, m, n):
     if spin_m != spin_n:
         raise ValueError(f'{m!r} and {n!r} are of different spin')
     gap = float(om[rn] - om[rm])
-    require_coupling_gap(gap, m, n)
     mol, mf = evaluation.mol, evaluation.mf
+    nan = gap_rule(below_gap, gap, m, n, mol)
+    if nan is not None:
+        return nan, dict(diags, gap=gap, undefined=True, scf_flags=flags)
     nocc = occupied_count(mf)
     goo, gvv = state_to_state_density(nocc, xm[:, rm], ym[:, rm],
                                       xn[:, rn], yn[:, rn])
@@ -173,7 +168,8 @@ def evaluated_coupling(evaluation, m, n):
                            scf_flags=flags)
 
 
-def analytic_coupling(chain, m, n, mol=None, mf=None, evaluation=None):
+def analytic_coupling(chain, m, n, mol=None, mf=None, evaluation=None,
+                      below_gap='refuse'):
     """(d_mn, diagnostics) in 1/Bohr between two BSE roots of `chain`.
 
     Antisymmetric in m <-> n: the interstate numerator is symmetric -- both
@@ -186,19 +182,24 @@ def analytic_coupling(chain, m, n, mol=None, mf=None, evaluation=None):
     its state keys (`evaluated_coupling`); `chain` is not used except to
     refuse an evaluation of other numerics, and only the configuration term's
     Z-vector runs.
+
+    below_gap: 'refuse' (a pair closer than COUPLING_GAP_MIN) or 'undefined'
+    (its coupling NaN and flagged, `gap_rule`).
     """
     if m == n:
         raise ValueError('a derivative coupling needs two different roots')
     if evaluation is not None:
         require_evaluation_of(chain, evaluation, 'derivative coupling')
-        return evaluated_coupling(evaluation, m, n)
+        return evaluated_coupling(evaluation, m, n, below_gap)
     chain.require_differentiable_environment()
     mol, mf = chain.mean_field(mol, mf)
     flags = chain.require_scf_quality(mf, 'analytic_coupling')
-    shared, solution = chain.forward(mol, mf)
+    shared, solution = chain.follower.forward(mol, mf)
     xn, yn = solution.x, solution.y
     num, diags = chain.reverse.interstate_gradient_of(shared, solution, m, n)
-    require_coupling_gap(diags['gap'], m, n)
+    nan = gap_rule(below_gap, diags['gap'], m, n, mol)
+    if nan is not None:
+        return nan, dict(diags, undefined=True, scf_flags=flags)
     rm, rn = m, n
     nocc = occupied_count(mf)
     goo, gvv = state_to_state_density(nocc, xn[:, rm], yn[:, rm],
@@ -236,7 +237,7 @@ def analytic_ground_coupling(chain, n, mol=None, mf=None, evaluation=None):
         chain.require_differentiable_environment()
         mol, mf = chain.mean_field(mol, mf)
         flags = chain.require_scf_quality(mf, 'analytic_ground_coupling')
-        solution = chain.forward(mol, mf)[1]
+        solution = chain.follower.forward(mol, mf)[1]
         om, xn, yn = solution.omega, solution.x, solution.y
         root = n
         numerics = surface_numerics(chain)

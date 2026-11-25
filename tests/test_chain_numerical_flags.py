@@ -20,7 +20,12 @@ square-root adjoint reads the forward's floor.
   outside (0, 1], and a group's Newton that stops short of self-consistency
   on a finite H, keep their H and are logged in `qp_hamiltonian_log`, which
   the record carries (`qp_bookkeeping`'s and the emission record's
-  'qp_hamiltonian_warnings'); a non-finite H still refuses the step. A mean
+  'qp_hamiltonian_warnings'); a non-finite H still refuses the step. At
+  the geometry a group's seed is frozen at, a Newton short of
+  self-consistency or an eigenvector of pole strength at or below
+  qp.sop_refit_z_min (negative, a satellite's, non-finite) is kept, warned
+  about, logged ('at_freeze') and flagged 'qp_subspace_refused', which the
+  stage record's `numerical_flags` carries. A mean
   field above `scf_force_tol` under a force lands in the record's
   'scf_flags'. A matrix-free Casida solve that leaves a root the force reads
   above read_tol, or unconfirmed as the lowest, keeps its roots, warns and
@@ -30,11 +35,14 @@ square-root adjoint reads the forward's floor.
 Stubs, except the failed fit: water/cc-pVDZ on its shipped G1 radii, whose fit error is
 reported as failed.
 """
+import warnings
+
 import numpy as np
 import pytest
 from pyscf import gto
 
 import src.Base.numerics.constants as constants
+from src.Base.numerical_flags import collecting
 import src.gradients.rpa.factor_chain as factor_chain
 from src.Base.numerics.numerics import Numerics
 from src.gradients.gwbse.excited_state import ExcitedStateChain
@@ -107,7 +115,8 @@ class Follower(StateFollower):
         self.followed = self.anchor = (None, np.eye(2), x, 0 * x)
 
     def _match_followed(self, here, solution):
-        return 0, 0.6, 0.5 * constants.ROOT_FOLLOW_MARGIN_MIN
+        return {'decided': (0, 0.6, 0.5 * constants.ROOT_FOLLOW_MARGIN_MIN),
+                'step_best': 0, 'anchor': None, 'step': None}
 
     def _matched_at(self, mol, mf, followed):
         pass
@@ -167,9 +176,11 @@ def test_a_dropped_member_of_z_outside_keeps_its_root_and_is_flagged():
 
 
 class View:
-    """A resolved view holding one frozen group (3, 4) and its seed."""
+    """A resolved view holding one frozen group (3, 4), coupled whole, and its
+    seed."""
     geometry = 'geometry-a'
     qp_set = [3, 4]
+    qp_coupled = ((3, 4),)
 
     def group_seed(self, group):
         return np.diag([-0.5, 0.2]) if tuple(group) == (3, 4) else None
@@ -185,7 +196,7 @@ class Conventions:
 class GroupChain(QuasiparticleSet):
     """A chain whose quasiparticle Hamiltonian has one group (3, 4): the chain
     and its quasiparticle set in one."""
-    is_ks, tile_gb, nocc = False, None, 3
+    is_ks, tile_gb, nocc, qp_offdiagonal, qp_switch = False, None, 3, None, None
 
     @property
     def chain(self):
@@ -231,7 +242,7 @@ def test_a_group_of_z_outside_keeps_its_h_and_is_logged(monkeypatch):
 
     chain = GroupChain()
     with pytest.warns(RuntimeWarning, match=r'outside \(0, 1\], kept'):
-        qp_h = chain.quasiparticles.qp_hamiltonian(
+        qp_h = chain.quasiparticles.grouped_hamiltonian(
             MeanField(), np.linspace(-1, 1, 6), [-0.5, 0.2],
             {'tape': Tape(), 'xc_correction': None})
     assert qp_h.groups[0].z.tolist() == [0.8, 1.2]
@@ -273,6 +284,104 @@ def test_a_non_finite_group_h_still_refuses_the_step(monkeypatch):
     with pytest.raises(QuasiparticleRootLost, match='non-finite'):
         QuasiparticleSet._group_newton(GroupChain(), (3, 4), np.eye(2), None, None,
                                  None)
+
+
+class FreshView(View):
+    """The view at the geometry a group's seed is frozen at: no seed yet."""
+
+    def group_seed(self, group):
+        return None
+
+
+class FreshConventions(Conventions):
+    def freeze_group_seed(self, view, group, h):
+        self.seed = h
+
+
+def test_a_newton_short_at_its_freeze_is_kept_and_reported(monkeypatch):
+    """Where the seed is frozen, a Newton that ends short both times keeps
+    its H and tells `grouped_hamiltonian` so (`_group_converged`)."""
+    h_end = np.array([[-0.5, 1e-6], [1e-6, 0.2]])
+    monkeypatch.setattr(qp_set, 'subspace_hamiltonian',
+                        lambda e0, amp, d, seed, max_iter=200:
+                        (h_end, max_iter, False))
+    chain = GroupChain()
+    chain.resolved, chain.conventions = FreshView(), FreshConventions()
+    with pytest.warns(RuntimeWarning, match='no self-consistency'):
+        h, it = QuasiparticleSet._group_newton(
+            chain, (3, 4), np.eye(2), None, None, np.array([-0.5, 0.2]))
+    assert h is h_end and chain.conventions.seed is h_end
+    assert chain._group_converged is False
+
+
+class ShortChain(GroupChain):
+    """A group whose Newton ended short of self-consistency."""
+
+    def _group_newton(self, group, e0, amp, d, roots, of=None):
+        self._group_converged = False
+        return np.diag([-0.5, 0.2]), 200
+
+
+def _grouped(chain, monkeypatch, z):
+    monkeypatch.setattr(qp_set, 'pair_contractions', lambda *a: [np.zeros(2)])
+    monkeypatch.setattr(qp_set, 'static_term', lambda xc, i: 0.0)
+    monkeypatch.setattr(qp_set, 'subspace_residues', lambda *a: np.zeros(1))
+    monkeypatch.setattr(qp_set, 'pole_denominators',
+                        lambda *a: np.zeros((1, 1)))
+    monkeypatch.setattr(qp_set, 'subspace_pole_strengths',
+                        lambda *a: np.array(z))
+
+    class Tape:
+        wcs = [np.zeros(2), np.zeros(2)]
+
+    class MeanField:
+        class mol:
+            @staticmethod
+            def atom_coords():
+                return np.zeros((1, 3))
+    flags = []
+    with collecting(flags), warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        qp_h = chain.quasiparticles.grouped_hamiltonian(
+            MeanField(), np.linspace(-1, 1, 6), [-0.5, 0.2],
+            {'tape': Tape(), 'xc_correction': None})
+    return qp_h, [f for f in flags if f['flag'] == 'qp_subspace_refused']
+
+
+@pytest.mark.parametrize('kind, z', [
+    ('chain', [0.84, -0.50]), ('chain', [0.84, 0.05]),
+    ('chain', [0.84, np.nan]), ('short', [0.84, 0.74])])
+def test_a_group_with_no_quasiparticle_at_its_freeze_is_flagged(
+        monkeypatch, kind, z):
+    """Where the seed is frozen, an eigenvector of pole strength at or below
+    qp.sop_refit_z_min (negative, a satellite's, non-finite), or a Newton
+    short of self-consistency, is kept as solved, flagged
+    'qp_subspace_refused' (naming the group and its pole strengths) and
+    logged 'at_freeze'; at a displaced geometry the same group raises no
+    such flag. What breaks: the flag dropped from `grouped_hamiltonian` or
+    `_flag_group_at_freeze` (the group passes with no record of it)."""
+    make = GroupChain if kind == 'chain' else ShortChain
+    chain = make()
+    chain.sop_refit_z_min = 0.1
+    chain.resolved = FreshView()
+    qp_h, refused = _grouped(chain, monkeypatch, z)
+    assert np.array_equal(qp_h.groups[0].z, np.array(z), equal_nan=True)
+    assert len(refused) == 1 and 'group [3, 4]' in refused[0]['message']
+    assert ('Newton' in refused[0]['message']) == (kind == 'short')
+    entry, = [e for e in chain.qp_hamiltonian_log if e['kind'] == 'at_freeze']
+    assert entry['orbitals'] == [3, 4] and entry['converged'] == (
+        kind == 'chain')
+    displaced = make()
+    displaced.sop_refit_z_min = 0.1
+    assert _grouped(displaced, monkeypatch, z)[1] == []
+
+
+def test_a_group_of_quasiparticles_at_its_freeze_is_not_flagged(monkeypatch):
+    chain = GroupChain()
+    chain.sop_refit_z_min = 0.1
+    chain.resolved = FreshView()
+    qp_h, refused = _grouped(chain, monkeypatch, [0.84, 0.74])
+    assert refused == [] and qp_h.groups[0].z.tolist() == [0.84, 0.74]
 
 
 def test_scf_flags_reach_the_record_once_each():

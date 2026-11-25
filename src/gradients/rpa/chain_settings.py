@@ -26,7 +26,8 @@ class CarriedGrids:
     ntau_w: the static W's tau count, taken exactly; nfreq_cd: the
     contour-deformation size, a floor the new chain can grow above;
     window: the explicit quasiparticle set in the new geometry's orbital
-    indices, None where the window is a half-width or 'all' taken again;
+    indices (an explicit or admitted set), None where the window is 'all'
+    taken again;
     ntau_rpa, nfreq_rpa: the dRPA energy's tau and frequency counts.
     """
     ntau_w: Optional[int] = None

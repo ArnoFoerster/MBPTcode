@@ -64,8 +64,9 @@ class DFFactors:
 
     def core_factors(self, mol, mf, frozen, auxbasis):
         """B^P_cq (naux, frozen, nmo - frozen): the frozen core against every
-        active orbital, in this fit (`ee_relaxed_density.core_factors`)."""
-        return core_factors(mol, mf, frozen, auxbasis)
+        active orbital, in this fit (`ee_relaxed_density.core_factors`), on
+        the ranks of the factors' communicator."""
+        return core_factors(mol, mf, frozen, auxbasis, self.comm)
 
 
 #: The tiled MP2 force's default factors: factors(mol, mf, frozen, auxbasis,

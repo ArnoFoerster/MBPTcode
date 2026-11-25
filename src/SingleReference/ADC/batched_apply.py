@@ -24,11 +24,9 @@ import types
 import numpy as np
 
 from src.SingleReference.ADC.sigma_driver import restricted_class_matvec
+from src.Base.numerics.constants import ADC_BATCH_ELEMENTS
 
 BATCH_LETTER = 'Z'
-# elements of one batched spatial trial tensor (columns x spatial size); 2**25 doubles
-# = 256 MB, so the einsum intermediates, a few times that, stay well inside a task
-BATCH_ELEMENTS = 2 ** 25
 
 _APPLY = re.compile(r"^(    y [+-]= [0-9.e+-]+ \* einsum\(')([^']*)(', .*, x, optimize=True\))$")
 _ZEROS = re.compile(r"^(    y = np\.zeros\()(\([^()]*\))(\))$")
@@ -77,7 +75,7 @@ def batched_twin(module):
 
 
 def restricted_class_matmat(module, prefix, V, cfg_bra, pool, no, nv, cfg_ket=None,
-                            batch_elements=BATCH_ELEMENTS):
+                            batch_elements=ADC_BATCH_ELEMENTS):
     """Y = block @ V for the columns of V (ket configurations x columns):
     sigma_driver.restricted_class_matvec on the batched twin, the columns folded
     in chunks whose spatial trial tensor holds at most batch_elements numbers."""

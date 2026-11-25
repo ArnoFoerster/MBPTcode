@@ -7,7 +7,7 @@ declaration) and the mean field of E_0 at R0 (`ground_state_at` ->
 `MeanFieldSurface`).
 
 Gated on water/cc-pVDZ, PBE0, the production flag set (`--scf isdf`,
-space-time, SOP on the frontier states, sliced row-fit factors, grid BSE
+space-time, SOP on the admitted states, sliced row-fit factors, grid BSE
 adjoint, G1), serially and at 2 and 3 simulated ranks:
 - the factory runs once per record;
 - every record field equals the one assembled on a separately converged
@@ -61,7 +61,7 @@ def counted(calls):
 def spec_and_state():
     spec = SurfaceSpec(GroundState('dft', XC), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
-                       factorization='isdf', qp_states=QPStates(kind='frontier'),
+                       factorization='isdf', qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': GRID_ACCURACY, 'sliced': True,
                                  'fit': 'rows', 'bse_adjoint': 'grid'}))
     return spec, Excitation('singlet', root=1, kernel='bse')

@@ -34,7 +34,9 @@ def h2():
 def evaluation(h2, ground):
     spec = SurfaceSpec(GroundState(ground, 'hf'), chi0='space-time',
                        factorization='isdf', qp_states=QPStates('all'),
-                       numerics=numerics_of({'grid_accuracy': 'G1'}))
+                       residues='explicit',
+                       numerics=numerics_of({'grid_accuracy': 'G1',
+                                             'qp_hamiltonian': False, 'qp_switch': None}))
     excited = surface_of(spec, Excitation('singlet'), h2,
                          rhf_df_differentiable)
     return StateManifold(excited, states=(S0, T0)).evaluate(h2)

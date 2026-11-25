@@ -98,8 +98,15 @@ def chain(atom, qp_window=WINDOW, **tolerances):
     """The pole-model chain on `atom`, its `degeneracy_tol` where given."""
     warnings.simplefilter('ignore')
     mol = gto.M(atom=atom, basis=BASIS, verbose=0)
+    # the blocks are the diagonal scheme's: with the quasiparticle
+    # Hamiltonian a group holds them
+    numerics = numerics_of({'qp_window': list(qp_window), 'residue_route': 'sop',
+                            'solver': 'dense', 'qp_hamiltonian': False,
+                            'qp_switch': None, **tolerances})
     return ExcitedStateChain(
-        mol, rhf_df_jkfit_differentiable_checked, mf=rhf_df_jkfit_differentiable_checked(mol), numerics=g1_numerics(mol, numerics_of({'qp_window': list(qp_window), 'residue_route': 'sop', 'solver': 'dense', **tolerances})))
+        mol, rhf_df_jkfit_differentiable_checked,
+        mf=rhf_df_jkfit_differentiable_checked(mol),
+        numerics=g1_numerics(mol, numerics))
 
 
 def displaced(mol, atom, axis, step):

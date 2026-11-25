@@ -17,16 +17,18 @@ Gated on water/cc-pVDZ in PCM(toluene):
       realizations of one fit on random seeds.
 
 The production chain (PBE0 on ISDF-K G1, space-time GW, SOP residues,
-frontier set, Davidson, grid adjoint), S1, non-equilibrium, equilibrium and
+admitted set, Davidson, grid adjoint), S1, non-equilibrium, equilibrium and
 split equilibrium (its static gauge a third factor on the one fit):
 
   (b) ONE RANK, the row fit against the replicated whole chain on the SAME
       mean field: the BSE roots within FIT_REALIZATION_OBSERVABLE_REL_TOL
       relative, the total energy within FIT_REALIZATION_ENERGY_TOL and the
       total force within FIT_REALIZATION_FORCE_TOL. The two realizations
-      hand the pole fit wc 1e-12 apart (relative); with coalesced poles
-      merged (SOP_POLE_MERGE_TOL) every fit lands on the same pole set and
-      the roots agree to ~1e-13;
+      hand the pole fit wc 1e-12 apart (relative), which the vector fit's
+      relocation turns into poles up to 1e-2 apart (SOP_POLE_MERGE_TOL), so
+      the row chain takes the whole chain's frozen poles (`shared_poles`)
+      and only the fit's realization is measured: the roots agree to ~1e-12
+      and the energy to ~1e-12 Ha;
   (c) 2 AND 3 SIMULATED RANKS, every rank's own SCF: the ranks agree to a
       few ulp, and the force and energy are the one-rank row chain's on rank 0's
       mean field to RANK_SPLIT_FORCE_TOL and RANK_SPLIT_ENERGY_TOL;
@@ -116,10 +118,19 @@ def production(mol, equilibrium, layout, mf=None):
         excitation=Excitation('singlet', root=2, kernel='bse'),
         environment=environment(mol, equilibrium), chi0='space-time',
         residues='sop', solver='davidson', factorization='isdf',
-        qp_states=QPStates('frontier'), mf=mf,
+        qp_states=QPStates(), mf=mf,
         numerics=numerics_of(dict(grid_accuracy='G1', bse_adjoint='grid', test_set=DUCHEMIN_BLASE_FIT,
                                   nroots=5,
                                   **(ROWS if layout == 'rows' else {}))))
+
+
+def shared_poles(chain, source):
+    """`chain` with the pole positions `source` froze (the explicit set's
+    and the groups'), so its first forward reads them instead of fitting its
+    own; both on one mean field."""
+    chain.conventions.sop_poles.update(source.conventions.sop_poles)
+    chain.conventions.group_poles.update(source.conventions.group_poles)
+    return chain
 
 
 def observed(chain):
@@ -227,13 +238,14 @@ def test_dressed_gauges_on_fixed_adjoints():
 @pytest.mark.parametrize('mode', list(MODES))
 def test_row_fit_is_the_replicated_chain_at_one_rank(mode):
     """Roots, energy and force of the solvated production chain on the row
-    fit against the replicated whole chain on the same mean field, within
-    the FIT_REALIZATION_* tolerances."""
+    fit against the replicated whole chain on the same mean field and the
+    same frozen poles, within the FIT_REALIZATION_* tolerances."""
     with distributed(None):
         whole_chain = production(water(), MODES[mode], 'whole')
         whole = observed(whole_chain)
-        rows = observed(production(water(), MODES[mode], 'rows',
-                                   mf=whole_chain.mf0))
+        rows = observed(shared_poles(production(water(), MODES[mode], 'rows',
+                                                mf=whole_chain.mf0),
+                                     whole_chain))
     roots = relative(rows[0], whole[0])
     force = float(np.abs(rows[1] - whole[1]).max())
     energy = abs(rows[2] - whole[2])
@@ -316,7 +328,7 @@ def test_row_fit_force_is_the_energy_derivative():
                        environment=environment(mol0), chi0='space-time',
                        residues='sop', solver='davidson',
                        factorization='isdf',
-                       qp_states=QPStates(kind='frontier'),
+                       qp_states=QPStates(),
                        numerics=numerics_of({'test_set': DUCHEMIN_BLASE_FIT, 'grid_accuracy': 'G3', 'bse_adjoint': 'grid',
                                  'nroots': 4, **ROWS}))
     with distributed(None):

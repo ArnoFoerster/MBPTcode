@@ -136,7 +136,20 @@ def _try_init_mpi():
         MPI, _HAS_MPI = _MPI, True
     except (ImportError, RuntimeError):
         _HAS_MPI = False
+    if _HAS_MPI:
+        stacks_on_signal()
     return _HAS_MPI
+
+
+def stacks_on_signal():
+    """`kill -USR1 <pid>` makes this process write every thread's Python
+    stack to stderr and go on, so a rank that waits for ever in a collective
+    can be read without a debugger. Once per process, where the platform has
+    SIGUSR1; registered when MPI starts."""
+    import faulthandler
+    import signal
+    if hasattr(signal, 'SIGUSR1'):
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
 
 
 def _mpi():
@@ -315,6 +328,30 @@ def _hand_over(total, holder, owner, comm):
     return total
 
 
+_TEAM_KEY = []
+
+
+def team_comm(comm, team):
+    """The ranks of `comm` of this rank's colour, rank % team, in rank order:
+    a split made once per (comm, team) and kept on `comm` (an MPI attribute
+    on a genuine communicator), so the first call is a collective on `comm`.
+    Rank r is r // team in it."""
+    if isinstance(comm, SimulatedComm):
+        teams = comm.__dict__.setdefault('_teams', {})
+    else:
+        mod = _mpi()
+        if not _TEAM_KEY:
+            _TEAM_KEY.append(mod.Comm.Create_keyval())
+        teams = comm.Get_attr(_TEAM_KEY[0])
+        if teams is None:
+            teams = {}
+            comm.Set_attr(_TEAM_KEY[0], teams)
+    if team not in teams:
+        rank = comm.Get_rank()
+        teams[team] = comm.Split(rank % team, rank)
+    return teams[team]
+
+
 class OwnedSlices:
     """n arrays of one shape, each held by one rank alone: rank r holds the
     items of its `contiguous_block` of the n indices, so the whole list is
@@ -364,6 +401,59 @@ class OwnedSlices:
         buf = (self.held[i] if self.rank == owner
                else np.empty(self.shape, dtype=np.float64))
         return broadcast_rows(buf, owner, self.comm)
+
+    def fetch_batch(self, items, team):
+        """Item items[m] on the ranks of colour m (rank % team == m) alone,
+        for a team whose m-th member works on the batch's m-th item:
+        [item or None] by position, the item where this rank is of that
+        colour (collective). Team 1 is `fetch` of each item on every rank.
+
+        Over ranks: an owner of another colour first hands the item to the
+        rank of its colour in the owner's own team (o - o % team + m, the
+        same node where the team divides a node's ranks; rank m past the last
+        whole team), all of the batch's hand-overs in one exchange; then each
+        colour broadcasts its item inside its `team_comm`. The bits are the
+        owner's, verbatim, so a rank receives 1/team of what `fetch` sends."""
+        items = [int(i) for i in items]
+        if self.size == 1 or team == 1:
+            return [self.fetch(i) for i in items]
+        if len(items) > team:
+            raise ValueError(f'a batch of {len(items)} items for teams of '
+                             f'{team}')
+        empty = np.empty((0,) + self.shape)
+        roots = []
+        hops = [[] for _ in range(self.size)]
+        for m, i in enumerate(items):
+            owner = self.owner(i)
+            root = owner if owner % team == m else owner - owner % team + m
+            if root >= self.size:
+                root = m
+            roots.append(root)
+            if root != owner:
+                hops[owner].append((m, root))
+        colour = self.rank % team
+        mine = colour if colour < len(items) else None
+        held = None
+        if mine is not None and self.owner(items[mine]) == self.rank \
+                and roots[mine] == self.rank:
+            held = self.held[items[mine]]
+        if any(hops):
+            send = [empty] * self.size
+            for m, root in hops[self.rank]:
+                send[root] = self.held[items[m]]
+            shapes = [self.shape if any(root == self.rank
+                                        for _, root in hops[peer])
+                      else empty.shape for peer in range(self.size)]
+            got = exchange_blocks(send, shapes, self.comm)
+            if mine is not None and roots[mine] == self.rank and held is None:
+                held = np.ascontiguousarray(got[self.owner(items[mine])])
+            got = send = None
+        sub = team_comm(self.comm, team)
+        out = [None] * len(items)
+        if mine is not None:
+            buf = held if held is not None else np.empty(self.shape)
+            out[mine] = broadcast_rows(buf, roots[mine] // team, sub)
+        return out
 
     def zeros(self, items):
         """An `OwnedSlices` of the same layout holding zeros for the items of
@@ -543,7 +633,7 @@ def reduce_max(a, comm):
     return a
 
 
-def broadcast_rows(a, root, comm):
+def broadcast_rows(a, root, comm, reused=False):
     """Rank `root`'s C-contiguous float64 array written into every rank's `a`.
 
     The in-place broadcast of one block from the rank that owns it -- a
@@ -554,6 +644,12 @@ def broadcast_rows(a, root, comm):
     `MPI_COUNT_MAX` doubles goes in row windows, at most that many a call.
     Over several nodes every rank moves it through its staging buffer
     (`_staged`), the root's bits either way.
+
+    reused: `a` is the same memory on every call of this caller (one buffer
+    a stream refills), so the network registers it once and the Bcast goes
+    into it directly over several nodes too, without the two staging copies
+    (measured 20-28% faster at 40 MB to 1 GB over 8 nodes). A fresh array would be registered again on
+    every call, which the staging exists to avoid; leave it False there.
     """
     if comm is None or comm.Get_size() == 1:
         return a
@@ -566,7 +662,7 @@ def broadcast_rows(a, root, comm):
         part = a if len(windows) == 1 else a[w0:w1]
         if isinstance(comm, SimulatedComm):
             comm.bcast_into(part, root)
-        elif part.size and _spans_nodes(comm):
+        elif part.size and not reused and _spans_nodes(comm):
             for piece, stage in _staged(part, comm):
                 comm.Bcast(stage, root=root)
                 piece[...] = stage
@@ -631,7 +727,7 @@ def node_comm(comm):
     return comm.Split_type(_mpi().COMM_TYPE_SHARED, key=comm.Get_rank())
 
 
-def on_root_with_node_cpus(fn, comm, root=0):
+def on_root_with_node_cpus(fn, comm, root=0, interleave_memory=True):
     """fn() on rank `root` of `comm` alone, with its threads spread over the
     CPUs of every rank of `comm` on root's node while all the other ranks wait
     without spinning: fn's value on root, None on every other rank. A
@@ -640,12 +736,16 @@ def on_root_with_node_cpus(fn, comm, root=0):
     For a step that is cheaper to run once than to divide: a dense
     eigensolve that is bound by memory bandwidth gains the node's other
     memory controllers this way, and its bits do not move, since the thread
-    count stays root's own (`threads.spread_over`). The other ranks wait at a
+    count stays root's own (`threads.spread_over`). With `interleave_memory`
+    the pages fn touches first are also dealt over every memory node of the
+    node (`threads.interleaved_memory`), which no first touch by threads
+    spread over the node achieves for arrays root's main thread fills, at the
+    same bits. The other ranks wait at a
     non-blocking barrier they test every NODE_IDLE_POLL_S seconds, so no core
     of the node spins. Serially, on a world of one and on a `SimulatedComm`,
     fn() runs on root as it is.
     """
-    from src.Base.utils.parallel.threads import spread_over
+    from src.Base.utils.parallel.threads import interleaved_memory, spread_over
     if comm is None or not _genuine_mpi(comm):
         return fn() if comm is None or comm.Get_rank() == root else None
     node = _node_of(comm).comm
@@ -656,7 +756,9 @@ def on_root_with_node_cpus(fn, comm, root=0):
         masks = [m for _, m in here]
         cpus = (set().union(*masks)
                 if all(m is not None for m in masks) else None)
-        with spread_over(cpus):
+        memory = (interleaved_memory() if interleave_memory
+                  else contextlib.nullcontext())
+        with spread_over(cpus), memory:
             value = fn()
         comm.Ibarrier().Wait()
         return value
@@ -1176,6 +1278,12 @@ def n_ranks():
     return 1 if comm is None else comm.Get_size()
 
 
+def _end_process(code):
+    """End this process at once with `code`, whatever else is running in it
+    (`abort_on_exception`)."""
+    os._exit(code)
+
+
 @contextlib.contextmanager
 def abort_on_exception(comm):
     """MPI_Abort the job when an exception escapes the block on a real comm.
@@ -1183,7 +1291,11 @@ def abort_on_exception(comm):
     A rank that raises leaves the lockstep: its peers wait in a collective it
     will never enter, and at interpreter exit mpi4py's MPI_Finalize waits for
     them in turn, so the job hangs until the wall clock kills it. Here the
-    traceback is printed with the rank and `comm.Abort(1)` ends every rank.
+    traceback is printed with the rank and `comm.Abort(1)` ends every rank,
+    and then the process ends itself (`os._exit(1)`): a launcher whose
+    process manager does not tear the job down on MPI_Abort (srun with pmi2
+    under MPICH) leaves a rank that returned from Abort, or still sits in it,
+    holding its node until the wall clock.
 
     An exception raised inside the block reaches this guard's exit before it
     could reach any excepthook, so the exit is where it aborts; the
@@ -1207,8 +1319,12 @@ def abort_on_exception(comm):
                 'left a distributed region; aborting every rank\n')
             traceback.print_exception(exc_type, exc, tb, file=sys.stderr)
             sys.stderr.flush()
+            sys.stdout.flush()
         finally:
-            comm.Abort(1)
+            try:
+                comm.Abort(1)
+            finally:
+                _end_process(1)
 
     previous_sys, previous_thread = sys.excepthook, threading.excepthook
 
@@ -1639,6 +1755,54 @@ def mpi_map(fn, items, comm=None):
     return out
 
 
+def ordered_sliced_fold(windows, comm, onto):
+    """`ordered_sliced_sum` of a long run of terms, fed one window at a time:
+    the same additions in index order onto `onto`, element by element, so
+    the same bits, while a rank holds one window's terms, not all of them.
+
+    windows: an iterable of (terms, owners), each a run of consecutive
+    indices in order: owners[j] the rank holding the run's j-th term, terms
+    {j: array} this rank's. Every rank iterates the same windows (one
+    exchange each). `onto` is the same on every rank (zeros, for a sum from
+    zero); each rank keeps its slice of the running sum between windows, and
+    the slices are gathered once at the end. Serially it is the terms' own
+    sum in order onto `onto`."""
+    if comm is None or comm.Get_size() == 1:
+        total = np.array(onto, dtype=np.float64, order='C', copy=True)
+        for terms, owners in windows:
+            for j in range(len(owners)):
+                total += terms[j]
+        return total
+    size, rank = comm.Get_size(), comm.Get_rank()
+    shape = tuple(np.shape(onto))
+    n = int(np.prod(shape, dtype=np.int64))
+    cuts = [contiguous_block(n, s, size) for s in range(size)]
+    c0, c1 = cuts[rank]
+    total = np.array(np.ravel(np.asarray(onto, dtype=np.float64))[c0:c1],
+                     copy=True)
+    for terms, owners in windows:
+        owners = [int(o) for o in owners]
+        rows = [np.ravel(np.asarray(terms[j], dtype=np.float64))
+                for j, owner in enumerate(owners) if owner == rank]
+        send = [np.array([row[a:b] for row in rows],
+                         dtype=np.float64).reshape(len(rows), b - a)
+                for a, b in cuts]
+        rows = None
+        counts = [owners.count(r) for r in range(size)]
+        got = exchange_blocks(send, [(counts[r], c1 - c0)
+                                     for r in range(size)], comm)
+        send = None
+        nth = [0] * size
+        for owner in owners:
+            total += got[owner][nth[owner]]
+            nth[owner] += 1
+        got = None
+    out = np.zeros(n)
+    out[c0:c1] = total
+    allgather_ranges(out.reshape(n, 1), [[cut] for cut in cuts], comm)
+    return out.reshape(shape)
+
+
 def ordered_sliced_sum(terms, owners, comm, onto, root=None):
     """`ordered_chain_sum`'s sum, to the bit, in two collectives instead of
     one hand-over per change of owner.
@@ -1700,3 +1864,59 @@ def ordered_sliced_sum(terms, owners, comm, onto, root=None):
     if rank != root:
         return None
     return np.concatenate(pieces).reshape(shape)
+
+
+def claimed(order, comm):
+    """The items of `order` this rank takes, in the order it takes them:
+    whenever a rank is free it claims the next unclaimed item (an atomic
+    counter on rank 0: a one-sided fetch-and-add under MPI, a locked counter
+    among simulated ranks), so ranks whose items ran short take more. Which
+    rank takes an item depends on timing: a caller gathers per-item results
+    verbatim and combines them in item order, so its result does not.
+
+    Collective where it starts and where every rank has run out of items;
+    the caller consumes the whole generator on every rank. Serially it is
+    `order` itself.
+    """
+    order = list(order)
+    if comm is None or comm.Get_size() == 1:
+        yield from order
+        return
+    rank = comm.Get_rank()
+    if isinstance(comm, SimulatedComm):
+        counter = comm.allgather({'next': 0, 'lock': threading.Lock()}
+                                 if rank == 0 else None)[0]
+
+        def take():
+            with counter['lock']:
+                i = counter['next']
+                counter['next'] += 1
+            return i
+
+        def free():
+            comm.allgather(None)
+    else:
+        MPI = _mpi()
+        win = MPI.Win.Allocate(8 if rank == 0 else 0, 8, comm=comm)
+        if rank == 0:
+            win.Lock(0)
+            win.Put(np.zeros(1, dtype=np.int64), 0)
+            win.Unlock(0)
+        comm.Barrier()
+        win.Lock_all()
+        one, got = np.ones(1, dtype=np.int64), np.empty(1, dtype=np.int64)
+
+        def take():
+            win.Fetch_and_op(one, got, 0, 0, MPI.SUM)
+            win.Flush(0)
+            return int(got[0])
+
+        def free():
+            win.Unlock_all()
+            win.Free()
+    while True:
+        i = take()
+        if i >= len(order):
+            break
+        yield order[i]
+    free()

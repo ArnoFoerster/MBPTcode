@@ -24,13 +24,13 @@ live on the vibrational modes only. A vibrationally relaxed excited state is
 probed at its own minimum, so evaluate there when the frequency is meant to
 be compared with a measured one.
 """
-import warnings
-
 import numpy as np
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (HARTREE_TO_CM, HESSIAN_FD_ASYMMETRY_TOL,
                                          NUCLEAR_FD_STEP)
 from src.Base.geometry.geometry import displaced
+from src.Base.utils.finite_difference import central_differences
 from src.properties.hessian import HessianAsymmetric, ladder_ratios
 from src.gradients.surface import evaluate
 
@@ -100,9 +100,6 @@ def mode_hessian(surface, mol, omega, modes, masses, selected,
     """
     selected = [int(k) for k in selected]
     hs = [mode_step(modes[:, k], masses, step) for k in selected]
-    jobs = [(i, sign) for i in range(len(selected)) for sign in (+1, -1)]
-    runner = map if map_fn is None else map_fn
-
     def one(job):
         i, sign = job
         k = selected[i]
@@ -113,11 +110,12 @@ def mode_hessian(surface, mol, omega, modes, masses, selected,
             print(f'  [mode {k:3d} {"+" if sign > 0 else "-"}] '
                   f'E {energy:.10f}  |g|max {np.abs(grad).max():.3e}',
                   flush=True)
-        return job, mode_gradient(grad, modes, masses)
+        return mode_gradient(grad, modes, masses)
 
-    projected = dict(runner(one, jobs))
-    rows = np.array([(projected[(i, +1)] - projected[(i, -1)]) / (2.0 * hs[i])
-                     for i in range(len(selected))])
+    rows, projected = central_differences(
+        one, range(len(selected)), hs,
+        runner=map if map_fn is None else map_fn)
+    rows = np.array(rows)
     block_raw = rows[:, selected]
     asymmetry = float(np.abs(block_raw - block_raw.T).max())
     scale = max(float(np.abs(block_raw).max()), 1e-30)
@@ -129,8 +127,7 @@ def mode_hessian(surface, mol, omega, modes, masses, selected,
                 f'than curvature at this step. Check the gradient reproducibility '
                 f'at this geometry, or take a larger step through '
                 f'`frequency_ladder`; the block is kept, symmetrized, and flagged')
-        flags.append({'flag': 'hessian_asymmetric', 'message': text})
-        warnings.warn(text, HessianAsymmetric, stacklevel=2)
+        flag('hessian_asymmetric', text, HessianAsymmetric, into=flags)
     block = 0.5 * (block_raw + block_raw.T)
     lam, vec = np.linalg.eigh(block)
     freq = np.sign(lam) * np.sqrt(np.abs(lam))
@@ -154,7 +151,7 @@ def mode_hessian(surface, mol, omega, modes, masses, selected,
             'asymmetry': asymmetry,
             'hessian_asymmetric': bool(flags), 'flags': flags,
             'steps': np.asarray(hs),
-            'gradients': len(jobs)}
+            'gradients': len(projected)}
 
 
 def frequency_ladder(surface, mol, omega, modes, masses, selected,

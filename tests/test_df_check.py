@@ -28,7 +28,7 @@ def declaration(out):
             '--refreeze', '0', '--saddle-check', '0', '--df-check', '1',
             '--hessian', 'analytic-df', '--relaxed-solvation', 'equilibrium',
             '--span', 'full', '--manifold-gaps', 'stacked',
-            '--qp-states', 'admitted', '--out', str(out)]
+            '--qp-states', 'admitted', '--recipe', 'none', '--out', str(out)]
     return declaration_of(parser().parse_args(argv))
 
 
