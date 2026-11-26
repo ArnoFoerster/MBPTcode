@@ -37,6 +37,7 @@ from pyscf import __version__ as pyscf_version
 from src.Base import progress
 from src.Base.basis.ri_fallback import paired_auxbasis, paired_jk_auxbasis
 from src.Base.numerical_flags import flag
+from src.Base.factorization.isdf_exchange_guard import guard_exchange
 from src.Base.numerics.constants import (CONVENTION_SPAN_MIN, ISDF_TEST_SETS,
                                          SCF_NEWTON_FINISH_FROM,
                                          SOLVENT_RI_RESIDUAL_MAX)
@@ -590,7 +591,12 @@ def mean_field_factory(reference, numerics, max_memory, histories, finish,
     every SCF in the span of the n_kept largest overlap eigenvectors counted
     at that cut (`span_confined`); n_kept None is the full basis.
     converge False returns the mean field configured and not run: a scheme-B
-    state model converges it in each set of charges itself.
+    state model converges it in each set of charges itself. An ISDF-K mean
+    field it ran is checked against density-fitted exchange at its own density
+    (`isdf_exchange_guard.guard_exchange`, the record on its history): a large
+    offset is flagged, an unphysical state raises `ISDFExchangeCollapse`.
+    Where the surface converges the SCF over ranks, `converged_factory` takes
+    the same check after it.
     """
     scf = numerics.scf
     route = scf.route
@@ -644,6 +650,12 @@ def mean_field_factory(reference, numerics, max_memory, histories, finish,
                  f'SCF did not converge in {mf.max_cycle} cycles; '
                  f'the run carries on and the stage record is flagged',
                  SCFNotConverged, stacklevel=2)
+        if route != 'df':
+            # an ISDF-K state the fitted operator alone holds is refused, a
+            # large exchange offset flagged (`isdf_exchange_guard`); run on
+            # an unconverged SCF too, where a collapse is likeliest
+            history.isdf_exchange = guard_exchange(
+                mf, first_dm=history.first_dm)
         return mf
 
     return build

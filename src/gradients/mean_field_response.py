@@ -110,18 +110,20 @@ def fock_partial_Y(mf, gamma, nocc, environment=True):
 
 
 def solve_lambda(mf, Y_E, nocc, numerics, verbose=False,
-                 environment=True, flags=None):
+                 environment=True, flags=None, free=None):
     """Symmetric zero-diagonal Lambda with antisym(Y_E + Y[Lambda]) = 0.
 
     The cubic route's entry to `solve_orbital_multipliers`: the matvec is
     `fock_partial_Y` -- a Coulomb and an exchange build -- instead of the
     four-index tensor, and the orbital energies come from the mean field.
     numerics: the run's `Numerics` (the solve's tolerances), required;
-    flags: a list a solve left short appends its flag to (`multipliers`).
+    flags: a list a solve left short appends its flag to (`multipliers`);
+    free: the pairs solved (`solve_orbital_multipliers`), None every pair.
     """
     return solve_orbital_multipliers(
         lambda Lam: fock_partial_Y(mf, Lam, nocc, environment=environment),
-        Y_E, mf.mo_energy, numerics=numerics, verbose=verbose, flags=flags)
+        Y_E, mf.mo_energy, numerics=numerics, verbose=verbose, flags=flags,
+        free=free)
 
 
 def reaction_field_skeleton(mf, gamma):
@@ -303,7 +305,7 @@ def fock_partial_of(eps_bar):
 
 
 def eps_chain_gradient(mf, eps_bar, nocc, Y_extra=None, verbose=False, *,
-                       numerics, pending=None, multiplier=None):
+                       numerics, pending=None, multiplier=None, free=None):
     """(natm, 3) of sum_pq gamma_pq dF_pq/dR, with no norb^4 tensor anywhere.
 
     The dense engine's Lagrangian, rebuilt on Coulomb/exchange builds. Fold the
@@ -319,14 +321,17 @@ def eps_chain_gradient(mf, eps_bar, nocc, Y_extra=None, verbose=False, *,
     multiplier: a `SolvedMultiplier` of an earlier solve (a relaxed density
         of the same target); taken where it serves this right-hand side,
         else Lambda is solved here.
+    free: the pairs the multiplier solve solves (`solve_orbital_multipliers`);
+        the others keep Lambda at zero. None solves every pair.
     """
     gamma = fock_partial_of(eps_bar)
     Y_E = fock_partial_Y(mf, gamma, nocc)
     if Y_extra is not None:
         Y_E = Y_E + Y_extra
     solved = (multiplier.lam, multiplier.res) if (
-        multiplier is not None and multiplier.serves(mf, Y_E)) else solve_lambda(
-            mf, Y_E, nocc, numerics, verbose=verbose)
+        multiplier is not None and free is None
+        and multiplier.serves(mf, Y_E)) else solve_lambda(
+            mf, Y_E, nocc, numerics, verbose=verbose, free=free)
     c = close_lagrangian(lambda Lam: fock_partial_Y(mf, Lam, nocc), Y_E,
                          mf.mo_energy, gamma, numerics=numerics, verbose=verbose,
                          solved=solved)

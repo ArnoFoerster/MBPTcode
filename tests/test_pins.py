@@ -19,7 +19,9 @@ from tests.pins import (PIN_CROSS_BLAS_BARS, align_signs, assert_pin,
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PIN_FILES = (REPO / 'tests' / 'one_fit_pins.json',
-             REPO / 'tests' / 'baseline_forward_routes.json')
+             REPO / 'tests' / 'baseline_forward_routes.json',
+             REPO / 'tests' / 'data' / 'ip_ucc_pins.json',
+             REPO / 'tests' / 'data' / 'dyson_ucc_pins.json')
 #: A total energy of the size the pins hold, Ha.
 E_PIN = -76.02784961778849
 

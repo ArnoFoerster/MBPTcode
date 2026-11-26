@@ -276,6 +276,11 @@ def add_policies(ap):
                     help="where the T1 walk starts: 's1' the S1 minimum on "
                          "the S1 walk's Hessian (run s1 first), 'r0' R0, "
                          'nudged as the S1 walk is, with no S1 walk')
+    ap.add_argument('--hold-point-group', action='store_true',
+                    help='hold every excited walk in the point group of its '
+                         'start: symmetric nudge and force, so the state '
+                         'keeps its irrep (for a minimum that keeps the '
+                         'group; refused with --saddle-check 1)')
     ap.add_argument('--properties', default='all', choices=PROPERTY_SETS,
                     help="what the vertical stage and the walks' minima "
                          "compute besides the energies: 'all' (every "
@@ -807,7 +812,8 @@ def policies_of(args):
                           else ExternalHessian.of(args.hessian_file)),
         tda_t1_minimum=(None if args.tda_t1_minimum is None else TdaMinimum(
             xyz_atoms(pathlib.Path(args.tda_t1_minimum).read_text()))),
-        r0=args.r0, properties=args.properties, t1_start=args.t1_start)
+        r0=args.r0, properties=args.properties, t1_start=args.t1_start,
+        hold_point_group=args.hold_point_group)
 
 
 def qp_states_of(args):

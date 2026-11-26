@@ -151,7 +151,8 @@ def integral_gradient(mol, factors, B_bar):
 
 
 def df_nuclear_gradient(mol, mf, factors, eps_bar, B_bar, *, numerics,
-                        y_extra=None, g_extra=None, multiplier=None):
+                        y_extra=None, g_extra=None, multiplier=None,
+                        free=None):
     """(natm, 3) gradient from adjoints on (eps, B), with diagnostics: the
     orbital branch through the one Lagrangian every chain closes
     (`eps_chain_gradient`), the three- and two-centre branches here.
@@ -161,7 +162,8 @@ def df_nuclear_gradient(mol, mf, factors, eps_bar, B_bar, *, numerics,
     orbital-rotation gradient of a term that is no function of the factors,
     joining Y before the multiplier solve, and that term's own skeleton.
     multiplier: a `SolvedMultiplier` of a relaxed density of the same
-    target. The assembly is one `one_fit_adjoint` window on `mf`, as the
+    target. free: the pairs the multiplier solve solves (`eps_chain_gradient`).
+    The assembly is one `one_fit_adjoint` window on `mf`, as the
     separable chain's: every skeleton channel a term held in it (the static
     Sigma_x - v_xc's grid term among them) is evaluated here.
     """
@@ -172,7 +174,7 @@ def df_nuclear_gradient(mol, mf, factors, eps_bar, B_bar, *, numerics,
     with one_fit_adjoint(mf) as pending:
         g_orb, diags = eps_chain_gradient(mf, eps_bar, nocc, Y_extra=y,
                                           numerics=numerics, pending=pending,
-                                          multiplier=multiplier)
+                                          multiplier=multiplier, free=free)
         g_orb = g_orb + held_skeletons(mf, pending)
         if g_extra is not None:
             g_orb = g_orb + g_extra

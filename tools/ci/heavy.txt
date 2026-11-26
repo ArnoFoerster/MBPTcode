@@ -30,3 +30,4 @@ pytest test_adc4_scale_walls_full.py  # complete setting of the ADC(4) memory-wa
 pytest test_photophysics_scheme_b_restart.py  # a scheme-B T1 walk stopped and resumed on formaldehyde/cc-pVDZ in toluene, about 41 minutes on a cluster node
 pytest test_scheme_b_resume_restores_surface.py  # a scheme-B walk resumed in another process restores its surface from the checkpoint record, about 58 minutes on a workstation
 pytest test_qp_offdiagonal_window_fd.py
+pytest test_ip_ucc_water.py  # ~37 min on one workstation: the water oracle at M=2..4

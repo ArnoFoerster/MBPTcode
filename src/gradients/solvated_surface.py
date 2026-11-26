@@ -135,7 +135,7 @@ from src.Base.numerics.constants import LOOP_TIED_Q_FLOOR
 from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import record_class
 from src.environments import solvation_loop as sl
-from src.gradients.surface import PotentialEnergySurface
+from src.gradients.surface import PotentialEnergySurface, adopt_admitted
 
 
 class SolvatedSurface(PotentialEnergySurface):
@@ -445,6 +445,17 @@ class SolvatedSurface(PotentialEnergySurface):
             self.last = None
         return got
 
+    def lose_qp_branches(self, mol):
+        """The followed branches the state model built last lost at `mol`,
+        recorded (gradients.surface.lose_qp_branches); none for a model
+        without them. The surface evaluates its next geometry afresh."""
+        state = None if self.last is None else self.last['state']
+        lose = getattr(state, 'lose_qp_branches', None)
+        got = [] if lose is None else lose(mol)
+        if got:
+            self.last = None
+        return got
+
     def confirm(self, mol):
         """Flags that the walk's converged geometry `mol` is not on the state
         followed (gradients.surface.confirm): the state model's
@@ -567,6 +578,10 @@ class SolvatedSurface(PotentialEnergySurface):
         mf0.converged = True
         chain = record_class(held['class']).from_record(
             held, state.mol, _no_scf, environment=state.environment, mf=mf0)
+        # a record older than the flag takes the replaced chain's: whether
+        # its set is an admitted one (`adopt_admitted`)
+        adopt_admitted(chain, getattr(getattr(state, 'chain', None),
+                                      'qp_low_weight_outside', None))
         state.chain, state._owns_chain = chain, False
         self._surface_key = chain
         self._restoring = None

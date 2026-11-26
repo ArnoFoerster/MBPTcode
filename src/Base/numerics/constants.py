@@ -815,6 +815,13 @@ SOP_FIT_RCOND = 1e-12
 # to M: thioformaldehyde's HOMO-1 quasiparticle sits 0.038 meV from the
 # contour at 64 points.
 SOP_POLE_MERGE_TOL = 1e-3
+# Factor by which a group's common-pole fit loosens the merge tolerance while
+# its pole basis is worse conditioned than its log-spaced start's
+# (`group_poles`). Poles a few percent apart are not resolved on the
+# imaginary-frequency grid: the union of acetaldehyde's pair's own fits has a
+# condition number of 4.6e17, where the fit's pseudoinverse truncates by
+# round-off and the force misses its finite difference by 1e-7.
+SOP_GROUP_MERGE_STEP = 1.25
 
 # Auxiliary poles by default, set by the gradient rather than the energy: the
 # energy is converged at 8 and the derivative needs 12.
@@ -951,6 +958,16 @@ ORBITAL_MULTIPLIER_MAX_ITER = 3000
 # the equation cannot determine. The pair is projected out of the solve; its
 # right-hand side must vanish by symmetry and is asserted to.
 ORBITAL_MULTIPLIER_DEGENERACY_TOL = 1e-8
+
+# Two orbital energies closer than this are one degenerate pair to a derivative
+# coupling between excited states (`orbital_coupling.coupling_degenerate_pairs`):
+# both of its terms hold the pair's rotation at zero, the interstate element's
+# multiplier solve and the configuration term alike, since a canonical rotation
+# there divides numerical noise by numerical noise. Above the splitting the XC
+# grid gives a symmetry-degenerate pair (up to about 2e-6 Ha on s-triazine and
+# benzene, PBE0, cc-pVDZ and aug-cc-pVDZ, grid level 4) and below the closest
+# gap between orbitals of different energy measured there (about 1e-5 Ha).
+COUPLING_DEGENERACY_TOL = 1e-5
 
 # Acceptance threshold on the converged residual, relative to max(1, |rhs|).
 # It guards against a silently wrong Lagrangian: an lgmres that stagnates
@@ -1486,6 +1503,18 @@ REFREEZE_MAX_PASSES = 4
 START_NUDGE_BOHR = 0.02
 START_NUDGE_SEED = 1729
 
+# A walk held in its start's point group (`Base.geometry.point_group`) detects
+# the group at HOLD_POINT_GROUP_TOL_BOHR: pyscf's own detection tolerance
+# (1e-5 Bohr), ten times looser, so a start written to five decimals in
+# Angstrom is still found in its group and then symmetrized onto it exactly.
+HOLD_POINT_GROUP_TOL_BOHR = 1e-4
+# A followed root in a held walk is of one irrep when every character of its
+# transition density under the held operations has |chi| at least
+# HOLD_IRREP_PURITY_MIN: 1 at a symmetric geometry up to rounding, so 0.9
+# only tolerates a geometry the projection holds to 1e-10 Bohr; a root below
+# it has left the walk's irrep (or mixed out of it).
+HOLD_IRREP_PURITY_MIN = 0.9
+
 # Conformer search over the soft torsions of a twisted emitter.
 # A bond is drawn when the internuclear distance is within this factor of the
 # sum of the two covalent radii.
@@ -1908,6 +1937,40 @@ ISDF_JK_CHECK_TOL = 1e-3
 # not from what the process holds at the moment, so one input always takes one
 # mode; rank 0's decision.
 ISDF_SCF_KERNEL_MEMORY_FRACTION = 0.33
+
+# The exchange guard after every converged ISDF-K SCF (`isdf_exchange_guard`):
+# dE_x = E_x(ISDF-K) - E_x(DF on the same -jkfit set) at the final density,
+# one density-fitted K build. Measured, PBE0/def2-TZVPP: healthy SCFs sit at
+# 0.01 mHa (thiophosgene), -0.23 mHa (selenoformaldehyde, shipped Se row) and
+# -1.8 mHa (a denser constructed Se row); the variational collapse of
+# selenoformaldehyde, where the SCF fills near-null overlap directions in which
+# the fitted K is up to 11x the density-fitted one, sits at +68 mHa to -200 Ha,
+# some of it with the SCF flagged converged. Above WARN: warned and flagged
+# 'isdf_exchange_offset'. Ha.
+ISDF_EXCHANGE_OFFSET_WARN = 2e-3
+
+# The refusal of the same guard: the state is unphysical, and the SCF fails
+# (`ISDFExchangeCollapse`, a StepFailed a walk catches), when the fitted
+# exchange at the converged density overshoots the density-fitted one by more
+# than this fraction, |tr(D K_ISDF) - tr(D K_DF)| / tr(D K_DF). Relative, so
+# the bar does not tighten with the size of the molecule. Measured: healthy SCFs
+# <= 1e-4; a coarse 200-point AO-product fit on formaldehyde/cc-pVDZ 1.2%
+# (warned and flagged, not refused); selenoformaldehyde's bad unconverged
+# state 0.4%; its collapsed one +1000%.
+ISDF_EXCHANGE_OVERSHOOT_REFUSE = 0.05
+
+# The second guard signal, on every ISDF-K SCF the guard sees: the largest population
+# of the density in an overlap eigenvector direction whose eigenvalue is below
+# ISDF_NULL_OVERLAP_CUT (s_u u^T D u, at most 2 for a closed shell). Measured on
+# selenoformaldehyde/def2-TZVPP (two such directions, S_min 6.2e-4): 2e-4 in the
+# guess, 2e-5 converged on DF; a collapsed ISDF-K state fills them (density
+# matrix elements ~1/S_min). Where the final value is both GROWTH x the first
+# cycle's and above FLOOR the SCF fails (`ISDFExchangeCollapse`): the density
+# sits where the fit is worst. The floor keeps a guess of 1e-6 from refusing
+# 1e-5.
+ISDF_NULL_OVERLAP_CUT = 1e-3
+ISDF_NULL_POPULATION_GROWTH = 10.0
+ISDF_NULL_POPULATION_FLOOR = 1e-2
 
 # The serial ISDFJK's row block when `layout.block` is None: the Hadamard
 # argument and, factored, the rebuilt Z rows (2 x b x M doubles) take
@@ -3294,3 +3357,57 @@ PROGRESS_FIRST_SECONDS = 60.0
 PROGRESS_EVERY_SECONDS = 300.0
 PROGRESS_MAX_LINES = 20
 PROGRESS_POLL_SECONDS = 5.0
+
+# IP-UCC (`SingleReference.CC.ucc`): the projective ground state stops when
+# max |residual| (Hartree) is below UCC_CONV_TOL, by quasi-Newton steps with a
+# DIIS space of UCC_DIIS_SPACE vectors in at most UCC_MAX_CYCLE iterations; a
+# cation root is converged at residual norm UCC_ROOT_RESIDUAL_TOL and
+# eigenvalue change UCC_ROOT_EIG_TOL (Hartree), within UCC_ROOT_MAX_CYCLE
+# Davidson iterations on at most UCC_ROOT_MAX_SUBSPACE trial vectors; an M_s
+# sector of at most UCC_DENSE_LIMIT determinants is diagonalized densely.
+UCC_CONV_TOL = 1e-10
+UCC_MAX_CYCLE = 300
+UCC_DIIS_SPACE = 8
+UCC_ROOT_RESIDUAL_TOL = 1e-7
+UCC_ROOT_EIG_TOL = 1e-12
+UCC_ROOT_MAX_CYCLE = 200
+UCC_ROOT_MAX_SUBSPACE = 40
+UCC_DENSE_LIMIT = 40
+# Dyson-form UCC: the smallest admissible eigenvalue of the satellite metric 1 - S^T S after the satellites are
+# orthogonalized to the orbital vectors (Loewdin); below it an orbital vector lies in the span of the satellites.
+UCC_LOWDIN_FLOOR = 1e-10
+# Below UCC_LOWDIN_SERIES_S2 the Loewdin factor ((1 - s^2)^(-1/2) - 1) / s^2 is taken from its series 1/2 + 3/8 s^2,
+# whose O(s^4) error is far below round-off there (the closed form loses digits as s^2 -> 0).
+UCC_LOWDIN_SERIES_S2 = 1e-8
+# Dyson-form UCC keeps the orbital-satellite overlaps S and couplings U as dense n x n_satellite rows: above
+# UCC_DYSON_ROW_LIMIT elements (8 bytes each, two such matrices plus their unpacked spin blocks while they are built)
+# a system is refused, since the matrix-free products that larger satellite spaces need are not built.
+UCC_DYSON_ROW_LIMIT = 50_000_000
+# Folded UCC self-energy (`SingleReference.CC.ucc.folded`): block Lanczos from the primary unit vectors in at most
+# UCC_FOLD_MAX_STEPS blocks; a Krylov direction whose singular value is below UCC_FOLD_DEFLATION_TOL times the
+# largest of its block is dropped (an invariant subspace); every UCC_FOLD_CHECK_EVERY blocks the roots with weight
+# above UCC_FOLD_WEIGHT_MIN are compared with the Ritz values of the previous check, and the run stops when each lies
+# within UCC_FOLD_ROOT_TOL (Ha) of one and H_eff(i nu) on UCC_FOLD_CHECK_NU_HA (first, last, count; Ha,
+# log-spaced) moves less than UCC_FOLD_SIGMA_TOL (Ha) per element.
+UCC_FOLD_MAX_STEPS = 400
+UCC_FOLD_DEFLATION_TOL = 1e-10
+UCC_FOLD_CHECK_EVERY = 5
+UCC_FOLD_WEIGHT_MIN = 0.1
+UCC_FOLD_ROOT_TOL = 1e-10
+UCC_FOLD_CHECK_NU_HA = (1e-2, 1e2, 16)
+UCC_FOLD_SIGMA_TOL = 1e-9
+# Diagonal roots of the fold (PoleForm.diagonal_root): poles whose squared residue on the orbital is below
+# UCC_FOLD_RESIDUE_FLOOR times the largest are dropped from the secular equation; every interval between neighbouring
+# poles within UCC_FOLD_DIAG_WINDOW_HA of the static energy is bracketed (an inner-valence line in a dense satellite
+# band lies many intervals away), by UCC_FOLD_DIAG_BISECT_STEPS halvings with the secular sums in blocks of at most
+# UCC_FOLD_DIAG_BLOCK (interval x pole) elements, and the UCC_FOLD_DIAG_REFINE roots of largest weight are refined to
+# UCC_FOLD_ROOT_TOL; poles closer than UCC_FOLD_POLE_MERGE_TOL (Ha) are one pole (symmetry partners).
+UCC_FOLD_RESIDUE_FLOOR = 1e-14
+UCC_FOLD_DIAG_WINDOW_HA = 1.0
+UCC_FOLD_DIAG_REFINE = 4
+UCC_FOLD_DIAG_BISECT_STEPS = 30
+UCC_FOLD_DIAG_BLOCK = 2 ** 22
+UCC_FOLD_POLE_MERGE_TOL = 1e-12
+# A diagonal root holding less than UCC_FOLD_DIAG_Z_MIN of its orbital after the window is searched sends the search to
+# every interval between the poles, and is flagged if no heavier root is found there.
+UCC_FOLD_DIAG_Z_MIN = 0.5

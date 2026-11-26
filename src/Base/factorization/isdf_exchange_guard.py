@@ -1,0 +1,169 @@
+"""The exchange guard of an ISDF-K mean field: is the converged state a state
+of the fitted operator alone?
+
+An ISDF-K exchange operator is positive semidefinite by construction
+(K = X^T [Z .* (X D X^T)] X with Z = M^T V M), but it is not bounded by the
+exact one. In the directions its fit resolves worst it can be several times
+too large, and a variational SCF finds them: on selenoformaldehyde at
+def2-TZVPP the SCF fills the two near-null overlap directions (S_min 6.2e-4),
+where tr(D K_ISDF) is 11x tr(D K_DF), and lands up to 200 Ha below the
+density-fitted energy, sometimes with pyscf reporting convergence. Nothing in
+the SCF itself sees it.
+
+Two checks of the final density, both recorded on the SCF's history, run
+after the serial SCF of the chain's factory and after the SCF the surface
+converges over ranks (`reference_mean_field.converged_factory`):
+
+  `exchange_offset`  E_x(ISDF-K) - E_x(DF) with K density-fitted on the same
+                     auxiliary set, one K build. Above
+                     ISDF_EXCHANGE_OFFSET_WARN it is warned about and flagged
+                     'isdf_exchange_offset' (inaccurate numerics).
+  `null_population`  the largest population of the density in an overlap
+                     direction below ISDF_NULL_OVERLAP_CUT, recorded beside
+                     the first cycle's.
+
+The state is refused, the SCF failing with `ISDFExchangeCollapse` (a
+`StepFailed`: a walk treats it as a failed SCF), where the fitted exchange
+overshoots the density-fitted one by more than ISDF_EXCHANGE_OVERSHOOT_REFUSE
+of it, or where the null population grew ISDF_NULL_POPULATION_GROWTH-fold
+past ISDF_NULL_POPULATION_FLOOR: a wrong state, not inaccurate numerics.
+"""
+import time
+
+import numpy as np
+from pyscf import df
+
+from src.Base.numerical_flags import flag
+from src.Base.numerics.constants import (ISDF_EXCHANGE_OFFSET_WARN,
+                                         ISDF_EXCHANGE_OVERSHOOT_REFUSE,
+                                         ISDF_NULL_OVERLAP_CUT,
+                                         ISDF_NULL_POPULATION_FLOOR,
+                                         ISDF_NULL_POPULATION_GROWTH)
+from src.Base.step_failed import StepFailed
+from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
+
+
+class ISDFExchangeOffset(RuntimeWarning):
+    """An ISDF-K mean field whose exchange energy at its own density is more
+    than ISDF_EXCHANGE_OFFSET_WARN from the density-fitted one."""
+
+
+class ISDFExchangeCollapse(StepFailed):
+    """An ISDF-K SCF that converged to a state of the fitted operator alone:
+    its exchange tr(DK) overshoots the density-fitted one at the same density
+    by more than ISDF_EXCHANGE_OVERSHOOT_REFUSE, or its density filled a
+    near-null overlap direction."""
+
+
+def isdf_exchange(mf):
+    """The ISDF-K handle of `mf`, or None for any other exchange."""
+    from src.Base.factorization.isdf_jk import ISDFJK
+    w = getattr(mf, 'with_df', None)
+    return w if isinstance(w, ISDFJK) else None
+
+
+def exchange_offset(mf, dm, reference=None):
+    """{'dE_x', 'trDK_isdf', 'trDK_df', 'seconds', 'ranks', 'df_on'}:
+    E_x(ISDF-K) - E_x(DF) of the closed-shell density `dm` (Ha), K
+    density-fitted on the ISDF handle's own auxiliary set (`reference`: a
+    pyscf DF object to use instead), with the hybrid and long-range exchange
+    fractions of `mf`'s functional.
+
+    Under ranks (a mean field `distributed_mean_field` converged over them)
+    the ISDF K is the distributed SCF's own, every rank taking part
+    (`distributed_fock`), and the density-fitted K is built on rank 0 alone,
+    whose record every rank then holds (`lockstep`): one decision on every
+    rank."""
+    t0 = time.perf_counter()
+    w = isdf_exchange(mf)
+    mol = mf.mol
+    comm = current_comm()
+    ranks = 1 if comm is None else comm.Get_size()
+    root = ranks == 1 or comm.Get_rank() == 0
+    if ranks > 1:
+        from src.Base.factorization.distributed_df import distributed_fock
+
+        def isdf_k(dm, om):
+            with distributed_fock(mf, build=False):
+                return mf.get_k(mol, dm, hermi=1, omega=om)
+    else:
+        def isdf_k(dm, om):
+            return w.get_jk(dm, hermi=1, with_j=False, omega=om)[1]
+    if reference is None and root:
+        reference = df.DF(mol, auxbasis=w.auxbasis)
+        reference.max_memory = getattr(mf, 'max_memory', reference.max_memory)
+    omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
+    terms = [(None, hyb)] + ([(omega, alpha - hyb)] if omega != 0 else [])
+    out = {'trDK_isdf': 0.0, 'trDK_df': 0.0, 'dE_x': 0.0}
+    for om, weight in terms:
+        if weight == 0:
+            continue
+        t_isdf = float(np.einsum('ij,ji->', dm, isdf_k(dm, om)))
+        t_df = 0.0
+        if root:
+            k_df = reference.get_jk(dm, hermi=1, with_j=False, omega=om)[1]
+            t_df = float(np.einsum('ij,ji->', dm, k_df))
+        out['trDK_isdf'] += t_isdf
+        out['trDK_df'] += t_df
+        out['dE_x'] += -0.25 * weight * (t_isdf - t_df)
+    out['seconds'] = time.perf_counter() - t0
+    out['ranks'] = ranks
+    out['df_on'] = 'rank 0' if ranks > 1 else 'serial'
+    return lockstep(out) if ranks > 1 else out
+
+
+def null_population(mol, dm, cut=None):
+    """The largest population s_u u^T D u of `dm` in an overlap eigenvector
+    direction u whose eigenvalue s_u is below `cut` (default
+    ISDF_NULL_OVERLAP_CUT); 0 where there is none."""
+    cut = ISDF_NULL_OVERLAP_CUT if cut is None else cut
+    s, u = np.linalg.eigh(mol.intor_symmetric('int1e_ovlp'))
+    keep = s < cut
+    if not keep.any():
+        return 0.0
+    return float(np.max(s[keep] * np.einsum('pu,pq,qu->u', u[:, keep], dm,
+                                            u[:, keep])))
+
+
+def guard_exchange(mf, first_dm=None, reference=None):
+    """Both checks on the converged ISDF-K mean field `mf` (module
+    docstring): the record, {} where `mf`'s exchange is not ISDF-K; raises
+    `ISDFExchangeCollapse` on a refused state. `first_dm` the density the SCF
+    started from, for the null-direction growth."""
+    if isdf_exchange(mf) is None:
+        return {}
+    dm = mf.make_rdm1()
+    if np.ndim(dm) != 2:
+        raise NotImplementedError('the ISDF-K exchange guard takes a '
+                                  'closed-shell density')
+    record = exchange_offset(mf, dm, reference=reference)
+    record['null_population'] = null_population(mf.mol, dm)
+    record['null_population_first'] = (None if first_dm is None else
+                                       null_population(mf.mol, first_dm))
+    de = abs(record['dE_x'])
+    record['overshoot'] = (abs(record['trDK_isdf'] - record['trDK_df'])
+                           / abs(record['trDK_df']))
+    first = record['null_population_first']
+    filled = (first is not None
+              and record['null_population'] > ISDF_NULL_POPULATION_FLOOR
+              and record['null_population']
+              > ISDF_NULL_POPULATION_GROWTH * first)
+    if record['overshoot'] > ISDF_EXCHANGE_OVERSHOOT_REFUSE or filled:
+        raise ISDFExchangeCollapse(
+            f'the ISDF-K SCF converged to an unphysical state: its exchange '
+            f'tr(DK) is {record["trDK_isdf"]:.4f} against {record["trDK_df"]:.4f} '
+            f'density-fitted at the same density ({100 * record["overshoot"]:.2f}%, '
+            f'bar {100 * ISDF_EXCHANGE_OVERSHOOT_REFUSE:g}%; dE_x '
+            f'{1e3 * record["dE_x"]:+.1f} mHa), the largest near-null overlap '
+            f'population {record["null_population"]:.2e}'
+            + ('' if first is None else f' ({first:.2e} at the first cycle)')
+            + '. The fitted K is too large in directions the SCF found; the '
+              'state is the fit\'s, not the functional\'s.')
+    if de > ISDF_EXCHANGE_OFFSET_WARN:
+        flag('isdf_exchange_offset',
+             f'ISDF-K exchange energy {1e3 * record["dE_x"]:+.2f} mHa from the '
+             f'density-fitted one at the converged density '
+             f'({100 * record["overshoot"]:.3f}% of tr(DK); warned above '
+             f'{1e3 * ISDF_EXCHANGE_OFFSET_WARN:g} mHa)',
+             ISDFExchangeOffset, stacklevel=2)
+    return record

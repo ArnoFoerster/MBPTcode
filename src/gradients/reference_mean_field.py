@@ -16,6 +16,8 @@ from src.Base.numerics.constants import (EVALUATION_CACHE_SIZE, SCF_GRAD_TOL,
                                          SCF_OPTIMIZATION_GRAD_TOL)
 from src.Base.factorization.distributed_df import distributed_fock, distributed_mean_field
 from src.Base.numerics.numerics import required_numerics
+from src.Base.factorization.isdf_exchange_guard import guard_exchange
+from src.Base.pyscf.scf_convergence import SCFHistory
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout, frozen_span,
                                             held_in_span, own_cut_span,
@@ -260,7 +262,9 @@ def converged_factory(scf_factory, numerics):
     the mean field must use pyscf's own DF (the split is over the rows of
     `cderi`); `distributed_mean_field` refuses any other. The settings of the
     run that act on the SCF (the layout's shared eigensolves) are read off
-    `numerics`.
+    `numerics`. An ISDF-K mean field converged here is checked against
+    density-fitted exchange at its own density as the serial factory checks
+    its own (`isdf_exchange_guard.guard_exchange`).
     """
     numerics = required_numerics(numerics, 'converged_factory')
 
@@ -268,6 +272,13 @@ def converged_factory(scf_factory, numerics):
         mf = scf_factory(mol)
         if getattr(mf, 'mo_coeff', None) is None:
             distributed_mean_field(mf, numerics=numerics)
+            # the exchange guard the serial factory runs after its own SCF
+            # (`isdf_exchange_guard`), on the SCF the ranks converged
+            history = getattr(mf, 'callback', None)
+            record = guard_exchange(
+                mf, first_dm=getattr(history, 'first_dm', None))
+            if isinstance(history, SCFHistory):
+                history.isdf_exchange = record
         return mf
 
     return build

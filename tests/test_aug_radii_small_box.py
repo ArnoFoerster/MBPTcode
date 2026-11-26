@@ -47,16 +47,22 @@ def test_outer_shells_are_the_small_box_ones(element):
     assert outer == pytest.approx(OUTER_SMALL_BOX[element], rel=1e-12)
 
 
+def small_box_stamp(row):
+    """Whether a row carries the small-box restoration stamp. A row's
+    provenance is that stamp (a string) on the restored rows, and where the
+    optimizer wrote the row, the machine it ran on (a dict)."""
+    provenance = row.get('provenance')
+    return isinstance(provenance, str) and \
+        provenance.startswith('small-box table:')
+
+
 def test_every_small_box_row_names_its_source():
     raw = json.loads(TABLE.read_text())
     assert any(r['basis'] == 'aug-cc-pvdz' and r['from'] == 'small-box table'
                for r in raw['restorations'])
-    for key, row in raw['rows'].items():
-        stamped = row.get('provenance', '').startswith('small-box table:')
-        if key.split('|')[1] != 'aug-cc-pvdz':
-            assert not stamped, key
-    stamped = [k for k, r in raw['rows'].items()
-               if r.get('provenance', '').startswith('small-box table:')]
+    stamped = [k for k, r in raw['rows'].items() if small_box_stamp(r)]
+    for key in stamped:
+        assert key.split('|')[1] == 'aug-cc-pvdz', key
     assert len(stamped) == 40
     assert set(shipped_radii()) >= set(stamped)
 

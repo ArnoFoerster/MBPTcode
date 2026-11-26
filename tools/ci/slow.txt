@@ -14,6 +14,7 @@ pytest test_bse_grid_adjoint_ranks.py
 pytest test_bse_upfolded.py
 script test_cc_polarizability.py
 pytest test_chain_record.py
+pytest test_chain_record_admitted.py
 pytest test_chain_row_fit.py
 pytest test_chain_row_fit_adjoint.py
 pytest test_chain_sliced_factors.py
@@ -25,6 +26,7 @@ pytest test_dense_qp_roots.py
 pytest test_dense_surfaces.py
 pytest test_derivative_coupling.py
 pytest test_derivative_coupling_quick.py
+pytest test_coupling_degenerate_pairs_fd.py
 pytest test_dispersion.py
 pytest test_dispersion_quick.py
 pytest test_distributed_df.py
@@ -60,6 +62,13 @@ pytest test_herzberg_teller.py
 pytest test_herzberg_teller_bse.py
 pytest test_hessian_frozen_pair_layout.py
 script test_imaginary_axis_gw.py
+pytest test_ip_ucc.py
+pytest test_ip_ucc_restricted.py
+pytest test_ip_ucc_pins.py
+pytest test_dyson_ucc.py  # ~9 min on a workstation with the modules generated (+~5 min to generate them)
+pytest test_dyson_ucc_pins.py
+pytest test_ucc_folded.py
+pytest test_ip_ucc2.py
 pytest test_isdf_fock_partial.py
 pytest test_kernel_lockstep.py
 pytest test_mean_field_force_tiles.py

@@ -348,6 +348,16 @@ class GWBSEState:
             self._last = None
         return got
 
+    def lose_qp_branches(self, mol):
+        """The chain's branches lost at `mol`, recorded
+        (`ExcitedStateChain.lose_qp_branches`); none without a chain."""
+        if self.chain is None:
+            return []
+        got = self.chain.lose_qp_branches(mol)
+        if got:
+            self._last = None
+        return got
+
     def _chain(self, mf):
         if self.chain is not None:
             return self.chain

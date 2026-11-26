@@ -330,6 +330,7 @@ pytest test_uisc_vib_stage.py
 script test_unrestricted_neon.py
 pytest test_unrestricted_reaction_field.py
 pytest test_walk_nudge.py
+pytest test_walk_held_point_group.py
 pytest test_ac_continuation_failures.py
 pytest test_adaptive_solvated_ranks.py
 pytest test_aug_radii_small_box.py
@@ -411,6 +412,9 @@ pytest test_gca_views_own_keys.py
 pytest test_geometric_step_failed_retry.py
 pytest test_walk_convention_events.py
 pytest test_walk_qp_root_switch.py
+pytest test_qp_branch_lost_to_curve.py
+pytest test_qp_followed_satellite_lost.py
+pytest test_qp_group_failure_demoted.py
 pytest test_walk_refreeze_self_consistent.py
 pytest test_ground_reads_numerics.py
 pytest test_ground_state_residual_force.py
@@ -456,6 +460,7 @@ pytest test_refrozen_walk_trust.py
 pytest test_relax_keywords.py
 pytest test_refused_qp_modes.py
 pytest test_root_following_anchor.py
+pytest test_root_following_band_rank.py
 pytest test_root_following_commit.py
 pytest test_root_following_displaced_core.py
 pytest test_root_following_refusal.py
@@ -558,6 +563,9 @@ pytest test_sigma_restricted_operator.py
 pytest test_sigma_u4_df.py
 pytest test_u3_matrix_free_operator.py
 pytest test_u_isr_order_general.py
+pytest test_ucc_cache.py
+pytest test_ucc_spin_mirrors.py
+pytest test_ucc_pole_form.py
 pytest test_union_element_terms.py
 pytest test_generated_runtime_refusals.py
 pytest test_generated_runtime_flags.py
@@ -575,10 +583,12 @@ pytest test_ao_collocation_linear_dependence.py
 pytest test_cd_root_beside_an_orbital_energy.py
 pytest test_chain_numerical_flags.py
 pytest test_coupling_refusals.py
+pytest test_coupling_degenerate_pairs.py
 pytest test_ee_ri_fold_gpu_kernels.py
 pytest test_numerical_flags_library.py
 pytest test_photophysics_e0.py
 pytest test_photophysics_numerical_flags.py
+pytest test_isdf_exchange_guard.py
 pytest test_provisional_results.py
 pytest test_qp_branch_frozen.py
 pytest test_qp_root_follows_its_branch.py

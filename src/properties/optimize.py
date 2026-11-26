@@ -72,6 +72,21 @@ A pin holds a weak quasiparticle, not a satellite: a pinned root at or
 below SOP_QP_REFIT_Z_MIN beside a quasiparticle is switched all the same,
 flagged, and the walk, which pinned that orbital already, keeps it.
 
+A QUASIPARTICLE LOST IS A CONVENTION EVENT TOO. A trial geometry where a
+followed branch has gone and no root of the orbital is a quasiparticle (the
+named flag 'qp_branch_lost_to_curve'), a pole of the frozen model having
+annihilated the root, is never walked on a satellite: the walk records the
+orbitals (`lose_qp_branches`), refuses the trial (`QPBranchLost`) and
+refreezes at the last accepted geometry, where each leaves the explicit set
+for the outside treatment, one way (`convention_refreeze`), and goes on as
+after any convention refreeze; the event is in `convention_refreezes` with
+the orbitals lost (`qp_lost`). At the walk's first evaluation, which has no
+accepted geometry to go back to, the root stands, flagged. A
+quasiparticle-Hamiltonian group that fails at a trial geometry (its Newton
+short of self-consistency, or an eigenvalue across the gap: the named flag
+'qp_group_unconverged_demoted'; an eigenvector without a quasiparticle:
+'qp_group_weak_demoted') is lost the same way, every member of it.
+
 ONE WALK, HOWEVER MANY RANKS. Inside `with distributed(comm):` every rank runs
 the walk below, and every evaluation goes through `surface.evaluate`, which
 locks the geometry to rank 0's on the way in and the energy, force and
@@ -103,6 +118,7 @@ from src.Base import progress
 from src.Base.geometry.body_frame import aligned_displacement, centred, kabsch_rotation
 from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, GEOM_OPT_CONV,
+                                         HOLD_POINT_GROUP_TOL_BOHR,
                                          GEOMETRIC_START_TOL, HARTREE_TO_EV,
                                          HARTREE_TO_MEV, REFREEZE_MAX_PASSES,
                                          REFREEZE_TOL_MEV,
@@ -120,9 +136,11 @@ from src.Base.numerics.numerics import (Numerics, require_same_identity,
                                         required_numerics, surface_numerics)
 from src.Base.step_failed import StepFailed, convention_events_handled
 from src.Base.utils.parallel.mpi_grid import lockstep
+from src.Base.geometry.point_group import held, holding
 from src.gradients.mean_field_surface import MeanFieldSurface, mean_field_force
 from src.gradients.surface_identity import force_identity
-from src.gradients.surface import evaluate, lockstep_geometry
+from src.gradients.surface import (adopt_admitted, admitted_of, evaluate,
+                                   lockstep_geometry)
 from src.gradients.surface import (commit, confirm, driven_chain, protocol_member,
                                    provides, unwrapped)
 from src.gradients.gwbse.conventions import ConventionsLost
@@ -151,6 +169,24 @@ class QPRootSwitched(StepFailed):
         self.mol, self.messages = mol, list(messages)
         self.switches = list(switches)
         super().__init__('a quasiparticle root switched at this geometry: '
+                         + '; '.join(self.messages))
+
+
+class QPBranchLost(StepFailed):
+    """A trial geometry of a walk where a followed quasiparticle branch has
+    gone with no quasiparticle left (the named flag
+    'qp_branch_lost_to_curve'): the orbitals are recorded and the walk
+    refreezes at its last accepted geometry with each outside the explicit
+    set (module docstring). Raised by `walk_evaluate`; `mol` the trial
+    geometry, `messages` the flags', `lost` the branches recorded
+    (`lose_qp_branches`)."""
+
+    conventions = None
+
+    def __init__(self, mol, messages, lost):
+        self.mol, self.messages = mol, list(messages)
+        self.lost = list(lost)
+        super().__init__('a quasiparticle branch was lost at this geometry: '
                          + '; '.join(self.messages))
 
 
@@ -190,12 +226,23 @@ def walk_evaluate(surface, mol, trial=True):
     """surface.evaluate for a walk: a non-finite energy or force is a
     rejected step (NonFiniteEvaluation); a quasiparticle switch at a `trial`
     geometry that the surface pins is a convention event (`QPRootSwitched`),
-    one it cannot pin, or at the walk's first geometry, stands, flagged."""
+    one it cannot pin, or at the walk's first geometry, stands, flagged; so
+    is a branch lost with no quasiparticle (`QPBranchLost`).
+    In a walk held in a point group (`holding`) the force is its totally
+    symmetric part, so no step leaves the group."""
     raised = []
     # a trial step answers a convention event by a refreeze
     # (`convention_refreeze`)
     with collecting(raised), convention_events_handled(trial):
         g, e, d = evaluate(surface, mol)
+    lost = [f['message'] for f in gathered(raised)
+            if f['flag'] in ('qp_branch_lost_to_curve',
+                             'qp_group_unconverged_demoted',
+                             'qp_group_weak_demoted')]
+    if lost and trial:
+        recorded = protocol_member(surface, 'lose_qp_branches')(mol)
+        if recorded:
+            raise QPBranchLost(mol, lost, recorded)
     switched = [f['message'] for f in gathered(raised)
                 if f['flag'] == 'qp_root_switched']
     if switched and trial:
@@ -208,6 +255,9 @@ def walk_evaluate(surface, mol, trial=True):
             f'the surface returned energy {e} and a force with '
             f'{int((~np.isfinite(g)).sum())} non-finite entries'
             + (f' (flags {", ".join(names)})' if names else ''))
+    hold = held()
+    if hold is not None:
+        g = hold.project(g).reshape(np.shape(g))
     return g, e, d
 
 
@@ -379,7 +429,7 @@ def nudge_vector(coords, amplitude=START_NUDGE_BOHR, seed=START_NUDGE_SEED):
     return lockstep(d * (amplitude / largest))
 
 
-def start_nudge(surface, mol, nudge=None):
+def start_nudge(surface, mol, nudge=None, hold=None):
     """(the geometry a walk starts at, the record of how it was moved).
 
     An exactly rotation-invariant surface keeps the point group of the walk's
@@ -394,18 +444,42 @@ def start_nudge(surface, mol, nudge=None):
 
     The record keeps the amplitude, the seed, the displacement (natm, 3) in
     Bohr and its root-mean-square atomic displacement.
+
+    hold: a `HeldPointGroup` the walk is held in: `mol` is symmetrized onto
+        it and the nudge is its totally symmetric part, rescaled to the
+        amplitude, so the start keeps the group (none where that part
+        vanishes). The record names the group.
     """
     amplitude = (float(nudge) if nudge is not None
                  else START_NUDGE_BOHR if provides(surface, 'excitation') else 0.0)
+    if hold is not None:
+        mol = molecule_at(mol, hold.symmetrize(mol.atom_coords()))
     d = nudge_vector(mol.atom_coords(), amplitude)
+    if hold is not None and d.any():
+        d = symmetric_nudge(hold, mol.atom_coords(), d, amplitude)
     record = {'amplitude_bohr': amplitude, 'seed': START_NUDGE_SEED,
               'norm': 'largest atomic displacement',
               'displacement_bohr': d,
               'rms_bohr': float(np.sqrt((d ** 2).sum(axis=1).mean()))}
+    if hold is not None:
+        record['held_point_group'] = hold.record()
     if not d.any():
         record.update(amplitude_bohr=0.0, seed=None, displacement_bohr=None)
         return mol, record
     return molecule_at(mol, mol.atom_coords() + d), record
+
+
+def symmetric_nudge(hold, coords, d, amplitude):
+    """(natm, 3) Bohr: the totally symmetric part of the nudge `d` in `hold`,
+    rigid motion projected out, rescaled to `amplitude` on its largest atom;
+    zero where nothing of it is left."""
+    s = hold.project(d).ravel()
+    tr = translation_rotation_basis(np.asarray(coords, float))
+    s = (s - tr.T @ (tr @ s)).reshape(-1, 3)
+    largest = float(np.linalg.norm(s, axis=1).max())
+    if largest <= 1e-8 * np.sqrt(s.size):
+        return np.zeros_like(s)
+    return lockstep(s * (amplitude / largest))
 
 
 def saddle_test(hessian, coords, tol=SADDLE_CURVATURE_TOL):
@@ -506,7 +580,7 @@ def derived_walk(of, reason, **walk):
 
 def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
              verbose=True, nudge=None, checkpoint=None, resume=None,
-             numerics=None):
+             numerics=None, hold=None):
     """Relax `surface`'s state. Returns (mol, info).
 
     numerics: the walk's settings (`walk_numerics`: max_cycle, trust,
@@ -520,6 +594,12 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
         symmetric start can reach a symmetry-broken minimum; 0 starts
         exactly at `mol`. `info['start_nudge']` records it. The refreeze
         passes start at the previous minimum and are not nudged.
+
+    hold: a `HeldPointGroup` (`Base.geometry.point_group`) the walk is held in,
+        or None: the start is symmetrized onto it, the nudge and every force
+        are projected onto its totally symmetric displacements, the refreeze
+        passes included (`holding`), and `info['held_point_group']` records
+        the group and the largest asymmetry of the geometry the walk ends at.
 
     A trust-region quasi-Newton method: RFO step, BFGS Hessian, translations
     and rotations projected out, and steps that turn out badly -- or whose
@@ -598,12 +678,23 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
     trust_max, trust_min = walk.trust_max, walk.trust_min
     mol = surface.mol0 if mol is None else mol
     refreeze = refreeze_asked(refreeze)
-    start, nudged = start_nudge(surface, mol, nudge)
-    mol_opt, info = with_final_surface(surface, *_trust_region_walk(
-        surface, start, max_cycle, trust, trust_max, trust_min, hess_init,
-        conv, refreeze, verbose, checkpoint=checkpoint, resume=resume))
+    start, nudged = start_nudge(surface, mol, nudge, hold)
+    with holding(hold):
+        mol_opt, info = with_final_surface(surface, *_trust_region_walk(
+            surface, start, max_cycle, trust, trust_max, trust_min, hess_init,
+            conv, refreeze, verbose, checkpoint=checkpoint, resume=resume))
     info['start_nudge'] = nudged
+    held_record(info, hold, mol_opt)
     return mol_opt, info
+
+
+def held_record(info, hold, mol_opt):
+    """`info['held_point_group']`: the group a held walk was held in and the
+    largest asymmetry of its last geometry (Bohr); nothing for a walk held in
+    none."""
+    if hold is not None:
+        info['held_point_group'] = dict(
+            hold.record(), asymmetry_bohr=hold.asymmetry(mol_opt.atom_coords()))
 
 
 def convention_refreeze(surface, mol, exc):
@@ -617,6 +708,9 @@ def convention_refreeze(surface, mol, exc):
     if isinstance(exc, QPRootSwitched):
         # the same surface, the switched branches pinned at the trial
         return surface if exc.switches else None
+    if isinstance(exc, QPBranchLost):
+        # the lost orbitals leave the set at the accepted geometry
+        return surface.refreeze(mol) if exc.lost else None
     if isinstance(exc, PivotsShort):
         if not exc.factorization.ask_more_points(exc):
             return None
@@ -640,7 +734,9 @@ def start_refreeze(walk, exc):
     mixed with orbitals outside it between the keys' geometry and a nudged
     or displaced start) is refrozen where its keys are, with those orbitals
     absorbed into the group: `absorbed` is in the keys' indices, and the
-    start is then matched against the group that holds them."""
+    start is then matched against the group that holds them. A walk held
+    in a point group is not refrozen at keys further than
+    HOLD_POINT_GROUP_TOL_BOHR from it."""
     if (not isinstance(exc, (PivotsShort, ConventionsLost))
             or len(walk.convention_refreezes)
             >= WALK_CONVENTION_REFREEZES_MAX):
@@ -649,6 +745,11 @@ def start_refreeze(walk, exc):
     if lost and getattr(exc.conventions, 'key_mol', None) is None:
         return False
     at = exc.conventions.key_mol if lost else walk.mol
+    hold = held()
+    if hold is not None and hold.asymmetry(at.atom_coords()) > \
+            HOLD_POINT_GROUP_TOL_BOHR:
+        # a held walk is refrozen only where its group holds
+        return False
     rebuilt = convention_refreeze(walk.surface, at, exc)
     if rebuilt is None:
         return False
@@ -684,6 +785,10 @@ def convention_event(cycle, exc, trust, e_before, e_after, failed=None,
                         (float(e_after) - float(e_before)) * HARTREE_TO_MEV),
            'round': starts,
            'status': f'{type(exc).__name__}: {exc}', 'refrozen': failed is None}
+    lost = getattr(exc, 'lost', None)
+    if lost is not None:
+        out['qp_lost'] = [{k: e.get(k) for k in ('orbital', 'root', 'z')}
+                          for e in lost]
     if switches is not None:
         out['qp_switches'] = [
             {k: e.get(k) for k in ('orbital', 'left_root', 'left_z', 'root',
@@ -1099,10 +1204,11 @@ def _trust_region_walk(surface, mol, max_cycle, trust, trust_max, trust_min,
 def optimize_geometric(surface, mol=None, converge='GAU', coordsys='tric',
                        refreeze=0, verbose=True, workdir=None, hess_init=None,
                        nudge=None, checkpoint=None, resume=None, conv=None,
-                       numerics=None):
+                       numerics=None, hold=None):
     """Relax `surface`'s state through geomeTRIC. Returns (mol, info).
 
     nudge: the symmetry-breaking start, as in `optimize` (`start_nudge`).
+    hold: the point group the walk is held in, as in `optimize`.
 
     numerics: the walk's settings as in `optimize` (`walk_numerics`):
         geomeTRIC takes at most `max_cycle` steps and ends a walk whose
@@ -1193,12 +1299,14 @@ def optimize_geometric(surface, mol=None, converge='GAU', coordsys='tric',
     refreeze = refreeze_asked(refreeze)
     walk = walk_numerics(surface, numerics)
     criteria = geometric_criteria(converge, conv)
-    start, nudged = start_nudge(surface, mol, nudge)
-    mol_opt, info = with_final_surface(surface, *_geometric_walk(
-        surface, start, walk.max_cycle, criteria, coordsys, refreeze,
-        verbose, workdir, hess_init, checkpoint=checkpoint, resume=resume,
-        trust_min=walk.trust_min))
+    start, nudged = start_nudge(surface, mol, nudge, hold)
+    with holding(hold):
+        mol_opt, info = with_final_surface(surface, *_geometric_walk(
+            surface, start, walk.max_cycle, criteria, coordsys, refreeze,
+            verbose, workdir, hess_init, checkpoint=checkpoint, resume=resume,
+            trust_min=walk.trust_min))
     info['start_nudge'] = nudged
+    held_record(info, hold, mol_opt)
     return mol_opt, info
 
 
@@ -1822,12 +1930,15 @@ def surface_record(surface):
     return surface.to_record()
 
 
-def surface_from_record(record, mol, scf_factory, environment=None, mf=None):
+def surface_from_record(record, mol, scf_factory, environment=None, mf=None,
+                        admitted=None):
     """The surface `surface_record` wrote, rebuilt by its class's
     `from_record` on `mol`'s basis with the declaration's factory and
-    environment."""
-    return record_class(record['class']).from_record(
-        record, mol, scf_factory, environment=environment, mf=mf)
+    environment. admitted: whether its quasiparticle set is an admitted one,
+    taken only where the record is older than the records that keep it
+    (`adopt_admitted`)."""
+    return adopt_admitted(record_class(record['class']).from_record(
+        record, mol, scf_factory, environment=environment, mf=mf), admitted)
 
 
 def restored_surface(surface, record, identity=None):
@@ -1844,7 +1955,8 @@ def restored_surface(surface, record, identity=None):
         return surface
     out = surface_from_record(
         record, surface.mol0, surface.scf_factory,
-        environment=getattr(driven_chain(surface), 'environment', None))
+        environment=getattr(driven_chain(surface), 'environment', None),
+        admitted=admitted_of(surface))
     if identity is not None and surface_identity(out) != identity:
         raise RuntimeError(
             'the surface rebuilt from the checkpoint is not the one the walk '

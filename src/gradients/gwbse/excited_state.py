@@ -373,6 +373,11 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         # with the state matched at each until one is committed
         self.evaluations = GeometryCache()
         self.follow_log = []
+        # the anchored following's state beyond the committed root
+        # (`StateFollower.tracked_root`): the energy rank held in the band,
+        # the round's count of evaluations the anchor took off the step's
+        # root, and the irrep held in a point group; None until anchored
+        self.anchor_follow = None
         # each quasiparticle root kept on its branch while the largest weight
         # was elsewhere, by orbital and geometry
         # (`QuasiparticleSet._log_qp_branches`)
@@ -474,6 +479,23 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             self.evaluations.clear()
         return new
 
+    def lose_qp_branches(self, mol):
+        """The followed branches the evaluation at `mol` lost with no
+        quasiparticle left there (`qp_branch_log` entries, `lost`) and no
+        loss records yet, recorded (`FrozenConventions.lose_qp_branch`): a
+        refreeze at the walk's last accepted geometry moves each orbital
+        outside the set, and every later refreeze carries that. The
+        evaluations held are dropped. [] where `mol` lost nothing."""
+        here = geometry_hash(mol)
+        new = [e for e in self.qp_branch_log
+               if e.get('lost') and e['geometry'] == here]
+        got = set(self.conventions.lose_qp_branch(
+            [e['orbital'] for e in new]))
+        new = [e for e in new if e['orbital'] in got]
+        if new:
+            self.evaluations.clear()
+        return new
+
     @property
     def selection(self):
         """The adaptive selection of the explicit quasiparticle set
@@ -542,10 +564,13 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         conventions are anchored its own keys (`keyed_copy`), so walking one
         copy (a spin view, a root, a walk's surface) re-keys no other; before
         that the copies share them whole, so what the first forward freezes
-        is every copy's."""
+        is every copy's. The anchored following's state (`anchor_follow`:
+        band rank, crossings, held irrep) is each copy's own, so one
+        copy's band or irrep never steers another."""
         out = type(self).__new__(type(self))
         out.__dict__.update(self.__dict__)
         out.selection_owner = object()
+        out.anchor_follow = copy.deepcopy(self.__dict__.get('anchor_follow'))
         if self.conventions.anchored:
             out.conventions = self.conventions.keyed_copy()
             view = self.__dict__.get('resolved_view')
@@ -560,7 +585,8 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         `surface_of` stamped), the factorization, the conventions, the screening's
         tau grid, the reference mean field's ISDF-K pair layout and the
         root-following state (the committed and the anchor eigenvectors with
-        their orbitals, and the log), and the committed Davidson roots of the
+        their orbitals, and the log), whether the set is an admitted one
+        (`qp_low_weight_outside`), and the committed Davidson roots of the
         warm start (`DavidsonWarmStart.to_record`, None where it is off)."""
         def followed(held):
             if held is None:
@@ -585,13 +611,19 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             'follow_coords': list(self.follow_coords),
             'qp_branch_log': copy.deepcopy(self.qp_branch_log),
             'qp_hamiltonian_log': copy.deepcopy(self.qp_hamiltonian_log),
+            # whether the set is an admitted one, which alone moves a failed
+            # group, a weak group or a lost branch out: the record's
+            # resolved window no longer says so
+            'qp_low_weight_outside': bool(self.qp_low_weight_outside),
             'casida_log': copy.deepcopy(self.__dict__.get('casida_log', [])),
             'numerical_flag_log': copy.deepcopy(
                 self.__dict__.get('numerical_flag_log', [])),
             # the committed roots the next Davidson starts from, so a chain
             # read back (a resumed walk) solves as this one would
             'davidson_warm_start': (None if warm is None
-                                    else warm.to_record())}
+                                    else warm.to_record()),
+            **({} if self.__dict__.get('anchor_follow') is None
+               else {'anchor_follow': copy.deepcopy(self.anchor_follow)})}
 
     def identity(self):
         """What a force of this chain is a force of, its frozen conventions
@@ -647,8 +679,15 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         chain.follow_coords = list(record['follow_coords'])
         chain.qp_branch_log = list(record.get('qp_branch_log', []))
         chain.qp_hamiltonian_log = list(record.get('qp_hamiltonian_log', []))
+        if 'qp_low_weight_outside' in record:
+            chain.qp_low_weight_outside = bool(record['qp_low_weight_outside'])
+        else:
+            # a record written before it kept the flag: the caller that knows
+            # the surface's declaration says (`adopt_admitted`)
+            chain.qp_low_weight_unrecorded = True
         chain.casida_log = list(record.get('casida_log', []))
         chain.numerical_flag_log = list(record.get('numerical_flag_log', []))
+        chain.anchor_follow = copy.deepcopy(record.get('anchor_follow'))
         warm = record.get('davidson_warm_start', {})
         if warm is None or warm:
             chain.davidson_warm_start = (
@@ -1247,6 +1286,8 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         Orbitals a frozen group mixed with on the walk
         (`FrozenConventions.absorb`) join the explicit set and that group
         here, and every later refreeze carries them (`absorb_groups`).
+        Orbitals whose followed branch a walk lost (`lose_qp_branches`) leave
+        the set here and stay out.
         """
         # the tracked index as the starting guess; a followed state is handed
         # over as its eigenvector below
@@ -1303,6 +1344,10 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         else:
             chain.absorb_groups(carried['absorbed'])
         chain.qp_low_weight_outside = self.qp_low_weight_outside
+        if carried['lost']:
+            # one way: an orbital whose branch a walk lost leaves the set at
+            # the new reference (`QuasiparticleSet.demote_low_weight`)
+            chain.conventions.set_up(qp_lost=carried['lost'])
         return chain
 
     def absorb_groups(self, groups, tied=()):

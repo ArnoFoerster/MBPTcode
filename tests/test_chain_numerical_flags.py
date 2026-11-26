@@ -20,12 +20,12 @@ square-root adjoint reads the forward's floor.
   outside (0, 1], and a group's Newton that stops short of self-consistency
   on a finite H, keep their H and are logged in `qp_hamiltonian_log`, which
   the record carries (`qp_bookkeeping`'s and the emission record's
-  'qp_hamiltonian_warnings'); a non-finite H still refuses the step. At
-  the geometry a group's seed is frozen at, a Newton short of
-  self-consistency or an eigenvector of pole strength at or below
-  qp.sop_refit_z_min (negative, a satellite's, non-finite) is kept, warned
-  about, logged ('at_freeze') and flagged 'qp_subspace_refused', which the
-  stage record's `numerical_flags` carries. A mean
+  'qp_hamiltonian_warnings'); a non-finite H still refuses the step. A
+  group with an eigenvector of pole strength at or below qp.sop_refit_z_min
+  (negative, a satellite's, non-finite) has no quasiparticle and fails
+  (test_qp_group_failure_demoted); one holding the LUMO keeps its solve,
+  warned about, logged ('failed_kept') and flagged 'qp_group_failed_kept',
+  which the stage record's `numerical_flags` carries. A mean
   field above `scf_force_tol` under a force lands in the record's
   'scf_flags'. A matrix-free Casida solve that leaves a root the force reads
   above read_tol, or unconfirmed as the lowest, keeps its roots, warns and
@@ -219,7 +219,7 @@ class GroupChain(QuasiparticleSet):
         return np.array([1.0])
 
     def _group_newton(self, group, e0, amp, d, roots, of=None):
-        return np.diag([-0.5, 0.2]), 3
+        return np.diag([0.25, 0.6]), 3
 
 
 def test_a_group_of_z_outside_keeps_its_h_and_is_logged(monkeypatch):
@@ -314,14 +314,6 @@ def test_a_newton_short_at_its_freeze_is_kept_and_reported(monkeypatch):
     assert chain._group_converged is False
 
 
-class ShortChain(GroupChain):
-    """A group whose Newton ended short of self-consistency."""
-
-    def _group_newton(self, group, e0, amp, d, roots, of=None):
-        self._group_converged = False
-        return np.diag([-0.5, 0.2]), 200
-
-
 def _grouped(chain, monkeypatch, z):
     monkeypatch.setattr(qp_set, 'pair_contractions', lambda *a: [np.zeros(2)])
     monkeypatch.setattr(qp_set, 'static_term', lambda xc, i: 0.0)
@@ -345,35 +337,30 @@ def _grouped(chain, monkeypatch, z):
         qp_h = chain.quasiparticles.grouped_hamiltonian(
             MeanField(), np.linspace(-1, 1, 6), [-0.5, 0.2],
             {'tape': Tape(), 'xc_correction': None})
-    return qp_h, [f for f in flags if f['flag'] == 'qp_subspace_refused']
+    return qp_h, [f for f in flags if f['flag'] == 'qp_group_failed_kept']
 
 
-@pytest.mark.parametrize('kind, z', [
-    ('chain', [0.84, -0.50]), ('chain', [0.84, 0.05]),
-    ('chain', [0.84, np.nan]), ('short', [0.84, 0.74])])
+@pytest.mark.parametrize('z', [[0.84, -0.50], [0.84, 0.05], [0.84, np.nan]])
 def test_a_group_with_no_quasiparticle_at_its_freeze_is_flagged(
-        monkeypatch, kind, z):
-    """Where the seed is frozen, an eigenvector of pole strength at or below
-    qp.sop_refit_z_min (negative, a satellite's, non-finite), or a Newton
-    short of self-consistency, is kept as solved, flagged
-    'qp_subspace_refused' (naming the group and its pole strengths) and
-    logged 'at_freeze'; at a displaced geometry the same group raises no
-    such flag. What breaks: the flag dropped from `grouped_hamiltonian` or
-    `_flag_group_at_freeze` (the group passes with no record of it)."""
-    make = GroupChain if kind == 'chain' else ShortChain
-    chain = make()
-    chain.sop_refit_z_min = 0.1
-    chain.resolved = FreshView()
-    qp_h, refused = _grouped(chain, monkeypatch, z)
-    assert np.array_equal(qp_h.groups[0].z, np.array(z), equal_nan=True)
-    assert len(refused) == 1 and 'group [3, 4]' in refused[0]['message']
-    assert ('Newton' in refused[0]['message']) == (kind == 'short')
-    entry, = [e for e in chain.qp_hamiltonian_log if e['kind'] == 'at_freeze']
-    assert entry['orbitals'] == [3, 4] and entry['converged'] == (
-        kind == 'chain')
-    displaced = make()
-    displaced.sop_refit_z_min = 0.1
-    assert _grouped(displaced, monkeypatch, z)[1] == []
+        monkeypatch, z):
+    """A converged group with an eigenvector of pole strength at or below
+    qp.sop_refit_z_min (negative, a satellite's, non-finite) has no
+    quasiparticle; this one holds the LUMO (orbital 3, nocc 3), so it keeps
+    its solve, where its seed is frozen and away from it, flagged
+    'qp_group_failed_kept' (naming the group and why) and logged
+    'failed_kept'. What breaks: the weak check dropped from `failed_group`
+    (the group passes with no record of it)."""
+    for view in (FreshView(), View()):
+        chain = GroupChain()
+        chain.resolved = view
+        qp_h, kept = _grouped(chain, monkeypatch, z)
+        assert np.array_equal(qp_h.groups[0].z, np.array(z), equal_nan=True)
+        assert len(kept) == 1 and 'group [3, 4]' in kept[0]['message']
+        assert kept[0]['message'].startswith('qp_group_failed_kept: ')
+        assert 'qp.sop_refit_z_min' in kept[0]['message']
+        entry, = [e for e in chain.qp_hamiltonian_log
+                  if e['kind'] == 'failed_kept']
+        assert entry['orbitals'] == [3, 4] and 'frontier' in entry['kept']
 
 
 def test_a_group_of_quasiparticles_at_its_freeze_is_not_flagged(monkeypatch):

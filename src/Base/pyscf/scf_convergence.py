@@ -63,12 +63,17 @@ class SCFHistory:
     same mean field (a second SCF, a finish) opens a new run.
 
     chained: a callback already on the mean field, still called after this.
+    first_dm: the density the first kernel call started from.
+    isdf_exchange: the exchange guard's record of the converged density of an
+    ISDF-K mean field (`isdf_exchange_guard.guard_exchange`), {} otherwise.
     """
 
     def __init__(self, chained=None):
         self.chained = chained
         self.runs = []
         self._kernel_start = None
+        self.first_dm = None
+        self.isdf_exchange = {}
 
     def attach(self, mf):
         """Install on `mf` as its callback, keeping any it had; returns `mf`."""
@@ -84,6 +89,10 @@ class SCFHistory:
             # a new kernel call: its start is pyscf's own clock at entry
             self._kernel_start = start
             self.runs.append({'phase': 'diis', 'cycles': []})
+            if self.first_dm is None and envs.get('dm_last') is not None:
+                # the density the first kernel started from (guess or warm
+                # start), for the exchange guard's null-direction growth
+                self.first_dm = np.array(envs['dm_last'], copy=True)
         run = self.runs[-1]
         last = run['cycles'][-1][-1] if run['cycles'] else None
         seconds = now - (start if last is None else last)

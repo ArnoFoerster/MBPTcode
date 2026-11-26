@@ -210,6 +210,13 @@ class Policies:
         on the S1 walk's final Hessian; 'r0' R0, nudged as the S1 walk is,
         on no prior Hessian, and no S1 walk needed (a triplet's own
         relaxation from the ground-state structure).
+    hold_point_group: hold every excited walk in the point group of its
+        start (`Base.geometry.point_group`): the start symmetrized onto it, the
+        nudge and the force projected onto its totally symmetric
+        displacements, so a state keeps its irrep and states of other irreps
+        cannot mix into it. For a state whose minimum keeps the group; one
+        that distorts out of it ends on the symmetric saddle. Refused with
+        the saddle check, whose escape leaves the group.
     """
     nudge_bohr: float
     far_start: Optional[FarStart]
@@ -226,6 +233,7 @@ class Policies:
     r0: str = 'walk'
     properties: str = 'all'
     t1_start: str = 's1'
+    hold_point_group: bool = False
 
 
 @dataclass(frozen=True)
@@ -413,6 +421,9 @@ class Declaration:
         # the field existed
         if out.get('realization') == 'isdf':
             out.pop('realization')
+        # and a walk held in no point group, the one before the field existed
+        if not out['policies'].get('hold_point_group'):
+            out['policies'].pop('hold_point_group', None)
         out['numerics'] = self.numerics.identity()
         out['hessian_numerics'] = (None if self.hessian_numerics is None
                                    else self.hessian_numerics.identity())
@@ -509,6 +520,11 @@ def refuse_choices(d):
     if p.nudge_bohr < 0:
         raise DeclarationRefused(f'policies.nudge_bohr={p.nudge_bohr}: '
                                  'a displacement is not negative')
+    if p.hold_point_group and p.saddle_check:
+        raise DeclarationRefused(
+            'policies.hold_point_group with the saddle check: a held walk '
+            'cannot leave its point group along the negative mode the check '
+            'escapes on; run the check without the hold')
 
 
 def refuse_states(d):

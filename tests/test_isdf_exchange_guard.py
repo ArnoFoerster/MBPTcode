@@ -1,0 +1,178 @@
+"""The exchange guard of an ISDF-K mean field (`isdf_exchange_guard`).
+
+A variational SCF on a fitted exchange operator can converge to a state the
+fit alone holds: on selenoformaldehyde/def2-TZVPP the ISDF-K SCF fills two
+near-null overlap directions where its K is 11x the density-fitted one and
+lands up to 200 Ha low, sometimes reported converged. The guard compares the
+converged density's exchange energy with density-fitted K on the same
+auxiliary set, and the density's population in near-null overlap directions
+with the first cycle's.
+
+On the tests' formaldehyde run (PBE0, cc-pVDZ, ISDF-K on GH):
+  - a healthy SCF passes: |dE_x| far under the warning bar, no flag, and the
+    stage record carries the guard's values ('isdf_exchange');
+  - a planted overestimated K (every ISDF K scaled by 1 + x, which puts the
+    fitted tr(DK) x above the density-fitted one) is warned about and flagged
+    'isdf_exchange_offset' at x = 4.5%, under the refusal bar
+    ISDF_EXCHANGE_OVERSHOOT_REFUSE (5%), and fails the SCF with
+    `ISDFExchangeCollapse`, a `StepFailed`, at x = 6%;
+  - a density that filled a near-null overlap direction is measured as such
+    and refused.
+Over 2 simulated ranks (water, cc-pVDZ, PBE0, ISDF-K converged by
+`converged_factory` through `distributed_mean_field`): the guard runs on the
+ranks' SCF with the density-fitted K on rank 0, every rank holds rank 0's
+record, and a planted overestimated K in the distributed handle fails the SCF
+on every rank.
+"""
+import warnings
+
+import numpy as np
+import pytest
+from pyscf import gto
+
+from src.Base.factorization import isdf_exchange_guard as guard
+from src.Base.factorization.isdf_jk import ISDFJK
+from src.Base.factorization.distributed_isdf_jk import DistributedISDFJK
+from src.Base.factorization.separable_ri import resolve_isdf_grid
+from src.Base.numerics.numerics import Numerics
+from src.Base.pyscf.scf_convergence import SCFHistory
+from src.Base.utils.parallel.simulated_comm import run_simulated
+from src.gradients.isdf_mean_field import isdf_jk_with_force
+from src.gradients.reference_mean_field import converged_factory
+from tests.molecules import WATER_DISTORTED
+from src.Base.numerics.constants import (ISDF_EXCHANGE_OFFSET_WARN,
+                                         ISDF_EXCHANGE_OVERSHOOT_REFUSE)
+from src.Base.step_failed import StepFailed
+from src.photophysics import stages
+from tests.photophysics_cases import run_of
+
+
+def scaled_k(monkeypatch, scale, handle=ISDFJK):
+    """Every exchange matrix of `handle` multiplied by `scale`: a fit whose
+    K is too large in every direction."""
+    plain = handle.get_jk
+
+    def planted(self, dm, *args, **kwargs):
+        vj, vk = plain(self, dm, *args, **kwargs)
+        return vj, (None if vk is None else scale * vk)
+    monkeypatch.setattr(handle, 'get_jk', planted)
+
+
+def water_isdf(mol):
+    """Water's PBE0 ISDF-K mean field, built and not run, its history
+    attached: under ranks `converged_factory` converges it."""
+    from pyscf import dft
+    counts, n_start = resolve_isdf_grid('G1', 'cc-pvdz', ['H', 'O'],
+                                        auxbasis='cc-pvdz-ri')
+    mf = isdf_jk_with_force(dft.RKS(mol, xc='pbe0'), auxbasis='cc-pvdz-ri',
+                            counts=counts, n_start=n_start)
+    mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-10, 1e-7, 100
+    SCFHistory().attach(mf)
+    return mf
+
+
+def over_ranks(size):
+    """Each rank's guard record of water's ISDF-K SCF converged over
+    `size` simulated ranks."""
+    def one_rank(comm):
+        mol = gto.M(atom=WATER_DISTORTED, basis='cc-pvdz', verbose=0)
+        mf = converged_factory(water_isdf, Numerics())(mol)
+        return dict(mf.callback.isdf_exchange)
+    return run_simulated(one_rank, size)
+
+
+def stage_of(run):
+    """A stage that builds one mean field of the run's factory at R0."""
+    factory = run.mean_field_factory(run.declaration.numerics)
+
+    def stage(run_):
+        factory(run_.mol_in)
+        run_.write('s0', {'coords_bohr': run_.mol_in.atom_coords(),
+                          'numerical_flags': {}})
+        return run_.read('s0')
+    return stage
+
+
+def healthy_record(run):
+    """The guard's record of the run's healthy ISDF-K SCF."""
+    stages.flag_scfs(run, 's0', stage_of(run))
+    return run.histories[-1].isdf_exchange
+
+
+def test_a_healthy_isdf_scf_passes_and_is_recorded(tmp_path):
+    run = run_of(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', guard.ISDFExchangeOffset)
+        record = stages.flag_scfs(run, 's0', stage_of(run))
+    held = record['isdf_exchange']
+    assert held['scfs'] == 1
+    assert held['max_abs_dE_x'] < 0.1 * ISDF_EXCHANGE_OFFSET_WARN
+    assert held['max_null_population'] < 1e-2
+    assert record['numerical_flags'] == {}
+
+
+@pytest.mark.parametrize('overshoot', [0.045, 0.06])
+def test_an_overestimated_k_is_warned_under_the_bar_refused_over_it(
+        tmp_path, overshoot, monkeypatch):
+    scaled_k(monkeypatch, 1 + overshoot)
+    run = run_of(tmp_path)
+    if overshoot < ISDF_EXCHANGE_OVERSHOOT_REFUSE:
+        with pytest.warns(guard.ISDFExchangeOffset, match='mHa from the'):
+            record = stages.flag_scfs(run, 's0', stage_of(run))
+        assert set(record['numerical_flags']) == {'isdf_exchange_offset'}
+        assert record['isdf_exchange']['max_abs_dE_x'] \
+            > ISDF_EXCHANGE_OFFSET_WARN
+        held = run.histories[-1].isdf_exchange
+        assert held['overshoot'] == pytest.approx(overshoot, abs=1e-3)
+    else:
+        with pytest.raises(guard.ISDFExchangeCollapse,
+                           match='unphysical state'):
+            run.mean_field_factory(run.declaration.numerics)(run.mol_in)
+    assert issubclass(guard.ISDFExchangeCollapse, StepFailed)
+
+
+def test_a_filled_near_null_direction_is_measured_and_flagged(tmp_path,
+                                                              monkeypatch):
+    mol = gto.M(atom='He 0 0 0; He 0 0 0.3', basis='cc-pvdz', verbose=0)
+    s, u = np.linalg.eigh(mol.intor_symmetric('int1e_ovlp'))
+    # two electrons in the smallest overlap direction, normalized
+    c = u[:, 0] / np.sqrt(s[0])
+    filled = 2 * np.outer(c, c)
+    cut = 1.5 * s[0]
+    assert guard.null_population(mol, filled, cut=cut) == pytest.approx(2.0)
+    assert guard.null_population(mol, np.zeros_like(filled), cut=cut) == 0.0
+    assert guard.null_population(mol, filled, cut=0.5 * s[0]) == 0.0
+    # through the guard: the run's healthy SCF, its final density replaced
+    run = run_of(tmp_path)
+    rec = healthy_record(run)
+    mf_mol = run.mol_in
+    s, u = np.linalg.eigh(mf_mol.intor_symmetric('int1e_ovlp'))
+    monkeypatch.setattr(guard, 'ISDF_NULL_OVERLAP_CUT', 1.5 * s[0])
+    monkeypatch.setattr(guard, 'exchange_offset',
+                        lambda mf, dm, reference=None: dict(
+                            rec, dE_x=0.0, seconds=0.0))
+
+    class Stub:
+        mol = mf_mol
+        with_df = ISDFJK.__new__(ISDFJK)
+
+        @staticmethod
+        def make_rdm1():
+            c = u[:, 0] / np.sqrt(s[0])
+            return 2 * np.outer(c, c)
+    with pytest.raises(guard.ISDFExchangeCollapse,
+                       match='near-null overlap population 2.00e\\+00'):
+        guard.guard_exchange(Stub, first_dm=np.zeros_like(Stub.make_rdm1()))
+
+
+def test_the_guard_runs_on_the_ranks_scf():
+    out = over_ranks(2)
+    assert out[0] == out[1], 'every rank holds rank 0\'s record'
+    assert out[0]['ranks'] == 2 and out[0]['df_on'] == 'rank 0'
+    assert abs(out[0]['dE_x']) < 0.1 * ISDF_EXCHANGE_OFFSET_WARN
+
+
+def test_an_overestimated_k_over_ranks_fails_every_rank(monkeypatch):
+    scaled_k(monkeypatch, 1.5, handle=DistributedISDFJK)
+    with pytest.raises(guard.ISDFExchangeCollapse, match='unphysical state'):
+        over_ranks(2)

@@ -42,7 +42,9 @@ src/Base/                      the foundation
                                Parrish et al. with Matthews' selection,
                                used as the ISDF fit),
                                isdf_jk.py (ISDF Coulomb and exchange for the
-                               SCF), the distributed DF and ISDF builds
+                               SCF), isdf_exchange_guard.py (its converged
+                               state checked against density-fitted
+                               exchange), the distributed DF and ISDF builds
                                and the distributed DIIS,
                                sliced_factors.py, shell_runs.py (the
                                bounded runs of consecutive shells every
@@ -108,6 +110,12 @@ src/SingleReference/
                                vertical ADC(2) singlets and triplets of a
                                molecule
     CC/                        CCSDT amplitudes, Lambda, EOM-CCSDT
+    CC/ucc/                    ionization potentials and electron
+                               affinities from unitary coupled cluster with
+                               a commutator-truncated transform, on
+                               generated equations: the non-Dyson cation
+                               matrix, the Dyson form and the folded
+                               self-energy
     DensityMatrix/             MPn, GW and CC correlated 1-RDMs
     EpsteinNesbet/             EN denominators and shifts
     GW/                        self-energy, the QP equation, the evGW and
@@ -206,6 +214,9 @@ src/autograd_oracle/           an optional torch reference for the GW-BSE
                                forces, used by the tests only
 src/CodeGeneration/            the pdaggerq code generators (see
                                installation.md)
+src/CodeGeneration/ucc/        the unitary coupled-cluster generator: its own
+                               commutator engine, spin integration and sigma
+                               emitter, no pdaggerq
 tools/ci/                      the test tiers the CI runs (see testing.md)
 ```
 

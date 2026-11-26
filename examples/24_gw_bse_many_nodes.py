@@ -19,7 +19,7 @@ over it: the SCF, the fit (by rows), the self-energy and the Davidson.
 
 On one machine this runs as it is, on formaldehyde:
 
-    python examples/22_gw_bse_many_nodes.py
+    python examples/24_gw_bse_many_nodes.py
 
 On a cluster, one rank per 16-core NUMA domain and 16 threads per rank; on
 four 128-core nodes that is 32 ranks:
@@ -27,7 +27,7 @@ four 128-core nodes that is 32 ranks:
     export OMP_WAIT_POLICY=passive PYSCF_TMPDIR=<node-local scratch>
     export MALLOC_MMAP_MAX_=0 MALLOC_TRIM_THRESHOLD_=1000000000000
     srun --mpi=pmix -N 4 -n 32 --ntasks-per-node 8 -c 16 \\
-        python -u examples/22_gw_bse_many_nodes.py
+        python -u examples/24_gw_bse_many_nodes.py
 
 The two MALLOC variables keep large arrays on the heap, so the network
 reuses the memory it registered on the first transfer instead of registering

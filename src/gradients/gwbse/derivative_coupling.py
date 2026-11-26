@@ -40,6 +40,23 @@ matrix, so ONE Z-vector replaces the 3 natm coupled-perturbed solves the
 nuclear perturbations would each need. `configuration_coupling` has the
 assembly.
 
+A DEGENERATE ORBITAL PAIR HAS NO CANONICAL ROTATION. Two orbitals within
+COUPLING_DEGENERACY_TOL (a symmetric molecule's degenerate pair, split by the
+XC grid alone) would put numerical noise over numerical noise into kappa and
+into the multiplier the amplitude term solves. Both terms hold such a pair's
+rotation at zero instead (`orbital_coupling.coupling_degenerate_pairs`): the
+interstate element's multiplier solve keeps its Lambda at zero and the
+configuration term moves it with A^sym. Its Fock element is then not held at
+zero, and the amplitude term takes the adjoint on it, a quasiparticle-
+Hamiltonian group's Lambda (`ReversePass._fock_partial`). The self-energy's
+and the screening's dependence on that element is not carried. It vanishes
+by symmetry between two non-degenerate states (s-triazine, PBE0, cc-pVDZ: the
+coupling within 2e-4 of a finite difference) and is not zero where one of
+the two states is a member of a degenerate pair of roots (there 0.3 to 1.2
+percent, tests/test_coupling_degenerate_pairs_fd.py): such a coupling is
+kept, warned about and flagged 'coupling_degenerate_state'
+(`flag_degenerate_state`).
+
 It cannot be routed through a moving-basis Fock-partial gradient, despite that
 routine taking a full MO Fock partial: it differentiates in the MOVING
 canonical basis, where the off-diagonal MO Fock is identically zero at every
@@ -56,8 +73,11 @@ from src.gradients.coupling_gap import gap_rule
 from src.Base.numerics.numerics import (numerics_identity, require_same_identity,
                                         surface_numerics)
 from src.Base.orbital_spaces import occupied_count
-from src.gradients.orbital_coupling import configuration_coupling, ov_coupling
-from src.Base.numerics.constants import GROUND_SPIN_FACTOR
+from src.gradients.orbital_coupling import (configuration_coupling,
+                                            coupling_degenerate_pairs,
+                                            ov_coupling)
+from src.Base.numerical_flags import flag
+from src.Base.numerics.constants import COUPLING_GAP_MIN, GROUND_SPIN_FACTOR
 
 
 def state_to_state_density(nocc, xm, ym, xn, yn):
@@ -106,6 +126,30 @@ def ground_state_coupling(mol, mf, nocc, xn, yn, numerics):
     x = np.asarray(xn, float).reshape(nocc, -1)
     y = np.asarray(yn, float).reshape(nocc, -1)
     return ov_coupling(mol, mf, nocc, GROUND_SPIN_FACTOR * (x - y), numerics)
+
+
+def flag_degenerate_state(omega, roots, keys, held):
+    """Warn about and flag 'coupling_degenerate_state' where the coupling
+    holds a degenerate orbital pair (`held`) and one of its two roots
+    (positions `roots` into `omega`, state keys `keys`) has another root
+    within COUPLING_GAP_MIN: the amplitude term then misses the
+    self-energy's and the screening's dependence on the held pairs' Fock
+    elements (module docstring). True where it flagged."""
+    om = np.asarray(omega, float)
+    if not np.asarray(held, bool).any():
+        return False
+    for key, r in zip(keys, roots):
+        partner = np.abs(np.delete(om, r) - om[r])
+        if partner.size and partner.min() < COUPLING_GAP_MIN:
+            flag('coupling_degenerate_state',
+                 f'state {key!r} has another root {partner.min():.2e} Ha away '
+                 f'and the coupling {tuple(keys)!r} holds a degenerate '
+                 f'orbital pair: its amplitude term misses the self-energy\'s '
+                 f'and the screening\'s dependence on that pair\'s Fock '
+                 f'element, a percent-level error on s-triazine; the '
+                 f'coupling is kept', RuntimeWarning, stacklevel=3)
+            return True
+    return False
 
 
 def require_evaluation_of(chain, evaluation, where):
@@ -159,10 +203,13 @@ def evaluated_coupling(evaluation, m, n, below_gap='refuse'):
     nocc = occupied_count(mf)
     goo, gvv = state_to_state_density(nocc, xm[:, rm], ym[:, rm],
                                       xn[:, rn], yn[:, rn])
+    held = coupling_degenerate_pairs(mf.mo_energy)
     csf = configuration_coupling(mol, mf, nocc, goo, gvv,
-                                 getattr(evaluation, 'numerics', None))
+                                 getattr(evaluation, 'numerics', None),
+                                 held=held)
+    degenerate = flag_degenerate_state(om, (rm, rn), (m, n), held)
     amp = np.asarray(num) / gap
-    return amp + csf, dict(diags, gap=gap,
+    return amp + csf, dict(diags, gap=gap, degenerate_state=degenerate,
                            branch_amplitude=float(np.abs(amp).max()),
                            branch_configuration=float(np.abs(csf).max()),
                            scf_flags=flags)
@@ -196,18 +243,24 @@ def analytic_coupling(chain, m, n, mol=None, mf=None, evaluation=None,
     flags = chain.require_scf_quality(mf, 'analytic_coupling')
     shared, solution = chain.follower.forward(mol, mf)
     xn, yn = solution.x, solution.y
-    num, diags = chain.reverse.interstate_gradient_of(shared, solution, m, n)
-    nan = gap_rule(below_gap, diags['gap'], m, n, mol)
+    # refused or undefined before the interstate pass is paid for
+    gap = float(solution.omega[n] - solution.omega[m])
+    nan = gap_rule(below_gap, gap, m, n, mol)
     if nan is not None:
-        return nan, dict(diags, undefined=True, scf_flags=flags)
+        return nan, dict(gap=gap, undefined=True, scf_flags=flags)
+    held = coupling_degenerate_pairs(mf.mo_energy)
+    num, diags = chain.reverse.interstate_gradient_of(shared, solution, m, n,
+                                                      held=held)
     rm, rn = m, n
     nocc = occupied_count(mf)
     goo, gvv = state_to_state_density(nocc, xn[:, rm], yn[:, rm],
                                       xn[:, rn], yn[:, rn])
     csf = configuration_coupling(mol, mf, nocc, goo, gvv,
-                                 surface_numerics(chain))
+                                 surface_numerics(chain), held=held)
+    degenerate = flag_degenerate_state(solution.omega, (rm, rn), (m, n), held)
     amp = num / diags['gap']
-    return amp + csf, dict(diags, branch_amplitude=float(np.abs(amp).max()),
+    return amp + csf, dict(diags, degenerate_state=degenerate,
+                           branch_amplitude=float(np.abs(amp).max()),
                            branch_configuration=float(np.abs(csf).max()),
                            scf_flags=flags)
 

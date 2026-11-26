@@ -25,7 +25,7 @@ from src.Base.step_failed import StepFailed
 from src.SingleReference.LinearResponse.casida import CasidaInstability
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.qp_set import QuasiparticleRootLost
-from src.gradients.gwbse.state_following import RootFollowingLost
+from src.gradients.gwbse.state_following import IrrepChanged, RootFollowingLost
 from src.properties.optimize import (HAVE_GEOMETRIC, optimize,
                                      optimize_geometric)
 from src.SingleReference.LinearResponse.davidson import (DavidsonRefusal,
@@ -106,6 +106,15 @@ def test_a_defect_in_an_evaluation_leaves_the_walk(engine, n2):
     """A NotImplementedError at a trial step propagates out of the walk."""
     with pytest.raises(NotImplementedError, match='too far'):
         _walk(engine, FailingBond(n2, NotImplementedError), n2)
+
+
+@ENGINES
+def test_an_irrep_change_leaves_the_walk(engine, n2):
+    """A held walk whose state leaves its irrep ends; no shorter step in the
+    same group brings it back, so neither walker retries it."""
+    assert not issubclass(IrrepChanged, StepFailed)
+    with pytest.raises(IrrepChanged, match='too far'):
+        _walk(engine, FailingBond(n2, IrrepChanged), n2)
 
 
 def test_a_failed_step_is_retried_shorter(n2):

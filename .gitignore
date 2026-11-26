@@ -18,6 +18,9 @@ src/Base/factorization/data/radii_cache/
 # Output of the ADC code generators (src/CodeGeneration), produced on the
 # user's machine and never committed.
 src/SingleReference/ADC/generatedADC/
+# the UCC equations (src/CodeGeneration/ucc/generate.py), written on the user's
+# machine and never committed
+src/SingleReference/CC/ucc/generated/
 # per-order MPn amplitude numerators generateADC adds next to the committed
 # mpn_density_pieces.py
 src/SingleReference/DensityMatrix/generated_mpn/mpn_amp_numerators_o*.py

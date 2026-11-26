@@ -207,6 +207,7 @@ repository root (about a minute on a single machine):
 import numpy as np
 from pyscf import gto, scf
 
+from src.Base.numerics.numerics import Numerics
 from src.gradients.mean_field_surface import MeanFieldSurface
 from src.properties.band_shape import vibronic_band
 from src.properties.duschinsky import (CartesianHessian, DuschinskyOscillators,
@@ -219,11 +220,14 @@ CH2O = 'C 0 0 -0.53; O 0 0 0.67; H 0 0.94 -1.12; H 0 -0.94 -1.12'
 CH2O_T1 = 'C 0 0.02 -0.53; O 0 0 0.67; H 0.25 0.94 -1.12; H 0.25 -0.94 -1.12'
 
 
+numerics = Numerics()
+
+
 def relaxed(atom, spin):
     mol = gto.M(atom=atom, basis='6-31g', spin=spin, verbose=0)
     factory = lambda m: (scf.RHF(m) if spin == 0 else scf.UHF(m)).run(conv_tol=1e-12)
-    rec = relax_state(MeanFieldSurface(mol, factory), mol, engine='cartesian',
-                      verbose=False)
+    rec = relax_state(MeanFieldSurface(mol, factory, numerics=numerics), mol,
+                      engine='cartesian', verbose=False)
     return rec['mol'], rec['mf'], rec['e_total']
 
 

@@ -16,6 +16,7 @@ from src.Base.numerical_flags import flag
 from src.Base.step_failed import StepFailed
 from src.Base.numerics.constants import (ROOT_FOLLOW_MARGIN_MIN,
                                          ROOT_ANCHOR_MARGIN_MIN,
+                                         HOLD_IRREP_PURITY_MIN,
                                          ROOT_FOLLOW_RESOLVE_FACTOR,
                                          ROOT_FOLLOW_WEIGHT_MIN, BSE_FORCE_RESIDUAL_TOL,
                                          CASIDA_PHASE_TIE_TOL, CONTINUATION_ROUTE)
@@ -38,9 +39,11 @@ from src.gradients.gwbse.bse_df import (df_bse_backward, df_bse_blocks,
                                         df_interstate_backward,
                                         df_static_screening)
 from src.gradients.gwbse.qp_factors import is_density_fitted
+from src.gradients.gwbse.qp_set import QPGroupsDemoted
 from src.gradients.state_identity import ORBITAL_IDENTITY
 from src.gradients.state_identity import follow_state, transported_overlap
 from src.Base.factorization.factor_storage import grid_size, paired_factors
+from src.Base.geometry.point_group import held, transition_characters
 
 
 @dataclass(eq=False)
@@ -107,6 +110,13 @@ class CasidaSolution:
 class RootFollowingLost(StepFailed):
     """The followed excited state has no counterpart among the roots solved
     at this geometry, even after solving for more of them."""
+
+
+class IrrepChanged(RuntimeError):
+    """In a walk held in a point group (`Base.geometry.point_group.holding`),
+    the root followed has left the irrep the walk started on. Not a
+    `StepFailed`: a shorter step in the same group cannot bring it back, so
+    the walk ends here rather than retrying."""
 
 
 class StateFollower:
@@ -430,41 +440,53 @@ class StateFollower:
                                                 screening=pair)
         d_sigma = d if d_bare is None else d_bare
         qp_h = None
-        with self.chain.phase('t_qp'):
-            if (self.chain.qp_select is not None and self.chain.selecting is None
-                    and self.chain.resolved.qp_partition is None):
-                self.chain.selection.select_qp_set(mol, mf, x_mo, d, d_sigma, eps,
-                                    w_aux, shift)
-            while True:
-                xc = self.chain.xc_correction(mf, self.chain.resolved.qp_set, shift)
-                if self.chain.residue_route == CONTINUATION_ROUTE:
-                    out, route_out = self.chain.quasiparticles.continued_set_solve(
-                        mol, mf, x_mo, d_sigma, eps, xc, shift)
-                else:
-                    out, route_out = self.chain.quasiparticles.qp_set_solve(
-                        x_mo, d_sigma, eps, mu, xc,
-                        np.zeros(len(self.chain.resolved.qp_set)))
-                # the set the roots belong to: settling may have shrunk it
-                xc = route_out['xc_correction']
-                # G0W0: Eq. (18) whole on each root, never Z x shift inside
-                ws = add_reaction_field(np.asarray(out[0], float), shift,
-                                        self.chain.resolved.qp_set)
-                if not self.chain.selection.refine_selection(eps, ws, shift):
-                    break
-                tape = route_out.get('tape')
-                if tape is not None:
-                    tape.release()
-        qp_tape = route_out.get('tape')
-        eps_qp = eps.copy()
-        eps_qp[self.chain.resolved.qp_set] = self.chain.quasiparticles.block_shared(eps, ws)
-        continuum = (None if shift is None
-                     else (x_mo, d_w, d_bare, screening, shift))
-        if self.chain.qp_hamiltonian:
-            qp_h = self.chain.quasiparticles.grouped_hamiltonian(
-                mf, eps, ws, route_out, continuum)
-            if self.chain.qp_switch is not None:
-                qp_h = self.chain.quasiparticles.switched_hamiltonian(
-                    qp_h, mf, eps, ws, route_out, continuum)
+        # A GROUP THAT FAILS WHERE ITS SEED IS FROZEN LEAVES THE SET. Its
+        # members go to the outside treatment and the set is solved again,
+        # once (`QuasiparticleSet.demote_failed_groups`).
+        while True:
+            with self.chain.phase('t_qp'):
+                if (self.chain.qp_select is not None and self.chain.selecting is None
+                        and self.chain.resolved.qp_partition is None):
+                    self.chain.selection.select_qp_set(mol, mf, x_mo, d, d_sigma, eps,
+                                        w_aux, shift)
+                while True:
+                    xc = self.chain.xc_correction(mf, self.chain.resolved.qp_set, shift)
+                    if self.chain.residue_route == CONTINUATION_ROUTE:
+                        out, route_out = self.chain.quasiparticles.continued_set_solve(
+                            mol, mf, x_mo, d_sigma, eps, xc, shift)
+                    else:
+                        out, route_out = self.chain.quasiparticles.qp_set_solve(
+                            x_mo, d_sigma, eps, mu, xc,
+                            np.zeros(len(self.chain.resolved.qp_set)))
+                    # the set the roots belong to: settling may have shrunk it
+                    xc = route_out['xc_correction']
+                    # G0W0: Eq. (18) whole on each root, never Z x shift inside
+                    ws = add_reaction_field(np.asarray(out[0], float), shift,
+                                            self.chain.resolved.qp_set)
+                    if not self.chain.selection.refine_selection(eps, ws, shift):
+                        break
+                    tape = route_out.get('tape')
+                    if tape is not None:
+                        tape.release()
+            qp_tape = route_out.get('tape')
+            eps_qp = eps.copy()
+            eps_qp[self.chain.resolved.qp_set] = self.chain.quasiparticles.block_shared(eps, ws)
+            continuum = (None if shift is None
+                         else (x_mo, d_w, d_bare, screening, shift))
+            if self.chain.qp_hamiltonian:
+                try:
+                    qp_h = self.chain.quasiparticles.grouped_hamiltonian(
+                        mf, eps, ws, route_out, continuum)
+                except QPGroupsDemoted as demoted:
+                    if qp_tape is not None:
+                        qp_tape.release()
+                    self.chain.quasiparticles.demote_failed_groups(
+                        demoted.failed)
+                    continue
+                if self.chain.qp_switch is not None:
+                    qp_h = self.chain.quasiparticles.switched_hamiltonian(
+                        qp_h, mf, eps, ws, route_out, continuum)
+            break
         # inside a group the quasiparticle energy is H's diagonal
         ws = np.array(ws, float)
         pos = {int(p): i for i, p in enumerate(self.chain.resolved.qp_set)}
@@ -608,10 +630,14 @@ class StateFollower:
                                      solution.y[:, [self.chain.state]].copy())
             self.chain.anchor = self.chain.followed
             self._matched_at(mol, mf, self.chain.followed)
-            self.chain.follow_log.append(dict(index=self.chain.state, weight=1.0,
-                                        margin=1.0, anchor=1.0,
-                                        identity=ORBITAL_IDENTITY))
+            first = dict(index=self.chain.state, weight=1.0, margin=1.0,
+                         anchor=1.0, identity=ORBITAL_IDENTITY)
+            changed = self._held_irrep(mol, here, solution, self.chain.state,
+                                       first)
+            self.chain.follow_log.append(first)
             self.chain.follow_coords.append(np.array(mol.atom_coords(), float))
+            if changed is not None:
+                raise changed
             return self.chain.state, solution
         counted = self._orbital_count_change(here)
         anchored = self.chain.track == 'anchor'
@@ -623,6 +649,10 @@ class StateFollower:
             match = self._match_followed(here, solution)
             index, weight, margin = match['decided']
         xn, yn = solution.x, solution.y
+        band = {}
+        if anchored:
+            index, band = self._band_rank(mol, mf, match, index)
+            weight = float(match['anchor'][index])
         if weight < ROOT_FOLLOW_WEIGHT_MIN:
             against = 'the state it started on' if anchored else \
                 'its own previous step'
@@ -638,9 +668,10 @@ class StateFollower:
             flag('anchor_margin_small',
                 f'two roots share the state the walk started on: their '
                 f'overlaps with it differ by only {margin:.2f}. They have '
-                f'mixed; the walk stays on the one that continues its last '
-                f'step, and the state carried past this geometry may not be '
-                f'the one asked for.', RuntimeWarning, stacklevel=2)
+                f'mixed; the walk keeps the energy rank it entered the band '
+                f'on, or else the one that continues its last step, and the '
+                f'state carried past this geometry may not be the one asked '
+                f'for.', RuntimeWarning, stacklevel=2)
         elif mixed:
             flag('tracked_state_mixed',
                 f'two roots share the tracked state: overlaps differ by only '
@@ -673,8 +704,15 @@ class StateFollower:
             step['mixed'] = True
         if counted is not None:
             step['orbital_count'] = counted
+        if anchored:
+            step.update(band)
+            step['crossings'] = self._crossings(match, index)
+        changed = self._held_irrep(mol, here, solution, index, step)
         self.chain.follow_log.append(step)
         self.chain.follow_coords.append(np.array(mol.atom_coords(), float))
+        if changed is not None:
+            # raised once the evaluation that refused is in the log
+            raise changed
         return int(index), solution
 
     def following(self):
@@ -690,6 +728,10 @@ class StateFollower:
         """Follow on from `held`, another chain's `following()`: its first
         evaluation is matched against that state by overlap, not by index."""
         self.chain.followed, self.chain.anchor = held
+        state = getattr(self.chain, 'anchor_follow', None)
+        if state is not None:
+            # a new round: no band held, no crossing counted yet
+            state.update(rank=None, crossings=0)
 
     def commit(self, mol):
         """Accept `mol`: the state matched there is what every later geometry
@@ -726,7 +768,103 @@ class StateFollower:
         if not following or matched is None:
             return False
         self.chain.followed = matched
+        state = getattr(self.chain, 'anchor_follow', None)
+        if state is not None and held is not None:
+            bands = held.__dict__.get('band_rank', {})
+            if self.chain.selection_owner in bands:
+                state['rank'] = bands[self.chain.selection_owner]
         return True
+
+    def _anchor_state(self):
+        """The chain's anchored-following state (`anchor_follow`), made on
+        first use."""
+        state = getattr(self.chain, 'anchor_follow', None)
+        if state is None:
+            state = {'rank': None, 'crossings': 0, 'irrep': None}
+            self.chain.anchor_follow = state
+        return state
+
+    def _band_rank(self, mol, mf, match, index):
+        """(index, entry): the root the anchor rule takes once the energy rank
+        in its band is held, and what `follow_log` records of it.
+
+        Inside the band (two or more roots within ROOT_ANCHOR_MARGIN_MIN of
+        the anchor's best) the step overlap picks the root the walk enters
+        on, and its energy rank among the band's roots is held while the
+        band keeps the same roots (a band that swaps a member is entered
+        anew): across a narrow avoided crossing the state's
+        character passes from one root to the other within a fraction of a
+        step, and "most like the last step" would hop between the two
+        energy surfaces, so the walk's energy would not be one function of
+        the geometry. Held, it is one adiabatic root with its own force.
+        Out of the band the rule is as before. The rank is what the last
+        committed geometry held (`commit`); a step whose choice the held
+        rank decided is warned about and flagged 'rank_held_in_band'."""
+        tied = np.flatnonzero(match['tied'])
+        state = self._anchor_state()
+        committed = state['rank']
+        if len(tied) < 2:
+            pending, entry = None, ({'band': 'left'} if committed else {})
+        elif committed is not None and tuple(committed[1]) == tuple(
+                int(k) for k in tied):
+            held_index = int(tied[committed[0]])
+            pending = (int(committed[0]), [int(k) for k in tied])
+            entry = {'band': 'held', 'held_rank': int(committed[0])}
+            if held_index != index:
+                flag('rank_held_in_band',
+                     f'two or more roots share the anchored state; the walk '
+                     f'keeps the energy rank {committed[0]} of the '
+                     f'{len(tied)} it entered the band on (root '
+                     f'{held_index}, where the last step points to root '
+                     f'{index}), so its energy stays on one root',
+                     RuntimeWarning, stacklevel=3)
+            index = held_index
+        else:
+            rank = int(np.flatnonzero(tied == index)[0])
+            pending = (rank, [int(k) for k in tied])
+            entry = {'band': 'entered', 'held_rank': rank}
+        held = self.held(mol, mf)
+        if held is not None:
+            held.__dict__.setdefault('band_rank', {})[
+                self.chain.selection_owner] = pending
+        return int(index), entry
+
+    def _crossings(self, match, index):
+        """The round's count of evaluations whose root the anchor took off
+        the step's best one, the step's best outside the anchor's band (a
+        crossing passed between two evaluations; rejected trials included):
+        recorded, never refused on."""
+        state = self._anchor_state()
+        if match['step_best'] != index and not match['tied'][match['step_best']]:
+            state['crossings'] += 1
+        return int(state['crossings'])
+
+    def _held_irrep(self, mol, here, solution, index, entry):
+        """In a walk held in a point group, the irrep of root `index`, by the
+        held group's own operations on its transition density at this
+        geometry (`transition_characters`), into `entry`; the first one
+        labelled is the walk's. A root of another irrep, or of none
+        (purity below HOLD_IRREP_PURITY_MIN), comes back as the
+        `IrrepChanged` the caller raises once `entry` is logged; None
+        otherwise, and outside a held walk."""
+        hold = held()
+        if hold is None:
+            return None
+        chars, purity = transition_characters(
+            hold, mol, here[1], self.chain.nocc, solution.x[:, index],
+            solution.y[:, index])
+        name = hold.irrep_name(chars)
+        state = self._anchor_state()
+        if state['irrep'] is None:
+            state['irrep'] = name
+        entry.update(irrep=name, irrep_purity=purity)
+        if name != state['irrep'] or purity < HOLD_IRREP_PURITY_MIN:
+            return IrrepChanged(
+                f'the followed root {index} is {name} (purity {purity:.3f}) '
+                f'in {hold.group}, where the walk started on '
+                f'{state["irrep"]}: held in its point group, the state has '
+                f'left its irrep, and the walk ends here')
+        return None
 
     def _orbital_count_change(self, here):
         """[followed, here]: the orbital counts of the followed state and of
@@ -776,7 +914,7 @@ class StateFollower:
         index = int(np.argmax(np.where(tied, step, -1.0)))
         return {'decided': (index, float(anchor[index]), margin),
                 'step_best': by_step[0], 'anchor_best': int(best),
-                'anchor': anchor, 'step': step}
+                'anchor': anchor, 'step': step, 'tied': tied}
 
     def _wider_solve(self, shared, solution):
         """The `CasidaSolution` of the same forward's Casida step solved for

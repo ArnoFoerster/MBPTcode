@@ -328,6 +328,21 @@ class ReversePass:
                         bare_chi0_bar=seeds[1]))
         st.w_corr = w_corr
 
+    def _fock_partial(self, st):
+        """The adjoint on the Kohn-Sham Fock matrix: the orbital energies'
+        (st.eps_bar), and where the multiplier solve holds pairs
+        (`interstate_gradient_of`'s `held`) a held pair's off-diagonal one,
+        a group's Lambda there. A held pair takes no canonical rotation, so
+        its Fock element is not held at zero, and Lambda, the adjoint on the
+        group's e0 = F + Sigma_x - v_xc, is the adjoint on it; a canonical
+        pair's element stays zero and takes none."""
+        free = getattr(self.chain, '_multiplier_free', None)
+        if free is None or st.lam is None:
+            return st.eps_bar
+        held = ~np.asarray(free, bool)
+        np.fill_diagonal(held, False)
+        return np.diag(st.eps_bar) + np.where(held, st.lam, 0.0)
+
     def _fold_integrals(self, shared, st):
         """The integrals' and the fit's adjoint into the nuclei, with the
         gauge adjoints of a split continuum."""
@@ -353,7 +368,8 @@ class ReversePass:
                 static = np.diag(st.w_corr) + lam - np.diag(np.diag(lam))
             y_xc, g_xc = self.chain.xc_chain(mf, static, pending=pending)
             grad, diags = self.chain.nuclear_gradient(mol, mf, auxmol, crd, x_mo,
-                                                st.eps_bar, st.x_bar, d_bar,
+                                                self._fock_partial(st), st.x_bar,
+                                                d_bar,
                                                 y_extra=y_xc, g_extra=g_xc,
                                                 d_bar_bare=st.d_bar_bare,
                                                 root_bar=root_bar,
@@ -393,15 +409,25 @@ class ReversePass:
         return dict(diags, omega=float(solution.omega[root]), root=int(root))
 
     def interstate_gradient_of(self, shared, solution, m, n,
-                               release_tape=True):
+                               release_tape=True, held=None):
         """(d<m|H|n>/dR, diagnostics) off one forward and its Casida
-        solution."""
+        solution.
+
+        held: (norb, norb) booleans, the orbital pairs whose rotation the
+        multiplier solve holds at zero (a derivative coupling's degenerate
+        pairs, `orbital_coupling.coupling_degenerate_pairs`, which its
+        configuration term holds too); None solves every pair."""
         with self.chain.phase('t_bse_backward'):
             seeds = self.chain.follower.casida_seeds(shared, solution, n, m)
             h_bar = self.chain.quasiparticles.one_body_seed(shared, solution, n, m)
-        grad, diags = self.fold_to_nuclei(shared, *seeds,
-                                          release_tape=release_tape,
-                                          h_bar=h_bar)
+        if held is not None:
+            self.chain._multiplier_free = ~np.asarray(held, bool)
+        try:
+            grad, diags = self.fold_to_nuclei(shared, *seeds,
+                                              release_tape=release_tape,
+                                              h_bar=h_bar)
+        finally:
+            self.chain._multiplier_free = None
         om = solution.omega
         return grad, dict(diags, omega_m=float(om[m]), omega_n=float(om[n]),
                           gap=float(om[n] - om[m]))

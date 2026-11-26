@@ -99,6 +99,28 @@ def driven_chain(surface):
     return surface if half is None else getattr(surface, half)
 
 
+def adopt_admitted(surface, admitted):
+    """`surface`, rebuilt from a record written before records kept whether
+    its quasiparticle set is an admitted one (`qp_low_weight_outside`), takes
+    `admitted` on its driven half: what the surface's declaration, or the
+    surface it replaces, says. A surface whose record kept the flag, one
+    without the flag, or `admitted` None is left as it is. Without it a
+    resumed walk solves a failed group, a weak group or a lost branch as
+    named instead of moving it out, as the walk it resumes did. Returns
+    `surface`."""
+    chain = driven_chain(surface)
+    if admitted is not None and chain.__dict__.pop('qp_low_weight_unrecorded',
+                                                   False):
+        chain.qp_low_weight_outside = bool(admitted)
+    return surface
+
+
+def admitted_of(surface):
+    """Whether `surface`'s driven half solves an admitted set
+    (`qp_low_weight_outside`); None for a surface without one."""
+    return getattr(driven_chain(surface), 'qp_low_weight_outside', None)
+
+
 def ground_half(surface):
     """The ground-state half of a composed surface, the attribute its class
     declares as `GROUND_HALF`; None for a surface that is not composed."""
@@ -342,6 +364,13 @@ class PotentialEnergySurface(ABC):
         evaluate its last accepted geometry on; none by default."""
         return []
 
+    def lose_qp_branches(self, mol):
+        """The followed quasiparticle branches the evaluation at `mol` lost
+        with no quasiparticle left, each orbital then moved outside the set
+        by the refreeze the walk makes at its last accepted geometry; none
+        by default."""
+        return []
+
 
 def protocol_member(surface, name):
     """`surface`'s member `name` of what a walk asks of a surface (declared
@@ -383,7 +412,7 @@ def composed_force(ground, level, sign=1.0, name='omega', **extra):
 
 #: What a walk asks of every surface (`PotentialEnergySurface`).
 WALK_MEMBERS = ('inner', 'follow_log', 'follow_coords', 'qp_growth', 'commit',
-                'confirm', 'flags_at', 'pin_qp_switches')
+                'confirm', 'flags_at', 'pin_qp_switches', 'lose_qp_branches')
 
 
 class FiniteDifferenceGradient(PotentialEnergySurface):

@@ -31,6 +31,7 @@ The fields:
     adc         the excitation-energy ADC solve of a state model
     properties  the spin-orbit operator of the properties pass
     downfolding the static environment self-energy of the RPA downfolding
+    ucc         the unitary coupled-cluster ground state and cation roots
 
 The excited-state chain and the composed surfaces hold one and read every
 setting from it (`chain_settings.chain_setting`); the drivers build it
@@ -82,6 +83,10 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          XC_GRID_LEVEL)
 from src.Base.numerics.constants import (WALK_GROUND_MAX_CYCLE, WALK_GROUND_TRUST_BOHR)
 from src.Base.numerics.constants import EE_ADC_CONV_TOL, LOOP_SOLVER_TOL_FRACTION
+from src.Base.numerics.constants import (UCC_CONV_TOL, UCC_DENSE_LIMIT, UCC_DIIS_SPACE, UCC_DYSON_ROW_LIMIT,
+                                         UCC_FOLD_MAX_STEPS, UCC_FOLD_ROOT_TOL, UCC_FOLD_SIGMA_TOL,
+                                         UCC_FOLD_WEIGHT_MIN, UCC_LOWDIN_FLOOR, UCC_MAX_CYCLE, UCC_ROOT_EIG_TOL,
+                                         UCC_ROOT_MAX_CYCLE, UCC_ROOT_MAX_SUBSPACE, UCC_ROOT_RESIDUAL_TOL)
 from src.Base.numerics.constants import SOC_ONE_ELECTRON_TERMS, SOC_TWO_ELECTRON_TERMS
 from src.Base.numerics.constants import (SOC_OPERATOR_RICHARDSON_STEP,
                                          SOC_OPERATOR_RICHARDSON_STEP_X2C)
@@ -727,6 +732,59 @@ class ADCNumerics:
 
 
 @dataclass(frozen=True)
+class UCCNumerics:
+    """The unitary coupled-cluster self-energy (`SingleReference.CC.ucc`):
+    conv_tol, the projective ground state's max |residual|, Hartree, reached
+    by quasi-Newton steps with a DIIS space of diis_space vectors within
+    max_cycle iterations; root_residual_tol, a cation root's residual norm,
+    and root_eig_tol, its eigenvalue change, Hartree, within root_max_cycle
+    Davidson iterations on at most root_max_subspace trial vectors;
+    dense_limit, the largest M_s sector of the cation space diagonalized
+    densely instead (0: always Davidson). IP-UCC2 reads conv_tol and
+    max_cycle for its singles (orbital-rotation) condition and root_eig_tol
+    and root_max_cycle for its secant root search. The Dyson form reads the
+    root fields for its Davidson and lowdin_floor, the smallest eigenvalue
+    of its satellite metric 1 - S^T S used (a smaller one is raised to it
+    and flagged), and refuses a system whose dense orbital-satellite rows
+    would hold more than dyson_row_limit elements. The folded self-energy
+    runs at most fold_max_steps Lanczos blocks and stops when its roots of
+    weight above fold_weight_min move less than fold_root_tol and H_eff(i nu)
+    less than fold_sigma_tol, Hartree."""
+    conv_tol: float = UCC_CONV_TOL
+    max_cycle: int = UCC_MAX_CYCLE
+    diis_space: int = UCC_DIIS_SPACE
+    root_residual_tol: float = UCC_ROOT_RESIDUAL_TOL
+    root_eig_tol: float = UCC_ROOT_EIG_TOL
+    root_max_cycle: int = UCC_ROOT_MAX_CYCLE
+    root_max_subspace: int = UCC_ROOT_MAX_SUBSPACE
+    dense_limit: int = UCC_DENSE_LIMIT
+    lowdin_floor: float = UCC_LOWDIN_FLOOR
+    dyson_row_limit: int = UCC_DYSON_ROW_LIMIT
+    fold_max_steps: int = UCC_FOLD_MAX_STEPS
+    fold_root_tol: float = UCC_FOLD_ROOT_TOL
+    fold_sigma_tol: float = UCC_FOLD_SIGMA_TOL
+    fold_weight_min: float = UCC_FOLD_WEIGHT_MIN
+
+    def __post_init__(self):
+        for name in ('conv_tol', 'root_residual_tol', 'root_eig_tol', 'fold_root_tol', 'fold_sigma_tol'):
+            value = getattr(self, name)
+            if not (isinstance(value, (int, float)) and math.isfinite(value) and value > 0):
+                raise ValueError(f'{name}={value!r}: a positive tolerance, Hartree')
+        for name in ('max_cycle', 'diis_space', 'root_max_cycle', 'root_max_subspace', 'fold_max_steps',
+                     'dyson_row_limit'):
+            value = getattr(self, name)
+            if not (isinstance(value, Integral) and not isinstance(value, bool) and value > 0):
+                raise ValueError(f'{name}={value!r}: a positive count')
+        if not (isinstance(self.dense_limit, Integral) and not isinstance(self.dense_limit, bool)
+                and self.dense_limit >= 0):
+            raise ValueError(f'dense_limit={self.dense_limit!r}: a count, 0 or more')
+        for name in ('lowdin_floor', 'fold_weight_min'):
+            value = getattr(self, name)
+            if not (isinstance(value, (int, float)) and 0.0 < value < 1.0):
+                raise ValueError(f'{name}={value!r}: a fraction between 0 and 1')
+
+
+@dataclass(frozen=True)
 class PropertiesNumerics:
     """The spin-orbit operator of the properties pass
     (`properties.spin_orbit`): soc_two_electron, its two-electron term, one
@@ -781,7 +839,7 @@ SECTIONS = {'isdf': IsdfNumerics, 'scf': ScfNumerics, 'span': SpanNumerics,
             'imagfreq': ImagFreqNumerics,
             'gwdensity': GWDensityNumerics, 'adc': ADCNumerics,
             'properties': PropertiesNumerics,
-            'downfolding': DownfoldingNumerics}
+            'downfolding': DownfoldingNumerics, 'ucc': UCCNumerics}
 
 #: The chain's flat setting names (the keywords a `SurfaceSpec` row and the
 #: chain's attributes use) and the field of `Numerics` each one is.
@@ -1039,6 +1097,7 @@ class Numerics:
     adc: ADCNumerics = field(default_factory=ADCNumerics)
     properties: PropertiesNumerics = field(default_factory=PropertiesNumerics)
     downfolding: DownfoldingNumerics = field(default_factory=DownfoldingNumerics)
+    ucc: UCCNumerics = field(default_factory=UCCNumerics)
     parent: Optional[str] = None
     change: tuple = ()
     reason: Optional[str] = None

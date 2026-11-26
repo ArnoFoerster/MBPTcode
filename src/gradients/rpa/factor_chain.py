@@ -1469,7 +1469,8 @@ class FactorChain(ReferenceMeanField):
                 g_orb, diags = eps_chain_gradient(
                     mf, eps_bar, self.nocc, Y_extra=y, numerics=self.settings,
                     pending=pending,
-                    multiplier=getattr(self, '_held_multiplier', None))
+                    multiplier=getattr(self, '_held_multiplier', None),
+                    free=getattr(self, '_multiplier_free', None))
                 # the skeleton channels this force's terms held (g_extra's
                 # among them), one pass each
                 g_orb = g_orb + held_skeletons(mf, pending)

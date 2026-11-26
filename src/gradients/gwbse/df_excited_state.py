@@ -137,7 +137,8 @@ class DFExcitedStateChain(ExcitedStateChain):
         return df_nuclear_gradient(
             mol, mf, factors, eps_bar, x_bar, numerics=self.settings,
             y_extra=y_extra, g_extra=g_extra,
-            multiplier=getattr(self, '_held_multiplier', None))
+            multiplier=getattr(self, '_held_multiplier', None),
+            free=getattr(self, '_multiplier_free', None))
 
     def zero_adjoint(self, factor, block=None):
         if factor is None:

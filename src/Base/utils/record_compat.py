@@ -41,7 +41,7 @@ from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, QP_OFFDIAGONAL_ETA
 #: without one reads its defaults, and one at its defaults leaves the identity
 #: what it was before the section existed.
 NUMERICS_LATER_SECTIONS = ('evgw', 'qsgw', 'imagfreq', 'gwdensity', 'adc', 'properties',
-                           'downfolding')
+                           'downfolding', 'ucc')
 
 #: Later sections whose default is not what a record written without them was
 #: computed with: such a record reads these values, the rest at the defaults.
@@ -146,7 +146,7 @@ def numerics_sections_as_read(record, sections):
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
                       'ground_state': None, 't1_start': 's1',
-                      'realization': 'isdf'}
+                      'realization': 'isdf', 'hold_point_group': False}
 
 
 def stamp_unless(stamp, name, value):

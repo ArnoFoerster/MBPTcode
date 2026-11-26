@@ -277,7 +277,7 @@ def _canonicalize_contraction(array_exprs, subs, out_indices):
     return tuple((expr, ''.join(canon_idx(c) for c in sub)) for expr, sub in operands)
 
 
-def _parse_term(term, out_indices):
+def parse_term(term, out_indices):
     """(coefficient, [(name, subscripts)], [(x, y) P swaps], output subscripts)
     of one raw pq.strings() term, every label mapped to ONE einsum subscript
     character. Free indices lead, so their assignment is identical in every
@@ -352,7 +352,7 @@ def raw_terms_to_einsum(raw_terms, out_var, out_indices, accumulator=None):
     seen_contractions = {}
 
     for term in raw_terms:
-        factor, factors, perms, term_out = _parse_term(term, out_indices)
+        factor, factors, perms, term_out = parse_term(term, out_indices)
 
         subs = []
         array_exprs = []
@@ -400,7 +400,7 @@ def raw_terms_to_term_list(raw_terms, out_var, out_indices):
     letters are out_indices themselves, every other letter is summed."""
     lines = []
     for term in raw_terms:
-        coef, factors, perms, out = _parse_term(term, out_indices)
+        coef, factors, perms, out = parse_term(term, out_indices)
         exprs = [array_expr(name, idxs) for name, idxs in factors]
         for sign, pos in _permutation_group(coef, perms, out):
             relabel = {out[pos[k]]: out[k] for k in range(len(out))}

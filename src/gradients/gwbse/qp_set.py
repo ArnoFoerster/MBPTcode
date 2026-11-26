@@ -19,7 +19,8 @@ from src.Base.numerics.constants import (HARTREE_TO_EV,
                                          QP_SUBSPACE_PROBE_STEPS, CD_NFREQ,
                                          CD_NFREQ_SOP, CONTINUATION_ROUTE,
                                          QP_DEGENERACY_TOL,
-                                         QP_OFFDIAGONAL_CUT, QP_WINDOW_Z_MIN)
+                                         QP_OFFDIAGONAL_CUT, QP_WINDOW_Z_MIN,
+                                         SOP_QP_REFIT_Z_MIN)
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.SingleReference.GW.contour_deformation import (cd_frequency_grid,
                                                         cd_grid_range,
@@ -45,7 +46,8 @@ from src.gradients.gwbse.static_correction import qp_xc_correction_matrix
 from src.SingleReference.GW.qp_solve import add_reaction_field
 from src.SingleReference.GW.reaction_field import (offdiagonal_reaction_field,
                                                    pair_densities)
-from src.SingleReference.GW.sum_over_poles import (initial_poles,
+from src.SingleReference.GW.sum_over_poles import (group_poles,
+                                                   initial_poles,
                                                    pole_denominators,
                                                    sop_from_wc,
                                                    subspace_hamiltonian,
@@ -64,6 +66,27 @@ from src.gradients.gwbse.qp_switch import (SwitchedCoupling, chained,
                                            scissor_blend, unit_links)
 from src.Solvers.qp_equation import quasiparticle_weight
 from src.Base.factorization.factor_storage import is_sliced
+
+
+def low_weight(z, bar=QP_WINDOW_Z_MIN):
+    """Whether a root's pole strength is at or below `bar`: Z in (0, bar],
+    finite. The default is the bar of `QuasiparticleSet.demote_low_weight`
+    (no quasiparticle by weight); a followed branch is lost below
+    qp.sop_refit_z_min (`QuasiparticleSet._log_qp_branches`)."""
+    z = float(z)
+    return bool(np.isfinite(z) and 0.0 < z <= bar)
+
+
+def held_slots(conventions):
+    """The slots the set holds for a convention, which the reference's
+    low-weight cut (`QuasiparticleSet.demote_low_weight`) does not move out:
+    absorbed into a group (`absorbed`), carried by a grow-only refreeze
+    (`qp_floor`) or promoted into a group (`group_promoted`). A branch lost
+    on a walk leaves whatever holds it (`_log_qp_branches`)."""
+    c = conventions
+    return ({int(p) for g in (c.absorbed or ()) for p in g}
+            | {int(p) for p in (c.qp_floor or ())}
+            | {int(p) for p in (c.group_promoted or {})})
 
 
 def held_groups(conventions, view):
@@ -312,9 +335,23 @@ class QuasiparticleRootLost(StepFailed):
     displaced geometry: it lost members before its poles or seed were
     frozen, or its Newton ended on a non-finite H. A pole strength outside
     (0, 1] or a Newton that stopped short of QP_SUBSPACE_TOL on a finite H is
-    not one: warned about and logged (`qp_hamiltonian_log`); at the geometry
-    the seed is frozen at, also flagged 'qp_subspace_refused'
-    (`QuasiparticleSet._flag_group_at_freeze`)."""
+    not one: warned about and logged (`qp_hamiltonian_log`); a group that
+    fails (`QuasiparticleSet.failed_group`) leaves the set
+    (`QPGroupsDemoted`)."""
+
+
+class QPGroupsDemoted(Exception):
+    """Raised by `QuasiparticleSet.grouped_hamiltonian` where the groups'
+    seeds are frozen: `failed`, {orbital: record}, the members of the groups
+    that failed there (`QuasiparticleSet.failed_group`). The caller moves
+    them out of the explicit set (`QuasiparticleSet.demote_failed_groups`)
+    and solves the set again."""
+
+    def __init__(self, failed):
+        self.failed = {int(p): dict(r) for p, r in failed.items()}
+        super().__init__(f'quasiparticle-Hamiltonian groups failed where '
+                         f'their seeds are frozen: orbitals '
+                         f'{sorted(self.failed)} leave the explicit set')
 
 
 def _group_solve(e0, amp, d, seed, **kw):
@@ -400,21 +437,55 @@ class QuasiparticleSet:
         return np.asarray(resolve_qp_states(QPStates(), eps, nocc,
                                             degeneracy_tol=tol).explicit, int)
 
-    def _log_qp_branches(self, view, route_out):
+    def _log_qp_branches(self, view, route_out, eps=None):
         """Warn about, and log in `qp_branch_log`, each followed root whose
         branch the largest weight has left at this geometry (`QPRoot.flipped`),
         once per orbital (by slot) and geometry: the walk keeps the branch;
         and each followed root that lost the quasiparticle to another root
-        (`QPRoot.switched`): the walk keeps and follows that root."""
+        (`QPRoot.switched`): the walk keeps and follows that root.
+
+        A BRANCH GONE WITH NO QUASIPARTICLE LEFT IS LOST, NOT CARRIED. Where
+        the followed branch has gone (`QPRoot.followed` False) and the root
+        of largest weight is no quasiparticle (Z at or below QP_WINDOW_Z_MIN),
+        the orbital's pole model has no quasiparticle here: a pole of
+        negative weight that reaches the root annihilates it with the root
+        that pole carries (thiophosgene BHLYP S3, slot 32: a pole of weight
+        -6.5e-7 Ha^2 1.6 mHa from the root, and the root of largest weight
+        left a satellite of Z 0.0086, 5 eV above). The entry is logged
+        `lost`, warned about and flagged 'qp_branch_lost_to_curve'; a walk
+        refuses the geometry and refreezes at its last accepted one with the
+        orbital outside the set (`ExcitedStateChain.lose_qp_branches`,
+        `demote_low_weight`). Where the set cannot move it out -- not an
+        admitted set (`qp_low_weight_outside`), or a frontier orbital
+        (`frontier_kept`) -- the root is kept as solved, flagged
+        'qp_branch_flipped' with the reason.
+
+        A FOLLOWED SATELLITE IS LOST TOO. Where the followed branch goes on
+        but its root and the root of largest weight both have Z in
+        (0, qp.sop_refit_z_min] (the bar below which a pole fit has lost the
+        quasiparticle), the branch is a satellite's (acetylene Delta_u
+        BHLYP: slot 14 on a root of Z 0.011 at one geometry, its
+        quasiparticle of Z 0.99 back 1.4e-3 A away, where the switch took it
+        and the walk energy jumped 1.1 mHa): the entry is logged `lost` and
+        `stranded`, with the same flag, exceptions and refreeze, an orbital the
+        set holds for a convention (`held_slots`) too, as a branch that has
+        gone is: it has no quasiparticle left, and the refreeze takes it out
+        of its group. A weak quasiparticle above that bar stays followed (a
+        deep valence root of Z 0.43)."""
         weights, roots = route_out.get('weights', {}), route_out.get('roots', {})
         log = self.chain.__dict__.setdefault('qp_branch_log', [])
+        bar = float(getattr(self.chain, 'sop_refit_z_min',
+                            SOP_QP_REFIT_Z_MIN))
         for p, branch in sorted(route_out.get('branches', {}).items()):
             if branch.get('switched') is not None:
                 self._log_qp_switch(view, log, p, branch, roots, weights)
                 continue
-            if not branch.get('flipped'):
-                continue
             largest = branch.get('largest')
+            stranded = (bool(branch.get('followed'))
+                        and low_weight(weights[p], bar)
+                        and (largest is None or low_weight(largest[1], bar)))
+            if not branch.get('flipped') and not stranded:
+                continue
             entry = {'orbital': view.slot(p), 'index': int(p),
                      'geometry': view.geometry,
                      'root': float(roots[p]), 'z': float(weights[p]),
@@ -429,6 +500,29 @@ class QuasiparticleSet:
                    for e in log):
                 continue
             log.append(entry)
+            if stranded:
+                entry['stranded'] = True
+            if (not entry['followed'] and not entry['quasiparticle']) \
+                    or stranded:
+                kept = self._lost_kept(p, view, eps)
+                if kept is None:
+                    entry['lost'] = True
+                    flag('qp_branch_lost_to_curve',
+                         f'quasiparticle {p} (slot {entry["orbital"]}): the '
+                         + ('followed branch goes on on a root of no '
+                            'quasiparticle weight' if stranded else
+                            'followed branch has gone')
+                         + f' and no root here is a '
+                         f'quasiparticle (largest weight '
+                         f'{entry["z"]:.4f} at {entry["root"]:.10f} Ha; '
+                         f'geometry {str(view.geometry)[:12]}): the orbital '
+                         f'leaves the explicit set for the outside treatment '
+                         f'({getattr(self.chain, "outside_scissor", None)}) '
+                         f'at the walk\'s last accepted geometry, decided '
+                         f'once, instead of a satellite', RuntimeWarning,
+                         stacklevel=3)
+                    continue
+                entry['lost_kept'] = kept
             flag('qp_branch_flipped',
                 f'quasiparticle {p} (slot {entry["orbital"]}): '
                 + ('the followed branch has gone; the root of largest weight '
@@ -441,7 +535,21 @@ class QuasiparticleSet:
                 + ('' if entry['quasiparticle'] else
                    '; no quasiparticle by weight')
                 + f' (geometry {str(view.geometry)[:12]}). The walk goes on '
-                  f'on this branch.', RuntimeWarning, stacklevel=3)
+                  f'on this branch'
+                + (f' ({entry["lost_kept"]}).' if entry.get('lost_kept')
+                   else '.'), RuntimeWarning, stacklevel=3)
+
+    def _lost_kept(self, p, view, eps):
+        """Why orbital p, whose followed branch is lost, stays in the set
+        (`_log_qp_branches`), or None where a refreeze moves it out."""
+        if (not getattr(self.chain, 'qp_low_weight_outside', False)
+                or getattr(self.chain, 'qp_select', None) is not None):
+            return 'kept: the set is no admitted set, which alone moves an ' \
+                   'orbital out'
+        if eps is not None and frontier_kept(
+                [p], [int(q) for q in view.qp_set], self.chain.nocc, eps):
+            return 'kept: a frontier orbital is never moved out'
+        return None
 
     def _log_qp_switch(self, view, log, p, branch, roots, weights):
         """Warn about, and log in `qp_branch_log` (once per orbital and
@@ -555,7 +663,7 @@ class QuasiparticleSet:
         froze = self.chain.conventions.freeze_qp_branch(
             view, weights, roots, sop_poles, labels) or bool(refit)
         self.chain.conventions.hold_qp_branch(view, roots, labels)
-        self._log_qp_branches(view, route_out)
+        self._log_qp_branches(view, route_out, eps)
         # the shifts are read on the pole-model route alone (`scissor_route`)
         if self.chain.scissor != 'calibrate' or self.chain.residue_route != 'sop':
             return froze
@@ -1256,8 +1364,9 @@ class QuasiparticleSet:
         the pole model of every element B_p^T [W - 1] B_q of the group,
         diagonal ones off the quasiparticle tape and off-diagonal ones on the
         same screening (`pair_contractions`). ONE set of poles per group,
-        fitted at the reference geometry to the group's trace sum_p wc_pp and
-        frozen with it, makes the amplitudes one linear map of the operator;
+        one fit of every member's contraction at the reference geometry
+        (`_group_poles`) and frozen with it, makes the amplitudes one linear
+        map of the operator;
         with Sigma^c taken at H's own eigenvalues the group's H is the same
         operator whichever way its orbitals rotate into each other. The
         group's Newton starts from its frozen seed, the reference H carried
@@ -1318,6 +1427,7 @@ class QuasiparticleSet:
         xc = route_out['xc_correction']
         h = np.zeros((len(eps), len(eps)))
         groups = []
+        demoted = {}
         for f, b in kept:
             idx = list(b)
             n = len(idx)
@@ -1343,14 +1453,31 @@ class QuasiparticleSet:
                 # (the policy: refuse inputs, warn numerics)
                 self._log_qp_hamiltonian(
                     'z_outside', b, f, z=[float(v) for v in z], newton_steps=it)
-            z_min = float(getattr(self.chain, 'sop_refit_z_min', 0.0))
             converged = self._group_converged
-            lost = any(not (np.isfinite(v) and v > z_min) for v in z)
-            if fresh and lockstep(np.array([lost or not converged]))[0]:
-                self._flag_group_at_freeze(b, z, converged, z_min, it)
+            failed = self.failed_group(idx, hg + env_g, converged, it, ws,
+                                       pos, eps, z)
+            if failed is not None:
+                why = failed['why']
+                kept = self._failed_group_kept(idx, eps)
+                if kept is not None:
+                    self._keep_failed_group(b, f, z, why, kept)
+                elif fresh:
+                    diagonal = np.diag(hg + env_g)
+                    demoted.update({p: {
+                        'z': float(z[i]), 'root': float(diagonal[i]),
+                        'route': 'sop', 'flag': failed['flag'],
+                        'reason': f'its quasiparticle-Hamiltonian group '
+                                  f'{[int(q) for q in b]} failed where its '
+                                  f'seed is frozen: {why}'}
+                        for i, p in enumerate(idx)})
+                else:
+                    self._lose_failed_group(b, f, hg + env_g, z, why,
+                                            failed['flag'])
             h[np.ix_(idx, idx)] = hg + env_g
             groups.append(QPGroup(tuple(idx), tuple(pos[p] for p in idx), hg,
                                   amp, d_x, poles, sorted(wc), z, it, env_g))
+        if demoted:
+            raise QPGroupsDemoted(demoted)
         np.fill_diagonal(h, 0.0)
         # what each group was at the geometry the groups were decided at
         self.chain.conventions.record_groups(self.chain.resolved, [
@@ -1398,9 +1525,15 @@ class QuasiparticleSet:
 
     def _group_poles(self, group, wc, eps, of=None):
         """The group's common poles: frozen, or fitted here, at the reference
-        geometry, to the trace of its diagonal contractions, the same at
-        every rank. of: the frozen group `group` is what remains of here,
-        whose poles it keeps."""
+        geometry, the same at every rank: one vector fit of every element of
+        the group's contraction together, the same in every basis of its
+        orbitals (`group_poles`). One set for the group, so its Sigma^c stays
+        one operator; fitted to every element, so each member's self-energy
+        keeps the poles it needs. A fit to the trace alone drops them: a
+        member's quasiparticle then has no root on the group's poles
+        (acetaldehyde [7, 8]: Z 0.045 on the trace's 8 poles) and the group's
+        Newton lands on whichever satellite round-off picks. of: the frozen
+        group `group` is what remains of here, whose poles it keeps."""
         view = self.chain.resolved
         if of is not None and tuple(of) != tuple(group):
             poles = view.group_poles(of)
@@ -1412,11 +1545,9 @@ class QuasiparticleSet:
         poles = view.group_poles(group)
         if poles is not None:
             return poles
-        trace = sum(wc[(i, i)] for i in range(len(group)))
-        kw = {} if self.chain.sop_stride is None else {'stride': int(self.chain.sop_stride)}
-        poles = lockstep(sop_from_wc(trace, self.chain.conventions.nu, eps,
-                                     self.chain.nocc, n_poles=self.chain.n_poles,
-                                     **kw)[0])
+        poles = lockstep(group_poles(
+            wc, self.chain.conventions.nu, eps, self.chain.nocc,
+            numerics=self.chain.settings))
         self.chain.conventions.freeze_group_poles(view, group, poles)
         return poles
 
@@ -1458,31 +1589,153 @@ class QuasiparticleSet:
         self._group_converged = bool(ok)
         return h, it
 
-    def _flag_group_at_freeze(self, group, z, converged, z_min, it):
-        """Warn about, flag 'qp_subspace_refused' and log
-        (`qp_hamiltonian_log`, kind 'at_freeze') a group that, at the
-        geometry its seed is frozen at, has no Newton converged from that
-        seed or an eigenvector of pole strength at or below `z_min` (not
-        finite included). Kept as solved (the policy: refuse inputs, warn
-        numerics); the flag reaches the stage record's `numerical_flags`, so
-        a leg standing on the group can be told apart without the log."""
-        z = [float(v) for v in z]
-        lost = [v for v in z if not (np.isfinite(v) and v > z_min)]
-        why = ([] if converged else
-               [f'no self-consistency after {it} Newton steps from the '
-                f'frozen seed'])
-        if lost:
-            why.append(f'pole strength(s) {np.round(lost, 4).tolist()} at or '
-                       f'below qp.sop_refit_z_min = {z_min}')
-        self._log_qp_hamiltonian('at_freeze', group, group, z=z,
-                                 newton_steps=int(it), converged=converged)
-        flag('qp_subspace_refused',
-             f'the quasiparticle Hamiltonian of group {list(group)} '
-             f'(orbitals {[int(p) for p in group]}) at the geometry its seed '
-             f'is frozen at: {"; ".join(why)}; pole strengths '
-             f'{np.round(z, 4).tolist()}. Kept as solved: its eigenvectors '
-             f'need not be the quasiparticles the walk follows',
-             RuntimeWarning, stacklevel=3)
+    def failed_group(self, idx, h, converged, it, ws, pos, eps, z):
+        """{'why', 'flag'} of the group `idx`, solved to `h` (Sigma^env
+        included) with pole strengths `z`, where it FAILED, or None:
+
+          - its Newton ended short of self-consistency (`converged` False,
+            after the re-solve from the frozen seed where that is frozen), or
+            an eigenvalue of h left its side of the gap -- an occupied
+            group's above the lowest virtual root of the set outside it (the
+            KS LUMO where there is none), a virtual group's below the highest
+            occupied one ('qp_group_unconverged_demoted'). A crossed
+            eigenvalue is an occupied quasiparticle among the virtuals
+            (benzaldehyde [18, 19, 20]: +5.3 Ha, and the BSE's A - B with it
+            at -5.8 Ha);
+          - an eigenvector of pole strength at or below qp.sop_refit_z_min
+            (the bar below which a fitted pole model holds no quasiparticle),
+            or not finite: the group holds no quasiparticle there
+            ('qp_group_weak_demoted'). Its eigenvalue would otherwise set the
+            window edge and anchor the outside curve on a satellite
+            (p-diethynylbenzene [24, 25]: Z 0.0066 to 0.0156, the edge 2.4 to
+            5.7 eV below its KS level by run, the curve crossing the gap). A
+            group between this bar and QP_WINDOW_Z_MIN, where a lone member
+            leaves the set, is a weak quasiparticle and stays (benzaldehyde
+            [18, 19, 20]: 0.486).
+
+        A failed group is never a quasiparticle to keep. The same verdict on
+        every rank (rank 0's)."""
+        nocc = int(self.chain.nocc)
+        inside = {int(p) for p in idx}
+        members = [int(p) for p in self.chain.resolved.qp_set
+                   if int(p) not in inside and int(p) in pos]
+        occupied = [float(ws[pos[p]]) for p in members if p < nocc]
+        virtual = [float(ws[pos[p]]) for p in members if p >= nocc]
+        homo = max(occupied) if occupied else float(eps[nocc - 1])
+        lumo = min(virtual) if virtual else float(eps[nocc])
+        ev = np.linalg.eigvalsh(np.asarray(h, float))
+        z_min = float(getattr(self.chain, 'sop_refit_z_min',
+                              SOP_QP_REFIT_Z_MIN))
+        weak = [float(v) for v in z if not (np.isfinite(v) and v > z_min)]
+        why, name = None, 'qp_group_unconverged_demoted'
+        if not converged:
+            why = f'no self-consistency after {int(it)} Newton steps'
+        elif all(p < nocc for p in inside) and ev.max() > lumo:
+            why = (f'an eigenvalue of its H, {ev.max():.6f} Ha, lies above '
+                   f'the lowest virtual quasiparticle energy, {lumo:.6f} Ha')
+        elif all(p >= nocc for p in inside) and ev.min() < homo:
+            why = (f'an eigenvalue of its H, {ev.min():.6f} Ha, lies below '
+                   f'the highest occupied quasiparticle energy, '
+                   f'{homo:.6f} Ha')
+        elif weak:
+            why, name = (f'pole strength(s) {np.round(weak, 4).tolist()} at '
+                         f'or below qp.sop_refit_z_min = {z_min}: no '
+                         f'quasiparticle', 'qp_group_weak_demoted')
+        got = None if why is None else {'why': why, 'flag': name}
+        return lockstep({'got': got})['got']
+
+    def _failed_group_kept(self, idx, eps):
+        """Why the failed group `idx` keeps its solve, or None where it leaves
+        the set: a group holding the HOMO or the LUMO (`frontier_kept`), whose
+        excitations stand on the gap, keeps it, flagged, and an eigenvalue it
+        put across the gap is the BSE's to refuse; so does a group of a set
+        that is no admitted one (`_lost_kept`)."""
+        view = self.chain.resolved
+        members = [int(q) for q in view.qp_set]
+        if frontier_kept(idx, members, self.chain.nocc, eps):
+            return 'kept: it holds a frontier orbital'
+        if (not getattr(self.chain, 'qp_low_weight_outside', False)
+                or getattr(self.chain, 'qp_select', None) is not None):
+            return ('kept: the set is no admitted set, which alone moves an '
+                    'orbital out')
+        return None
+
+    def _keep_failed_group(self, group, of, z, why, kept):
+        """Warn about, flag 'qp_group_failed_kept' and log
+        (`qp_hamiltonian_log`, kind 'failed_kept') a failed group that keeps
+        its solve (`_failed_group_kept`)."""
+        geometry = self.chain.resolved.geometry
+        log = self.chain.__dict__.setdefault('qp_hamiltonian_log', [])
+        entry = {'kind': 'failed_kept', 'orbitals': [int(p) for p in group],
+                 'of': [int(p) for p in of], 'geometry': geometry,
+                 'z': [float(v) for v in z], 'why': why, 'kept': kept}
+        if any(e['kind'] == 'failed_kept' and e['orbitals'] == entry['orbitals']
+               and e['geometry'] == geometry for e in log):
+            return
+        log.append(entry)
+        flag('qp_group_failed_kept',
+             'qp_group_failed_kept: '
+             f'the quasiparticle Hamiltonian of group {entry["orbitals"]}: '
+             f'{why}; pole strengths {np.round(z, 4).tolist()}; {kept} '
+             f'(geometry {str(geometry)[:12]})', RuntimeWarning, stacklevel=3)
+
+    def _lose_failed_group(self, group, of, h, z, why,
+                           name='qp_group_unconverged_demoted'):
+        """A group that failed at a geometry away from its frozen seed: each
+        member is logged `lost` in `qp_branch_log`, as a followed branch with
+        no quasiparticle left is (`_log_qp_branches`), and the group flagged
+        `name` ('qp_group_unconverged_demoted' or 'qp_group_weak_demoted');
+        a walk refuses the geometry and refreezes at its last accepted one
+        with the members outside the set
+        (`ExcitedStateChain.lose_qp_branches`, `demote_low_weight`)."""
+        view = self.chain.resolved
+        log = self.chain.__dict__.setdefault('qp_branch_log', [])
+        diagonal = np.diag(np.asarray(h, float))
+        new = []
+        for i, p in enumerate(group):
+            entry = {'orbital': view.slot(int(p)), 'index': int(p),
+                     'geometry': view.geometry, 'root': float(diagonal[i]),
+                     'z': float(z[i]), 'quasiparticle': False,
+                     'followed': False, 'largest_root': None,
+                     'largest_z': None, 'lost': True, 'group': True}
+            if any(e['orbital'] == entry['orbital']
+                   and e['geometry'] == entry['geometry'] for e in log):
+                continue
+            log.append(entry)
+            new.append(int(p))
+        if new:
+            flag(name, f'{name}: '
+                 f'the quasiparticle Hamiltonian of group '
+                 f'{[int(p) for p in group]} (geometry '
+                 f'{str(view.geometry)[:12]}): {why}; its members {new} '
+                 f'leave the explicit set for the outside treatment at the '
+                 f'walk\'s last accepted geometry, decided once',
+                 RuntimeWarning, stacklevel=3)
+
+    def demote_failed_groups(self, failed):
+        """Move the members of the groups that failed where their seeds are
+        frozen (`QPGroupsDemoted`) out of the explicit set for the outside
+        treatment, decided once: recorded with the reference's low-weight
+        orbitals (`qp_low_weight`, reason and all), warned about and flagged
+        by each record's 'flag' ('qp_group_unconverged_demoted' or
+        'qp_group_weak_demoted'); the set is reopened
+        (`FrozenConventions.demote_low_weight`) and solved again."""
+        view = self.chain.resolved
+        c = self.chain.conventions
+        low = dict(c.qp_low_weight or {})
+        low.update(failed)
+        keep = [int(p) for p in view.qp_set if int(p) not in failed]
+        c.demote_low_weight(view, low, keep)
+        for name in sorted({r.get('flag', 'qp_group_unconverged_demoted')
+                            for r in failed.values()}):
+            mine = {p: r for p, r in failed.items()
+                    if r.get('flag', 'qp_group_unconverged_demoted') == name}
+            flag(name, f'{name}: '
+                 f'quasiparticle-Hamiltonian group(s) failed where their '
+                 f'seeds are frozen: orbitals {sorted(mine)} '
+                 f'({"; ".join(sorted({r["reason"] for r in mine.values()}))}) '
+                 f'leave the explicit set for the outside treatment, decided '
+                 f'here once', RuntimeWarning, stacklevel=3)
 
     def _unconverged_group(self, group, of, e0, amp, d, h, it):
         """A group's Newton that ended above QP_SUBSPACE_TOL: on a finite H a
@@ -1505,9 +1758,7 @@ class QuasiparticleSet:
         """Warn about, and log in `qp_hamiltonian_log`, a numerical event of
         one quasiparticle-Hamiltonian group at this geometry, once per kind,
         group and geometry: 'z_outside' (eigenvectors of pole strength
-        outside (0, 1], kept as solved), 'at_freeze' (logged only: the
-        group's defect at the geometry its seed is frozen at, which
-        `_flag_group_at_freeze` warns about) or 'not_self_consistent' (its Newton
+        outside (0, 1], kept as solved) or 'not_self_consistent' (its Newton
         stopped above QP_SUBSPACE_TOL; `last_step`, the largest element of
         one more Newton step, says by how much). `of`: the frozen group
         `group` is what remains of."""
@@ -1520,9 +1771,6 @@ class QuasiparticleSet:
                and e['geometry'] == geometry for e in log):
             return
         log.append(entry)
-        if kind == 'at_freeze':
-            # warned and flagged by `_flag_group_at_freeze`
-            return
         detail = (f'eigenvectors of pole strength '
                   f'{np.round(what["z"], 4).tolist()} outside (0, 1], kept'
                   if kind == 'z_outside' else
@@ -1842,15 +2090,23 @@ class QuasiparticleSet:
         routes = self._routes_taken(route_out)
         z = lockstep({int(p): float(v) for p, v in weights.items()})
         c = self.chain.conventions
-        held = ({int(p) for g in (c.absorbed or ()) for p in g}
-                | {int(p) for p in (c.qp_floor or ())}
-                | {int(p) for p in (c.group_promoted or {})})
+        held = held_slots(c)
         z = {p: v for p, v in z.items() if view.slot(p) not in held}
         low = {p: {'z': v, 'root': float(roots[p]), 'route': routes.get(p),
                    'reason': f'no root of pole strength above '
                              f'QP_WINDOW_Z_MIN = {QP_WINDOW_Z_MIN}'}
                for p, v in sorted(z.items())
-               if routes.get(p) != 'scissor' and 0.0 < v <= QP_WINDOW_Z_MIN}
+               if routes.get(p) != 'scissor' and low_weight(v)}
+        # the orbitals whose branch a walk lost leave, one way, whatever
+        # their root is here (`_log_qp_branches`)
+        members = {int(q) for q in view.qp_set}
+        for p in sorted(int(p) for p in (c.qp_lost or ()) if int(p) in members):
+            low.setdefault(p, {
+                'z': float(z.get(p, np.nan)),
+                'root': float(roots[p]) if p in roots else float('nan'),
+                'route': routes.get(p),
+                'reason': 'its followed branch was lost on a walk, with no '
+                          'quasiparticle at a trial geometry'})
         low = degenerate_partners_leave(low, view.qp_set, eps, z, roots,
                                         routes, {view.index(s) for s in held})
         kept = frontier_kept(low, view.qp_set, self.chain.nocc, eps)

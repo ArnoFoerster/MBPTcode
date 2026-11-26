@@ -123,7 +123,8 @@ class Unit:
 #: Fields a record leaves out while they are None, so conventions frozen
 #: without the option they belong to keep the record they had before it.
 UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
-                        'qp_offdiagonal_poles', 'qp_switched', 'tied')
+                        'qp_offdiagonal_poles', 'qp_switched', 'tied',
+                        'qp_lost')
 
 
 @dataclass(eq=False)
@@ -166,6 +167,12 @@ class FrozenConventions:
     # quasiparticle at a trial geometry: followed without a switch
     # (`pin_qp_branch`)
     qp_pinned: set = field(default_factory=set)
+    # the slots whose followed branch a walk lost at a trial geometry with no
+    # quasiparticle left there (`lose_qp_branch`): the next refreeze moves
+    # each outside the set (`QuasiparticleSet.demote_low_weight`), and every
+    # later one carries it; None while none was lost, and then left out of
+    # the record
+    qp_lost: tuple = None
     sop_poles: dict = field(default_factory=dict)
     # inside scissor: frozen shifts of set members Eq. (27) excludes
     scissor_map: dict = field(default_factory=dict)
@@ -492,6 +499,18 @@ class FrozenConventions:
             self.qp_follow[s] = held[s]
             self.qp_pinned.add(s)
         return got
+
+    def lose_qp_branch(self, slots):
+        """Record `slots`, each a slot whose followed branch a walk lost at
+        a trial geometry with no quasiparticle left there: the walk's answer
+        is a refreeze at its last accepted geometry, which moves each outside
+        the set, one way (`rebuild`, `QuasiparticleSet.demote_low_weight`).
+        Returns the slots not recorded before."""
+        held = set(self.qp_lost or ())
+        new = sorted(int(s) for s in slots if int(s) not in held)
+        if new:
+            self.qp_lost = tuple(sorted(held | set(new)))
+        return new
 
     def freeze_scissor(self, view, p, shift):
         """The inside scissor of set member `p`."""
@@ -858,7 +877,9 @@ class FrozenConventions:
                 'absorbed': tuple(tuple(sorted(view.index(p) for p in g))
                                   for g in self.absorbed),
                 'tied': tuple(tuple(sorted(view.index(p) for p in g))
-                              for g in (self.tied or ()))}
+                              for g in (self.tied or ())),
+                'lost': tuple(sorted(view.index(p)
+                                     for p in (self.qp_lost or ())))}
 
     def outside_record(self):
         """What the orbitals outside the quasiparticle set carry, in eV, per
@@ -919,6 +940,8 @@ class FrozenConventions:
             'moves': list(self.moves),
             'absorbed': [list(g) for g in self.absorbed],
             **({'tied': [list(g) for g in self.tied]} if self.tied else {}),
+            **({'lost': [int(p) for p in self.qp_lost]} if self.qp_lost
+               else {}),
             'nfreq_cd': self.nfreq_cd, 'ntau_w': self.ntau_w}
 
 

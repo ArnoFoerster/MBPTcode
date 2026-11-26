@@ -260,6 +260,7 @@ from src.properties.excitations import (grid_record, relaxation_fields,
 from src.properties.hessian import (REFERENCE_FRAMES, numerical_hessian,
                                     require_hessian_counts, surface_hessian,
                                     translation_residual)
+from src.Base.geometry.point_group import held_point_group
 from src.properties.optimize import (relax, resolved_conv, saddle_test,
                                      surface_from_record, surface_record)
 from src.gradients.mean_field_surface import MeanFieldSurface
@@ -383,6 +384,7 @@ class Stamps:
                                else p.far_start.sha256()),
                     engine=p.engine, scf_warm_start=p.scf_warm_start,
                     scf_finish=p.scf_finish)
+        walk = stamp_unless(walk, 'hold_point_group', p.hold_point_group)
         # the T1 single point's geometry, for every stage that reads t1
         tda = ({} if p.tda_t1_minimum is None
                else {'tda_t1_minimum': p.tda_t1_minimum.sha256()})
@@ -616,6 +618,22 @@ class Run:
         return sum(1 for h in self.histories[since:]
                    if getattr(h, 'not_converged', False)
                    or (h.runs and h.runs[-1].get('converged') is False))
+
+    def isdf_exchange_checks(self, since=0):
+        """The exchange guard over the ISDF-K mean fields built from
+        `histories[since]` on: how many it checked, the largest |dE_x| (Ha)
+        and the largest near-null overlap population; None where it checked
+        none (`isdf_exchange_guard`)."""
+        checks = [h.isdf_exchange for h in self.histories[since:]
+                  if getattr(h, 'isdf_exchange', None)]
+        if not checks:
+            return None
+        return {'scfs': len(checks),
+                'max_abs_dE_x': max(abs(c['dE_x']) for c in checks),
+                'max_null_population': max(c['null_population']
+                                           for c in checks),
+                'seconds': sum(c['seconds'] for c in checks),
+                'df_on': sorted({c.get('df_on', 'serial') for c in checks})}
 
     def read(self, name):
         return self.store.read(name, self.stamp(name))
@@ -859,6 +877,9 @@ class Run:
             if hessian is not None:
                 given['hess_init'] = hessian
             nudge, resume = 0.0, None
+        if p.hold_point_group:
+            # the group of the start, which the start is symmetrized onto
+            given['hold'] = held_point_group(mol)
         if stage is not None and p.engine != 'cartesian':
             workdir = self.store.workdir(f'geometric_{stage}')
             # one geomeTRIC per rank: the others keep their files apart
@@ -900,9 +921,13 @@ class Run:
     def restored(self, record):
         """The relaxed states' surface rebuilt from its record
         (`surface_from_record`): one SCF at its reference geometry, every
-        frozen convention read back."""
-        return surface_from_record(record, self.mol_in, self.factory,
-                                   environment=self.relaxed_spec.environment)
+        frozen convention read back. A record older than the records that
+        keep whether the set is an admitted one takes the declaration's
+        (`adopt_admitted`): an admitted set where the run declares one."""
+        return surface_from_record(
+            record, self.mol_in, self.factory,
+            environment=self.relaxed_spec.environment,
+            admitted=self.declaration.qp_states.kind == 'admitted')
 
     def scheme_b_restored(self, stage, record, at, where):
         """The scheme-B surface of `stage` built at `at` with `record` (a
@@ -2297,14 +2322,17 @@ def flag_scfs(run, name, stage):
     on any thread or rank (`numerical_flags.collecting`), as
     {flag: [its messages]}; a flag the stage already named in its record
     keeps what the stage wrote there (a walk's status, a drift, an
-    asymmetry). The stage's long phases print where they are to the run's
-    log (`Base.progress`), whoever drives the stages."""
+    asymmetry); and where it built ISDF-K mean fields, the exchange guard's
+    worst values over them as `isdf_exchange` (`isdf_exchange_checks`). The
+    stage's long phases print where they are to the run's log
+    (`Base.progress`), whoever drives the stages."""
     since = len(run.histories)
     raised = []
     with collecting(raised), progress.reporting(progress_sink()), \
             progress.where(name, key='stage'):
         record = stage(run)
     short = run.unconverged_scfs(since)
+    guarded = run.isdf_exchange_checks(since)
     named = {}
     for entry in gathered(raised):
         named.setdefault(entry['flag'], []).append(entry['message'])
@@ -2317,6 +2345,8 @@ def flag_scfs(run, name, stage):
     if named:
         run.flag(name, **named)
         record = run.read(name)
+    if guarded:
+        record = run.store.update(name, run.stamp(name), isdf_exchange=guarded)
     return record
 
 

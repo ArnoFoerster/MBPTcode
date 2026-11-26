@@ -72,6 +72,7 @@ import dataclasses
 
 import numpy as np
 
+from src.gradients.orbital_coupling import coupling_degenerate_pairs
 from src.Base.numerics.constants import KAPPA
 from src.Base.numerics.numerics import Stamped, surface_numerics
 from src.Base.orbital_spaces import occupied_count
@@ -501,7 +502,8 @@ class StateManifold:
                 ev.interstate[(m, n)] = self._solvers[
                     spin].reverse.interstate_gradient_of(
                     shared, solved[spin], ev.root[m], ev.root[n],
-                    release_tape=False)
+                    release_tape=False,
+                    held=coupling_degenerate_pairs(shared.mf.mo_energy))
             if elements is not None:
                 self._elements(elements(ev), shared, solved, ev)
         finally:
