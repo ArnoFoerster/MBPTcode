@@ -54,6 +54,8 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          DOWNFOLDING_POLE_MARGIN, DOWNFOLDING_SRG_S,
                                          EVGW_DAMPING, EVGW_DIIS_SIZE, EVGW_DIIS_START,
                                          EVGW_MAX_CYCLE, EVGW_TOL, IMAGFREQ_NFREQ, GW_DENSITY_NFREQ,
+                                         FOV_MODES, FOV_VALENCE_WINDOW_HA, FOV_WINDOW_LEVELS,
+                                         STATIC_UPDATES,
                                          GW_DENSITY_GRID, IMAGINARY_FREQUENCY_GRIDS,
                                          QSGW_BLOCK_ELEMS, QSGW_DIIS_SIZE, QSGW_DM_TOL,
                                          QSGW_MIXING_LAMBDA, QSGW_SRG_FLOW,
@@ -95,6 +97,7 @@ from src.Base.numerics.constants import (EIGH_DISTRIBUTE_MIN_DIM,
 from src.Base.numerics.constants import (ORBITAL_MULTIPLIER_MAX_ITER,
                                          ORBITAL_MULTIPLIER_RESIDUAL_TOL,
                                          ORBITAL_MULTIPLIER_TOL)
+from src.Base.utils.choices import require_choice
 from src.Base.utils.record_io import record_hash
 from src.Base.utils.grids.grids import minimax_supported_sizes
 from src.Base.utils.record_compat import (IDENTITY_AT_DEFAULT_OMITTED, IDENTITY_DROPPED_AT,
@@ -360,6 +363,24 @@ class QPNumerics:
         freshly fitted poles give no root of pole strength above this keeps
         the log-spaced start poles instead, warned about and flagged
         'sop_qp_root_refit'.
+
+    The quasiparticle problem of `calc_qp_energy` on a window, on every route
+    (both 'none' is the route's own diagonal equation):
+    f_ov: 'none' (the route's own orbitals and energies, Sigma_x - v_xc
+        relative to G0) or 'rotated' (the energies e and orbitals C that
+        diagonalize F[gamma] = h + J - K/2 of the mean field's density in
+        its occupied and its virtual block; the static operator relative to
+        G0 is their occupied-virtual block f_ov, and the density gains the
+        singles term f_ia / (e_i - e_a)) (FOV_MODES).
+    static_update: the density D of the static part F[D] of the Dyson
+        equation F[D] + Sigma_c(w), solved on the window of F[D]'s
+        eigenvectors (STATIC_UPDATES): 'none' (the reference's own),
+        'dlin' (plus the linearized density -(G0 Sigma_c G0)(beta^-)) or
+        'dyson' (D1 = -G1(beta^-), G1 the Dyson G of the reference's F and
+        Sigma_c solved once on the imaginary axis).
+    matrix_levels, matrix_valence: the window of the matrix equation, the
+        eigenvectors of diag(e) + static, matrix_levels on either side of the
+        gap, occupied ones only within matrix_valence (Ha) of the mid-gap.
     """
     window: object = 'admitted'
     select: Optional[object] = None
@@ -376,6 +397,10 @@ class QPNumerics:
     n_poles: int = SOP_N_POLES
     sop_stride: Optional[int] = None
     sop_refit_z_min: float = SOP_QP_REFIT_Z_MIN
+    f_ov: str = 'none'
+    static_update: str = 'none'
+    matrix_levels: int = FOV_WINDOW_LEVELS
+    matrix_valence: float = FOV_VALENCE_WINDOW_HA
 
     def __post_init__(self):
         window = self.window
@@ -394,6 +419,16 @@ class QPNumerics:
             raise ValueError(
                 f'qp sop_refit_z_min={self.sop_refit_z_min!r}: a pole strength '
                 f'bound in [0, 1)')
+        object.__setattr__(self, 'f_ov', require_choice(self.f_ov, FOV_MODES, 'qp f_ov'))
+        object.__setattr__(self, 'static_update', require_choice(
+            self.static_update, STATIC_UPDATES, 'qp static_update'))
+        if not (isinstance(self.matrix_levels, Integral) and self.matrix_levels > 0):
+            raise ValueError(f'qp matrix_levels={self.matrix_levels!r}: a '
+                             f'positive number of levels')
+        if not float(self.matrix_valence) > 0.0:
+            raise ValueError(f'qp matrix_valence={self.matrix_valence!r}: an '
+                             f'energy (Ha) above zero')
+        object.__setattr__(self, 'matrix_valence', float(self.matrix_valence))
         if self.residue_route == 'auto':
             raise ValueError(
                 "residue_route='auto' decides the residue backend per state at "

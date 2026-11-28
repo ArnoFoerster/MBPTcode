@@ -29,7 +29,7 @@ from src.Solvers.diis import DIIS
 from src.Base.numerics.constants import SURFACE_GRID_ACCURACY
 from src.Base.pyscf.pyscf_interface import get_orbital_energies
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid)
-from src.Base.orbital_spaces import get_occ_virt_indices
+from src.SingleReference.GW.dyson import build_G_from_F, density_matrix_ir, ir_grid_rule
 from src.SingleReference.GW.space_time import separable_factors
 from src.Base.utils.grids.analytic_continuation import (pade_fit_elementwise,
                                                         pade_eval_elementwise)
@@ -83,33 +83,6 @@ def build_B_ri(mol, mo_coeff, auxbasis, block_size=None):
         L = lib.unpack_tril(Lpq[blk])
         B[blk] = np.matmul(mo_coeff.T @ L, mo_coeff)
     return B
-
-def density_matrix_ir(G, grid_f):
-    """Density matrix from G: gamma = -G(tau = beta).
-
-    Follows from G(0-) = gamma and fermion antiperiodicity,
-    G(tau - beta) = -G(tau). G is transformed to imaginary time and the IR
-    basis is evaluated at tau = beta, so no frequency quadrature is involved.
-
-    Checked for the bare G0 on H2/cc-pVDZ: matches the exact density to ~4e-6.
-
-    G: (nfreq, nmo, nmo) complex, on grid_f.omega_points.
-    Returns gamma, (nmo, nmo), in the MO basis.
-    """
-    G_even = np.einsum('tk,kpq->tpq', grid_f.cosft_tw, G.real)
-    G_odd = np.einsum('tk,kpq->tpq', grid_f.sinft_tw, G.imag)
-
-    ntau, nmo = G_even.shape[0], G_even.shape[1]
-    G_even_flat = G_even.reshape(ntau, nmo * nmo).T
-    G_odd_flat = G_odd.reshape(ntau, nmo * nmo).T
-
-    beta = grid_f.meta['beta']
-    tau_beta = np.array([beta])
-    G_even_beta = grid_f.project_tau(G_even_flat, tau_beta, parity='even').reshape(nmo, nmo)
-    G_odd_beta = grid_f.project_tau(G_odd_flat, tau_beta, parity='odd').reshape(nmo, nmo)
-
-    G_greater_beta = G_even_beta + G_odd_beta
-    return -G_greater_beta
 
 def galitskii_migdal_energy(G, sigma_mo, mf, h_mo, grid_f, e_nuc):
     """Closed-shell Galitskii-Migdal total energy from G and Sigma_c.
@@ -166,31 +139,6 @@ def build_new_F(gamma, mf, h_mo):
     J_ao, K_ao = mf.get_jk(mf.mol, C @ gamma @ C.T, hermi=0)
 
     return h_mo + C.T @ (2* J_ao - K_ao) @ C
-
-def build_G_from_F(mu, freq_points, sigma_mo, F, return_G_hf=False):
-    """Dyson equation on the imaginary axis:
-    G(i.omega) = [(i.omega + mu) I - F - Sigma(i.omega)]^-1.
-
-    sigma_mo: (nfreq, nmo, nmo) complex, on freq_points.
-    return_G_hf: also return G_hf, the same expression without Sigma.
-    """
-
-    G = np.empty_like(sigma_mo)
-    nmo = G.shape[-1]
-    eye = np.eye(nmo)
-
-    if not return_G_hf:
-        for k, w in enumerate(freq_points):
-            G[k] = np.linalg.inv((1j* w + mu)*eye - F - sigma_mo[k])
-        return G
-    
-    else:
-        G_hf = np.empty_like(sigma_mo)
-        for k, w in enumerate(freq_points):
-            G_hf_inv = (1j* w + mu)*eye - F 
-            G[k] = np.linalg.inv(G_hf_inv - sigma_mo[k])
-            G_hf[k] = np.linalg.inv((G_hf_inv))
-        return G, G_hf
 
 def build_Greal_from_F(freq_points, sigma_real, F, eta, trace_only=False):
     """Dyson equation just above the real axis, at z = omega + i.eta:
@@ -720,38 +668,12 @@ def solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kind
     # --- Starting point: mean-field orbitals, mu in the middle of the gap ---
     eps = get_orbital_energies(mf, representation='spatial')
 
-    occ, virt = get_occ_virt_indices(eps, nocc)
     mu = 0.5 * (eps[nocc - 1] + eps[nocc])
     F_bare = np.diag(eps)
 
-    # --- IR grids: fermion for G/Sigma, boson for chi/W ---
-    # omega_max must cover G, W and Sigma = G*W at once, so it is the sum of
-    # the largest orbital energy (from mu) and the largest transition, padded.
-    dG = np.abs(eps - mu)
-    e_min = eps[virt].min() - eps[occ].max()
-    e_max = eps[virt].max() - eps[occ].min()
-    omega_max = kwargs.get('omega_max') or 3.0 * (dG.max() + e_max)
-
-    # beta must be large enough that the gap is effectively at T = 0, but
-    # not larger: Lambda = beta * omega_max also sets how well conditioned
-    # the omega -> tau transform is. Measured on Ne/cc-pVDZ, with the default
-    # Matsubara sampling: 100/dG.min() diverged within ~5 iterations,
-    # 25/dG.min() was stable.
-    beta = kwargs.get('beta') or 25.0 / dG.min()
-
-    # The default Matsubara sampling only reaches 1.1 - 1.4 x omega_max,
-    # which leaves the transform ill-conditioned near tau = 0 and beta, where
-    # the density is read off. n_matsubara_factor is chosen so the sampling
-    # reaches about `reach` x omega_max, from
-    #     omega_top / omega_max ~ 1 + factor * size * 2 pi / Lambda.
-    # size_guess overestimates the IR size, so the true reach is a bit lower.
-    # Measured on Ne/cc-pVDZ at Lambda = 1.7e4: reach 1.12 diverges, 5.4 is
-    # stable.
-    reach = 6.0
-    size_guess = 100
-    n_matsubara_factor = int(np.ceil(
-        (reach - 1.0) * beta * omega_max / (2 * np.pi * size_guess)))
-
+    # --- IR grids: fermion for G/Sigma, boson for chi/W (`ir_grid_rule`) ---
+    beta, omega_max, n_matsubara_factor = ir_grid_rule(
+        eps, nocc, beta=kwargs.get('beta'), omega_max=kwargs.get('omega_max'))
     grid_f = TimeFrequencyGrid.ir(beta, omega_max, statistics='fermion',
                                     n_matsubara_factor=n_matsubara_factor)
     

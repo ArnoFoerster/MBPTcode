@@ -217,10 +217,13 @@ def internal_conversion(hessians, vert, s1, template, model, temperature,
     _, rot_e = minima_in_frame(sg, mol_0, mol_s)[2:]
     d = project_coupling(np.asarray(s1.d_ground, float) @ rot_e, se.modes,
                          se.masses)
+    r = (None if s1.d_ground_reverse is None else
+         project_coupling(np.asarray(s1.d_ground_reverse, float) @ rot_e, se.modes,
+                          se.masses))
     w = np.asarray(se.omega, float)
     bath.prefetch(np.concatenate([[de], de + w, de - w]))
     k_ic, per_mode = rates.internal_conversion_rate(de, d, w, bath,
-                                                    temperature)
+                                                    temperature, d_reverse=r)
     out.update(k_ic=k_ic, dE_eV=de * HARTREE_TO_EV,
                k_ic_modes=rates.promoting_modes(per_mode, w, k_ic))
     return out

@@ -213,3 +213,4 @@ pytest test_df_quasiparticle.py
 pytest test_df_frequency_chi0.py
 pytest test_df_bse.py
 pytest test_df_excited_state.py
+pytest test_method_stages.py   # the ADC(2) stage driver's walks, minutes

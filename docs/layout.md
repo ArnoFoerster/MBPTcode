@@ -119,7 +119,8 @@ src/SingleReference/
     DensityMatrix/             MPn, GW and CC correlated 1-RDMs
     EpsteinNesbet/             EN denominators and shifts
     GW/                        self-energy, the QP equation, the evGW and
-                               qsGW loops, contour deformation and
+                               qsGW loops, the window problem (f_ov and the
+                               static update), contour deformation and
                                sum-over-poles, the reaction field's shift,
                                the dense quasi-boson route
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA

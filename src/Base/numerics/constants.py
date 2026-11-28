@@ -2353,6 +2353,49 @@ QP_SUBSPACE_TOL = 1e-13
 
 QP_SUBSPACE_MAX_ITER = 200
 
+# The IR grids of a Dyson equation on the imaginary axis (`GW.dyson.ir_grid_rule`):
+# omega_max = IR_OMEGA_MAX_FACTOR x (largest |eps - mu| + largest transition),
+# beta = IR_BETA_GAP_FACTOR / smallest |eps - mu|, and the Matsubara sampling
+# widened to reach about IR_MATSUBARA_REACH x omega_max, the IR size estimated
+# from above by IR_SIZE_GUESS (measured on Ne/cc-pVDZ: beta at 100 / min|eps - mu|
+# and a reach of 1.12 make the self-consistent cycle diverge).
+IR_OMEGA_MAX_FACTOR = 3.0
+
+IR_BETA_GAP_FACTOR = 25.0
+
+IR_MATSUBARA_REACH = 6.0
+
+IR_SIZE_GUESS = 100
+
+# The window quasiparticle equation (`Solvers.qp_equation.solve_window_qp`):
+# the eigenvalue of M(w) = F[D] + Sigma_c(w) on a window of levels followed by Newton
+# until a step is below QP_WINDOW_ROOT_TOL (Ha), at most QP_WINDOW_MAX_ITER
+# steps; a step longer than QP_WINDOW_STEP_CAP (Ha) is halved, which keeps the
+# eigenvalue on its level across the poles near the start.
+QP_WINDOW_ROOT_TOL = 1e-11
+
+QP_WINDOW_MAX_ITER = 100
+
+QP_WINDOW_STEP_CAP = 0.05
+
+# The window of that equation (`QPNumerics.matrix_levels`, `matrix_valence`):
+# the eigenvectors of F[D], FOV_WINDOW_LEVELS levels on either side
+# of the gap, the occupied ones only within FOV_VALENCE_WINDOW_HA (Ha) of the
+# mid-gap mu, so that no core level enters.
+FOV_WINDOW_LEVELS = 8
+
+FOV_VALENCE_WINDOW_HA = 3.0
+
+# The two choices of the quasiparticle problem on the window: the reference
+# (`QPNumerics.f_ov`) 'none', the route's own orbitals with Sigma_x - v_xc, or
+# 'rotated', the semicanonical orbitals of h + J - K/2 with its ov block f_ov;
+# and the static self-energy update (`QPNumerics.static_update`) 'none',
+# 'dlin' (F of the linearized density) or 'dyson' (F of the density of the
+# Dyson G solved once with Sigma_c).
+FOV_MODES = ('none', 'rotated')
+
+STATIC_UPDATES = ('none', 'dlin', 'dyson')
+
 # The Newton steps a group that stopped above QP_SUBSPACE_TOL takes once more
 # to report how far it is from self-consistency (the size of that step, Ha).
 QP_SUBSPACE_PROBE_STEPS = 1

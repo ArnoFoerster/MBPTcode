@@ -82,6 +82,39 @@ the SCF's PCM potential stays in the Fock matrix every cycle and the solute's
 response to its own added charge enters as a static operator from the
 screened reaction field ΔW, whose diagonal is Duchemin et al.'s Eq. (18).
 
+**The window problem (f_ov and the static update)** — two `Numerics(qp=...)`
+choices, both `'none'` by default (the route as above), turn the diagonal
+equation into the Dyson equation of F[D] + Σc(ω) on a window of F[D]'s
+eigenvectors (`matrix_levels` levels on either side of the gap, occupied ones
+within `matrix_valence` Ha of mid-gap), F the mean field's h + J − K/2.
+`f_ov='rotated'` builds G0, W0, the BSE kernel and the vertex on the orbitals
+that diagonalize F of the mean field's density in the occupied and the
+virtual block (the renormalized-singles reference of Li and Yang,
+[J. Phys. Chem. Lett. 13, 9372 (2022)](https://doi.org/10.1021/acs.jpclett.2c02383)):
+what a Kohn-Sham start leaves is the occupied–virtual block f_ov, which
+replaces Σx − v_xc, and the density gains the singles term
+f_ia/(e_i − e_a). `static_update='dlin'` adds the linearized density of the
+self-energy to D, the one-shot static self-energy; `static_update='dyson'`
+takes D1 = −G1(β⁻) instead, G1 = [(iω + μ) − F_ref − Σc(iω)]⁻¹ solved once on
+the fermionic IR grid (its electron count, which a one-shot G does not
+conserve, is recorded in `out['fov_mode']`). On `mode='casida'` the
+poles are summed at η = 0 (GW, GWGammaInf, PSD; `'dlin'` for GW and
+GWGammaInf); on `'imagfrequency'` and `'space-time'` (GW@RPA) the full
+Σc(μ + iω) matrix is continued element by element by the route's Padé, and
+the three routes agree within their quadrature:
+
+```python
+from pyscf import dft, gto
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW.qp_energy import calc_qp_energy
+
+mol = gto.M(atom='O 0 0 0; H 0 .757 .587; H 0 -.757 .587', basis='cc-pvdz')
+mf = dft.RKS(mol, xc='pbe').density_fit(auxbasis='cc-pvdz-ri').run()
+numerics = Numerics(qp={'f_ov': 'rotated', 'static_update': 'dlin'})
+print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
+                     numerics=numerics))      # HOMO, eV
+```
+
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see

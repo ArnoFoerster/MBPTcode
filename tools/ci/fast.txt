@@ -9,6 +9,8 @@ script test_adc2x_df.py
 script test_adc3_df_memory_fix.py
 pytest test_adc2_spectrum.py
 pytest test_adc2_derivative_coupling.py
+pytest test_adc2_ground_coupling.py
+pytest test_ic_reverse_coupling.py
 pytest test_adc2_spin_vibronic.py
 pytest test_ee_ri_transition.py
 pytest test_adc3_restricted.py
@@ -625,3 +627,11 @@ pytest test_lapack_safe_eigh.py
 pytest test_stored_warm_start.py
 pytest test_isdf_radii_search.py
 pytest test_realization_recipe.py
+pytest test_semicanonical_mean_field_jk.py
+pytest test_minimax_inverse_square.py
+pytest test_gw_density_vertex.py
+pytest test_window_qp.py
+pytest test_fov_mode_casida.py
+pytest test_fov_mode_routes.py
+pytest test_dyson_ir.py
+pytest test_fov_mode_dyson.py

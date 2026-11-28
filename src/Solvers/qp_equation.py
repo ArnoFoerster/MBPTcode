@@ -13,6 +13,11 @@ business: a sum of known poles brackets its roots between neighbouring poles
 (`PoleSum`), a self-energy known pointwise on a pole-aware grid
 (`SampledEquation`). No root is found by a Newton from a seed or by a dense
 eigensolve; Newton steps only refine inside a bracket, which bounds them.
+
+The one matrix equation on a window of levels, M(w) = diag(e) + Sigma(w)
+with Sigma a symmetric matrix, has no bracket: `solve_window_qp` follows the
+eigenvalue of M(w) that carries a level by Newton, and `solve_qp_hamiltonian`
+iterates a quasiparticle Hamiltonian on a subspace.
 """
 from typing import NamedTuple
 
@@ -27,8 +32,10 @@ from src.Base.numerics.constants import (
     QP_SCAN_HIDDEN_CELLS, QP_SCAN_ROOT_SAME, QP_SCAN_SECANT_MIN,
     QP_SCAN_SPLIT_DEPTH,
     QP_WEIGHT_SUM_SLACK, SOP_QP_REFIT_Z_MIN,
+    QP_WINDOW_MAX_ITER, QP_WINDOW_ROOT_TOL, QP_WINDOW_STEP_CAP,
 )
 from src.Base.numerical_flags import flag
+from src.Base.utils.linear_algebra.diagonalization import lapack_safe_eigh
 from src.Base.step_failed import StepFailed
 
 
@@ -52,6 +59,12 @@ class QPNoRoot(RuntimeWarning):
     the root is NaN, the named flag 'no_root' is raised, and a caller's `out`
     dict carries 'no_root' (refuse inputs, warn numerics: a number that does
     not exist is a flagged NaN)."""
+
+
+class QPWindowNotConverged(RuntimeWarning):
+    """The window quasiparticle equation (`solve_window_qp`) stopped at its
+    step cap with its last step above the tolerance: the last eigenvalue is
+    kept, with this warning and the named flag 'qp_window_not_converged'."""
 
 
 class QPWeightOutside(RuntimeWarning):
@@ -1644,3 +1657,47 @@ def solve_qp_hamiltonian(newton_step, seed, tol=QP_SUBSPACE_TOL,
         if res <= tol:
             return h, it, True
     return h, int(max_iter), False
+
+
+def solve_window_qp(levels, sigma, level, label=''):
+    """(w, z) of the matrix quasiparticle equation on a window of orthonormal
+    levels: w an eigenvalue of M(w) = diag(levels) + Sigma(w), the one carrying
+    window level `level`.
+
+    From w = levels[level], each step takes the eigenvector v of M(w) with the
+    largest weight on that level and its eigenvalue lambda, and moves w by
+    Newton on lambda(w) - w with the slope v^T Sigma'(w) v:
+    w <- w + (lambda - w) / (1 - v^T Sigma'(w) v); a step longer than
+    QP_WINDOW_STEP_CAP (Ha) is halved, which keeps the eigenvalue on its
+    level across poles near the start. The fixed point lambda(w) = w does not depend on the slope;
+    z = 1 / (1 - v^T Sigma'(w) v) at it.
+
+    sigma(w) -> (Sigma(w), dSigma/dw at w), symmetric (nw, nw), real. A
+    window of one level is the diagonal equation. Stopped at
+    QP_WINDOW_MAX_ITER steps with the last above QP_WINDOW_ROOT_TOL: the last
+    w is kept, warned about
+    (`QPWindowNotConverged`) and flagged 'qp_window_not_converged'.
+    """
+    levels = np.asarray(levels, float)
+    level = int(level)
+    w = float(levels[level])
+    slope = 0.0
+    for _ in range(QP_WINDOW_MAX_ITER):
+        s, ds = sigma(w)
+        vals, vecs = lapack_safe_eigh(np.diag(levels) + s)
+        k = int(np.argmax(vecs[level] ** 2))
+        v = vecs[:, k]
+        slope = float(v @ ds @ v)
+        step = (vals[k] - w) / (1.0 - slope)
+        if abs(step) > QP_WINDOW_STEP_CAP:
+            step *= 0.5
+        w += step
+        if abs(step) < QP_WINDOW_ROOT_TOL:
+            return w, 1.0 / (1.0 - slope)
+    flag('qp_window_not_converged',
+         f'the window quasiparticle equation of {label or f"level {level}"} '
+         f'stopped after {QP_WINDOW_MAX_ITER} steps, the last {abs(step):.2e} '
+         f'Ha above {QP_WINDOW_ROOT_TOL:.0e}: kept at {w!r} Ha',
+         QPWindowNotConverged,
+         stacklevel=2)
+    return w, 1.0 / (1.0 - slope)

@@ -50,6 +50,7 @@ from src.SingleReference.GW.qp_solve import static_exchange_mean_field_matrix
 from src.SingleReference.GW.space_time import solve_qp_energy_space_time
 from src.SingleReference.GW import evGW  # module import: evGW imports this file
 from src.SingleReference.GW import qsGW  # module import: qsGW imports this file
+from src.SingleReference.GW import fov_mode  # module import: it imports this file
 from src.Solvers.qp_equation import solve_qp_equation_pole_strength
 
 IMAGINARY_AXIS_MODES = ('imagfrequency', 'imag-frequency', 'space-time')
@@ -247,7 +248,7 @@ def _qp_energy_evgw(mf, mol, mode_key, selfenergy, polarizability, state,
         eps_qp = eps_qp[spin_index(spin_channel)]
     else:
         nocc = mol.nelectron // 2
-    states = _resolve_states(state, nocc)
+    states = resolve_states(state, nocc)
     out = {p: {'GW': float(eps_qp[p]) * HARTREE_TO_EV} for p in states}
     out['evgw_info'] = info
     if not isinstance(state, list):
@@ -282,7 +283,7 @@ def _qp_energy_qsgw(mf, mol, mode_key, selfenergy, polarizability, state,
         eps_qp = eps_qp[spin_index(spin_channel)]
     else:
         nocc = mol.nelectron // 2
-    states = _resolve_states(state, nocc)
+    states = resolve_states(state, nocc)
     out = {p: {'GW': float(eps_qp[p]) * HARTREE_TO_EV} for p in states}
     out['qsgw_info'] = info
     if not isinstance(state, list):
@@ -310,13 +311,18 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
       2. `solver` is checked (mode='casida': the dense-pair memory rule; any
          other mode: 'auto' only), and a non-default `eta` is refused on the
          imaginary-axis modes, which broaden nothing.
-      3. `self_consistency` picks the loop. A key of `EVGW_SCREENING` ('evGW',
+      3. `numerics.qp.f_ov` or `numerics.qp.static_update` set enters the
+         window problem (`GW.fov_mode`): the Dyson equation of F[D] +
+         Sigma_c(w) on a window of levels, on the route's own or the
+         semicanonical reference, D updated as numerics.qp says; G0W0 at
+         eta = 0 only, and what it does not run is refused by name there.
+      4. `self_consistency` picks the loop. A key of `EVGW_SCREENING` ('evGW',
          'evGW0') enters `evGW.evgw_eigenvalues` and runs only the mode's
          default continuation, so 'cd', 'laplace' and 'sop' are refused there;
          a key of `QSGW_SCREENING` ('qsGW', 'qsGW0') enters
          `qsGW.qsgw_eigenvalues`, mode='casida' only. Neither takes
          `eps_anchor`, and the loop's own keywords ride in **route_kwargs.
-      4. Anything else is G0W0: an imaginary-axis mode goes to its driver with
+      5. Anything else is G0W0: an imaginary-axis mode goes to its driver with
          the chosen continuation (the Pade drivers of `imaginary_axis` and
          `space_time`, or `contour_deformation` for 'cd', 'laplace' and
          'sop'), and mode='casida' solves the Lehmann sum over its spectrum
@@ -480,6 +486,16 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
             f"reaches the self-energy, so the number returned would be the "
             f"one at eta={DEFAULT_BROADENING_ETA!r} under another name. "
             f"mode='casida' is the only route eta acts on.")
+    numerics = route_kwargs.get('numerics')
+    if fov_mode.active(numerics):
+        # the Dyson equation of F[D] + Sigma_c on a window: the reference and
+        # the static update of numerics.qp, on every route
+        fov_mode.refuse_unsupported(
+            mode_key, continuation, selfenergy, polarizability, df, tda, given_eta,
+            dm_correction, self_consistency, eps_anchor, return_z,
+            printSpectralFunction, route_kwargs, numerics)
+        return fov_mode.qp_energies(mf, mol, mode_key, selfenergy, polarizability,
+                                    df, state, tda, numerics, route_kwargs, out=out)
     consistency = str(self_consistency).lower()
     if eps_anchor is not None and consistency in {**EVGW_SCREENING, **QSGW_SCREENING}:
         # the loops anchor on the mean field's eigenvalues (evGW) or on none
@@ -540,7 +556,7 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
     is_uhf = isinstance(mf, scf.uhf.UHF)
     nocc = mf.nelec if is_uhf else mol.nelectron // 2
     nocc_spin = _channel(nocc, spin_channel, is_uhf)
-    states = _resolve_states(state, nocc_spin)
+    states = resolve_states(state, nocc_spin)
     shift, sigma_solvent = _reaction_field_terms(mf, mol, nocc_spin, spin_channel)
 
     if polarizability.upper() in ('CCSD', 'CCSDT'):
@@ -605,7 +621,7 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
     return results
 
 
-def _resolve_states(state, nocc_spin):
+def resolve_states(state, nocc_spin):
     """'homo', an index, or a list of them -> list of orbital indices."""
     if state == 'homo':
         return [nocc_spin - 1]
@@ -638,7 +654,7 @@ def _equilibrium_levels(mf, kwargs):
     state = kwargs['state']
     nocc = _channel(mf.nelec if is_uhf else mol.nelectron // 2, channel,
                     is_uhf)
-    states = _resolve_states(state, nocc)
+    states = resolve_states(state, nocc)
     z = None
     if kwargs['return_z'] and not isinstance(out, dict):
         out, z = out
@@ -743,18 +759,48 @@ def _channel_terms(mf, mol, setup, df, dm_correction, sigma_solvent, spin_channe
     state it costs a J/K and a grid build per orbital, which dominates a
     cycle that asks for every orbital.
     """
-    if bare_vertex:
-        eri_w_singlet = eri_w_triplet = None
-    elif df:
-        eri_w_singlet = eri_w_triplet = setup['w_aux']
-    elif not vertex:
-        eri_w_singlet = eri_w_triplet = None
-    else:
-        eri_w_singlet, eri_w_triplet = setup['lr_solver'].construct_4d_w_rpa(
-            nocc, spin_channel)
+    eri_w_singlet, eri_w_triplet = vertex_interaction(setup, df, nocc, spin_channel,
+                                                      vertex, bare_vertex)
     xc_diagonal = _static_correction(mf, mol, dm_correction, sigma_solvent,
                                      spin_channel, is_uhf)
     return eri_w_singlet, eri_w_triplet, xc_diagonal
+
+
+def vertex_interaction(setup, df, nocc, spin_channel, vertex=True, bare_vertex=False):
+    """(eri_w_singlet, eri_w_triplet) a vertex contracts against: the bare v
+    (None) where `bare_vertex` says so, else the static W of `setup`
+    (`_casida_setup`), the auxiliary form under DF and the explicit
+    four-index one otherwise, built only when `vertex` asks for it."""
+    if bare_vertex:
+        return None, None
+    if df:
+        return setup['w_aux'], setup['w_aux']
+    if not vertex:
+        return None, None
+    return setup['lr_solver'].construct_4d_w_rpa(nocc, spin_channel)
+
+
+def casida_amplitudes(mf, mol, nocc, method, polarizability, df, tda):
+    """(eps, omega, chi_a, chi_b, omega_t, chi_b_t) of one method on a
+    restricted mean field: its Casida spectrum and full amplitudes
+    (nstate, nmo, nmo), axes (state, internal r, external p), as this route
+    builds them (`_casida_setup`, `casida_spectrum`, `vertex_interaction`,
+    `_self_energy_amplitudes`); chi_b, omega_t, chi_b_t None where the method
+    has no vertex or no triplet sum."""
+    info = get_method_info(method)
+    pol = str(polarizability).upper()
+    screened_vertex = pol != 'TDHF' and df and info['needs_vertex']
+    setup = _casida_setup(mf, mol, df, DEFAULT_BROADENING_ETA, None, False, nocc,
+                          static_w=pol == 'BSE' or screened_vertex)
+    infos = {method: info}
+    spectrum = casida_spectrum(setup['lr_solver'], nocc, polarizability, setup['w_aux'],
+                               tda, infos, [method], False, df)
+    eri_w_s, eri_w_t = vertex_interaction(setup, df, nocc, 'alpha',
+                                          bare_vertex=pol == 'TDHF')
+    amplitudes = _self_energy_amplitudes(setup['se_solver'], nocc, spectrum, infos,
+                                         [method], 'alpha', None, eri_w_s, eri_w_t,
+                                         False, df)[method]
+    return (np.asarray(setup['eps'], float),) + tuple(amplitudes)
 
 
 def _move_poles(se_solver, eps):
@@ -1207,7 +1253,7 @@ def _qp_energy_imaginary_axis_route(mf, mol, mode_key, continuation, selfenergy,
 
     is_uhf = isinstance(mf, scf.uhf.UHF)
     nocc = tuple(int(n) for n in mf.nelec) if is_uhf else mol.nelectron // 2
-    states = _resolve_states(state, _channel(nocc, spin_channel, is_uhf))
+    states = resolve_states(state, _channel(nocc, spin_channel, is_uhf))
     if is_uhf:
         route_kwargs = dict(route_kwargs, spin_channel=spin_channel)
 

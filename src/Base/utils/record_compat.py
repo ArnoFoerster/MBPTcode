@@ -89,7 +89,9 @@ IDENTITY_AT_DEFAULT_OMITTED = (('isdf', 'test_set'), ('isdf', 'pivot_points'),
                                ('scf', 'test_set'), ('scf', 'pivot_points'),
                                ('qp', 'offdiagonal'), ('qp', 'offdiagonal_eta'),
                                ('qp', 'beyond_reach'),
-                               ('qp', 'sop_refit_z_min'))
+                               ('qp', 'sop_refit_z_min'),
+                               ('qp', 'f_ov'), ('qp', 'static_update'),
+                               ('qp', 'matrix_levels'), ('qp', 'matrix_valence'))
 
 #: (section, field, value): left out of the identity at that value, as the
 #: field's absence was before it existed (the Duchemin-Blase fit of a named

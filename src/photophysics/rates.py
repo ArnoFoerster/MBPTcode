@@ -30,6 +30,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (ATOMIC_TIME_SECONDS,
                                          BOLTZMANN_HARTREE_PER_KELVIN,
                                          GAUSSIAN_FWHM_PER_SIGMA,
@@ -269,7 +270,8 @@ def ht_by_mode(delta_e, dv_dq, omega_promoting, rho_fc, temperature):
         for dvk, wk, nk in zip(dv, w, n)])
 
 
-def internal_conversion_rate(delta_e, d_modes, omega, rho_fc, temperature):
+def internal_conversion_rate(delta_e, d_modes, omega, rho_fc, temperature,
+                             d_reverse=None):
     """Internal-conversion rate in s^-1 from the derivative coupling.
 
         k = 2 pi sum_k omega_k |d_k|^2 [ (1/2)(n_k+1) rho(dE + w_k)
@@ -296,6 +298,15 @@ def internal_conversion_rate(delta_e, d_modes, omega, rho_fc, temperature):
         own Huang-Rhys factor is small; at a mode that both promotes and
         accepts strongly this double counts one quantum.
 
+    d_reverse: the reverse coupling F_n0 = <S1|d/dR S0> on the same modes,
+        for a non-Hermitian method (CC2: biorthonormal left and right
+        states, Kjonstad and Koch, J. Chem. Theory Comput. 17, 127 (2021)),
+        whose |d_k|^2 is -F_0n,k F_n0,k; None, or exactly -d_modes, is a
+        Hermitian method's, and then d_modes is taken as it is (the same
+        bits as without it). A mode whose product -F_0n,k F_n0,k is negative
+        (the two orderings disagree in sign) contributes nothing, warned about
+        and flagged 'ic_coupling_product_negative'.
+
     Returns (k_total, k_per_mode) so the channels that carry the process can be
     read off -- internal conversion is usually one or two high-frequency
     stretches, and a rate quoted without them says nothing about why.
@@ -306,6 +317,20 @@ def internal_conversion_rate(delta_e, d_modes, omega, rho_fc, temperature):
         raise ValueError(f'{d.shape} couplings against {w.shape} frequencies; '
                          f'one per mode')
     require_vibrational_modes(w, 'internal_conversion_rate')
+    if d_reverse is not None:
+        r = np.atleast_1d(np.asarray(d_reverse, float))
+        if r.shape != d.shape:
+            raise ValueError(f'{r.shape} reverse couplings against {d.shape}; one per mode')
+        if not np.array_equal(r, -d):
+            prod = -d * r
+            bad = prod < 0.0
+            if bad.any():
+                flag('ic_coupling_product_negative',
+                     f'{int(bad.sum())} modes with -F_0n F_n0 < 0 (the two orderings of the '
+                     f'non-Hermitian coupling disagree in sign, largest '
+                     f'{float(-prod[bad].min()):.2e}): they contribute nothing to k_ic',
+                     RuntimeWarning)
+            d = np.sqrt(np.where(bad, 0.0, prod))
     k_per_mode = np.zeros_like(w)
     for k in range(len(w)):
         k_per_mode[k] = spin_vibronic_rate(delta_e, 0.0,
@@ -690,7 +715,7 @@ def state_levels(at, ref, e_ref, gaps):
 
 
 def rate_table(s1, t1, e0, omega, s_isc, temperature, lambda_env, s_ic=None,
-               d_ic=None, s_t=None, manifold_gaps=None):
+               d_ic=None, s_t=None, manifold_gaps=None, d_ic_reverse=None):
     """Every rate of an emitter from its two relaxed minima, in s^-1.
 
     s1, t1: the `Minimum` of the emitting singlet and of the triplet
@@ -702,7 +727,9 @@ def rate_table(s1, t1, e0, omega, s_isc, temperature, lambda_env, s_ic=None,
         surroundings, Hartree.
     s_ic, d_ic: S1 -> S0 internal conversion, the S0 <-> S1 Huang-Rhys factors
         and the derivative coupling at the S1 minimum on the mass-weighted
-        modes (`vibronic.project_coupling`). s_t: the S0 <-> T1 factors of the
+        modes (`vibronic.project_coupling`); d_ic_reverse its reverse
+        ordering for a non-Hermitian method (`internal_conversion_rate`), None
+        for a Hermitian one. s_t: the S0 <-> T1 factors of the
         triplet's decay through <S0|H_SO|T1>. A channel left None is not
         computed; its rate is None and the kinetics omit it (`pl_omits`).
 
@@ -781,7 +808,7 @@ def rate_table(s1, t1, e0, omega, s_isc, temperature, lambda_env, s_ic=None,
                  TRIPLET_SUBLEVELS)),
                rho, lam_rule, s_sum, om_eff, temperature)}
     decays = _decay_rows(s1, t1, e0, e_s1, e_t1, col_t, omega, dens, s_ic,
-                         d_ic, s_t, temperature)
+                         d_ic, s_t, temperature, d_ic_reverse)
     out.update((k, v) for k, v in decays.items() if k not in _DECAY_STATE)
     out['manifold'] = manifold = state_manifold(
         s1, t1, e0, e_s1, e_t1, out['channels'], rho,
@@ -933,7 +960,7 @@ _DECAY_STATE = ('ic_fc', 't0_fc')
 
 
 def _decay_rows(s1, t1, e0, e_s1, e_t1, col_t, omega, dens, s_ic, d_ic, s_t,
-                temperature):
+                temperature, d_ic_reverse=None):
     """The decays to S0: emission at the S1 minimum (its gap and transition
     dipole), S1 -> S0 internal conversion on the S0 <-> S1 displacement and
     T1 -> S0 through <S0|H_SO|T1> on the S0 <-> T1 one, each guarded by S0's
@@ -948,7 +975,7 @@ def _decay_rows(s1, t1, e0, e_s1, e_t1, col_t, omega, dens, s_ic, d_ic, s_t,
         if ic_fc['status'] == 'computed':
             k_ic, per_mode = internal_conversion_rate(
                 e0 - e_s1, d_ic, omega, dens.rho_of(s_ic, 'S0-S1'),
-                temperature)
+                temperature, d_reverse=d_ic_reverse)
             top = [float(omega[k] * HARTREE_TO_CM)
                    for k in np.argsort(-per_mode)[:RATE_PROMOTING_MODES_SHOWN]]
     v_t0 = abs(float(np.asarray(t1.socme)[0, col_t]))

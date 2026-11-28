@@ -207,8 +207,13 @@ def tadf_rate_table(modes, vert, s1, t1, template, temperature,
                                      modes.masses)
     s_t, _ = huang_rhys_curvilinear(mol0, mol0, t1_geom, omega, modes.modes,
                                     modes.masses)
-    d_k = None
+    d_k = r_k = None
     if s1.d_ground is not None:
+        # the reverse ordering of a non-Hermitian method on the same modes;
+        # a Hermitian minimum (none held) leaves it None
+        if s1.d_ground_reverse is not None:
+            r_k = project_coupling(np.asarray(s1.d_ground_reverse) @ rot_s1, modes.modes,
+                                   modes.masses)
         d_k = project_coupling(np.asarray(s1.d_ground) @ rot_s1, modes.modes,
                                modes.masses)
     minima = [rate_minimum(s1, modes, rot_s1, emits=True),
@@ -221,6 +226,7 @@ def tadf_rate_table(modes, vert, s1, t1, template, temperature,
                            vert.e0, omega, s_k, temperature,
                            lambda_env_ev / HARTREE_TO_EV,
                            s_ic=None if d_k is None else s_ic, d_ic=d_k,
+                           d_ic_reverse=r_k,
                            s_t=s_t, manifold_gaps=manifold_gaps(gap_rule))
     out['labels']['R0'] = [vert.emitter, vert.reservoir]
     # a withheld Herzberg-Teller term (`rate_minimum`) costs that crossing

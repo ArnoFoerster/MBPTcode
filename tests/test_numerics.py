@@ -94,6 +94,10 @@ def test_every_choice_moves_the_identity(section, name):
         other = None
     if (section, name) == ('qp', 'curve_core'):
         other = -2.0
+    if (section, name) == ('qp', 'f_ov'):
+        other = 'rotated'
+    if (section, name) == ('qp', 'static_update'):
+        other = 'dlin'
     if section == 'gwdensity':
         other = {'nfreq': 24, 'grid': 'gauss_legendre', 'w0_gl': 0.3}[name]
         if name == 'w0_gl':
