@@ -53,7 +53,7 @@ ONE DIRECTED ELEMENT, NO SYMMETRIZATION. A seed is one ordered pair
 identity above needs only <bra(R)|ket(R)> = 0 at every geometry, not a
 Hermitian method, and A is antisymmetric whatever the states are. A
 Hermitian method (ADC(2)) needs one seed, d_n0 = -d_0n. A non-Hermitian one
-(CC2, B123b, C5) hands over both orderings as two seeds -- F_0n with bra
+such as CC2 hands over both orderings as two seeds -- F_0n with bra
 <Lambda_0| (the ground-state multipliers) and ket R_n, F_n0 with bra <L_n|
 and ket the ground state -- each gamma = <bra|a^dag_p a_q|ket> and
 f = sum_K bra_K(R) ket_K(R0) of its own, and the rate layer takes
@@ -85,7 +85,7 @@ class GroundCouplingSeed:
     naux)) or tiled (DFFactors, auxmol, FactoredDerivatives, core factors
     or None); weight: what those derivatives enter the coupling with, -1
     for the derivatives of f itself (ADC(2), module docstring), 1 / omega_n
-    for a numerator over the gap (CC2's Lagrangian numerators, B123b); the
+    for a numerator over the gap (a coupled-cluster Lagrangian numerator); the
     orbital term sum gamma A takes no weight; frozen: the frozen-core
     count; info: anything the method records."""
     method: str

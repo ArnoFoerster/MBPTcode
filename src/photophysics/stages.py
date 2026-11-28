@@ -86,6 +86,8 @@ stage record's `numerical_flags` ({flag: what it says}, empty when clean):
 'saddle_check' where the saddle check did not end on a minimum,
 'hessian_asymmetric' where one of its finite-difference Hessians was,
 'scf_not_converged' (the count of SCFs the stage built that stopped short),
+'scf_grad_floor' (each loop SCF accepted at the floor of its orbital
+gradient, with the record's `scf_grad_floor`: how many, the largest |g|),
 'isdf_df_check_failed' (vert, s1, t1), and every named flag a solver inside
 the stage raised (`numerical_flags.flag`), with its messages. The rate table gathers them under
 `numerical_flags` by stage, beside its own ('fc_integrand_not_decayed'), so
@@ -255,11 +257,14 @@ from src.Base.utils.timing import announce_stages
 from src.photophysics.records import (StageRefused, following, label, log, stamped,
                                       refreeze_summary, walk_fields)
 from src.photophysics.walks import checked_minimum, restart_from, walk_progress
+from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.gwbse.diagnostics import qp_bookkeeping
+from src.gradients.rpa.factor_chain import PivotsShort
 from src.properties.characters import spectrum_symmetry
 from src.properties.duschinsky import read_orca_hessian
-from src.properties.excitations import (grid_record, relaxation_fields,
-                                        relaxation_flags, surface_of)
+from src.properties.excitations import (WalkNotRelaxed, grid_record,
+                                        relaxation_fields, relaxation_flags,
+                                        surface_of)
 from src.properties.hessian import (REFERENCE_FRAMES, numerical_hessian,
                                     require_hessian_counts, surface_hessian,
                                     translation_residual)
@@ -621,6 +626,17 @@ class Run:
         return sum(1 for h in self.histories[since:]
                    if getattr(h, 'not_converged', False)
                    or (h.runs and h.runs[-1].get('converged') is False))
+
+    def floor_scfs(self, since=0):
+        """The loop SCFs of the mean fields built from `histories[since]` on
+        that were accepted at the floor of their orbital gradient
+        (`scf_convergence.GradientFloorStop`): how many, and the largest |g|
+        among them; None where there were none."""
+        floors = [run['grad_floor'] for h in self.histories[since:]
+                  for run in h.runs if run.get('grad_floor') is not None]
+        if not floors:
+            return None
+        return {'scfs': len(floors), 'max_grad_norm': float(max(floors))}
 
     def isdf_exchange_checks(self, since=0):
         """The exchange guard over the ISDF-K mean fields built from
@@ -1647,13 +1663,27 @@ def scheme_b_vertical(run):
     r['triplet'] = state_specific.vertical(
         make_field, make_state, 'triplet', run.mol0, loop_kw,
         starts={'partner': r['singlet']['loops']['eq_state'].q})
-    man = run.manifold(run.s_key, run.t_key, chain=r['singlet']['state'].chain)
-    # the ground state's equilibrium loop ended in S0's converged charges
-    ev = man.evaluate(run.mol0, r['singlet']['ground'].mf,
-                      couplings=(run.couplings
-                                 if d.policies.properties == 'all' else ()),
-                      elements=(run.soc_elements(run.s_key, run.t_key)
-                                if d.policies.properties == 'all' else None))
+
+    def evaluated(chain_, mf):
+        man_ = run.manifold(run.s_key, run.t_key, chain=chain_)
+        return man_, man_.evaluate(
+            run.mol0, mf,
+            couplings=(run.couplings
+                       if d.policies.properties == 'all' else ()),
+            elements=(run.soc_elements(run.s_key, run.t_key)
+                      if d.policies.properties == 'all' else None))
+    # the ground state's equilibrium loop ended in S0's converged charges;
+    # a singlet chain that cannot be read there is rebuilt there once
+    (man, ev), props_chain, props_event = \
+        state_specific.properties_in_s0_charges(r['singlet'], run.mol0,
+                                                evaluated)
+    if props_event is not None:
+        log("vert: the singlet's surface rebuilt once in S0's equilibrium "
+            "charges for its properties (vert_properties_refrozen)")
+    refreezes = {label(k): dict(r[k[0]]['refreezes'])
+                 for k in (run.s_key, run.t_key)}
+    if props_event is not None:
+        refreezes[label(run.s_key)]['props'] = [props_event]
     e0 = r['singlet']['G']['eq_ground']
     props = free_energies(
         geometry_properties(ev, run.s_key, run.t_key, d.n_states,
@@ -1674,10 +1704,11 @@ def scheme_b_vertical(run):
               'absorption_flags': absorption_flags,
               # the surfaces a loop rebuilt at R0 (solvation_loop, A surface
               # lost at one geometry), by state and loop
-              **({} if not any(r[k[0]]['refreezes']
-                               for k in (run.s_key, run.t_key)) else
-                 {'loop_refreezes': {label(k): r[k[0]]['refreezes']
-                                     for k in (run.s_key, run.t_key)}}),
+              **({} if not any(refreezes.values()) else
+                 {'loop_refreezes': refreezes}),
+              # the chain the properties were evaluated on
+              # (`state_specific.properties_in_s0_charges`)
+              'props_chain': props_chain,
               **({} if r['triplet'].get('starts') is None else
                  {'loop_starts': {label(run.t_key):
                                   r['triplet']['starts']['eq_state']}}),
@@ -1691,7 +1722,10 @@ def scheme_b_vertical(run):
               'numerical_flags': merged_flags(*(
                   {name: [f'{where} {loop} loop'] for loop, names in
                    flags.items() for name in names}
-                  for where, flags in absorption_flags.items())),
+                  for where, flags in absorption_flags.items()),
+                  *([{'vert_properties_refrozen':
+                      [f'{label(run.s_key)} properties']}]
+                    if props_event is not None else [])),
               'method': GW_BSE, 'kernel': d.kernel}
     run.write('vert', record)
     report_properties('vert (R0, in S0\'s equilibrium charges)', props)
@@ -1736,12 +1770,76 @@ def walked_minimum(run, stage, surface, start, resume, hess_init=None):
     return mol, info, root, final
 
 
+#: The refusals of a surface's frozen conventions at a point it cannot
+#: read: what a walk that did not relax may leave at the point it stopped.
+END_POINT_REFUSALS = (ConventionsLost, PivotsShort)
+
+#: The flags of a walk that stopped short of its minimum (`relaxation_flags`).
+UNRELAXED_FLAGS = ('walk_not_converged', 'walk_budget_exhausted_descending',
+                   'refreeze_not_converged')
+
+
+def walk_unrelaxed(info):
+    """Whether the walk whose record is `info` stopped short of its minimum
+    (`Run.flag_unrelaxed` named it)."""
+    flags = info.get('numerical_flags') or {}
+    return any(flags.get(name) is not None for name in UNRELAXED_FLAGS)
+
+
 def finish_minimum(run, stage, walked, t0, extra):
     """The record of `stage` ('s1', 't1') at the walk's minimum: the
     saddle check, ONE shared evaluation on the surface the last walk ran
     on, every property there, the record written and accepted.
     `extra(info)` adds the stage's own fields. Under scheme B
-    `scheme_b_minimum`."""
+    `scheme_b_minimum`.
+
+    A walk that did not relax stops where its surface may no longer read
+    its own conventions (the refusal that ended it). There an evaluation
+    that raises such a refusal (`END_POINT_REFUSALS`) does not end the run:
+    the stage stores the point the walk stopped at without its properties
+    (`unevaluated_minimum`). After a relaxed walk the refusal raises as
+    before."""
+    try:
+        return evaluated_minimum(run, stage, walked, t0, extra)
+    except END_POINT_REFUSALS as exc:
+        if not walk_unrelaxed(walked[1]):
+            raise
+        return unevaluated_minimum(run, stage, walked, exc, t0, extra)
+
+
+def unevaluated_minimum(run, stage, walked, exc, t0, extra):
+    """The record of `stage` at the point where a walk that did not relax
+    stopped, whose evaluation raised `exc` (`END_POINT_REFUSALS`): the
+    geometry, the root followed, the walk's fields and its energy, no
+    properties; warned about and flagged 'end_point_not_evaluated' with the
+    refusal named. A T1 walk can start from it; the rate table refuses it.
+    A relaunch reuses it: drop the record to evaluate there again (the
+    walk is kept as '<stage>_walked')."""
+    d = run.declaration
+    mol, info, root = walked[:3]
+    refusal = f'{type(exc).__name__}: {exc}'
+    text = (f'{stage}: the walk did not relax, and the evaluation at the '
+            f'point it stopped refused ({refusal}); the stage stores that '
+            f'point, flagged, with no properties')
+    flag('end_point_not_evaluated', text, WalkNotRelaxed, stacklevel=2)
+    fields = walk_fields(info)
+    fields['numerical_flags'] = merged_flags(
+        fields['numerical_flags'], {'end_point_not_evaluated': [refusal]})
+    record = {'props': {'coords_bohr': np.array(mol.atom_coords(), float)},
+              'end_point': 'not evaluated', 'end_point_refusal': refusal,
+              'root_followed': None if root is None else int(root),
+              'solvation': d.solvation, 'e_walk': info.get('energy'),
+              'seconds': time.time() - t0, 'saddle_check': None,
+              **extra(info), 'method': GW_BSE, 'kernel': d.kernel, **fields}
+    run.write(stage, record)
+    run.store.write_xyz(f'{stage}.xyz', mol, f'{stage.upper()}: where the walk '
+                        f'stopped, not evaluated')
+    log(text, t0)
+    return run.read(stage)
+
+
+def evaluated_minimum(run, stage, walked, t0, extra):
+    """`finish_minimum` at a point the surface can read."""
     d = run.declaration
     if d.scheme_b:
         return scheme_b_minimum(run, stage, walked, t0, extra)
@@ -2004,7 +2102,24 @@ def t1_minimum(run):
     if d.policies.tda_t1_minimum is not None and \
             stopped_at_instability(walked[1]):
         return tda_single_point(run, walked, walked[1]['status'], t0)
+    if s1.get('end_point') == 'not evaluated':
+        started_from_unevaluated(walked[1], s1)
     return finish_minimum(run, 't1', walked, t0, lambda info: {})
+
+
+def started_from_unevaluated(info, s1):
+    """Name in the T1 walk's `info` (`numerical_flags`, which its record
+    carries) that it started where the S1 walk stopped, a point stored with
+    no properties (`unevaluated_minimum`), not at an S1 minimum: warned
+    about and flagged 'start_from_unevaluated_end_point' with S1's
+    refusal."""
+    refusal = s1.get('end_point_refusal')
+    flag('start_from_unevaluated_end_point',
+         f't1: the walk started where the S1 walk stopped, a point stored '
+         f'with no properties ({refusal}), not at an S1 minimum; its record '
+         f'is flagged', WalkNotRelaxed, stacklevel=2)
+    info['numerical_flags'] = dict(info.get('numerical_flags') or {},
+                                   start_from_unevaluated_end_point=refusal)
 
 
 def t1_from_r0(run):
@@ -2177,6 +2292,14 @@ def rates(run, t1_store=None, hessians=None):
     records = {n: run.read(n) for n in here}
     if t1_store is not None:
         records['t1'] = t1_of_store(run, t1_store)
+    unevaluated = [n for n, r in records.items()
+                   if r.get('end_point') == 'not evaluated']
+    if unevaluated:
+        raise StageRefused(
+            f'rate: {", ".join(unevaluated)} stored the point its walk '
+            f'stopped at with no properties ('
+            + '; '.join(f'{n}: {records[n]["end_point_refusal"]}'
+                        for n in unevaluated) + ')')
     checks = {n: (records[n].get('isdf_df_check') or {}).get('verdict')
               for n in CHECKED_STAGES}
     failed = sorted(k for k, v in checks.items()
@@ -2338,8 +2461,11 @@ def flag_scfs(run, name, stage):
     on any thread or rank (`numerical_flags.collecting`), as
     {flag: [its messages]}; a flag the stage already named in its record
     keeps what the stage wrote there (a walk's status, a drift, an
-    asymmetry); and where it built ISDF-K mean fields, the exchange guard's
-    worst values over them as `isdf_exchange` (`isdf_exchange_checks`). The
+    asymmetry); where loop SCFs it ran were accepted at their gradient
+    floor (flagged 'scf_grad_floor'), how many and the largest |g| among
+    them as `scf_grad_floor` (`floor_scfs`); and where it built ISDF-K mean
+    fields, the exchange guard's worst values over them as `isdf_exchange`
+    (`isdf_exchange_checks`). The
     stage's long phases print where they are to the run's log
     (`Base.progress`), whoever drives the stages."""
     since = len(run.histories)
@@ -2349,6 +2475,7 @@ def flag_scfs(run, name, stage):
         record = stage(run)
     short = run.unconverged_scfs(since)
     guarded = run.isdf_exchange_checks(since)
+    floors = run.floor_scfs(since)
     named = {}
     for entry in gathered(raised):
         named.setdefault(entry['flag'], []).append(entry['message'])
@@ -2363,6 +2490,8 @@ def flag_scfs(run, name, stage):
         record = run.read(name)
     if guarded:
         record = run.store.update(name, run.stamp(name), isdf_exchange=guarded)
+    if floors:
+        record = run.store.update(name, run.stamp(name), scf_grad_floor=floors)
     return record
 
 

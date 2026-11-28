@@ -16,7 +16,45 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      with the stages built on its minimum (s1: s1, s1_walked, t1, t1_walked,
      rate), into unconverged/; s0, hess and vert stay.
   5. Refusals: a continuum, n_states below 2, SCS-ADC(2), the vib stage, an
-     unknown stage, a plug-in without a name.
+     unknown stage, a plug-in without a name, declared Hessian files beside
+     the run's own excited Hessians.
+  6. The excited Hessians (excited_hessians, stages hess_s1 and hess_t1, on
+     a copy of the run's store without its rate record): at the S1 and the
+     T1 minimum, u^T H u along a fixed direction equals the second central
+     difference of that state's energy, (E(+h) + E(-h) - 2 E(0)) / h^2 at
+     h = 5e-3 Bohr, to 2e-3 relative; the default stages take them; the
+     rate table carries the Duschinsky block on the three Hessians of the
+     method itself, with no TD-DFT zero-point flag, or that block refused by
+     name where a Hessian is a saddle's (this T1 walk, saddle check off, ends
+     on one: 242 cm^-1 imaginary).
+  7. The UISC model (rate_model a UiscModel, two promoting modes, 1x1 block,
+     a run of its own on the Breit-Pauli operator: S1-T1 is El-Sayed forbidden,
+     |V| ~4e-9 Ha, and X2C's ~1e-12 Ha decoupling noise is as large in V^2 as
+     the slope; under X2C the dominant mode scattered 1.34-1.48e-9 Ha between
+     runs); the stage's own dq/2 noise check of the dominant mode records
+     both crossings unflagged. `vib_noise_check` alone: flagged near X2C's
+     noise floor and for a Richardson spread above the bar. the default stages take
+     vib; at both minima every displaced root is the centre's (overlap above
+     0.9); the Richardson error estimate of the dominant mode's |dV/dq| at
+     dq = 0.1, |dV(0.2) - dV(0.1)| / 3, is under 1 percent (measured 0.4 on
+     one machine, 0.7 on another; the O(dq^2) error of the central difference
+     of V^2; a mode 1e4 times smaller is not a convergence check); the rate stage writes the UISC table (rate_model 'uisc',
+     its Samanta rows) on the vib record's derivatives. These finite
+     differences are the reference the complete analytic derivative is gated
+     on (tests/test_adc2_complete_soc_derivative).
+  8. A continuum (environment, the equilibrium loop, arm 'ss'): in a medium
+     with eps = n^2 = 1 (no reaction field) every stage gives the gas run's
+     numbers -- E0 at R0 to 1e-8 Ha, the free energies of S1 and T1 at R0
+     and at their minima, and the adiabatic energies to 1e-6 eV (the walks
+     stop where their own bars stop them), max |d(S0,S1)| to 1e-5 relative;
+     the records carry the loop's absorption and emission. In toluene under
+     'ss+lr' the vert stage stands in S0's equilibrium charges: e0 = G_eq(S0)
+     below the gas E0, the S1 and T1 free energies the loops' absorptions.
+  9. Scheme-B pieces: T2 and T3 in T1's slow charges (with eps = n^2 = 1 they
+     lie above T1 by the T1 minimum's own splittings, to 1e-6 eV), several loop
+     starts (toluene: the vert's loop starts recorded), and 'noneq' refused by
+     name for a plug-in whose ground state has no loop response and in the
+     gas phase (ADC(2)'s G_neq force: tests/test_adc2_noneq).
 
 Run: python -m pytest tests/test_method_stages.py
 """
@@ -123,8 +161,6 @@ def test_an_unconverged_walk_goes_again(done, tmp_path):
 
 
 def test_refusals(tmp_path):
-    with pytest.raises(StageRefused, match='gas phase'):
-        new_run(tmp_path, environment='toluene')
     with pytest.raises(StageRefused, match='n_states'):
         new_run(tmp_path, n_states=1)
     with pytest.raises(ValueError, match='spin-orbit'):
@@ -133,6 +169,153 @@ def test_refusals(tmp_path):
         ms.run_stages(new_run(tmp_path), ('s2',))
     with pytest.raises(StageRefused, match='vib'):
         ms.vib(new_run(tmp_path))
+    with pytest.raises(StageRefused, match='one Duschinsky block'):
+        new_run(tmp_path, hessians=object(), excited_hessians=True)
     with pytest.raises(StageRefused, match='MethodPlugin'):
         ms.MethodRun(ms.MethodPlugin(), mol(), Store.at(tmp_path), saddle_check=False,
                      temperature=300.0, lambda_env_ev=0.05)
+
+
+def test_excited_hessians(done, tmp_path):
+    d, _, out = done
+    import shutil
+    copy = tmp_path / 'hessians'
+    shutil.copytree(d, copy)
+    (copy / 'rate.json').unlink(missing_ok=True)
+    for f in copy.iterdir():
+        if f.name.split('.')[0] == 'rate':
+            f.unlink()
+    run = new_run(copy, excited_hessians=True)
+    assert run.default_stages() == ('s0', 'hess', 'vert', 's1', 't1', 'hess_s1',
+                                    'hess_t1', 'rate')
+    got = ms.run_stages(run)
+    u = np.random.default_rng(7).normal(size=(4, 3))
+    u -= u.mean(axis=0)
+    u /= np.linalg.norm(u)
+    h = 5e-3
+    for stage, kind in (('hess_s1', 'singlet'), ('hess_t1', 'triplet')):
+        rec = got[stage]
+        m0 = run.molecule(rec['coords_bohr'])
+        surf = run.surface(kind, m0)
+        e = [surf.total_energy(run.molecule(rec['coords_bohr'] + s * h * u))
+             for s in (1.0, -1.0, 0.0)]
+        second = (e[0] + e[1] - 2.0 * e[2]) / h ** 2
+        H = np.asarray(rec['hess'], float)
+        if H.ndim == 4:                     # pyscf's (N, N, 3, 3)
+            H = H.transpose(0, 2, 1, 3).reshape(12, 12)
+        uHu = float(u.ravel() @ H @ u.ravel())
+        assert abs(uHu - second) < 2e-3 * abs(second), (stage, uHu, second)
+    block = got['rate']['duschinsky']
+    if 'refused' in block:
+        # a Hessian of a saddle (this 6-31G T1 walk, saddle check off, ends on
+        # one): the block is refused by name, its imaginary mode recorded
+        assert 'imaginary' in block['refused']
+        assert got['hess_t1']['imaginary'] + got['hess_s1']['imaginary'] >= 1
+    else:
+        assert block['hessians']['computed'] is True
+        assert 'tddft_t1_zero_point' not in block['numerical_flags']
+
+
+def _without_rate(d, dest):
+    import shutil
+    shutil.copytree(d, dest)
+    for f in list(dest.iterdir()):
+        if f.name.split('.')[0] == 'rate':
+            f.unlink()
+    return dest
+
+
+def test_uisc_vib(tmp_path):
+    from src.photophysics.declaration import UiscModel
+    # the Breit-Pauli operator: S1-T1 of CH2O is El-Sayed forbidden (|V| ~4e-9
+    # Ha), and X2C's decoupling noise of ~1e-12 Ha per element would be as large
+    # in V^2 as the slope's own (dV dq)^2
+    bp = plugin(numerics=NUMERICS.derive('an operator without the X2C decoupling noise',
+                                         properties={'soc_one_electron': 'breit-pauli',
+                                                     'soc_two_electron': 'somf'}))
+    base = tmp_path / 'bp'
+    ms.run_stages(new_run(base, bp), ('s0', 'hess', 'vert', 's1', 't1'))
+    vibs = {}
+    for dq in (0.2, 0.1):
+        model = UiscModel(n_modes=2, dq=dq, s_block=1, t_block=1, lambda_samanta=(0.1, 0.2))
+        run = new_run(_without_rate(base, tmp_path / f'uisc_{dq}'), bp, rate_model=model)
+        assert 'vib' in run.default_stages()
+        got = ms.run_stages(run)
+        vibs[dq] = got['vib']
+        for c in ('isc', 'risc'):
+            assert np.asarray(got['vib'][f'overlap_{c}']).min() > 0.9
+    for c in ('isc', 'risc'):
+        a, b = (np.asarray(vibs[q][f'dv_dq_{c}']) for q in (0.2, 0.1))
+        k = int(np.argmax(np.abs(b)))
+        # the dominant mode: the central difference of V^2 carries an O(dq^2)
+        # error, so |a - b| / 3 is the Richardson estimate of the dq = 0.1
+        # value's own error, held under 1 percent; a mode orders of magnitude
+        # smaller is not a convergence check
+        assert abs(a[k] - b[k]) / 3.0 <= 1e-2 * abs(b[k]), (c, a, b)
+    for c in ('isc', 'risc'):
+        # the stage's own dq/2 check of the dominant mode, clean on Breit-Pauli
+        noise = vibs[0.1][f'noise_{c}']
+        assert noise['flagged'] is None, noise
+    assert not vibs[0.1]['numerical_flags']
+    table = got['rate']
+    assert table['rate_model'] == 'uisc' and 'samanta' in table
+    print('vib |dV/dq| (Ha) dq 0.2 / 0.1: isc', vibs[0.2]['dv_dq_isc'], vibs[0.1]['dv_dq_isc'],
+          'risc', vibs[0.2]['dv_dq_risc'], vibs[0.1]['dv_dq_risc'])
+
+
+def test_continuum(done, tmp_path):
+    d, _, gas = done
+    vac = ms.run_stages(new_run(tmp_path / 'eps1', environment='eps=1.0,n2=1.0'))
+    assert abs(vac['s0']['e0'] - gas['s0']['e0']) < 1e-8
+    for st in ('vert', 's1', 't1'):
+        a, b = vac[st]['minimum'], gas[st]['minimum']
+        for k in ('S1', 'T1'):
+            assert abs(a['energy'][k] - b['energy'][k]) * HARTREE_TO_EV < 1e-6, (st, k)
+        da, db = (np.abs(np.asarray(m['d_ground'])).max() for m in (a, b))
+        assert abs(da - db) < 1e-5 * db, (st, da, db)
+        assert a['solvation'] == 'equilibrium'
+    assert 'absorption_eV' in vac['vert'] and 'emission_eV' in vac['s1']
+    for k in ('S1_adiabatic_eV', 'T1_adiabatic_eV', 'dE_ST_adiabatic_eV'):
+        assert abs(vac['rate'][k] - gas['rate'][k]) < 1e-6, k
+    tol = ms.run_stages(new_run(tmp_path / 'toluene', plugin(solvent_arm='ss+lr'),
+                                environment='toluene'), ('s0', 'vert'))
+    vert = tol['vert']['minimum']
+    assert vert['e0'] < gas['vert']['minimum']['e0']
+    for k in ('S1', 'T1'):
+        assert abs(vert['energy'][k] - vert['e0']
+                   - tol['vert']['absorption_eV'][k] / HARTREE_TO_EV) < 1e-10
+
+
+def test_scheme_b_parity(done, tmp_path):
+    from src.photophysics.method_cli import run_numerics as numerics_of
+    vac = ms.run_stages(new_run(tmp_path / 'eps1', environment='eps=1.0,n2=1.0'),
+                        ('s0', 'hess', 'vert', 's1', 't1'))
+    above = vac['t1']['triplets_above']
+    om = vac['t1']['minimum']['omega']
+    for name in ('T2', 'T3'):
+        assert abs(above[name]['vertical_eV'] - (om[name] - om['T1']) * HARTREE_TO_EV) < 1e-6
+    tol = ms.run_stages(new_run(tmp_path / 'tol_multi', plugin(numerics=numerics_of(True)),
+                                environment='toluene'), ('s0', 'vert'))
+    assert 'loop_starts' in tol['vert']
+    class NoResponse(ADC2Plugin):
+        noneq_walks = False
+    with pytest.raises(StageRefused, match='loop_response'):
+        new_run(tmp_path / 'x', NoResponse(basis='6-31g', auxbasis='cc-pvdz-ri',
+                                           jk_auxbasis='cc-pvdz-jkfit', frozen=2,
+                                           numerics=NUMERICS),
+                environment='toluene', solvent_scheme='noneq')
+    with pytest.raises(StageRefused, match='gas phase'):
+        new_run(tmp_path / 'y', solvent_scheme='noneq')
+
+
+def test_vib_noise_check():
+    """The vib stage's numerics warning (`method_stages.vib_noise_check`): a
+    Condon |V| within VIB_SOC_NOISE_FACTOR of X2C's element noise is flagged,
+    the same |V| on Breit-Pauli is not; a dominant slope whose dq/dq/2
+    Richardson estimate exceeds the bar is flagged; a clean one is not."""
+    info, why = ms.vib_noise_check(4e-11, 1.4e-9, 1.4e-9, 'x2c')
+    assert why is not None and 'x2c' in why
+    assert ms.vib_noise_check(4e-11, 1.4e-9, 1.4e-9, 'breit-pauli')[1] is None
+    info, why = ms.vib_noise_check(1e-5, 1.48e-9, 1.34e-9, 'breit-pauli')
+    assert why is not None and 'Richardson' in why and info['richardson_rel'] > 1e-2
+    assert ms.vib_noise_check(1e-5, 1.401e-9, 1.400e-9, 'x2c')[1] is None

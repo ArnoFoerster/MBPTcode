@@ -104,8 +104,13 @@ def test_a_given_start_reaches_the_s0_nudge_minimum(tmp_path):
     assert given['walk_start'] == {'T1': solvated._sha256(path)}
     for medium in ('gas', 'toluene'):
         a, b = nudged[medium], given[medium]
-        assert a['S0']['G'] == b['S0']['G'] and a['S0']['geometry'] == b['S0']['geometry']
-        assert a['T1']['absorption_eV'] == b['T1']['absorption_eV']
+        # two runs of one S0 walk and one vertical: equal to the solves'
+        # reproducibility, not bit for bit (2e-13 Ha apart at 16 threads)
+        assert abs(a['S0']['G'] - b['S0']['G']) < 1e-10
+        assert [g[0] for g in a['S0']['geometry']] == [g[0] for g in b['S0']['geometry']]
+        assert np.abs(np.array([g[1:] for g in a['S0']['geometry']], float)
+                      - np.array([g[1:] for g in b['S0']['geometry']], float)).max() < 1e-8
+        assert abs(a['T1']['absorption_eV'] - b['T1']['absorption_eV']) < 1e-8
         ma, mb = a['T1']['minimum'], b['T1']['minimum']
         assert ma['converged'] and mb['converged']
         assert ma['walk_start'] == 'S0 minimum'

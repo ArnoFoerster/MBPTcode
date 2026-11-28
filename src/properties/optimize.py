@@ -71,6 +71,15 @@ the event is in `convention_refreezes` with its switches (`qp_switches`).
 A surface that pins nothing (one that follows no branch it can pin, the
 quasi-boson's) keeps the switched evaluation as it is, flagged, as does a
 walk's first evaluation, which has no accepted geometry to go back to.
+So does the evaluation of a rebuilt surface at the geometry it was rebuilt
+at, where its new root is a quasiparticle: the switch is made inside that
+evaluation (a scheme-B solvation loop moves its charges at fixed nuclei, and
+a branch frozen in its first cycle's charges can turn satellite by its
+last), the solve keeps the quasiparticle, and the walk follows it from
+there; the event's `qp_switches_at_refreeze` holds each (slot, roots and Z
+before and after, the move), flagged 'qp_root_switched_at_refreeze'. A new
+root there that is no quasiparticle ends the walk as a refreeze that does
+not evaluate, as before.
 A pin holds a weak quasiparticle, not a satellite: a pinned root at or
 below SOP_QP_REFIT_Z_MIN beside a quasiparticle is switched all the same,
 flagged, and the walk, which pinned that orbital already, keeps it.
@@ -148,6 +157,7 @@ from src.gradients.surface import (commit, confirm, driven_chain, protocol_membe
                                    provides, unwrapped)
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.rpa.factor_chain import PivotsShort
+from src.Solvers.qp_equation import quasiparticle_weight
 
 
 class NonFiniteEvaluation(StepFailed):
@@ -259,12 +269,20 @@ def refreeze_round(e_before, e_after, rounds):
     return jump
 
 
-def walk_evaluate(surface, mol, trial=True):
+def walk_evaluate(surface, mol, trial=True, stood=None):
     """surface.evaluate for a walk: a non-finite energy or force is a
     rejected step (NonFiniteEvaluation); a quasiparticle switch at a `trial`
     geometry that the surface pins is a convention event (`QPRootSwitched`),
     one it cannot pin, or at the walk's first geometry, stands, flagged; so
     is a branch lost with no quasiparticle (`QPBranchLost`).
+    stood: a list, at the geometry a surface was rebuilt at
+    (`refreeze_walk`), the evaluation of the rebuilt surface there: a switch
+    whose every new root is a quasiparticle (`quasiparticle_weight`) stands
+    there, as at a walk's first geometry, since there is no accepted
+    geometry to go back to; its entries (`qp_switches_at`) are appended to
+    `stood` and flagged 'qp_root_switched_at_refreeze'. A new root that is
+    no quasiparticle, or a switch the surface cannot name, is refused as at
+    any trial; a branch lost is refused all the same.
     In a walk held in a point group (`holding`) the force is its totally
     symmetric part, so no step leaves the group."""
     raised = []
@@ -282,6 +300,21 @@ def walk_evaluate(surface, mol, trial=True):
             raise QPBranchLost(mol, lost, recorded)
     switched = [f['message'] for f in gathered(raised)
                 if f['flag'] == 'qp_root_switched']
+    if switched and trial and stood is not None:
+        entries = protocol_member(surface, 'qp_switches_at')(mol)
+        if entries and all(quasiparticle_weight(e['z']) for e in entries):
+            flag('qp_root_switched_at_refreeze',
+                 'the surface rebuilt at the last accepted geometry switched '
+                 'quasiparticle roots there, in its own evaluation; each new '
+                 'root is a quasiparticle, so the switch stands and is '
+                 'followed from here: ' + '; '.join(
+                     f"slot {e['orbital']}: {e['left_root']:.10f} Ha "
+                     f"(Z {e['left_z']:.4f}) -> {e['root']:.10f} Ha "
+                     f"(Z {e['z']:.4f}), {e['jump_meV']:+.1f} meV"
+                     for e in entries),
+                 RuntimeWarning)
+            stood.extend(entries)
+            switched = []
     if switched and trial:
         pinned = protocol_member(surface, 'pin_qp_switches')(mol)
         if pinned:
@@ -804,7 +837,7 @@ def start_refreeze(walk, exc):
 
 
 def convention_event(cycle, exc, trust, e_before, e_after, failed=None,
-                     starts=None):
+                     starts=None, stood=()):
     """The record of one convention refreeze of a walk; `failed`, the
     `StepFailed` of a rebuilt surface that did not evaluate (e_after None) or
     whose jump ended the rounds (`RefreezeRoundsExhausted`, e_after its
@@ -836,6 +869,13 @@ def convention_event(cycle, exc, trust, e_before, e_after, failed=None,
         # the count the refreeze asked for, beside the one that refused
         out['pivot_points'] = {'refused': int(exc.factorization.M),
                                'asked': exc.factorization.pivot_request}
+    if stood:
+        # the switches the rebuilt surface made at the geometry it was
+        # rebuilt at, which stood there (`walk_evaluate`)
+        out['qp_switches_at_refreeze'] = [
+            {k: e.get(k) for k in ('orbital', 'left_root', 'left_z', 'root',
+                                   'z', 'jump_meV', 'surface')}
+            for e in stood]
     if failed is not None:
         out['failed'] = f'{type(failed).__name__}: {failed}'
     return out
@@ -887,8 +927,14 @@ def refreeze_walk(walk, exc, mol, e_before):
         return False
     radius = walk.refreeze_radius()
     old, walk.surface = walk.surface, rebuilt
+    # the evaluation of the rebuilt surface at `mol` lets a switch to a
+    # quasiparticle stand there (`walk_evaluate`, stood)
+    walk.stood = stood = []
     try:
-        e_after = walk.evaluate_refrozen(mol)
+        try:
+            e_after = walk.evaluate_refrozen(mol)
+        finally:
+            walk.stood = None
         if reproduces_refusal(exc, walk.surface):
             refused = RefreezeReproducedRefusal(exc, e_after)
             flag('convention_refreeze_reproduced_refusal',
@@ -916,7 +962,7 @@ def refreeze_walk(walk, exc, mol, e_before):
     radius = walk.adopt_refrozen(mol, radius, jump)
     walk.convention_refreezes.append(convention_event(
         walk.event_cycle(), exc, radius, e_before, e_after,
-        starts=None if jump is None else walk.rounds))
+        starts=None if jump is None else walk.rounds, stood=stood))
     how = (f'trust kept {radius:.3e} Bohr' if jump is None else
            f'{jump:+.1f} meV: round {walk.rounds} from there, on the walk\'s '
            f'starting trust and Hessian')
@@ -981,7 +1027,8 @@ class CartesianWalk:
         """(projected gradient, energy, diagnostics, molecule) at `xvec`;
         trial False for the walk's first geometry (`walk_evaluate`)."""
         m = molecule_at(self.mol, xvec)
-        g, e, d = walk_evaluate(self.surface, m, trial)
+        g, e, d = walk_evaluate(self.surface, m, trial,
+                                stood=getattr(self, 'stood', None))
         return self.proj @ g.ravel(), e, d, m
 
     def save(self):
@@ -1485,7 +1532,8 @@ class GeometricWalk:
             self.accepted[:] = [m, e, g]
             return {'energy': float(e), 'gradient': g}
         try:
-            g, e, d = walk_evaluate(surface, m, trial=bool(self.visited))
+            g, e, d = walk_evaluate(surface, m, trial=bool(self.visited),
+                                    stood=getattr(self, 'stood', None))
         except StepFailed:
             self.failed_at[:] = [coords]
             raise

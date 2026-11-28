@@ -445,6 +445,14 @@ class SolvatedSurface(PotentialEnergySurface):
             self.last = None
         return got
 
+    def qp_switches_at(self, mol):
+        """The quasiparticle switches the state model built last made at
+        `mol`, read only (gradients.surface.qp_switches_at); none for a model
+        without them. The held evaluation stays."""
+        state = None if self.last is None else self.last['state']
+        read = getattr(state, 'qp_switches_at', None)
+        return [] if read is None else read(mol)
+
     def lose_qp_branches(self, mol):
         """The followed branches the state model built last lost at `mol`,
         recorded (gradients.surface.lose_qp_branches); none for a model

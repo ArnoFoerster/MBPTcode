@@ -23,6 +23,14 @@ the cycles it saves are the measurement. Under ranks every rank takes the
 guess its own copy holds; the first Fock build locksteps the density to rank
 0's, as for any guess.
 
+FLOOR STOP. The orbital gradient of a large mean field on a fitted exchange
+and a quadrature grid can stall a few times above a tight conv_tol_grad,
+flat, for the rest of the cycle cap. `GradientFloorStop`, a pyscf
+`check_convergence` hook, keeps pyscf's own test and in addition accepts a
+loop whose |g| and |dE| have stayed within SCF_GRAD_FLOOR_FACTOR of their
+tolerances for SCF_GRAD_FLOOR_CYCLES cycles without |g| dropping
+(SCF_GRAD_FLOOR_DROP); its caller names the event ('scf_grad_floor').
+
 SECOND-ORDER FINISH. DIIS converges linearly, and the last decades of |g|
 a force asks for (1e-7 to 1e-11) cost it as many cycles as the first seven.
 `newton_finished` stops the DIIS loop at SCF_NEWTON_FINISH_FROM and takes
@@ -40,10 +48,14 @@ from src.Base import progress
 import numpy as np
 import scipy.linalg
 from pyscf import lib
+from pyscf.lib import logger
 from pyscf.scf import hf
 from pyscf.soscf import newton_ah
 
-from src.Base.numerics.constants import (SCF_HISTORY_GRAD_MARKS,
+from src.Base.numerics.constants import (SCF_GRAD_FLOOR_CYCLES,
+                                         SCF_GRAD_FLOOR_DROP,
+                                         SCF_GRAD_FLOOR_FACTOR,
+                                         SCF_HISTORY_GRAD_MARKS,
                                          SCF_ENERGY_CONV_TOL,
                                          SCF_NEWTON_FINISH_FROM, SCF_NEWTON_MAX_HOPS,
                                          SCF_NEWTON_MAX_STEPS, SCF_NEWTON_PRECOND_FLOOR,
@@ -137,8 +149,79 @@ class SCFHistory:
                 'final_grad_norm': grads[-1] if grads else None,
                 'min_grad_norm': float(min(grads)) if grads else None,
                 'final_delta_e': cycles[-1][2] if cycles else None,
+                # |g| where the run was accepted at its floor
+                # (`GradientFloorStop`), None otherwise
+                'grad_floor': run.get('grad_floor'),
                 'history': [[c[0], c[2], c[3], c[4], c[5]] for c in cycles]})
         return out
+
+
+class GradientFloorStop:
+    """pyscf's `check_convergence` hook: pyscf's own test, plus a stop at the
+    floor of the orbital gradient.
+
+    pyscf's kernel calls the hook with its locals every cycle in place of
+    its test |dE| < conv_tol AND |g| < conv_tol_grad, and once more in the
+    extra cycle after convergence (`conv_check`) with the tolerances x10
+    and x3, where its own test is |dE| OR |g|. The hook answers pyscf's
+    test unchanged, and in addition True once the loop sits at a floor: its
+    last `cycles` cycles all have |g| < factor x conv_tol_grad and
+    |dE| < factor x conv_tol, and the smallest |g| among them is not below
+    `drop` x the smallest |g| before them. Every decision is rank 0's
+    (`lockstep`): over ranks every rank runs this loop and must leave it in
+    the same cycle.
+
+    `fired` is None, or (cycle, |g|, |dE|) of the cycle the floor stop
+    accepted; `seen` the (cycle, dE, |g|) of every cycle of the current
+    kernel call. Each cycle is logged at pyscf's debug level on the mean
+    field's logger, so a stalled loop shows which of the two tests binds.
+    """
+
+    def __init__(self, factor=SCF_GRAD_FLOOR_FACTOR,
+                 cycles=SCF_GRAD_FLOOR_CYCLES, drop=SCF_GRAD_FLOOR_DROP):
+        self.factor, self.cycles, self.drop = float(factor), int(cycles), float(drop)
+        self.reset()
+
+    def reset(self):
+        """Forget the cycles seen: the next call starts a new loop."""
+        self.seen, self.fired = [], None
+        self._start = self._last = None
+
+    def __call__(self, envs):
+        start = envs['cput0'][1]
+        if start != self._start:
+            # a new kernel call: its start is pyscf's own clock at entry
+            self.reset()
+            self._start = start
+        cycle = int(envs['cycle'])
+        d_e = float(envs['e_tot']) - float(envs['last_hf_e'])
+        g = float(envs['norm_gorb'])
+        conv_tol, grad_tol = float(envs['conv_tol']), float(envs['conv_tol_grad'])
+        if cycle == self._last:
+            # pyscf's extra cycle after convergence: its own test there
+            return bool(lockstep(bool(abs(d_e) < conv_tol or g < grad_tol
+                                      or self.fired is not None)))
+        self._last = cycle
+        logger.debug(envs['mf'], 'scf cycle %d  dE %.3e  |g| %.3e',
+                     cycle + 1, d_e, g)
+        self.seen.append((cycle + 1, d_e, g))
+        own = abs(d_e) < conv_tol and g < grad_tol
+        own, floor = lockstep((bool(own),
+                               bool(not own and self._stalled(
+                                   self.factor * conv_tol, self.factor * grad_tol))))
+        if floor:
+            self.fired = (cycle + 1, g, d_e)
+        return bool(own or floor)
+
+    def _stalled(self, e_bound, g_bound):
+        """Whether the window sits at a floor below |dE| < e_bound and
+        |g| < g_bound (class docstring)."""
+        if len(self.seen) <= self.cycles:
+            return False
+        window, before = self.seen[-self.cycles:], self.seen[:-self.cycles]
+        if any(g >= g_bound or abs(d_e) >= e_bound for _, d_e, g in window):
+            return False
+        return min(g for _, _, g in window) >= self.drop * min(g for _, _, g in before)
 
 
 class WarmStart:

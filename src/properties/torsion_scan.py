@@ -103,6 +103,9 @@ class TorsionRestrained(PotentialEnergySurface):
     def lose_qp_branches(self, mol):
         return protocol_member(self.inner, 'lose_qp_branches')(mol)
 
+    def qp_switches_at(self, mol):
+        return protocol_member(self.inner, 'qp_switches_at')(mol)
+
     def flags_at(self, mol):
         return protocol_member(self.inner, 'flags_at')(mol)
 

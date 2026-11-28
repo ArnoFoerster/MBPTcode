@@ -371,6 +371,13 @@ class PotentialEnergySurface(ABC):
         by default."""
         return []
 
+    def qp_switches_at(self, mol):
+        """The quasiparticle switches the evaluation at `mol` made, read
+        and left as they are (nothing pinned, nothing dropped): what a walk
+        records where a switch stands at the geometry a surface was rebuilt
+        at (`properties.optimize.walk_evaluate`); none by default."""
+        return []
+
 
 def protocol_member(surface, name):
     """`surface`'s member `name` of what a walk asks of a surface (declared
@@ -412,7 +419,8 @@ def composed_force(ground, level, sign=1.0, name='omega', **extra):
 
 #: What a walk asks of every surface (`PotentialEnergySurface`).
 WALK_MEMBERS = ('inner', 'follow_log', 'follow_coords', 'qp_growth', 'commit',
-                'confirm', 'flags_at', 'pin_qp_switches', 'lose_qp_branches')
+                'confirm', 'flags_at', 'pin_qp_switches', 'lose_qp_branches',
+                'qp_switches_at')
 
 
 class FiniteDifferenceGradient(PotentialEnergySurface):

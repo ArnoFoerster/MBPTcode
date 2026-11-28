@@ -479,6 +479,17 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             self.evaluations.clear()
         return new
 
+    def qp_switches_at(self, mol):
+        """The switches to the quasiparticle (`qp_branch_log` entries,
+        `switched`) the evaluation at `mol` made, as `pin_qp_switches` reads
+        them, but nothing pinned and no evaluation dropped: a walk keeps the
+        switch where it stands at the geometry the surface was rebuilt at
+        (`properties.optimize.walk_evaluate`). [] where `mol` switched
+        nothing."""
+        here = geometry_hash(mol)
+        return [dict(e) for e in self.qp_branch_log
+                if e.get('switched') and e['geometry'] == here]
+
     def lose_qp_branches(self, mol):
         """The followed branches the evaluation at `mol` lost with no
         quasiparticle left there (`qp_branch_log` entries, `lost`) and no

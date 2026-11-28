@@ -212,6 +212,7 @@ pytest test_tied_loop_floor.py
 pytest test_solvation_carry_by_site.py
 pytest test_walk_budget_descending.py
 pytest test_hf_state_ranks.py
+pytest test_scf_grad_floor.py
 pytest test_photophysics_span.py
 pytest test_polarizable_sites.py
 pytest test_polarizable_sites_calibration.py
@@ -417,6 +418,7 @@ pytest test_gca_views_own_keys.py
 pytest test_geometric_step_failed_retry.py
 pytest test_walk_convention_events.py
 pytest test_walk_qp_root_switch.py
+pytest test_walk_switch_at_refreeze.py
 pytest test_qp_branch_lost_to_curve.py
 pytest test_qp_followed_satellite_lost.py
 pytest test_qp_group_failure_demoted.py
@@ -477,6 +479,8 @@ pytest test_walk_failures_propagate.py
 pytest test_solvation_refusals.py
 pytest test_solvation_loop_starts.py
 pytest test_solvation_loop_refreeze.py
+pytest test_vert_properties_rebuilt.py
+pytest test_end_point_not_evaluated.py
 # Placed by the 60 s rule on recorded wall times on a cluster node: under 60 s (test_cphf_residual 3.4 s on a workstation; test_archive_radii and test_ee_adc_state_specific are placed above)
 pytest test_cphf_residual.py
 pytest test_ee_adc_gradient.py

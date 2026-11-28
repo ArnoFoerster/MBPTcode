@@ -48,6 +48,7 @@ from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (HARTREE_TO_MEV, REFREEZE_TOL_MEV,
                                          WALK_VERTICAL_G_FLAG_FACTOR)
 from src.environments import solvation_loop as sl
+from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.gwbse.state_model import GWBSEState
 from src.gradients.state_models import SurfaceFrames
 
@@ -135,6 +136,68 @@ def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None
                   neq_state=held['state'][-1], neq_ground=held['ground'][1])
     return dict(r, field=f, models=models, ground=models['eq_ground'],
                 state=models['eq_state'])
+
+
+#: `properties_in_s0_charges`: the chain the properties were evaluated on
+PROPS_ON_EQ_STATE, PROPS_REBUILT = 'eq_state', 'rebuilt_in_s0_charges'
+
+
+def properties_in_s0_charges(r, m, evaluate):
+    """(evaluation, which chain, event) of the properties of the state of a
+    `vertical` result `r` at m in S0's equilibrium charges: evaluate(chain,
+    mf) on the chain of r's equilibrium model (r['state']) at S0's
+    equilibrium mean field (r['ground'].mf), which chain PROPS_ON_EQ_STATE
+    and no event.
+
+    That chain froze its conventions in the state's own charges. Where S0's
+    reaction field mixes orbitals across its frozen units there
+    (`ConventionsLost`; the state's non-equilibrium loop meets the same
+    field in its first cycle), the surface is rebuilt ONCE at m: the
+    orbitals the refusal names are absorbed, the model refrozen there
+    (`GWBSEState.refrozen`, the absorbed groups and the followed root
+    carried) and called once in S0's equilibrium charges
+    (r['loops']['eq_ground'].q), which freezes its chain in that mean field;
+    the properties are evaluated on that chain at that model's mean field,
+    which chain PROPS_REBUILT, the event {'refrozen', 'lost', 'absorbed'}
+    as a loop's (`solvation_loop.equilibrate`'s refreeze), warned about and
+    flagged 'vert_properties_refrozen'. A loss on the rebuilt chain raises,
+    naming both. Nothing else is caught: without a loss the evaluation is the
+    one it was."""
+    model = r['state']
+    try:
+        return evaluate(model.chain, r['ground'].mf), PROPS_ON_EQ_STATE, None
+    except ConventionsLost as exc:
+        first = exc
+    conventions = first.conventions
+    if first.mixing and conventions is not None:
+        links = tuple(getattr(first, 'links', ()))
+        if links:
+            conventions.absorb(first.mixing, links)
+        else:
+            conventions.absorb(first.mixing)
+    fresh = model.refrozen(m, model.lr_environment)
+    fresh(*r['field'].operator(r['loops']['eq_ground'].q))
+    try:
+        ev = evaluate(fresh.chain, fresh.mf)
+    except ConventionsLost as again:
+        raise ConventionsLost(
+            "the state's properties in S0's equilibrium charges: its "
+            "equilibrium chain cannot be read there (ConventionsLost: "
+            f"{first}), and the surface rebuilt there once cannot be read "
+            f"either (ConventionsLost: {again})", mixing=again.mixing,
+            conventions=again.conventions) from again
+    absorbed = ([] if conventions is None else
+                [[int(p) for p in g] for g in conventions.absorbed_at_keys()])
+    event = {'refrozen': True, 'lost': f'ConventionsLost: {first}',
+             'absorbed': absorbed}
+    flag('vert_properties_refrozen',
+         "the state's chain, frozen in its own equilibrium charges, cannot be "
+         "read in S0's equilibrium mean field at these nuclei "
+         f"(ConventionsLost: {first}); its surface was rebuilt there once, "
+         f"orbital groups {absorbed} absorbed, and the properties are those "
+         "of the rebuilt chain in S0's equilibrium charges", RuntimeWarning,
+         stacklevel=2)
+    return ev, PROPS_REBUILT, event
 
 
 def walk_vs_vertical(kind, g_walk, g_vertical, refrozen, tol_energy):

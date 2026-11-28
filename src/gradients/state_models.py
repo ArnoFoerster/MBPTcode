@@ -26,6 +26,13 @@ and the Hellmann-Feynman force assume stationary orbitals. An SCF in the
 field that stops short of its tolerances is a numerical event (the policy:
 refuse inputs, warn numerics): it is warned about and flagged in
 the call's info['flags'] as 'scf_not_converged', and the loop carries on.
+HFState's SCF also stops at the floor of its orbital gradient
+(`scf_convergence.GradientFloorStop`, not on a mean field with a Newton
+finish, which owns its last decades): a loop whose |g| and |dE| have stayed
+within SCF_GRAD_FLOOR_FACTOR of their tolerances for SCF_GRAD_FLOOR_CYCLES
+cycles without |g| dropping is accepted (converged), warned about and
+flagged 'scf_grad_floor' with the |g| it stopped at, and its run in the
+mean field's `SCFHistory` carries that |g| as 'grad_floor'.
 Each call's info['flags'] is a list of {'flag': name, 'message': text}, the
 model's numerical events at that call (src.environments.solvation_loop copies the last
 cycle's into its result).
@@ -81,6 +88,8 @@ from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout,
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (EE_FORCE_DENSE_MAX_NAO, EE_RI_TILE_GB,
                                          STATE_MODEL_SCF_GRAD_TOL)
+from src.Base.pyscf.scf_convergence import (GradientFloorStop, NewtonFinished,
+                                           SCFHistory)
 from src.Base.utils.record_io import record_hash
 from src.Base.utils.timing import stage
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed, lockstep,
@@ -208,10 +217,18 @@ class HFState:
         self._dm = None
         # the last call's flags
         self.flags = []
+        # the floor stop (module docstring); a Newton finish ends the SCF
+        # on its own steps instead
+        self._floor = None
+        if not isinstance(self.mf, NewtonFinished):
+            self._floor = GradientFloorStop()
+            self.mf.check_convergence = self._floor
 
     def __call__(self, h, e):
         h1 = self._h0 + h
         self.mf.get_hcore = lambda *a, **k: h1
+        if self._floor is not None:
+            self._floor.reset()
         comm = current_comm()
         with stage(None, 'loop_scf'):
             if comm is None or comm.Get_size() == 1:
@@ -229,9 +246,22 @@ class HFState:
             _SLICES.held = (_slices_key(self, comm), self.mf)
         # rank 0's mean field, converged flag included, on every rank
         flags = []
+        last = self._floor.seen[-1] if self._floor and self._floor.seen else None
         if not self.mf.converged:
             text = 'the SCF in the external field did not converge; kept where it stopped'
+            if last is not None:
+                text += f' (cycle {last[0]}: |g| {last[2]:.2e}, dE {last[1]:.2e} Ha)'
             flag('scf_not_converged', text, RuntimeWarning, into=flags)
+        elif self._floor is not None and self._floor.fired is not None:
+            cycle, g, d_e = self._floor.fired
+            tol = float(self.mf.conv_tol_grad)
+            text = (f'the SCF in the external field stalled at |g| {g:.2e} '
+                    f'({g / tol:.1f} x conv_tol_grad {tol:.0e}, dE {d_e:.2e} Ha) '
+                    f'for {self._floor.cycles} cycles; accepted at cycle {cycle}')
+            flag('scf_grad_floor', text, RuntimeWarning, into=flags)
+            history = self.mf.callback
+            if isinstance(history, SCFHistory) and history.runs:
+                history.runs[-1]['grad_floor'] = g
         self.flags = flags
         self._dm = self.mf.make_rdm1()
         return StateResult(self.mf.e_tot + e, self._dm,
@@ -313,6 +343,8 @@ class MP2State:
         self.factors = mp2_factors if factors is None else factors
         self.spin_scaling = spin_scaling
         self.scaling = spin_scaling_factors(spin_scaling)
+        # the relaxed density of the last call: the loop response reads it
+        self._last_dm = None
 
     @property
     def mf(self):
@@ -323,8 +355,31 @@ class MP2State:
         flags = list(r.info['flags'])
         e2, D2 = lockstep(self._relaxed(flags))
         flags = broadcast(flags, current_comm())
+        self._last_dm = r.dm_eff + D2
         return StateResult(r.energy + e2, r.dm_eff + D2,
                            dict(r.info, e_mp2=e2, flags=flags))
+
+    def loop_response(self, h, field, numerics):
+        """Tr[h dD_0/dR] (natm, 3) of this MP2 ground state's equilibrium loop
+        in `field`, the last call its converged cycle: what the force of
+        G_neq(X | S0) reads (`solvation_loop.force_neq`). MP2's relaxed
+        density has no analytic nuclear response here, so it is the
+        five-point lambda difference of the loop's force
+        (`solvation_loop.loop_response_by_difference`) on fresh models of this
+        one at these nuclei, each warm-started from this model's SCF: four
+        loops and four MP2 forces."""
+        from src.environments import solvation_loop as sl
+        if self._last_dm is None:
+            raise ValueError('the loop response is read on the converged loop: call '
+                             'this model in its loop first')
+
+        def fresh():
+            moved = MP2State(HFState(self.mol, self.hf.make_scf, frames=self.hf.frames),
+                             self.frozen, self.auxbasis, self.force_route, self.max_memory,
+                             self.numerics, self.factors, self.spin_scaling)
+            moved.restore(self.checkpoint())
+            return moved
+        return sl.loop_response_by_difference(fresh, h, field, self._last_dm, numerics)
 
     def _relaxed(self, flags):
         """(e_mp2, D): D the orbital-relaxed correlation density (AO,

@@ -179,6 +179,13 @@ class ComposedSurface:
     def lose_qp_branches(self, mol):
         return protocol_member(driven_chain(self), 'lose_qp_branches')(mol)
 
+    # The switches the driven half made at `mol`, read only: where a walk
+    # lets a switch stand at the geometry the surface was rebuilt at
+    # (`optimize.walk_evaluate`, stood). Without it the composed surface
+    # answered the base class's [] and such a switch ended the walk.
+    def qp_switches_at(self, mol):
+        return protocol_member(driven_chain(self), 'qp_switches_at')(mol)
+
     def confirm(self, mol):
         return protocol_member(driven_chain(self), 'confirm')(mol)
 

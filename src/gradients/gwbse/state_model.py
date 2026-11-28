@@ -433,6 +433,12 @@ class GWBSEState:
             self._last = None
         return got
 
+    def qp_switches_at(self, mol):
+        """The chain's quasiparticle switches at `mol`, read only
+        (`ExcitedStateChain.qp_switches_at`); none without a chain."""
+        read = getattr(self.chain, 'qp_switches_at', None)
+        return [] if read is None else read(mol)
+
     def lose_qp_branches(self, mol):
         """The chain's branches lost at `mol`, recorded
         (`ExcitedStateChain.lose_qp_branches`); none without a chain."""

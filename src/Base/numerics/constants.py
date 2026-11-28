@@ -942,6 +942,16 @@ SOC_OPERATOR_RICHARDSON_STEP_X2C = 4e-2
 # there and recorded with every derivative that used them.
 SOC_OPERATOR_RICHARDSON_FLOOR = 2e-9
 SOC_OPERATOR_RICHARDSON_FLOOR_X2C = 3e-5
+#: The noise of one spin-orbit matrix element (Hartree) of each one-electron
+#: operator: X2C's decoupling leaves ~1e-12 per element (properties.
+#: adc2_spin_vibronic), Breit-Pauli is analytic. A finite-difference slope of a
+#: Condon element within VIB_SOC_NOISE_FACTOR of its operator's floor is noise
+#: (photophysics.method_stages, the vib stage's 'vib_derivative_noise').
+VIB_SOC_ELEMENT_NOISE = {'x2c': 1e-12, 'breit-pauli': 1e-15}
+VIB_SOC_NOISE_FACTOR = 100.0
+#: The Richardson error estimate of the vib stage's dominant |dV/dq| (from dq
+#: and dq/2) above which that slope is flagged, relative.
+VIB_DQ_RICHARDSON_MAX = 1e-2
 
 # Convergence of the orbital-response (Z-vector) equation of every relaxed
 # density and every force (src/Base/pyscf/cphf.py; the multipliers'
@@ -1063,6 +1073,22 @@ ENVIRONMENT_CACHE_SIZE = 2
 # symmetric molecule looks converged and is wrong in the fourth digit of the
 # force.
 SCF_GRAD_TOL = 1e-9
+
+# The floor stop of the solvation loop's SCF (`scf_convergence.
+# GradientFloorStop`, installed by `state_models.HFState`). The orbital
+# gradient of a large mean field built on a fitted exchange and a quadrature
+# grid can stall at a floor of a few SCF_GRAD_TOL, where the loop would spend
+# the rest of its cycle cap without lowering it. The SCF is accepted there
+# (and flagged 'scf_grad_floor') when its last SCF_GRAD_FLOOR_CYCLES cycles
+# all have |g| below SCF_GRAD_FLOOR_FACTOR x conv_tol_grad and |dE| below
+# SCF_GRAD_FLOOR_FACTOR x conv_tol, and the smallest |g| among them is not
+# below SCF_GRAD_FLOOR_DROP x the smallest |g| before them: a converging loop
+# lowers |g| by far more than that in a few cycles. The residual gradient
+# enters a force and its orbital response linearly, so a factor of ten on
+# SCF_GRAD_TOL stays below what a walk resolves.
+SCF_GRAD_FLOOR_FACTOR = 10.0
+SCF_GRAD_FLOOR_CYCLES = 5
+SCF_GRAD_FLOOR_DROP = 0.8
 
 # What a mean field is converged to when only an energy is taken from it. An
 # energy test at 1e-14 is at or below the noise floor of an

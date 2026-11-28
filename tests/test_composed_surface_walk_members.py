@@ -10,6 +10,10 @@ demotions, no refusal, the walk stalled).
   2. `optimize.walk_evaluate` at a trial whose evaluation demotes a
      quasiparticle group raises QPBranchLost on the composed surface, and a
      root switch raises QPRootSwitched, as on the excited half alone.
+  3. at the geometry the surface was rebuilt at (`walk_evaluate`, stood), a
+     switch the excited half made to a quasiparticle stands on the composed
+     surface, as on the half alone, and is recorded; before, the composed
+     surface named no switch there and the walk ended.
 """
 import numpy as np
 import pytest
@@ -33,6 +37,11 @@ class Half:
     def lose_qp_branches(self, mol):
         return [{'orbital': 16, 'lost': True}]
 
+    def qp_switches_at(self, mol):
+        return [{'orbital': 7, 'left_root': -0.47, 'left_z': 0.0072,
+                 'root': -0.48, 'z': 0.85, 'jump_meV': -12.0,
+                 'surface': 'excited'}]
+
     def confirm(self, mol):
         return [{'flag': 'fold_root_crossed', 'message': 'x'}]
 
@@ -48,7 +57,8 @@ def composed():
 
 def test_the_walk_members_are_the_excited_halfs():
     surface, half = composed(), Half()
-    for name in ('pin_qp_switches', 'lose_qp_branches', 'confirm', 'flags_at'):
+    for name in ('pin_qp_switches', 'lose_qp_branches', 'qp_switches_at',
+                 'confirm', 'flags_at'):
         assert protocol_member(surface, name)(None) == getattr(half, name)(None), name
     assert protocol_member(surface, 'follow_log') == half.follow_log
     assert protocol_member(surface, 'follow_coords') == half.follow_coords
@@ -64,3 +74,17 @@ def test_a_trial_event_is_refused_on_the_composed_surface(monkeypatch, name, rai
     monkeypatch.setattr(optimize, 'evaluate', evaluate)
     with pytest.warns(RuntimeWarning), pytest.raises(raised):
         optimize.walk_evaluate(composed(), object(), trial=True)
+
+
+def test_a_switch_at_the_rebuilt_geometry_stands_on_the_composed_surface(monkeypatch):
+    def evaluate(surface, mol):
+        flag('qp_root_switched', 'a switch in the rebuilt evaluation',
+             RuntimeWarning)
+        return np.zeros((2, 3)), -1.0, {}
+    monkeypatch.setattr(optimize, 'evaluate', evaluate)
+    stood = []
+    with pytest.warns(RuntimeWarning):
+        g, e, d = optimize.walk_evaluate(composed(), object(), trial=True,
+                                         stood=stood)
+    assert e == -1.0
+    assert stood == Half().qp_switches_at(None)

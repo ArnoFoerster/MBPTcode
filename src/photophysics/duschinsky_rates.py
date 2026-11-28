@@ -95,6 +95,9 @@ class ExcitedHessians:
     sha256: dict
     grids: dict
     source: str
+    #: whether the T1 Hessian is a time-dependent DFT one (its zero point is
+    #: flagged, 'tddft_t1_zero_point'); ORCA files are taken as TD-DFT
+    tddft = True
 
     @classmethod
     def of(cls, s0, s1, t1, grids, source='ORCA TD-DFT'):
@@ -127,6 +130,39 @@ class ExcitedHessians:
     def record(self):
         return {'paths': dict(self.paths), 'sha256': dict(self.sha256),
                 'grids': dict(self.grids), 'source': self.source}
+
+
+@dataclass(frozen=True)
+class ComputedHessians:
+    """S0, S1 and T1 Hessians a run computed itself (the method stage
+    driver's hess, hess_s1 and hess_t1: central differences of the method's
+    own forces), the `ExcitedHessians` protocol without files: hessians
+    {state: (3N, 3N) or (N, N, 3, 3), Ha/Bohr^2}, coords {state: (N, 3)
+    Bohr} the geometry each was taken at, source what made them, ids
+    {state: an identity of its record} (the record's names them in place of
+    a file's sha256). The method's own T1 Hessian carries no TD-DFT
+    zero-point caveat."""
+    hessians: dict
+    coords: dict
+    source: str
+    ids: dict
+    tddft = False
+
+    @property
+    def grids(self):
+        return {state: self.source for state in STATES}
+
+    def read(self, template, flags):
+        """{state: `CartesianHessian`} on `template`'s atoms at each
+        Hessian's geometry; a soft imaginary mode at its modulus."""
+        return {state: soft_imaginary_as_real(CartesianHessian(
+                    molecule_at(template, np.asarray(self.coords[state], float)),
+                    np.asarray(self.hessians[state], float), f'{self.source} {state}'),
+                    flags)
+                for state in STATES}
+
+    def record(self):
+        return {'computed': True, 'ids': dict(self.ids), 'source': self.source}
 
 
 def sha256_of(path):
@@ -279,8 +315,9 @@ def duschinsky_alongside(hessians, vert, s1, t1, template, temperature,
             'on DMABN its T1 low modes disagree with GW-BSE\'s and its '
             f'ZPE(S1) - ZPE(T1) differs from GW-BSE\'s by about '
             f'{TDDFT_T1_ZPE_UNCERTAINTY_MEV:g} meV')
-    flag('tddft_t1_zero_point', text, TddftZeroPoint, stacklevel=2)
-    flags.append('tddft_t1_zero_point')
+    if hessians.tddft:
+        flag('tddft_t1_zero_point', text, TddftZeroPoint, stacklevel=2)
+        flags.append('tddft_t1_zero_point')
     text_grids = None
     if len(set(hessians.grids.values())) > 1:
         text_grids = ('the declared Hessians are on different grids ('
@@ -294,7 +331,8 @@ def duschinsky_alongside(hessians, vert, s1, t1, template, temperature,
                               for name in dict.fromkeys(
                                   flags + list(chain.get('numerical_flags')
                                                or []))}
-    out['numerical_flags']['tddft_t1_zero_point'] = text
+    if hessians.tddft:
+        out['numerical_flags']['tddft_t1_zero_point'] = text
     if text_grids is not None:
         out['numerical_flags']['duschinsky_mixed_grids'] = text_grids
     if withheld:
