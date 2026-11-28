@@ -40,7 +40,8 @@ from src.gradients.gwbse.excited_state import (ExcitedStateChain, HandedOverPoin
 from src.gradients.rpa.factor_chain import FrozenFactorization
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.state_identity import orbital_fingerprint, track_orbital
-from src.gradients.surface import PotentialEnergySurface, composed_force
+from src.gradients.surface import (PotentialEnergySurface, composed_force,
+                                   driven_chain, protocol_member)
 from src.gradients.surface_identity import composed_identity
 
 
@@ -164,6 +165,25 @@ class ComposedSurface:
     GROUND_HALF = 'ground'
     #: The outer root index (`select_root` sets it beside its half's).
     ROOT_ATTR = 'state'
+
+    # What a walk asks of a surface (`surface.WALK_MEMBERS`) about the state
+    # it follows is the driven half's: the quasiparticle branches it switched
+    # or lost at a trial (`properties.optimize`, QPRootSwitched and
+    # QPBranchLost), the flags at its converged geometry and at a non-finite
+    # one. Without these the surface answered the base class's [] and a walk
+    # on E_0^dRPA kept a trial on a demoted quasiparticle group (B122c);
+    # `commit` reaches the half through `surface.commit`.
+    def pin_qp_switches(self, mol):
+        return protocol_member(driven_chain(self), 'pin_qp_switches')(mol)
+
+    def lose_qp_branches(self, mol):
+        return protocol_member(driven_chain(self), 'lose_qp_branches')(mol)
+
+    def confirm(self, mol):
+        return protocol_member(driven_chain(self), 'confirm')(mol)
+
+    def flags_at(self, mol):
+        return protocol_member(driven_chain(self), 'flags_at')(mol)
 
     def to_record(self):
         """Both halves' records and what the surface carries besides them,
@@ -538,6 +558,16 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
     composed = True
 
     first_point = HandedOverPoint()
+
+    # The root-following record (`surface.followed_root`) is the excited
+    # half's: the root the walk followed at each geometry.
+    @property
+    def follow_log(self):
+        return protocol_member(self.excited, 'follow_log')
+
+    @property
+    def follow_coords(self):
+        return protocol_member(self.excited, 'follow_coords')
 
     def __init__(self, mol, scf_factory, state=None, spin=None,
                  bse_tda=False, mf=None, environment=None, ground=None,

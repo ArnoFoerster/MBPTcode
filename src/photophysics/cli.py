@@ -7,7 +7,7 @@
         --temperature 300 --lambda-env 0.05 \\
         --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 0 --df-check 0 \\
         --hessian analytic-df --relaxed-solvation equilibrium --span full \\
-        --manifold-gaps stacked --out tadf
+        --manifold-gaps stacked --ground dft --out tadf
 
     srun --mpi=pmi2 -n 8 python -m src.photophysics --xyz dmabn.xyz ... --distribute
 
@@ -124,7 +124,7 @@ from src.Base.numerics.numerics import QP_SCHEME_D, Numerics, qp_scheme_name
 from src.Base.utils.parallel.memory import allocation_max_memory_mb
 from src.Base.utils.parallel.mpi_grid import distributed, grid_comm
 from src.environments.solvent_vocabulary import GAS, SCHEME_B, SOLVENT_SCHEMES
-from src.photophysics.declaration import (ENGINES, GROUNDS,
+from src.photophysics.declaration import (ENGINES, GROUND_DEFAULT, GROUNDS,
                                           HESSIAN_ROUTES, RELAXED_SOLVATION,
                                           PROPERTY_SETS, R0_ROUTES, RESIDUES,
                                           SCF_FINISH, T1_STARTS,
@@ -300,10 +300,10 @@ def add_physics(ap):
     ap.add_argument('--singlet', type=int, default=1)
     ap.add_argument('--triplet', type=int, default=1)
     ap.add_argument('--n-states', type=int, default=TADF_N_STATES)
-    ap.add_argument('--ground', default='dft', choices=GROUNDS,
-                    help="E_0: E_KS ('dft', default) or E_HF + E_c^dRPA "
-                         "('rpa'), the energy the s0 stage relaxes and the "
-                         "excited states sit on")
+    ap.add_argument('--ground', default=GROUND_DEFAULT, choices=GROUNDS,
+                    help="E_0: E_KS ('dft') or E_HF + E_c^dRPA ('rpa'), the "
+                         "energy the s0 stage relaxes and the excited states "
+                         f"sit on (default {GROUND_DEFAULT!r})")
     ap.add_argument('--qp-states', default='adaptive',
                     choices=('admitted', 'frontier', 'valence', 'all',
                              'adaptive'))

@@ -33,6 +33,8 @@ FORMALDEHYDE_TOY = 'C 0 0 0; O 0 0 1.2; H 0.94 0 -0.6; H -0.94 0 -0.6'
 REQUIRED = ['--temperature', '300', '--lambda-env', '0.05', '--nudge',
             '0.02', '--no-far-start', '--refreeze', '1', '--saddle-check',
             '0', '--df-check', '0', '--hessian', 'analytic-df',
+            # the tests' numbers are E_KS + Omega, whatever the default E_0
+            '--ground', 'dft',
             '--relaxed-solvation', 'equilibrium', '--span', 'full',
             '--manifold-gaps', 'stacked']
 #: The tests' runs name their own options and pin their numbers on them, so

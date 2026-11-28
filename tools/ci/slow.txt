@@ -175,6 +175,7 @@ pytest test_sigma_restricted_full.py
 pytest test_sigma_u4_laplace.py
 # GW-BSE state model in the solvation loop: 11 min on the workstation (2 threads), slow by the 60 s rule
 pytest test_gwbse_solvation_loop.py
+pytest test_scheme_b_drpa_ground.py
 # any medium on a non-default cavity: the GW-BSE gas limit and FD forces of both families (slow by the 60 s rule)
 pytest test_host_medium_loops.py
 # SCS-ADC(2) in the solvation loop: finite field, stationarity, FD forces, gas limit (about 70 s on the workstation, slow by the 60 s rule)

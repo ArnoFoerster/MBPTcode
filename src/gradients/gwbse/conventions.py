@@ -42,11 +42,15 @@ are matched to their new indices and carry their conventions there: nothing
 is refrozen. An orbital whose weight is split between a unit and another
 below CONVENTION_SPAN_MIN is real mixing; the refusal names, per lost unit,
 the slots outside it that hold at least 1 - CONVENTION_SPAN_MIN of an
-orbital the unit needs (`ConventionsLost.mixing`). `absorb` records each such
+orbital the unit needs (`ConventionsLost.mixing`), and the unit's slots
+that mixed (`ConventionsLost.links`). `absorb` records each such
 unit with its partners, and a refreeze (`ExcitedStateChain.refreeze`) makes
 the partners explicit and one quasiparticle-Hamiltonian group with the unit,
 so the mixed pair is matched by its span from there on; every later refreeze
-carries what was absorbed (`absorbed`).
+carries what was absorbed (`absorbed`). A partner the reference cut sends to
+the outside again takes the slots of the unit it mixed with along
+(`absorbed_links`, `QuasiparticleSet.demote_beyond_reach`): the pair then
+mixes inside the outside unit, which is matched as a whole.
 
 THE KEYS TRAVEL WITH THE WALK. `commit` (an accepted step) makes the orbitals
 matched there the keys, so every match is between neighbouring geometries
@@ -96,12 +100,17 @@ class ConventionsLost(StepFailed):
     mixing: ((unit slots, partner slots), ...), the slots outside each lost
     unit that took its weight, in the slots of `conventions`, the object that
     refused (empty where no partner holds enough of it); what `absorb`
-    takes."""
+    takes.
+    links: ((edge slots, partner slots), ...), for the entries of `mixing`
+    whose unit has slots that mixed: those of the unit's slots whose orbital
+    here holds less than CONVENTION_SPAN_MIN of its span or went to another
+    unit, beside the partners; what `absorb` keeps as `absorbed_links`."""
 
-    def __init__(self, message, mixing=(), conventions=None):
+    def __init__(self, message, mixing=(), conventions=None, links=()):
         super().__init__(message)
         self.mixing = tuple(mixing)
         self.conventions = conventions
+        self.links = tuple(links)
 
 
 class ConventionsWriteRefused(AssertionError):
@@ -124,7 +133,7 @@ class Unit:
 #: without the option they belong to keep the record they had before it.
 UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'qp_offdiagonal_poles', 'qp_switched', 'tied',
-                        'qp_lost')
+                        'qp_lost', 'absorbed_links')
 
 
 @dataclass(eq=False)
@@ -248,6 +257,12 @@ class FrozenConventions:
     # slot pairs absorbed from a switched pair at a tie (`_matched`): a
     # refreeze couples each whole on its group poles, whatever the window
     tied: tuple = None
+    # ((edge slots, partner slots), ...): per absorbed mixing, the unit's
+    # slots that mixed and the partners they mixed with (`absorb`); where a
+    # reference cut sends a partner out, its edge slots leave with it
+    # (`QuasiparticleSet.demote_beyond_reach`), so a mixed pair is never
+    # split between the explicit set and the outside. None without any
+    absorbed_links: tuple = None
 
     def __post_init__(self):
         # {geometry_hash: {slot: (w, labels)}}: the branch each solve kept at
@@ -639,11 +654,12 @@ class FrozenConventions:
         self.group_seeds.clear()
         self.cd_sized = False
 
-    def absorb(self, mixing):
+    def absorb(self, mixing, links=()):
         """Record each (unit, partners) of a `ConventionsLost.mixing` as one
         slot tuple for the next refreeze to make explicit and one group,
-        joined with what is absorbed already; True when that grew anything
-        (a slot, or a link between two absorbed tuples)."""
+        joined with what is absorbed already, and each (edge slots, partners)
+        of its `links` in `absorbed_links`; True when that grew anything
+        (a slot, a link between two absorbed tuples, or an edge link)."""
         new = [tuple(int(p) for p in u) + tuple(int(p) for p in q)
                for u, q in mixing if len(q)]
         # a switched pair at a tie (`_matched`) is also kept as tied
@@ -657,7 +673,32 @@ class FrozenConventions:
                     if len(b) > 1)
         grew = out != tuple(self.absorbed)
         self.absorbed = out
-        return grew
+        known = set(self.absorbed_links or ())
+        fresh = [(tuple(sorted(int(p) for p in e)),
+                  tuple(sorted(int(p) for p in q)))
+                 for e, q in links if len(e) and len(q)]
+        fresh = [k for k in dict.fromkeys(fresh) if k not in known]
+        if fresh:
+            self.absorbed_links = tuple(sorted(known | set(fresh)))
+        return grew or bool(fresh)
+
+    def links_at_keys(self):
+        """`absorbed_links` as orbital indices at the keys' geometry
+        (`absorbed_at_keys`)."""
+        at = (lambda s: int(s)) if self.key_index is None else (
+            lambda s: int(self.key_index[int(s)]))
+        return tuple((tuple(sorted(at(p) for p in e)),
+                      tuple(sorted(at(p) for p in q)))
+                     for e, q in (self.absorbed_links or ()))
+
+    def partition_at_keys(self):
+        """The units (`units`) as (kind, orbital indices at the keys'
+        geometry), a frozenset: two conventions keyed at one geometry match
+        the same orbitals together exactly where these are equal."""
+        at = (lambda s: int(s)) if self.key_index is None else (
+            lambda s: int(self.key_index[int(s)]))
+        return frozenset((u.kind, tuple(sorted(at(p) for p in u.slots)))
+                         for u in self.units())
 
     def tied_at_keys(self):
         """`tied` as orbital indices at the keys' geometry
@@ -726,7 +767,7 @@ class FrozenConventions:
         norb = t.shape[0]
         w = t ** 2
         perm = np.full(norb, -1)
-        lost, mixing, tied = [], [], []
+        lost, mixing, tied, edges = [], [], [], []
         every = self.units()
         for occupied in (True, False):
             cols = (np.arange(self.nocc) if occupied
@@ -744,6 +785,7 @@ class FrozenConventions:
                                            owner, weight))
                     mixing.append((u.slots, _partners(u, w, cols,
                                                       weight[i])))
+                    edges.append(_edge_slots(u, w, cols, owner, weight, i))
                     continue
                 perm[list(u.slots)] = _paired(u, got, w)
                 tied += self._flag_switched_mixed(u, perm, w)
@@ -755,7 +797,10 @@ class FrozenConventions:
                 f'least {CONVENTION_SPAN_MIN} in the span). The orbital '
                 f'left its group; shorten the step or refreeze here.',
                 mixing=[m for m in mixing if m[0] and len(m[1])
-                        and _absorbable(m[0], self)], conventions=self)
+                        and _absorbable(m[0], self)], conventions=self,
+                links=[(e, m[1]) for m, e in zip(mixing, edges)
+                       if m[0] and len(m[1]) and len(e)
+                       and _absorbable(m[0], self)])
         if tied:
             pairs = [(p, q) for (p, q, _, _) in tied]
             self._tie_pending = set(pairs)
@@ -878,6 +923,9 @@ class FrozenConventions:
                                   for g in self.absorbed),
                 'tied': tuple(tuple(sorted(view.index(p) for p in g))
                               for g in (self.tied or ())),
+                'links': tuple((tuple(sorted(view.index(p) for p in e)),
+                                tuple(sorted(view.index(p) for p in q)))
+                               for e, q in (self.absorbed_links or ())),
                 'lost': tuple(sorted(view.index(p)
                                      for p in (self.qp_lost or ())))}
 
@@ -940,6 +988,8 @@ class FrozenConventions:
             'moves': list(self.moves),
             'absorbed': [list(g) for g in self.absorbed],
             **({'tied': [list(g) for g in self.tied]} if self.tied else {}),
+            **({'links': [[list(e), list(q)] for e, q in self.absorbed_links]}
+               if self.absorbed_links else {}),
             **({'lost': [int(p) for p in self.qp_lost]} if self.qp_lost
                else {}),
             'nfreq_cd': self.nfreq_cd, 'ntau_w': self.ntau_w}
@@ -1234,6 +1284,28 @@ def _partners(unit, w, cols, held):
         return ()
     took = w[np.ix_(side, needed)].max(axis=1) >= leak
     return tuple(int(s) for s, k in zip(side, took) if k)
+
+
+def _edge_slots(unit, w, cols, owner, weight, i):
+    """The slots of the lost `unit` (row `i` of `weight`) that mixed: each
+    holding at least 1 - CONVENTION_SPAN_MIN of its weight in the orbitals
+    here the unit did not keep, those another unit took and those it took
+    holding less than CONVENTION_SPAN_MIN of its span; else the one slot
+    holding most there. A leak spread over several slots by a rotation
+    inside the group names each of them, not only a slot whose largest
+    overlap left (aniline_sapp S1: the leak into
+    orbital 48 shared by group slots that rotated among themselves, so no
+    slot's largest overlap was the weak orbital and no edge was named)."""
+    good = (owner == i) & (weight[i] >= CONVENTION_SPAN_MIN)
+    bad = cols[~good]
+    if not len(bad):
+        return ()
+    slots = [int(s) for s in unit.slots]
+    leak = w[np.ix_(slots, bad)].sum(axis=1)
+    out = [s for s, x in zip(slots, leak) if x >= 1.0 - CONVENTION_SPAN_MIN]
+    if not out and leak.max() > 0.0:
+        out = [slots[int(np.argmax(leak))]]
+    return tuple(out)
 
 
 def _absorbable(slots, conventions):

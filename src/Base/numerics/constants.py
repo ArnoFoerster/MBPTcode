@@ -3168,6 +3168,16 @@ SOLVATION_LOOP_STALL_CYCLES = 8
 # whose answer overshoots, eigenvalue near -1) to zero and keeps a
 # contracting map contracting.
 SOLVATION_LOOP_DAMPING = 0.5
+# The response of a ground state's solvation loop to a fixed operator h,
+# Tr[h dD_0/dR] (src.environments.solvation_loop.loop_response_by_difference,
+# any ground state without an analytic response, B122b), is the five-point
+# difference in lambda of the force of G_eq(S0) with lambda h added to the
+# core Hamiltonian, at +-lambda and +-2 lambda, lambda set so that
+# max |lambda h| is this (Ha). Water cc-pVDZ in toluene, HF S0 against its
+# analytic response: the central difference misses by 3.2e-6 at 1e-3 and
+# 8.1e-7 at 5e-4 (relative 5e-5, 1.2e-5, falling as lambda^2), the
+# five-point at 5e-4 by 1.6e-9. The loops' residual enters divided by it.
+LOOP_RESPONSE_FIELD_STEP = 5e-4
 # a walk's G_eq at its minimum and the vertical's at the same geometry, each
 # on its own frozen conventions, differing by more than this many loop
 # tol_energy is flagged in the photophysics record (walk_vs_vertical_flag)

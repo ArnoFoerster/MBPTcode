@@ -79,7 +79,8 @@ def test_run_tadf_walks_again_before_the_stages(tmp_path, monkeypatch):
     monkeypatch.setitem(stages.STAGES, 's1', lambda run_: seen.setdefault(
         's1', run_.store.has('s1')))
     monkeypatch.setattr(stages, 'describe_run', lambda *a: None)
-    monkeypatch.setattr(stages.Run, 'refuse_early', lambda self: None)
+    monkeypatch.setattr(stages.Run, 'refuse_early',
+                        lambda self, stages=None: None)
     stages.run_tadf(run.declaration, run.store, max_memory=4000,
                     stages=('s0', 's1'))
     assert seen == {'s1': False}, 'the flagged s1 was reused'

@@ -40,7 +40,10 @@ from src.SingleReference.LinearResponse.rpa_energy import (
 from src.SingleReference.LinearResponse.solvated_rpa_energy import fold_terms
 from src.Base.pyscf.dispersion import refuse_dispersion_under_rpa
 from src.Base.geometry.geometry import molecule_at
-from src.gradients.rpa.factor_chain import FactorChain, FrozenFactorization
+from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
+                                            OrbitalCapture)
+from src.gradients.mean_field_response import relaxed_multiplier
+from src.gradients.rpa.exchange_double_counting import exx_double_counting_Y
 from src.gradients.rpa.solvated_energy import fold_bar_to_gauge
 from src.gradients.rpa.space_time_adjoint import rpa_energy_and_adjoint
 from src.gradients.surface import PotentialEnergySurface
@@ -205,7 +208,13 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
         # and its skeleton is added to the orbital branch -- the hooks
         # `nuclear_gradient` documents for exactly this. On Hartree-Fock both
         # are identically zero and the gradient is bitwise what it always was.
-        y_extra, g_extra = self.kohn_sham_gradient_correction(mol, mf)
+        if getattr(getattr(self, '_orbital_capture', None), 'density_only',
+                   False):
+            # a relaxed density reads the orbital response alone: the
+            # skeleton (four-centre derivative exchange) is the force's
+            y_extra, g_extra = exx_double_counting_Y(mf, self.nocc), None
+        else:
+            y_extra, g_extra = self.kohn_sham_gradient_correction(mol, mf)
         # THE FOLD'S OWN ADJOINTS. N = R^-1 vtilde R^-1 is not a function of the
         # factors, so its adjoint leaves the frequency loop separately and lands
         # on the dressed metric: on the root R, which D reads too, and on vtilde,
@@ -218,6 +227,38 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
             y_extra=y_extra, g_extra=g_extra,
             root_bar=root_bar, kernel_bar=kernel_bar)
         return grad, float(e_c), dict(diags, e_c=float(e_c))
+
+    def correlation_density(self, mol=None, mf=None):
+        """(D, E_c): D = d(E_0 - E_ref)/dh in the AO basis (spin-summed, nao^2): the
+        orbital-relaxed density of E_c^dRPA and, on a Kohn-Sham reference, of
+        the double-counting term E_x^exact - E_xc, so that D_ref plus it is
+        the relaxed density of E_0 = E_HF + E_c^dRPA and Tr[D h] the
+        first-order change of E_0 under any one-electron perturbation h.
+
+        The reverse pass of `correlation_gradient` up to the orbital
+        branch's inputs only (`OrbitalCapture(density_only=True)`, as
+        `ExcitedStateChain.excitation_density`), whose forward gives E_c
+        on the same mean field, and the multiplier solved
+        with the mean field's own kernel (`relaxed_multiplier`,
+        environment=False): any charges in the mean field's core Hamiltonian
+        are a fixed external field (the scheme-B loop's partition,
+        `gradients.gwbse.state_model`). Costs a correlation gradient short
+        of its nuclear assembly. A mean field a force would flag is warned
+        about and flagged (`flag_scf_quality`)."""
+        mol, mf = self.mean_field(mol, mf)
+        capture = OrbitalCapture(density_only=True)
+        self._orbital_capture = capture
+        try:
+            e_c = self.correlation_gradient(mol, mf)[1]
+        finally:
+            self._orbital_capture = None
+        gammas = [np.diag(e) if e.ndim == 1 else e for e, _ in capture]
+        gamma, solved = relaxed_multiplier(mf, sum(gammas), self.nocc,
+                                           Y_extra=sum(y for _, y in capture),
+                                           environment=False,
+                                           numerics=self.settings)
+        C = np.asarray(mf.mo_coeff, float)
+        return C @ (gamma + solved.lam) @ C.T, float(e_c)
 
     def total_gradient(self, mol=None, mf=None):
         """(dE/dR, E, diagnostics): the mean field's own gradient plus dE_c/dR.

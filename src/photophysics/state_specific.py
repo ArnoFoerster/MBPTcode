@@ -14,7 +14,8 @@ and the vertical energies of one state at one geometry.
 `make_state(kind)` ('S0', 'singlet' or 'triplet') returns `build(mol,
 field)`, the state model of `src.gradients.gwbse.state_model` at `mol` in the
 medium `field` (`src.environments.reaction_field`): the reference for 'S0'
-(it freezes nothing), else the root `roots[kind]` of the spin (zero-based,
+(on E_ref it freezes nothing; on the dRPA ground state, `ground` 'rpa', its
+first model's ground chain is the surface and moves with it), else the root `roots[kind]` of the spin (zero-based,
 the lowest by default), on the chain `build_chain` builds where it is given
 (`GWBSEState`). Each call of
 `make_state` is one surface (for 'S0' too: every model's ISDF-K fit on the
@@ -52,7 +53,7 @@ from src.gradients.state_models import SurfaceFrames
 
 
 def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
-                 lr=True, absorbed=None):
+                 lr=True, absorbed=None, ground='dft'):
     """make_state(kind) of GW-BSE (module docstring): each call is one
     surface, its first model built at the first geometry and moved to every
     later one. make_scf(mol): the reference's configured, unconverged mean
@@ -63,7 +64,10 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     linear-response term (False: the bare-exchange arm, the medium in the
     loop alone); absorbed: {kind: orbital groups} the first model of that
     kind takes in (`GWBSEState`'s absorbed), the groups a vertical's loops
-    rebuilt its surface with at the same geometry."""
+    rebuilt its surface with at the same geometry; ground: E_0 under every
+    state (`state_model.GROUND_STATES`), on a dRPA ground state 'rpa' also
+    the reference's surface its first model's ground chain, moved to every
+    later geometry."""
     roots = dict({'singlet': 0, 'triplet': 0}, **(roots or {}))
     absorbed = dict(absorbed or {})
 
@@ -75,8 +79,17 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
 
         def build(m, field):
             if kind == 'S0':
-                return GWBSEState(m, make_scf, numerics=numerics,
-                                  scf_frames=frames)
+                if ground == 'rpa' and first:
+                    return first[0].at(m, make_scf)
+                model = GWBSEState(m, make_scf, numerics=numerics,
+                                   scf_frames=frames, ground=ground,
+                                   # the builder of its ground chain; an E_ref
+                                   # reference builds none
+                                   build_chain=(build_chain if ground == 'rpa'
+                                                else None))
+                if ground == 'rpa':
+                    first.append(model)
+                return model
             env = (field.transition_environment() if kind == 'singlet' and lr
                    else None)
             if first:
@@ -84,7 +97,8 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
             first.append(GWBSEState(m, make_scf, kind, roots[kind],
                                     bse_tda=bse_tda, lr_environment=env,
                                     numerics=numerics, build_chain=build_chain,
-                                    absorbed=absorbed.get(kind, ())))
+                                    absorbed=absorbed.get(kind, ()),
+                                    ground=ground))
             return first[0]
         return build
     return make_state

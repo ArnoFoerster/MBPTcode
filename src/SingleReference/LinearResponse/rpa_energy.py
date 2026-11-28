@@ -232,7 +232,12 @@ def reference_energy(mf, mol=None):
     if interpolated_exchange(mf):
         # the SCF's own factors: a new fit would carry its own interpolation
         hf.with_df = with_df
-    e_hf = lockstep(float(hf.energy_tot(dm=dm)))
+    # the mean field's own one-electron Hamiltonian and nuclear energy: point
+    # charges (`qmmm.mm_charge`) and a solvation loop's held charges
+    # (`state_models.HFState`) live there, and a mirror on the gas phase's
+    # would drop Tr[h D] from E_HF while E_KS keeps it
+    h1 = mf.get_hcore(mol)
+    e_hf = lockstep(float(hf.energy_elec(dm=dm, h1e=h1)[0] + mf.energy_nuc()))
     if not hasattr(mf, 'with_solvent'):
         return e_hf
     # The reaction field is the same functional of the same density in both

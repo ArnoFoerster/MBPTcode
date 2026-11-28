@@ -39,7 +39,8 @@ def declaration(out, *extra):
             '--environment', 'gas', '--temperature', '300',
             '--lambda-env', '0.05', '--nudge', '0', '--no-far-start',
             '--refreeze', '0', '--saddle-check', '0', '--df-check', '0',
-            '--hessian', 'analytic-df', '--relaxed-solvation', 'equilibrium',
+            '--hessian', 'analytic-df', '--ground', 'dft',
+            '--relaxed-solvation', 'equilibrium',
             '--span', 'full', '--manifold-gaps', 'stacked',
             '--qp-states', 'admitted', '--recipe', 'none', '--out', str(out),
             *SHARED, *extra]

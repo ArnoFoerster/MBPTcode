@@ -130,6 +130,36 @@ def grown_with_groups(cut, members, groups, eps, nocc, kept=()):
         cut = grown
 
 
+def linked_edges_leave(cut, members, groups, links, eps, nocc, kept=()):
+    """(`cut` closed over the edge links, {edge: partner it left with}).
+
+    links: ((edge indices, partner indices), ...) of `members`
+    (`FrozenConventions.absorbed_links` at this view): an orbital of a frozen
+    group that mixed with partners outside it. Where the cut takes a partner,
+    or a partner is no member, the edges leave too, one way, and the cut is
+    closed again by the group and window rules (`grown_with_groups`): a
+    mixed pair is never split between the explicit set and the outside
+    treatment, where the next step past the crossing would refuse the
+    conventions at the same edge again. `kept` (`frontier_kept`)
+    never leaves."""
+    kept = set(int(p) for p in kept)
+    members_set = set(int(p) for p in members)
+    cut = set(int(p) for p in cut)
+    left = {}
+    while True:
+        grown = set(cut)
+        for edges, partners in links:
+            edges, partners = set(edges), set(partners)
+            if not (partners & grown or partners - members_set):
+                continue
+            for p in sorted((edges & members_set) - kept - grown):
+                left[p] = min(partners)
+                grown.add(p)
+        if grown == cut:
+            return cut, left
+        cut = grown_with_groups(grown, members, groups, eps, nocc, kept=kept)
+
+
 def frontier_kept(cut, members, nocc, eps):
     """The members a cut of the set keeps whatever it says: the HOMO and the
     LUMO where `cut` would take either, each with the members degenerate with
@@ -2031,7 +2061,10 @@ class QuasiparticleSet:
         reference, and the surface carries it from there. The one exception:
         the HOMO and the LUMO are never cut (`frontier_kept`), even where
         the pole condition does not admit them; their group is then no unit,
-        and each of its other members stays or leaves by the window rule."""
+        and each of its other members stays or leaves by the window rule.
+        An orbital of a group that mixed on a walk with an orbital the cut
+        takes (`FrozenConventions.absorbed_links`) leaves with it, one way
+        (`linked_edges_leave`), flagged 'qp_absorbed_link_left'."""
         if (getattr(self.chain, 'qp_beyond_reach', 'explicit') != 'outside'
                 or self.chain.residue_route != 'sop'):
             return []
@@ -2044,11 +2077,25 @@ class QuasiparticleSet:
         groups = held_groups(self.chain.conventions, view)
         whole = grown_with_groups(out, members, groups, eps, self.chain.nocc)
         kept = frontier_kept(whole, members, self.chain.nocc, eps)
-        out = lockstep(sorted(grown_with_groups(
-            out, members, groups, eps, self.chain.nocc, kept=kept)))
+        out = grown_with_groups(out, members, groups, eps, self.chain.nocc,
+                                kept=kept)
+        links = [({view.index(p) for p in e}, {view.index(p) for p in q})
+                 for e, q in (self.chain.conventions.absorbed_links or ())]
+        out, left = linked_edges_leave(out, members, groups, links, eps,
+                                       self.chain.nocc, kept=kept)
+        out = lockstep(sorted(out))
         if kept:
             flag_frontier_kept(kept, whole, 'the pole condition at the '
                                'reference')
+        if left:
+            flag('qp_absorbed_link_left',
+                 f'explicit orbital(s) {sorted(left)} mixed on the walk with '
+                 f'orbital(s) {[left[p] for p in sorted(left)]}, which the '
+                 f'pole condition does not admit at the reference: each '
+                 f'leaves the explicit set with its partner for the outside '
+                 f'treatment ({self.chain.outside_scissor}), decided here '
+                 f'once, so the pair mixes inside the outside unit instead '
+                 f'of across its edge', RuntimeWarning, stacklevel=3)
         if not out:
             return []
         keep = [p for p in members if p not in set(out)]

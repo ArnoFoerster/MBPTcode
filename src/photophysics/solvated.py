@@ -24,8 +24,9 @@ model, loop and SCF of the run reads that one medium.
 
 For each medium (gas, and the solvent if given):
 
-    S0 minimum      the ground state (MP2; the mean-field reference for
-                    GW-BSE) optimized (equilibrium-solvated: its
+    S0 minimum      the ground state (MP2; for GW-BSE the mean-field
+                    reference, or with --ground rpa E_HF + E_c^dRPA on it)
+                    optimized (equilibrium-solvated: its
                     reaction field self-consistent with its relaxed density)
     absorption      at the S0 minimum, each state in the slow charges of S0
                     (src.environments.solvation_loop.vertical_energies)
@@ -257,6 +258,7 @@ from src.properties.optimize import derived_walk, relax, resolved_conv
 from src.gradients.solvated_surface import SolvatedSurface
 from src.Base.geometry.geometry import elements_of, molecule_at
 from src.photophysics import cli
+from src.photophysics.declaration import GROUND_DEFAULT, GROUNDS
 from src.photophysics.store import Store, on_root
 from src.photophysics.walks import (checked_minimum, progress_writer,
                                     restart_from, walk_progress)
@@ -273,7 +275,7 @@ WALK_GRAD_MAX = resolved_conv(None)['opt_grad_max']
 ADC2_DEFAULTS = dict(auxbasis='cc-pvdz-ri', nroots=3, solvent_arm=SOLVENT_ARMS[0])
 #: The options of one method only, refused with the other.
 ADC2_ONLY = ('auxbasis', 'nroots', 'frozen', 'spin_scaling', 'solvent_arm')
-GWBSE_ONLY = ('reference', 'grid_accuracy', 'bse_solver', 'bse_kernel', 'refreeze',
+GWBSE_ONLY = ('reference', 'ground', 'grid_accuracy', 'bse_solver', 'bse_kernel', 'refreeze',
               'outside_scissor', 'residues', 'xc_grid', 'isdf_test_set',
               'pivot_points')
 
@@ -292,6 +294,10 @@ def _parse_args(argv=None):
     p.add_argument('--method', choices=('adc2', 'gwbse'), default='adc2')
     p.add_argument('--reference', default=None,
                    help='gwbse: the mean field (default hf, or a functional)')
+    p.add_argument('--ground', choices=GROUNDS, default=None,
+                   help="gwbse: E_0 under every state, the reference's own "
+                        "energy ('dft') or E_HF + E_c^dRPA on it ('rpa'), in "
+                        f"the loop's charges (default {GROUND_DEFAULT!r})")
     cli.add_factor_options(p, required=False)
     p.add_argument('--bse-solver', default=None, help="gwbse: the chain's Casida solver")
     p.add_argument('--bse-kernel', choices=('tda', 'full'), default=None,
@@ -375,9 +381,13 @@ def _settings(args):
                 bse_kernel=args.bse_kernel,
                 bse_solver=args.bse_solver, refreeze=args.refreeze,
                 **{k: getattr(args, k, SOLVATED_ABSENT[k]) for k in SOLVATED_ABSENT
-                   if k not in ('cavity', 'solvent_arm', 'walk_start')},
+                   if k not in ('cavity', 'solvent_arm', 'walk_start', 'ground')},
                 cavity=_cavity(args), walk_start=_walk_start_setting(args),
-                solvent_arm=None if args.solvent is None else getattr(args, 'solvent_arm', None))
+                solvent_arm=None if args.solvent is None else getattr(args, 'solvent_arm', None),
+                # None: the reference's own energy, as every record before
+                # the option was written with
+                ground=None if getattr(args, 'ground', None) in (None, 'dft')
+                else args.ground)
 
 
 #: The states whose walk --walk-start can start elsewhere, by the spin
@@ -613,6 +623,8 @@ def _check_args(args, mol0):
         raise SystemExit('--method gwbse needs --grid-accuracy (no default grid)')
     if args.reference is None:
         args.reference = 'hf'
+    if args.ground is None:
+        args.ground = GROUND_DEFAULT
     if args.reference == 'hf' and getattr(args, 'xc_grid', None) is not None:
         raise SystemExit('--xc-grid sets the grid of a Kohn-Sham reference; '
                          'the Hartree-Fock reference has none')
@@ -665,7 +677,8 @@ def _factories(args, medium, loop_kw):
 
     if args.method == 'gwbse':
         return make_field, gwbse_states(make_scf, loop_kw['numerics'],
-                                        args.bse_kernel == 'tda')
+                                        args.bse_kernel == 'tda',
+                                        ground=args.ground)
 
     def make_adc2_scf(m):
         return _make_scf(m, args.jk_auxbasis, loop_kw['numerics'].scf)

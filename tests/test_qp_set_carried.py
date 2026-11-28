@@ -224,7 +224,7 @@ def test_a_declared_chain_carries_what_its_first_reference_left(monkeypatch):
     monkeypatch.setattr(chain_module, 'replace', lambda spec, **kw: spec)
     from src.Base.numerics.numerics import Numerics
     declaration = SimpleNamespace(kernel='bse-tda', numerics=Numerics(),
-                                  qp_states=QPStates('valence'))
+                                  qp_states=QPStates('valence'), ground='dft')
     builder = DeclaredChain(declaration)
     first = builder(mol, mf, 'singlet', 0, True, None)
     first.reference_demotes(max(explicit))

@@ -429,6 +429,10 @@ class DeclaredChain:
                              f'declaration the kernel {d.kernel}')
         excitation = Excitation(spin, root=int(state) + 1, kernel=d.kernel)
         spec = replace(chain_spec(d, environment), numerics=self.numerics)
+        if d.ground != 'dft':
+            # the excitation's chain alone: the loop's model owns E_0
+            # (`build_ground`), so the chain stands on the reference's row
+            spec = replace(spec, ground_state=GroundState('dft', d.reference))
         if pivot_floor is not None:
             spec = replace(spec, options=dict(spec.options,
                                               pivot_floor=int(pivot_floor)))
@@ -443,6 +447,19 @@ class DeclaredChain:
         if self.carried.empty:
             self.carried.hold(held)
         return held
+
+    def build_ground(self, mol, mf):
+        """E_0's chain of a scheme-B model on a dRPA ground state
+        (`GWBSEState`'s ground 'rpa'): the declaration's ground row on the
+        loop's mean field at `mol`, in no environment (E_c^dRPA of the bare
+        interaction: the charges reach it through the orbitals alone), on the
+        chain's Numerics."""
+        d = self.declaration
+        if d.ground != 'rpa':
+            raise ValueError(f'the declaration\'s E_0 is {d.ground!r}: the '
+                             'loop\'s model takes the reference\'s own energy')
+        spec = replace(chain_spec(d, None), numerics=self.numerics)
+        return surface_of(spec, None, mol, _in_the_loop, mf=mf)
 
     def follow(self, chain):
         """A walk accepted a step on `chain`: the run's set follows it

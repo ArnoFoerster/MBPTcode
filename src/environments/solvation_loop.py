@@ -69,7 +69,10 @@ in q_s, which follows S0's loop. With lambda = dG_neq/dq_s = V_X - V_0,
             + the LR terms at eps_inf,
 
 the last line the response of S0's self-consistent loop to the charges M
-lambda (`ground.loop_response`, src.gradients.scf_loop_response). At eps_s
+lambda (`ground.loop_response`: a mean field's Z-vector,
+src.gradients.scf_loop_response; a ground state with no analytic response
+of its relaxed density, the lambda difference of its loop's force,
+`loop_response_by_difference`). At eps_s
 = eps_inf there are no slow charges and it is the force of G_eq at eps_inf;
 for X = S0 lambda vanishes and it is the force of G_eq(S0).
 
@@ -193,7 +196,8 @@ from pyscf import lib
 from src.Base import progress
 from src.Base.numerical_flags import flag
 from src.Base.step_failed import StepFailed, convention_events_handled
-from src.Base.numerics.constants import (SOLVATION_LOOP_DAMPING,
+from src.Base.numerics.constants import (LOOP_RESPONSE_FIELD_STEP,
+                                         SOLVATION_LOOP_DAMPING,
                                          SOLVATION_LOOP_DIIS_SPACE,
                                          SOLVATION_LOOP_STALL_CYCLES)
 from src.Base.numerics.numerics import required_numerics
@@ -744,6 +748,62 @@ def _stopped(r, q, history, cycle, events=(), own=()):
                       q=q, dm_eff=r.dm_eff, info=r.info, history=history,
                       converged=False, stopped_early=False, flags=flags,
                       refreezes=list(events))
+
+
+class HeldOperator:
+    """`model` with the fixed AO operator `dh` added to every call's (and
+    force's) operator, its own nuclear derivative none: a ground state
+    perturbed for `loop_response_by_difference`. Everything else is the
+    model's."""
+
+    def __init__(self, model, dh):
+        self.model, self.dh = model, np.asarray(dh, float)
+
+    def __call__(self, h, e):
+        return self.model(np.asarray(h, float) + self.dh, e)
+
+    def force(self, h, e):
+        return self.model.force(np.asarray(h, float) + self.dh, e)
+
+    def __getattr__(self, name):
+        return getattr(self.model, name)
+
+
+def loop_response_by_difference(make_model, h, field, d0, numerics):
+    """Tr[h dD_0/dR] (natm, 3) of a ground state's equilibrium loop in
+    `field` for a fixed AO operator h: what `force_neq` reads as
+    `ground.loop_response`, for any ground-state model whose loop has a
+    force (state(h, e), state.force(h, e)) and no analytic response of its
+    relaxed density (E_HF + E_c^dRPA, MP2). dG_eq/dlambda = Tr[h D_0] with
+    lambda h added to the core Hamiltonian (G_eq is stationary in q), so
+    Tr[h dD_0/dR] is the lambda derivative of the force of G_eq: the
+    five-point difference over loops at +-lambda and +-2 lambda, h held as a
+    matrix (its own derivative is none), lambda such that max |lambda h| is
+    LOOP_RESPONSE_FIELD_STEP. make_model() -> a fresh model of the same
+    surface at these nuclei (warm-started as its caller chooses); d0: the
+    converged loop's relaxed density, whose equilibrium charges start each
+    loop. A loop that does not converge is warned about and flagged
+    ('loop_response_not_converged') and the difference taken there. Four
+    loops and four forces of the ground state."""
+    h = np.asarray(h, float)
+    size = float(np.abs(h).max())
+    first = make_model()
+    if size == 0.0:
+        return np.zeros((first.mol.natm, 3))
+    lam = LOOP_RESPONSE_FIELD_STEP / size
+    q0 = field.charges(field.potential(d0), 'static')
+    forces = {}
+    for k in (2, 1, -1, -2):
+        model = HeldOperator(first if k == 2 else make_model(), k * lam * h)
+        r = equilibrate(model, field, q0=q0, numerics=numerics)
+        if not r.converged:
+            flag('loop_response_not_converged',
+                 f'a loop of the ground state\'s loop response (lambda '
+                 f'{k * lam:+.1e}) did not converge: the difference is taken '
+                 'on its last cycle', SolvationNotConverged)
+        forces[k] = force(model, field, r)
+    return lockstep((8.0 * (forces[1] - forces[-1])
+                     - (forces[2] - forces[-2])) / (12.0 * lam))
 
 
 def vertical_energies(make_ground, make_state, field, starts=None,

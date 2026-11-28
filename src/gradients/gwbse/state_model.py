@@ -14,6 +14,44 @@ spin-summed). This module is that call for GW-BSE:
         E = E_ref, D_eff = D_ref
     GWBSEState(mol, make_scf, 'singlet', state=k, lr_environment=...)
         E = E_ref + Omega_k, D_eff = D_ref + drho_rel(Omega_k)
+    GWBSEState(..., ground='rpa')                 E_0 the dRPA ground state:
+        E = E_0 (+ Omega_k), D_eff = D_0 (+ drho_rel(Omega_k)),
+        E_0 = E_HF + E_c^dRPA, D_0 = D_ref + d(E_0 - E_ref)/dh
+
+The ground state. `ground` names E_0 under every state: 'dft' the
+reference's own energy (E_HF, or E_KS[xc] on a Kohn-Sham reference), 'rpa'
+E_0 = E_HF[rho] + E_c^dRPA on the orbitals converged in the charges held
+(Toelle's Bogoliubov ground state of the BSE, the paper's E_0(R, q)), with
+E_HF the Hartree-Fock energy of the reference's density in H_vac + h
+(`rpa_energy.reference_energy`). E_c^dRPA is that of the bare interaction:
+the charges reach it only through the orbitals, as they reach the direct W
+and the self-energy, so at no charges the state is the gas phase's
+`RPAGroundStateChain` (S0) or `RPABSESurface` (an excited root). Its relaxed
+density d(E_0 - E_ref)/dh (`RPAGroundStateChain.correlation_density`) is
+solved with the charges held, as drho_rel is, and polarizes the charges with
+D_ref and drho_rel; the force in the fixed charges is the chain's
+`total_gradient` (the mean field's force plus dE_c/dR) plus dOmega/dR. The
+dRPA chain is built on the first call's mean field (its frozen
+factorization and quadrature), on the excited chain's factorization for an
+excited root, and moves with `at`; the reference's is its surface
+(`surface_key`), which it freezes on its first call wherever that is: it
+keys nothing to orbitals, so its loop may start from no charges. The
+response of S0's loop on E_0^dRPA (`loop_response`, the force of G_neq) is
+the five-point difference in lambda of the force of G_eq(S0) with lambda h
+in its core Hamiltonian (B122b; module docstring, The response of S0's
+loop).
+
+The response of S0's loop. The force of G_neq(X | S0)
+(`solvation_loop.force_neq`) reads Tr[h dD_0/dR] of S0's self-consistent
+loop for one operator h. On E_ref it is the mean field's Z-vector in the
+continuum (`HFState.loop_response`); on the dRPA ground state D_0 carries
+the relaxed correlation density, whose response is a second derivative of
+E_c, so it is taken from G_eq(S0) itself: dG_eq/dlambda = Tr[h D_0] in a
+core Hamiltonian with lambda h added (G_eq is stationary in q), so
+Tr[h dD_0/dR] is d/dlambda of the force of G_eq(S0), four loops at
++-lambda and +-2 lambda on this surface
+(`solvation_loop.loop_response_by_difference`). It costs four S0 loops and four dRPA forces per
+non-equilibrium gradient.
 
 The reference is `state_models.HFState` (the mean field in the field, its
 refusal of loose orbital gradients, its rank lockstep before any decision);
@@ -129,8 +167,16 @@ from src.gradients.state_models import HFState, StateResult, SurfaceFrames
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.rpa.factor_chain import FrozenFactorization, PivotsShort
 from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
+from src.gradients.rpa.ground_state import RPAGroundStateChain
+from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
+                                                           ground_state_energy)
 from src.gradients.surface import composed_force, followed_root
 
+
+
+#: E_0 under every state of the loop (`GWBSEState`'s ground): the
+#: reference's own energy E_ref ('dft'), or E_HF + E_c^dRPA on it ('rpa').
+GROUND_STATES = ('dft', 'rpa')
 
 
 def tied_at_keys(conventions):
@@ -139,6 +185,15 @@ def tied_at_keys(conventions):
     no such record."""
     got = getattr(conventions, 'tied_at_keys', None)
     return () if got is None else tuple(got())
+
+
+def links_at_keys(conventions):
+    """The edge links `conventions` absorbed (`FrozenConventions.
+    links_at_keys`) as indices at its keys; none for conventions that keep
+    no such record."""
+    got = getattr(conventions, 'links_at_keys', None)
+    return () if got is None else tuple(got())
+
 
 class GWBSEState:
     """The reference (spin None) or one BSE root of a G0W0-BSE surface in an
@@ -157,12 +212,21 @@ class GWBSEState:
     of its own); absorbed: orbital groups (indices at this geometry) the
     chain this model builds takes in as one group each
     (`ExcitedStateChain.absorb_groups`), the groups a loop at this geometry
-    rebuilt a surface with before (`refreeze_here`).
+    rebuilt a surface with before (`refreeze_here`); ground: GROUND_STATES,
+    E_0 under the state (module docstring, The ground state); ground_chain:
+    the dRPA ground chain of the surface (None: built on the first call).
     """
 
     def __init__(self, mol, make_scf, spin=None, state=0, bse_tda=False,
                  lr_environment=None, numerics=None, chain=None,
-                 build_chain=None, scf_frames=None, absorbed=()):
+                 build_chain=None, scf_frames=None, absorbed=(), ground='dft',
+                 ground_chain=None):
+        if ground not in GROUND_STATES:
+            raise ValueError(f'ground={ground!r}: E_0 under a GW-BSE state is '
+                             f'one of {GROUND_STATES}')
+        if ground_chain is not None and ground != 'rpa':
+            raise ValueError('a dRPA ground chain handed to a model whose E_0 is '
+                             f'{ground!r}')
         if numerics is None:
             raise ValueError('GWBSEState needs its Numerics (the ISDF grid, the BSE '
                              'solver, the loop tolerances): there are no defaults '
@@ -181,6 +245,9 @@ class GWBSEState:
         self.chain = chain
         self.build_chain = build_chain
         self._owns_chain = chain is None
+        self.ground = ground
+        self.ground_chain = ground_chain
+        self._owns_ground = ground_chain is None
         # a followed state handed over by `refrozen`, for the chain built first
         self._handover = None
         self._absorbed = tuple(tuple(int(p) for p in g) for g in absorbed)
@@ -189,6 +256,7 @@ class GWBSEState:
         self._pivot_floor = None
         # the switched pairs among them absorbed at a tie (coupled whole)
         self._tied = ()
+        self._links = ()
         self._first = None
         self.mf = None
         # (h, e, result) of the last call, read back for the same operator
@@ -215,8 +283,11 @@ class GWBSEState:
 
     @property
     def surface_key(self):
-        """The object that fixes this model's surface: its chain (None for
-        the reference, which has none, and before the first call)."""
+        """The object that fixes this model's surface: its chain, or for
+        the reference on the dRPA ground state its ground chain (None for the
+        reference on E_ref, which has none, and before the first call)."""
+        if self.spin is None:
+            return self.ground_chain
         return self.chain
 
     def at(self, mol, make_scf, lr_environment=None):
@@ -225,13 +296,15 @@ class GWBSEState:
         at the first geometry (`FrozenConventions`), as on a walk.
         lr_environment: the loop field's `transition_environment()` at `mol`;
         refused unless it is the chain's continuum there (module docstring)."""
-        if self.spin is not None and self.chain is None:
+        if self.spin is not None and self.chain is None or (
+                self.ground == 'rpa' and self.ground_chain is None):
             raise ValueError('the surface is fixed at the first evaluation; '
                              'call this model once before moving it')
         moved = GWBSEState(mol, make_scf, self.spin, self.state, self.bse_tda,
                            lr_environment=lr_environment, numerics=self.numerics,
                            chain=self.chain, build_chain=self.build_chain,
-                           scf_frames=self.scf_frames)
+                           scf_frames=self.scf_frames, ground=self.ground,
+                           ground_chain=self.ground_chain)
         self._require_same_continuum(moved)
         return moved
 
@@ -259,7 +332,8 @@ class GWBSEState:
                            followed_root(chain, mol) if following is not None
                            else self.state,
                            self.bse_tda, lr_environment=lr_environment,
-                           numerics=self.numerics, build_chain=self.build_chain)
+                           numerics=self.numerics, build_chain=self.build_chain,
+                           ground=self.ground)
         self._require_same_continuum(fresh)
         if following is not None:
             fresh._handover = following
@@ -269,6 +343,7 @@ class GWBSEState:
         # and the pivot count the walk grew to, or a refreeze asked for
         fresh._pivot_floor = carried_floor(chain)
         fresh._tied = tied_at_keys(chain.conventions)
+        fresh._links = links_at_keys(chain.conventions)
         return fresh
 
     def refreeze_here(self, exc):
@@ -283,7 +358,8 @@ class GWBSEState:
         if (self.chain is None or not isinstance(exc, ConventionsLost)
                 or exc.conventions is None):
             return None
-        if not exc.mixing or not exc.conventions.absorb(exc.mixing):
+        if not exc.mixing or not exc.conventions.absorb(
+                exc.mixing, getattr(exc, 'links', ())):
             return {'refrozen': False, 'reason': (
                 'the refusal names no orbital the unit mixed with'
                 if not exc.mixing else
@@ -295,7 +371,9 @@ class GWBSEState:
         self._handover = following
         self._absorbed = exc.conventions.absorbed_at_keys()
         self._tied = tied_at_keys(exc.conventions)
+        self._links = links_at_keys(exc.conventions)
         self.chain, self._owns_chain, self._first = None, True, None
+        self._drop_ground_chain()
         self._last = None
         return {'refrozen': True,
                 'absorbed': [[int(p) for p in g] for g in self._absorbed]}
@@ -322,11 +400,18 @@ class GWBSEState:
         self._absorbed = chain.conventions.absorbed_at_keys()
         self._pivot_floor = factorization.carried_floor()
         self.chain, self._owns_chain, self._first = None, True, None
+        self._drop_ground_chain()
         self._last = None
         return {'refrozen': True,
                 'absorbed': [[int(p) for p in g] for g in self._absorbed],
                 'pivot_points': {'refused': int(factorization.M),
                                  'asked': int(self._pivot_floor)}}
+
+    def _drop_ground_chain(self):
+        """An excited state's rebuilt chain takes a dRPA ground chain on its
+        own factorization: the old one is dropped with it."""
+        if self.ground_chain is not None:
+            self.ground_chain, self._owns_ground = None, True
 
     def commit(self, mol):
         """A walk accepted `mol` (module docstring); the reference follows
@@ -377,10 +462,10 @@ class GWBSEState:
                 self.chain.follower.hand_over(self._handover)
         # the tied pairs only where there are any: every other call is the
         # one it was before ties were kept
-        if self._tied:
-            self.chain.absorb_groups(self._absorbed, tied=self._tied)
-        else:
-            self.chain.absorb_groups(self._absorbed)
+        extra = {k: v for k, v in (('tied', self._tied),
+                                   ('links', getattr(self, '_links', ())))
+                 if v}
+        self.chain.absorb_groups(self._absorbed, **extra)
         return self.chain
 
     def __call__(self, h, e):
@@ -398,27 +483,67 @@ class GWBSEState:
             r.energy, np.array(r.dm_eff), dict(r.info)))
         return r
 
+    def _ground_chain(self, mf):
+        """The dRPA ground chain (module docstring, The ground state): built
+        on the first call's mean field, by the chain builder where it builds
+        one (`build_ground`, a declared ground row), else on the excited
+        chain's factorization where there is one."""
+        if self.ground_chain is None:
+            build = getattr(self.build_chain, 'build_ground', None)
+            if build is not None:
+                self.ground_chain = build(self.mol, mf)
+            else:
+                factorization = (None if self.chain is None else
+                                 getattr(self.chain, 'factorization', None))
+                self.ground_chain = RPAGroundStateChain(
+                    self.mol, self._no_factory, numerics=self.numerics, mf=mf,
+                    factorization=factorization)
+        return self.ground_chain
+
+    def _ground_state(self, r, e):
+        """(E_0, D_0, info) in the call's operator: E_ref and D_ref of the
+        reference, or E_HF + E_c^dRPA and D_ref + its relaxed correlation
+        density (`RPAGroundStateChain.correlation_density`)."""
+        info = {'e_ref': r.energy}
+        if self.ground == 'dft':
+            return r.energy, r.dm_eff, info
+        mf = self.mf
+        chain = self._ground_chain(mf)
+        d_c, e_c = chain.correlation_density(self.mol, mf)
+        e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf,
+                                 self.mol, e_corr=e_c)
+        e_0, e_c, d_c = lockstep((float(e0.total) + float(e), e_c, d_c))
+        return e_0, r.dm_eff + d_c, dict(info, e_0=e_0, e_c=e_c)
+
     def _evaluate(self, h, e):
         r = self._scf(h, e)
         if self.spin is None:
-            return StateResult(r.energy, r.dm_eff, {'e_ref': r.energy,
-                                                    'flags': r.info['flags']})
+            e_0, d_0, info = self._ground_state(r, e)
+            return StateResult(e_0, d_0, dict(info, flags=r.info['flags']))
         mf = self.mf
         chain = self._chain(mf)
+        # the excited chain first: the ground chain reads its factorization
+        e_0, d_0, info = self._ground_state(r, e)
         omega = float(lockstep(np.array([chain.excitation(self.mol, mf)]))[0])
         drho = lockstep(chain.excitation_density(self.mol, mf, relaxed=True,
                                                  frozen_field=True))
         dip = dipole_change(self.mol, drho)
-        return StateResult(r.energy + omega, r.dm_eff + drho, {
-            'e_ref': r.energy, 'omega': omega, 'delta_density': drho,
-            'delta_dipole': dip, 'flags': r.info['flags']})
+        return StateResult(e_0 + omega, d_0 + drho, dict(info, **{
+            'omega': omega, 'delta_density': drho,
+            'delta_dipole': dip, 'flags': r.info['flags']}))
 
     def force(self, h, e):
         """(F, info) in the fixed charges (module docstring): the reference's
         force (`mean_field_force`) on the mean field this call handed the chain
         (`HFState.force` would converge it once more), plus dOmega/dR."""
         r = self(h, e)
-        F = np.asarray(mean_field_force(self.mf, self.numerics), float)
+        if self.ground == 'rpa':
+            # the mean field's own force plus dE_c/dR (and the KS
+            # double-counting term), in the charges held
+            F = np.asarray(self.ground_chain.total_gradient(self.mol, self.mf)[0],
+                           float)
+        else:
+            F = np.asarray(mean_field_force(self.mf, self.numerics), float)
         if self.spin is not None:
             F = composed_force((F, self.mf.e_tot, {}),
                                self.chain.excitation_gradient(self.mol,
@@ -431,7 +556,27 @@ class GWBSEState:
         if self.spin is not None:
             raise ValueError('the loop response is the reference\'s (spin None): '
                              'the slow charges follow the ground state')
+        if self.ground == 'rpa':
+            return self._drpa_loop_response(h, field, numerics)
         return self.reference.loop_response(h, field, numerics)
+
+    def _drpa_loop_response(self, h, field, numerics):
+        """Tr[h dD_0/dR] of the dRPA ground state's loop in `field`, this
+        model's last call its converged cycle (module docstring, The
+        response of S0's loop): `solvation_loop.loop_response_by_difference`
+        on fresh models of this surface at these nuclei, each warm-started
+        from this model's SCF."""
+        from src.environments import solvation_loop as sl
+        if self._last is None:
+            raise ValueError('the loop response is read on the converged loop: '
+                             'call this model in its loop first')
+
+        def fresh():
+            moved = self.at(self.mol, self.make_scf)
+            moved.reference.restore(self.reference.checkpoint())
+            return moved
+        return sl.loop_response_by_difference(fresh, h, field,
+                                              self._last[2].dm_eff, numerics)
 
     def identity(self):
         """What this model computes (module docstring)."""
@@ -439,6 +584,9 @@ class GWBSEState:
                    root=self.state, bse_tda=bool(self.bse_tda),
                    lr=self.environment is not None,
                    numerics=self.numerics.identity())
+        if self.ground != 'dft':
+            # E_ref models keep the key their checkpoints were written under
+            out['ground'] = self.ground
         builder = getattr(self.build_chain, 'identity', None)
         if builder is not None:
             out['chain'] = builder()
@@ -447,14 +595,18 @@ class GWBSEState:
     def checkpoint(self):
         """The arrays `restore` needs (module docstring)."""
         out = self.reference.checkpoint()
-        if self.spin is not None and self._owns_chain and self._first is not None:
+        owns = (self._owns_chain if self.spin is not None
+                else self.ground == 'rpa' and self._owns_ground)
+        if owns and self._first is not None:
             out['first_h'], out['first_e'] = self._first[0], np.array(self._first[1])
         return out
 
     def restore(self, saved):
         """Take back what `checkpoint` held: the same chain, then the warm
         start."""
-        if self.spin is not None and self.chain is None:
+        unbuilt = (self.chain is None if self.spin is not None
+                   else self.ground == 'rpa' and self.ground_chain is None)
+        if unbuilt:
             if 'first_h' not in saved:
                 raise ValueError('the checkpoint holds no chain of its own (a model '
                                  'moved with `at`): restore it on a model built with '

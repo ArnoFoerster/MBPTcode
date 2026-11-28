@@ -1,3 +1,4 @@
+pytest test_absorbed_link_cut.py
 pytest test_ac_quasiparticle_shifts.py
 pytest test_active_space.py
 pytest test_active_space_cc.py
@@ -296,6 +297,8 @@ pytest test_soc_complete_derivative.py
 pytest test_stage_announcements.py
 pytest test_state_manifold.py
 pytest test_state_model_ks_force.py
+pytest test_reference_energy_fields.py
+pytest test_composed_surface_walk_members.py
 pytest test_state_pair_saddle_check.py
 pytest test_state_overlap_count_change.py
 pytest test_scheme_b_span_held.py

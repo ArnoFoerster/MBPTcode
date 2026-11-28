@@ -1339,10 +1339,11 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         # what shared a quasiparticle Hamiltonian here still does, and the
         # orbitals a group mixed with on the walk
         chain.conventions.set_up(carried_subspaces=carried['subspaces'])
-        if carried['tied']:
-            chain.absorb_groups(carried['absorbed'], tied=carried['tied'])
-        else:
-            chain.absorb_groups(carried['absorbed'])
+        # the tied pairs and the edge links only where there are any: every
+        # other call is the one it was before they were kept
+        extra = {k: v for k, v in (('tied', carried['tied']),
+                                   ('links', carried['links'])) if v}
+        chain.absorb_groups(carried['absorbed'], **extra)
         chain.qp_low_weight_outside = self.qp_low_weight_outside
         if carried['lost']:
             # one way: an orbital whose branch a walk lost leaves the set at
@@ -1350,7 +1351,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             chain.conventions.set_up(qp_lost=carried['lost'])
         return chain
 
-    def absorb_groups(self, groups, tied=()):
+    def absorb_groups(self, groups, tied=(), links=()):
         """Before the first forward: each of `groups` (orbital tuples here)
         one quasiparticle-Hamiltonian group, its orbitals in the explicit set
         (an adaptive set's candidates and floor), joined with the groups
@@ -1365,7 +1366,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         rotation inside the window refuses. A group reaching across the gap
         is taken as given. The orbitals this adds to the explicit set are kept
         as `absorbed_added`: no window couples them, however close they lie
-        (`QuasiparticleSet._frozen_qp_subspaces`)."""
+        (`QuasiparticleSet._frozen_qp_subspaces`). links: the (edge orbitals,
+        partners) each mixing named (`FrozenConventions.absorbed_links`),
+        kept for the reference cut (`QuasiparticleSet.demote_beyond_reach`)."""
         groups = tuple(tuple(int(p) for p in g) for g in groups)
         if not groups:
             return
@@ -1387,6 +1390,10 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
                 if len(b) > 1),
             absorbed=groups,
             tied=tuple(tuple(sorted(int(p) for p in g)) for g in tied) or None)
+        if links:
+            c.set_up(absorbed_links=tuple(sorted(
+                (tuple(sorted(int(p) for p in e)),
+                 tuple(sorted(int(p) for p in q))) for e, q in links)))
         if self.qp_select is not None:
             c.set_up(qp_floor=tuple(sorted(set(c.qp_floor or ()) | members)))
 

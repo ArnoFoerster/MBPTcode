@@ -187,11 +187,11 @@ FACTORIZATION_ABSENT = {'test_set': ISDF_DUCHEMIN_BLASE, 'pivot_points': None,
 #: The settings a solvated record may lack, and the value a record that lacks
 #: one was made with: the cavity every run used before it was a setting is
 #: Bondi radii scaled by 1.2; one without walk_start walked S1 and T1 from
-#: the S0 minimum.
+#: the S0 minimum; one without ground stood on the reference's own energy.
 SOLVATED_ABSENT = dict(outside_scissor=None, residues=None, xc_grid=None,
                        isdf_test_set=None, pivot_points=None, cavity='bondi-1.2',
                        spin_scaling=None, solvent_arm=None, loop_tolerance='fixed',
-                       loop_starts='single', walk_start=None)
+                       loop_starts='single', walk_start=None, ground=None)
 
 
 def solvated_absent(rec, key):

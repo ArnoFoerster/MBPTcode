@@ -119,10 +119,14 @@ to the declared tolerances or tied to its gradient (--loop-tolerance
 gradient-tied, `SolvatedSurface`; every gradient's loop is in the record's
 `loop_log`). The stages:
 
-    s0     the walk of G_eq(S0): the reference self-consistent with its own
+    s0     the walk of G_eq(S0): the declared ground state (E_KS, or
+           E_HF + E_c^dRPA of the bare interaction on the orbitals in the
+           charges, `state_model`) self-consistent with its own relaxed
            density in the continuum at eps_static
-    hess   as in the other schemes (the two computed routes stand on PCM at
-           eps_static, the same ground state)
+    hess   as in the other schemes on E_KS (the two computed routes stand on
+           PCM at eps_static, the same ground state); on the dRPA ground state
+           the central differences of the force of G_eq(S0), the surface the
+           s0 walk relaxed, on the run's Numerics
     vert   at R0, ONE shared evaluation of every property in S0's
            equilibrium charges, and the absorption of the singlet and the
            triplet followed, G_neq(X | S0) - G_eq(S0), each on a chain built
@@ -189,8 +193,7 @@ from the last accepted geometry on a surface built there, flagged
 'walk_resumed_on_fresh_conventions', the record holding `restarted_from`. A
 state written between two refreeze passes rebuilds at the minimum, as the
 refreeze does. Scheme B refuses what the loop does
-not run (`declaration.SCHEME_B_REFUSES`): another ground state than E_KS, a
-span cut, a far start, the DF acceptance check, a
+not run (`declaration.SCHEME_B_REFUSES`): a span cut, a far start, the DF acceptance check, a
 Newton finish, a mean field converged above STATE_MODEL_SCF_GRAD_TOL, a
 non-equilibrium relaxed state, the UISC model, and the adaptive
 quasiparticle set, which its own chain selects.
@@ -522,7 +525,7 @@ class Run:
             make_scf, d.numerics, d.kernel == 'bse-tda', roots=roots,
             build_chain=chain.DeclaredChain(d, self.qp_carried),
             lr=d.scheme_b_lr,
-            absorbed=absorbed)
+            absorbed=absorbed, ground=d.ground)
 
     def loop_surface(self, kind, mol, where, absorbed=()):
         """The scheme-B surface of `kind` ('S0', 'singlet', 'triplet') whose
@@ -646,18 +649,22 @@ class Run:
         rank."""
         return lockstep_geometry(molecule_at(self.mol_in, coords))
 
-    def refuse_early(self):
+    def refuse_early(self, stages=None):
         """Every refusal that would otherwise arrive hours into the run,
         before the first SCF: a mean-field grid no table validates at the
-        basis, a factor grid no table validates (`grid_record`), and a
+        basis, a factor grid no table validates (`grid_record`), and, where
+        the run takes the hess stage (`stages`, None: every stage), a
         finite-difference Hessian grid no table validates or that sits below
-        ISDF_HESSIAN_MIN_GRID. Returns the factors' grid record."""
+        ISDF_HESSIAN_MIN_GRID: a run without it builds no Hessian (a walk
+        from an input R0 on E_HF + E_c^dRPA, which has no analytic one).
+        Returns the factors' grid record."""
         d, mol = self.declaration, self.mol_in
         if d.numerics.scf.route == 'isdf':
             resolve_isdf_grid(d.numerics.scf.grid_level, mol.basis,
                               elements_of(mol),
                               auxbasis=chain.factor_auxbasis(mol))
-        if d.policies.hessian == 'numerical' and \
+        if (stages is None or 'hess' in stages) and \
+                d.policies.hessian == 'numerical' and \
                 d.hessian_numerics.scf.route == 'isdf':
             counts, _ = resolve_isdf_grid(
                 d.hessian_numerics.scf.grid_level, mol.basis,
@@ -1506,7 +1513,16 @@ def ground_modes(run):
     route = d.policies.hessian
     info = {}
     on_mean_field = chain.ground_row(d).cls is MeanFieldSurface
-    if route == 'numerical' and not on_mean_field:
+    if route == 'numerical' and not on_mean_field and d.scheme_b:
+        # scheme B: the force of G_eq(S0), the loop's E_0 the s0 walk relaxed
+        # (`Run.loop_surface`), on the run's Numerics
+        log(f'hess: {6 * run.mol0.natm} displaced forces of G_eq(S0) '
+            f'({d.ground}, {d.solvent_scheme}) at R0')
+        hess = surface_hessian(run.loop_surface('S0', run.mol0, 'hess'),
+                               run.mol0, verbose=run.store.root_rank,
+                               info=info,
+                               cache_dir=run.store.path('hess_forces'))
+    elif route == 'numerical' and not on_mean_field:
         # the force of the E_0 R0 minimizes, on the surface the walk took;
         # each displaced force kept as it is computed, read back on restart
         log(f'hess: {6 * run.mol0.natm} displaced forces of E_0 '
@@ -2506,7 +2522,7 @@ def run_tadf(declaration, store, *, max_memory, stages=None, dry_run=False,
     refuse_energy_stages(declaration, stages)
     run = Run(declaration, store, max_memory,
               fresh_conventions=fresh_conventions)
-    describe_run(run, stages, run.refuse_early())
+    describe_run(run, stages, run.refuse_early(stages))
     if set(stages) & set(CHECKED_STAGES):
         step_memory(run)
     if dry_run:

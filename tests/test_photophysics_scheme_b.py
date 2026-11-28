@@ -24,6 +24,8 @@ GW-BSE evaluation.
      (or raising) at the triplet instability goes to the single point there;
      the loop tied to the gradient by name, stamped, and its surfaces handed
      the walk's convergence bar.
+  6. a finite-difference Hessian grid below the floor is refused before the
+     first SCF only for a run that takes the hess stage.
 
 Run: python -m pytest tests/test_photophysics_scheme_b.py
 """
@@ -75,7 +77,6 @@ def test_the_scheme_matches_the_environment():
 
 
 @pytest.mark.parametrize('change,why', [
-    (dict(ground='rpa'), 'ground'),
     (dict(policies={'df_check': True}), 'df_check'),
     (dict(policies={'scf_finish': 'newton'}), 'scf_finish'),
     (dict(policies={'relaxed_solvation': 'nonequilibrium'}),
@@ -96,6 +97,17 @@ def test_scheme_b_refuses_what_the_loop_does_not_run(change, why):
                                                **numerics)
     with pytest.raises(DeclarationRefused, match=f'scheme-b-eq: .*{why}'):
         replace(d, **change)
+
+
+def test_scheme_b_takes_the_drpa_ground_state():
+    """E_HF + E_c^dRPA is declared under scheme-b-eq and scheme-b-noneq."""
+    rpa = ('--ground', 'rpa', '--hessian', 'numerical', '--hessian-grid', 'G3')
+    assert declaration(*SCHEME_B, *rpa).ground == 'rpa'
+    noneq = ('--environment', 'toluene', '--relaxed-solvation',
+             'nonequilibrium', '--solvent-scheme', 'scheme-b-noneq', '--scf',
+             'df', '--qp-states', 'admitted')
+    assert declaration(*noneq).scheme_b_noneq
+    assert declaration(*noneq, *rpa).ground == 'rpa'
 
 
 @pytest.mark.parametrize('extra,why', [
@@ -462,3 +474,18 @@ def test_the_saddle_check_takes_its_forces_on_untied_loops(tmp_path, monkeypatch
     final = seen['final']
     assert final is not surface and final._untied and not surface._untied
     assert final.loop_log is surface.loop_log and final.flags is surface.flags
+
+
+def test_the_hessian_grid_is_refused_early_only_with_the_hess_stage(tmp_path):
+    """`Run.refuse_early` refuses a finite-difference Hessian grid below the
+    floor where the run takes the hess stage, and not where it builds no
+    Hessian (a walk from an input R0 on E_HF + E_c^dRPA, which has no
+    analytic Hessian)."""
+    from tests.photophysics_cases import run_of
+    run = run_of(tmp_path, '--ground', 'rpa', '--hessian', 'numerical',
+                 '--hessian-grid', 'G1')
+    assert run.refuse_early(('s0', 'vert', 's1')) is not None
+    with pytest.raises((NotImplementedError, KeyError)):
+        run.refuse_early(('s0', 'hess'))
+    with pytest.raises((NotImplementedError, KeyError)):
+        run.refuse_early()

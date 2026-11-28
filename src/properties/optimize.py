@@ -50,7 +50,10 @@ is the last round's (`rounds` in the record counts them). At most
 WALK_CONVENTION_REFREEZES_MAX rounds: a jump past them
 (`RefreezeRoundsExhausted`), or a rebuilt surface that does not evaluate at
 the geometry it was rebuilt at (a `StepFailed` there, as a `ConventionsLost`
-of conventions that do not match their own geometry), ends the walk on every
+of conventions that do not match their own geometry), or one that matches the
+orbitals there into the very units that refused (`RefreezeReproducedRefusal`:
+the rebuild undid the absorption, flagged
+'convention_refreeze_reproduced_refusal'), ends the walk on every
 rank as a record, not converged, its status 'convention refreeze failed: ...',
 the event in `convention_refreezes` with `refrozen` False; the walk and its
 checkpoint stay on the surface of the last accepted step. Two orbitals that merely swapped order are matched to their new indices
@@ -206,6 +209,40 @@ class RefreezeRoundsExhausted(StepFailed):
             f'{self.e_after:.10f} Ha), above REFREEZE_TOL_MEV = '
             f'{REFREEZE_TOL_MEV} meV, after {rounds} rounds '
             f'(WALK_CONVENTION_REFREEZES_MAX = {WALK_CONVENTION_REFREEZES_MAX})')
+
+
+class RefreezeReproducedRefusal(StepFailed):
+    """A convention refreeze for a `ConventionsLost` whose rebuilt surface
+    matches the orbitals at the last accepted geometry into exactly the
+    units that refused (`FrozenConventions.partition_at_keys`): the
+    absorption was undone where the surface was rebuilt, so every step past
+    the crossing refuses at the same edge again and only collapses the trust
+    radius. Raised by the convention refreeze inside the walkers only,
+    which end the walk on it, flagged 'convention_refreeze_reproduced_refusal'
+    (`refreeze_failed_status`)."""
+
+    def __init__(self, refused, e_after):
+        self.e_after = float(e_after)
+        super().__init__(
+            f'the conventions rebuilt at the last accepted geometry hold the '
+            f'units that refused ({refused})')
+
+
+def reproduces_refusal(exc, surface):
+    """Whether `surface`, rebuilt for the `ConventionsLost` `exc` and
+    evaluated at the geometry it was rebuilt at, matches the orbitals there
+    into the very units `exc.conventions` did: both keyed at that geometry,
+    compared as (kind, orbital indices) per unit. False for any other event,
+    or a surface whose driven half keeps no anchored conventions."""
+    if not isinstance(exc, ConventionsLost) or exc.conventions is None:
+        return False
+    old = exc.conventions
+    new = getattr(driven_chain(unwrapped(surface)), 'conventions', None)
+    if (new is None or new is old or not getattr(new, 'anchored', False)
+            or not hasattr(new, 'partition_at_keys')
+            or not hasattr(old, 'partition_at_keys')):
+        return False
+    return lockstep(bool(new.partition_at_keys() == old.partition_at_keys()))
 
 
 def refreeze_round(e_before, e_after, rounds):
@@ -717,7 +754,8 @@ def convention_refreeze(surface, mol, exc):
         return surface.refreeze(mol)
     if not isinstance(exc, ConventionsLost) or exc.conventions is None:
         return None
-    if not exc.mixing or not exc.conventions.absorb(exc.mixing):
+    if not exc.mixing or not exc.conventions.absorb(
+            exc.mixing, getattr(exc, 'links', ())):
         return None
     return surface.refreeze(mol)
 
@@ -810,6 +848,10 @@ def refreeze_failed_status(failed):
         return (f'convention refreeze failed: the rounds on the conventions '
                 f'refrozen at the last accepted geometry do not settle '
                 f'({type(failed).__name__}: {failed})')
+    if isinstance(failed, RefreezeReproducedRefusal):
+        return (f'convention refreeze failed: the conventions refrozen at the '
+                f'last accepted geometry are the ones that refused '
+                f'({type(failed).__name__}: {failed})')
     return (f'convention refreeze failed: the conventions refrozen at the last '
             f'accepted geometry do not evaluate there '
             f'({type(failed).__name__}: {failed})')
@@ -826,9 +868,10 @@ def refreeze_walk(walk, exc, mol, e_before):
     jumps there starts a new round on the walk's starting radius and Hessian
     (`refreeze_round`). False when `exc` is no such event or the walk has used
     WALK_CONVENTION_REFREEZES_MAX of them: an ordinary rejected step. Else
-    True; a rebuilt surface that does not evaluate there, or a jump past the
-    rounds, leaves the walk where it was on the old surface with
-    `refreeze_failure` the status that ends it (module docstring).
+    True; a rebuilt surface that does not evaluate there, a jump past the
+    rounds, or one that holds the very units that refused
+    (`reproduces_refusal`), leaves the walk where it was on the old surface
+    with `refreeze_failure` the status that ends it (module docstring).
 
     The walker provides `surface`, `rounds`, `refrozen_here`,
     `convention_refreezes`, `refreeze_failure`, `save` and: `refreeze_radius()`;
@@ -846,6 +889,13 @@ def refreeze_walk(walk, exc, mol, e_before):
     old, walk.surface = walk.surface, rebuilt
     try:
         e_after = walk.evaluate_refrozen(mol)
+        if reproduces_refusal(exc, walk.surface):
+            refused = RefreezeReproducedRefusal(exc, e_after)
+            flag('convention_refreeze_reproduced_refusal',
+                 f'{refused}; the walk ends here, not converged, instead of '
+                 f'collapsing its trust radius at the same edge',
+                 RuntimeWarning, stacklevel=2)
+            raise refused
         jump = refreeze_round(e_before, e_after, walk.rounds)
     except StepFailed as failed:
         # every rank raised it: the evaluation is locked to rank 0's; the

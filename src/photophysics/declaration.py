@@ -77,6 +77,9 @@ SCF_FINISH = ('diis', 'newton')
 #: E_0 under the excited state: E_KS of the reference ('dft'), or
 #: E_HF + E_c^dRPA on it ('rpa').
 GROUNDS = ('dft', 'rpa')
+#: E_0 a command line that names none stands on (`cli`, `solvated`); both
+#: stay selectable, the other by name.
+GROUND_DEFAULT = 'dft'
 #: How the self-energy reaches the real axis on the chain: the three of the
 #: one vocabulary (`RESIDUE_ROUTES_ALL`) a production run declares, the pole
 #: model first (the default), then the explicit residues and the analytic
@@ -636,13 +639,11 @@ def refuse_ground_hessian(d):
         raise DeclarationRefused(
             f'policies.hessian analytic-df: E_0 is {d.ground}, which has no '
             f'analytic Hessian; take the numerical route (central differences '
-            f'of its force) or an external file')
+            f'of its force) or an external file, or declare --ground dft')
 
 
 #: What scheme B does not run, each with the reason (`refuse_scheme`).
 SCHEME_B_REFUSES = (
-    (lambda d: d.ground != 'dft',
-     'ground: the loop\'s E_0 is the reference\'s energy in its charges (dft)'),
     (lambda d: d.numerics.span.cut is not None,
      'numerics.span.cut: the loop solves every SCF in the full basis'),
     (lambda d: d.numerics.scf.conv_tol_grad > STATE_MODEL_SCF_GRAD_TOL,

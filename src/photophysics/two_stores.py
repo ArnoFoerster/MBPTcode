@@ -82,7 +82,7 @@ def rate_from_two_stores(declaration, store, t1_store, *, max_memory,
     # the walk's recipe where it names none, so the stamps are the walk's
     declaration = resolved_declaration(declaration, STAGES)
     run = stages.Run(declaration, store, max_memory)
-    stages.describe_run(run, STAGES, run.refuse_early())
+    stages.describe_run(run, STAGES, run.refuse_early(STAGES))
     log(f't1 from {t1_store.dir}')
     missing = [n for n in BEFORE_HESS if not run.reusable(n)]
     if missing:

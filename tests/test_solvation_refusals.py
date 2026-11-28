@@ -166,7 +166,8 @@ def _args(tmp_path, **kw):
     a = dict(xyz=str(xyz), basis='6-31g', auxbasis='cc-pvdz-ri',
              jk_auxbasis='cc-pvdz-jkfit', solvent='toluene', frozen=1, nroots=3,
              track='index', saddle_check=True, loop_tol_q=1e-9, loop_tol_energy=1e-11,
-             method='adc2', reference=None, grid_accuracy=None, bse_solver=None, bse_kernel=None,
+             method='adc2', reference=None, ground=None, grid_accuracy=None, bse_solver=None,
+             bse_kernel=None,
              refreeze=None, maxiter=100, max_memory=4000, out=str(tmp_path / 'rec.json'))
     a.update(kw)
     return SimpleNamespace(**a)
@@ -652,10 +653,12 @@ def test_driver_ao_product_fit_reaches_the_numerics(tmp_path):
 def test_an_older_record_resumes_without_the_later_settings(tmp_path):
     """A record written before the later settings existed resumes when this
     run leaves them unset; a Kohn-Sham one is refused, its grid was not the
-    one this run integrates on."""
+    one this run integrates on. The run names the ground state those
+    records stood on (E_ref), whatever the default."""
     mod = driver()
     for xc, refused in (('hf', False), ('pbe0', True)):
-        args = _args(tmp_path, **GWBSE_ARGS, reference=xc, out=str(tmp_path / f'{xc}.json'))
+        args = _args(tmp_path, **GWBSE_ARGS, reference=xc, ground='dft',
+                     out=str(tmp_path / f'{xc}.json'))
         mod._check_args(args, None)
         rec = mod._start_record(args)
         for key in SOLVATED_ABSENT:
