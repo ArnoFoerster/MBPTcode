@@ -18,13 +18,16 @@ from dataclasses import asdict, dataclass
 
 #: Version of the generated equations: raised whenever the generator or the commutator engine changes what a module
 #: holds, so every module written before is refused until it is rewritten.
-GENERATOR_VERSION = 5
+GENERATOR_VERSION = 6
 
 GENERATED_PACKAGE = 'src.SingleReference.CC.ucc.generated'
 GENERATED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'generated')
 
 SECTORS = ('ip',)
 SPINS = ('so', 'restricted')
+#: 'full': every term of Hbar_M; 'ucc3': IP-UCC3, the terms of UCCSDT[M=4] through the perturbation order each block of
+#: a fourth-order IP needs (src/CodeGeneration/ucc/generate.py, UCC3_*), singles as an orbital rotation (no t1)
+TRUNCATIONS = ('full', 'ucc3')
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,8 @@ class UCCSpec:
             satellites and the orbital pieces of the Dyson form (CodeGeneration/ucc/dyson.py), whose removal block is
             the non-Dyson module of the same rank, bch and kmax (restricted only, kmax >= 2)
     spin    'so', spin orbitals; 'restricted', the spin blocks of a closed-shell reference (spin_blocks)
+    truncation  'full', or 'ucc3' (IP-UCC3: rank 3, bch 4, kmax 3, every term filtered by perturbation order, no
+            singles amplitude; the module holds energy0/2/4 and residual1, the singles condition of the rotation)
     """
     rank: int
     bch: int
@@ -47,6 +52,7 @@ class UCCSpec:
     sector: str = 'ip'
     dyson: bool = False
     spin: str = 'so'
+    truncation: str = 'full'
 
     def __post_init__(self):
         for name in ('rank', 'bch', 'kmax'):
@@ -64,6 +70,21 @@ class UCCSpec:
         if self.dyson and (self.spin != 'restricted' or self.kmax < 2):
             raise ValueError(f'dyson=True with spin={self.spin!r}, kmax={self.kmax}: the Dyson form is built on the '
                              'restricted spin blocks with satellites (kmax >= 2)')
+        if self.truncation not in TRUNCATIONS:
+            raise ValueError(f'truncation={self.truncation!r}: one of {TRUNCATIONS}')
+        if self.truncation == 'ucc3' and (self.rank, self.bch, self.kmax, self.dyson) != (3, 4, 3, False):
+            raise ValueError(f'truncation=ucc3 with rank={self.rank}, bch={self.bch}, kmax={self.kmax}, '
+                             f'dyson={self.dyson}: IP-UCC3 is rank 3, bch 4, kmax 3, non-Dyson')
+        if self.bch >= 4 and self.kmax >= 3 and self.truncation == 'full':
+            raise ValueError(f'bch={self.bch} with kmax={self.kmax}: not built. The 3h2p blocks of four or more nested '
+                             'commutators share almost no contraction prefixes (every amplitude chain on the 3h2p '
+                             'trial vector gets its own tree), so the module is out of reach; it needs intermediates '
+                             'shared across those chains. Use kmax=2 at bch >= 4.')
+
+    @property
+    def ranks(self):
+        """Cluster ranks of the amplitudes: 1..rank; IP-UCC3 has no singles amplitude (they are a rotation)."""
+        return (2, 3) if self.truncation == 'ucc3' else tuple(range(1, self.rank + 1))
 
     def key(self):
         """The variant and the generator version: what a generated module must match."""
@@ -74,8 +95,9 @@ class UCCSpec:
         return '# KEY ' + ' '.join(f'{k}={v}' for k, v in sorted(self.key().items()))
 
     def module_name(self):
+        tail = '' if self.truncation == 'full' else f'_{self.truncation}'
         return (f"{self.sector}_ucc_{'dyson' if self.dyson else 'nondyson'}_{self.spin}"
-                f"_r{self.rank}_m{self.bch}_k{self.kmax}")
+                f"_r{self.rank}_m{self.bch}_k{self.kmax}{tail}")
 
     def module_path(self):
         return os.path.join(GENERATED_DIR, self.module_name() + '.py')
@@ -83,7 +105,7 @@ class UCCSpec:
     def generate_call(self):
         """The call that writes this variant's module."""
         return (f'GenerateUCC(UCCSpec(rank={self.rank}, bch={self.bch}, kmax={self.kmax}, '
-                f'sector={self.sector!r}, dyson={self.dyson}, spin={self.spin!r})) '
+                f'sector={self.sector!r}, dyson={self.dyson}, spin={self.spin!r}, truncation={self.truncation!r})) '
                 'from src.CodeGeneration.ucc.generate')
 
 

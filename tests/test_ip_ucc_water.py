@@ -2,10 +2,11 @@
 test_ip_ucc.py on a molecule with more than one irreducible representation.
 
   * the oracle's exact transform over every ion class gives the full-CI cation energy (1b1);
-  * the generated equations at M = 2 and 3 reproduce the oracle's E_0 and the two lowest IPs, 1h + 2h1p and + 3h2p;
+  * the generated equations at M = 2 and 3 reproduce the oracle's E_0 and the two lowest IPs, 1h + 2h1p and + 3h2p,
+    and at M = 4 on 1h + 2h1p;
   * two more commutators lower the error against the exact transform (1b1, 3h2p).
 
-About 37 minutes on one workstation (the oracle's Hbar_M on 245k determinants): heavy tier.
+About 51 minutes on one workstation (the oracle's Hbar_M on 245k determinants): heavy tier.
 """
 import os
 import sys
@@ -26,8 +27,8 @@ ORACLE_TOL = 1e-10
 #: the exact transform over every class against full CI (Ha)
 FCI_TOL = 1e-9
 
-BCHS = (2, 3)
-KMAXES = (2, 3)
+#: (bch, kmax) of the generated variants
+VARIANTS = ((2, 2), (2, 3), (3, 2), (3, 3), (4, 2))
 
 
 def rhf(atom):
@@ -38,7 +39,7 @@ def rhf(atom):
 
 @pytest.fixture(scope='module', autouse=True)
 def generated():
-    GenerateUCC(*[UCCSpec(rank=2, bch=m, kmax=k) for m in BCHS for k in KMAXES], log=None)
+    GenerateUCC(*[UCCSpec(rank=2, bch=m, kmax=k) for m, k in VARIANTS], log=None)
 
 
 @pytest.fixture(scope='module')
@@ -69,13 +70,13 @@ def test_exact_transform_over_every_class_is_full_ci_water(water_exact):
     assert abs((x['e0'] + x['ip_all']) - (x['e0_fci'] + x['ip_fci'])) < FCI_TOL
 
 
-@pytest.mark.parametrize('bch', BCHS)
+@pytest.mark.parametrize('bch', sorted({m for m, _ in VARIANTS}))
 def test_generated_equations_reproduce_the_oracle_water(water, bch):
     """The two lowest IPs of water (1b1, 3a1)."""
     mf, oracle = water
     e0 = oracle.solve_ground(bch)
     holes = [oracle.nocc - 1, oracle.nocc - 2]
-    for kmax in KMAXES:
+    for kmax in [k for m, k in VARIANTS if m == bch]:
         ucc, ips = generated_ips(mf, bch, kmax, holes)
         assert abs(ucc.ground['e0'] - e0) < ORACLE_TOL
         for h, ip in zip(holes, ips):

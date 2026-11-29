@@ -2,8 +2,9 @@
 
 Both forms solve the same equations, so they must give the same ground-state energy and the same principal IPs.
 Ne/6-31G with the 1s frozen, UCCSD, 2p and 2s holes, at two nested commutators with 1h + 2h1p and with + 3h2p, and at
-three with 1h + 2h1p; the spin-flip mirrors of the restricted amplitudes; IP-UCC2's flags. Every module is generated
-here (pure Python, under a minute).
+three and four with 1h + 2h1p (from four on the restricted terms are merged, src/CodeGeneration/ucc/spin.py); the
+spin-flip mirrors of the restricted amplitudes; IP-UCC2's flags. Every module is generated here (pure Python, a few
+minutes, most of it M = 4).
 """
 import numpy as np
 import pytest
@@ -23,7 +24,7 @@ HERMITIAN_TOL = 1e-12
 #: spin flip of a residual the solver does not drive, so it gets a decade of room
 MIRROR_RESIDUAL_TOL = 1e-9
 
-VARIANTS = ((2, 2), (2, 3), (3, 2))
+VARIANTS = ((2, 2), (2, 3), (3, 2), (4, 2))
 
 
 @pytest.fixture(scope='module')

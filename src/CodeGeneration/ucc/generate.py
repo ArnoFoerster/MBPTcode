@@ -20,6 +20,12 @@ are emitted by assemble_function, the sigma blocks by hoisted_sigma.emit_sigma. 
     from src.CodeGeneration.ucc.generate import GenerateUCC
     GenerateUCC(UCCSpec(rank=2, bch=3, kmax=3))
 
+IP-UCC3 (truncation='ucc3') keeps every term of UCCSDT[M=4] (no singles amplitude) only through the perturbation
+order a fourth-order principal IP needs, counting UCC3_FACTOR_ORDER per factor: the ground state through
+UCC3_GROUND_CAPS (energy0/2/4, the energy through orders 0, 2 and 4, which the diagonal cation blocks subtract through
+their own order; residual1 is the singles condition of the orbital rotation), the cation blocks through
+UCC3_BLOCK_CAP. The engine drops a term as soon as its order passes the cap, so the M = 4 expansion stays small.
+
 GenerateUCC writes into src/SingleReference/CC/ucc/generated/ (gitignored) every module that is missing or carries
 another key, and skips the current ones.
 """
@@ -40,6 +46,14 @@ PLAN_SPIN_ORBITAL = (16, 256)
 #: The same for the restricted spin blocks (spatial orbitals).
 PLAN_RESTRICTED = (8, 128)
 
+#: IP-UCC3: perturbation order of each factor (t1 and l1 are absent: the singles are an orbital rotation)
+UCC3_FACTOR_ORDER = {'g': 1, 'f': 0, 't2': 1, 'l2': 1, 't3': 2, 'l3': 2}
+#: IP-UCC3 ground-state functions: (name, excitation rank, order cap)
+UCC3_GROUND_CAPS = (('energy0', 0, 0), ('energy2', 0, 2), ('energy4', 0, 4), ('residual1', 1, 3), ('residual2', 2, 3),
+                    ('residual3', 3, 2))
+#: IP-UCC3 order cap of each cation block (bra class, ket class)
+UCC3_BLOCK_CAP = {(1, 1): 4, (1, 2): 3, (2, 1): 3, (2, 2): 2, (1, 3): 2, (3, 1): 2, (2, 3): 1, (3, 2): 1, (3, 3): 0}
+
 IMPORTS = EINSUM_IMPORTS + "from src.SingleReference.CC.parallel_accum import pacc\n"
 
 
@@ -51,10 +65,30 @@ def _shape(n_vir, n_occ):
     return '(' + ','.join(dims) + (',)' if len(dims) == 1 else ')')
 
 
-def element_terms(kind, bra_class, ket_class, spec):
+def ground_elements(spec):
+    """(function name, excitation rank, order cap or None) of every ground-state function of spec."""
+    if spec.truncation == 'ucc3':
+        return UCC3_GROUND_CAPS
+    return (('energy', 0, None),) + tuple((f'residual{n}', n, None) for n in spec.ranks)
+
+
+def shape_source(spec):
+    """A (nv, no)-shaped expression of the arguments, read by every function for its sizes."""
+    t2 = spec.truncation == 'ucc3'
+    if spec.spin == 'restricted':
+        return 't2_aaaa[:, 0, :, 0]' if t2 else 't1_aa'
+    return 't2[:, 0, :, 0]' if t2 else 't1'
+
+
+def block_cap(spec, k, l):
+    """Order cap of the cation block (k, l): None keeps every term."""
+    return UCC3_BLOCK_CAP[(k, l)] if spec.truncation == 'ucc3' else None
+
+
+def element_terms(kind, bra_class, ket_class, spec, cap=None):
     """Engine terms and output labels of a ground-state element ('ground', excitation rank n, None) or a cation
-    block ('ion', bra class k, ket class l)."""
-    ranks = tuple(range(1, spec.rank + 1))
+    block ('ion', bra class k, ket class l); cap keeps the terms through that perturbation order (UCC3_FACTOR_ORDER)."""
+    ranks = spec.ranks
     labels = engine.Labels()
     if kind == 'ground':
         bra, out = engine.ground_bra(bra_class, labels) if bra_class else ([], [])
@@ -62,21 +96,22 @@ def element_terms(kind, bra_class, ket_class, spec):
     else:
         bra, out = engine.ip_bra(bra_class, labels)
         ket = engine.ip_ket(ket_class, labels)
-    terms = engine.hbar_element(bra, ket, spec.bch, ranks, labels, set(labels.name))
-    return out, engine.to_strings(terms, labels)
+    order = {} if cap is None else dict(order_cap=cap, factor_order=UCC3_FACTOR_ORDER)
+    terms = engine.hbar_element(bra, ket, spec.bch, ranks, labels, set(labels.name), **order)
+    return out, engine.to_strings(terms, labels, exact=spec.spin == 'restricted' and _merges(spec))
 
 
 def amplitude_arguments(spec):
     """Argument names of every generated function after the trial vector: t_1..t_r, l_1..l_r (l_n = t_n^dagger in
     (occ.., vir..) order), f, g, and the occupied and virtual slices o, v."""
-    ranks = range(1, spec.rank + 1)
+    ranks = spec.ranks
     return [f't{n}' for n in ranks] + [f'l{n}' for n in ranks] + ['f', 'g', 'o', 'v']
 
 
 def restricted_arguments(spec):
     """Argument names of the restricted functions after the trial-vector blocks: every stored t_n block, its l_n
     block (occ.., vir..), f_aa, f_bb, g_aaaa, g_abab, g_bbbb, o, v."""
-    ranks = range(1, spec.rank + 1)
+    ranks = spec.ranks
     t = [f't{n}_{p}' for n in ranks for p in spin_blocks(n, n, False)]
     l = [f'l{n}_{p[n:]}{p[:n]}' for n in ranks for p in spin_blocks(n, n, False)]
     return t + l + ['f_aa', 'f_bb', 'g_aaaa', 'g_abab', 'g_bbbb', 'o', 'v']
@@ -86,6 +121,11 @@ def _shape_of(labels):
     """'(no,nv,...)' of an array with these whole labels as axes (occupied by the leading letter)."""
     dims = ['no' if x in OCC_LETTERS else 'nv' for x in labels]
     return '(' + ','.join(dims) + (',)' if len(dims) == 1 else ')')
+
+
+def _merges(spec):
+    """Whether the spin-integrated terms of spec are merged (spin.merge_terms) and its coefficients kept exact."""
+    return spec.bch >= spin_integration.MERGE_FROM_BCH
 
 
 def functions(spec, log=None):
@@ -102,10 +142,10 @@ def functions(spec, log=None):
 
     amp = amplitude_arguments(spec)
     funcs = []
-    for n in range(spec.rank + 1):
-        out, terms = element_terms('ground', n, None, spec)
-        name = 'energy' if n == 0 else f'residual{n}'
-        funcs.append(assemble_function(name, amp, 'res', _shape(n, n), terms, out, accumulator='pacc'))
+    for name, n, cap in ground_elements(spec):
+        out, terms = element_terms('ground', n, None, spec, cap)
+        funcs.append(assemble_function(name, amp, 'res', _shape(n, n), terms, out, shape_source=shape_source(spec),
+                                       accumulator='pacc'))
         note(f'{name}: {len(terms)} terms')
     inters = Intermediates()
     no, nv = PLAN_SPIN_ORBITAL
@@ -114,10 +154,10 @@ def functions(spec, log=None):
         return no if c in OCC_LETTERS else nv
     for k in range(1, spec.kmax + 1):
         for l in range(1, spec.kmax + 1):
-            out, terms = element_terms('ion', k, l, spec)
+            out, terms = element_terms('ion', k, l, spec, block_cap(spec, k, l))
             src, cost, ngroups = emit_sigma(terms, 'sigma', out, _shape(k - 1, k), f'sigma{k}{l}', [f'r{l}'] + amp,
-                                            (k, l), inters, dims, nv ** 4, no ** 4 * nv ** 2, shape_source='t1',
-                                            free_dead=True)
+                                            (k, l), inters, dims, nv ** 4, no ** 4 * nv ** 2,
+                                            shape_source=shape_source(spec), free_dead=True)
             funcs.append(src)
             note(f'sigma{k}{l}: {len(terms)} terms, {ngroups} contraction groups, planned cost {cost:.2e}')
     build = ['def build_intermediates(blocks, ' + ', '.join(amp) + '):',
@@ -137,12 +177,12 @@ def restricted_functions(spec, log=None):
 
     amp = restricted_arguments(spec)
     funcs = []
-    for n in range(spec.rank + 1):
-        out, terms = element_terms('ground', n, None, spec)
+    for base, n, cap in ground_elements(spec):
+        out, terms = element_terms('ground', n, None, spec, cap)
         for pat in (spin_blocks(n, n, False) if n else ['']):
-            st = spin_integration.integrate(terms, dict(zip(out, pat)))
-            name = 'energy' if n == 0 else f'residual{n}_{pat}'
-            funcs.append(assemble_function(name, amp, 'res', _shape(n, n), st, out, shape_source='t1_aa',
+            st = spin_integration.integrate(terms, dict(zip(out, pat)), merge=_merges(spec))
+            name = f'{base}_{pat}' if n else base
+            funcs.append(assemble_function(name, amp, 'res', _shape(n, n), st, out, shape_source=shape_source(spec),
                                            accumulator='pacc'))
             note(f'{name}: {len(st)} terms')
     inters = Intermediates()
@@ -152,13 +192,14 @@ def restricted_functions(spec, log=None):
         return no if c in OCC_LETTERS else nv
     for k in range(1, spec.kmax + 1):
         for l in range(1, spec.kmax + 1):
-            out, terms = element_terms('ion', k, l, spec)
+            out, terms = element_terms('ion', k, l, spec, block_cap(spec, k, l))
             rargs = [f'r{l}_{p}' for p in spin_blocks(l - 1, l, True)]
             for pat in spin_blocks(k - 1, k, True):
-                st = spin_integration.integrate(terms, dict(zip(out, pat)))
+                st = spin_integration.integrate(terms, dict(zip(out, pat)), merge=_merges(spec))
                 name = f'sigma{k}{l}_{pat}'
                 src, cost, ngroups = emit_sigma(st, 'sigma', out, _shape(k - 1, k), name, rargs + amp, (k, l), inters,
-                                                dims, nv ** 4, no ** 4 * nv ** 2, shape_source='t1_aa', free_dead=True)
+                                                dims, nv ** 4, no ** 4 * nv ** 2, shape_source=shape_source(spec),
+                                                free_dead=True)
                 funcs.append(src)
                 note(f'{name}: {len(st)} terms, {ngroups} contraction groups, planned cost {cost:.2e}')
     build = ['def build_intermediates(blocks, ' + ', '.join(amp) + '):',
@@ -199,7 +240,7 @@ def dyson_functions(spec, log=None):
             out, terms = dyson.attachment_block(k, l, spec.bch, ranks)
             sargs = [f's{l}_{p}' for p in attachment_blocks(l)]
             for pat in attachment_blocks(k):
-                st = spin_integration.integrate(terms, dict(zip(out, pat)))
+                st = spin_integration.integrate(terms, dict(zip(out, pat)), merge=_merges(spec))
                 name = f'sigma_ea{k}{l}_{pat}'
                 src, cost, ngroups = emit_sigma(st, 'sigma', out, _shape_of(out), name, sargs + amp, ('ea', k, l),
                                                 inters, dims, nv ** 4, no ** 4 * nv ** 2, shape_source='t1_aa',
@@ -215,7 +256,7 @@ def dyson_functions(spec, log=None):
                     for pat in pats:
                         spins = dict(zip(out[1:], pat))
                         spins[out[0]] = 'a'
-                        st = spin_integration.integrate(terms, spins)
+                        st = spin_integration.integrate(terms, spins, merge=_merges(spec))
                         name = f"{kind}_{sector}{k}_{'o' if space == engine.OCC else 'v'}_{pat}"
                         funcs.append(assemble_function(name, amp, 'res', _shape_of(out), st, out,
                                                        shape_source='t1_aa', accumulator='pacc'))
@@ -223,7 +264,7 @@ def dyson_functions(spec, log=None):
     for sp in (engine.OCC, engine.VIR):
         for sq in (engine.OCC, engine.VIR):
             out, terms = dyson.density_block(sp, sq, spec.bch, ranks)
-            st = spin_integration.integrate(terms, {out[0]: 'a', out[1]: 'a'})
+            st = spin_integration.integrate(terms, {out[0]: 'a', out[1]: 'a'}, merge=_merges(spec))
             name = f"dgamma_{'o' if sp == engine.OCC else 'v'}{'o' if sq == engine.OCC else 'v'}"
             funcs.append(assemble_function(name, amp, 'res', _shape_of(out), st, out, shape_source='t1_aa',
                                            accumulator='pacc'))

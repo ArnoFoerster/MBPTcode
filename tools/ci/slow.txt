@@ -62,13 +62,14 @@ pytest test_herzberg_teller.py
 pytest test_herzberg_teller_bse.py
 pytest test_hessian_frozen_pair_layout.py
 script test_imaginary_axis_gw.py
-pytest test_ip_ucc.py
-pytest test_ip_ucc_restricted.py
-pytest test_ip_ucc_pins.py
-pytest test_dyson_ucc.py  # ~9 min on a workstation with the modules generated (+~5 min to generate them)
-pytest test_dyson_ucc_pins.py
+pytest test_ip_ucc.py  # ~5 min on a workstation, most of it generating M=4
+pytest test_ip_ucc_restricted.py  # ~6 min; importing the restricted M=4 module peaks at ~4.5 GB
+pytest test_ip_ucc_pins.py  # ~12 min; ~4.5 GB peak (restricted M=4 module import)
+pytest test_dyson_ucc.py  # ~21 min on a workstation, generating the modules included (M=4: ~4 min)
+pytest test_dyson_ucc_pins.py  # ~20 min, most of it the four-commutator variant on Ne/aug-cc-pVDZ
 pytest test_ucc_folded.py
 pytest test_ip_ucc2.py
+pytest test_ip_ucc3.py  # ~14 min on a workstation (generation under a minute per spin form)
 pytest test_isdf_fock_partial.py
 pytest test_kernel_lockstep.py
 pytest test_mean_field_force_tiles.py

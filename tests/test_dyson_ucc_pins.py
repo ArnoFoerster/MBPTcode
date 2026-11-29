@@ -1,10 +1,11 @@
 """Dyson-UCC pins on Ne/aug-cc-pVDZ (1s frozen, exact integrals, restricted): a few ulp on the recording BLAS, the class
 bar of tests/pins.py on another, and the SupInf Dyson benchmark records to RECORD_BAR_EV.
 
-Variants: UCCSD with 2h1p + 2p1h satellites at two and at three nested commutators. Pinned: the 2p and 2s principal
+Variants: UCCSD with 2h1p + 2p1h satellites at two, three and four nested commutators. Pinned: the 2p and 2s principal
 IPs and the 3s electron affinity, Hartree (their pole strengths are stored beside them, not pinned: a Davidson
-eigenvector carries its residual, 1e-7). The records are the SupInf aug-cc-pVDZ Dyson-UCC
-runs, whose roots stop at Davidson residual 1e-5 (eigenvalue error about 1e-10 Ha), hence their bar.
+eigenvector carries its residual, 1e-7). The records are the SupInf aug-cc-pVDZ Dyson-UCC runs, whose roots stop at
+Davidson residual 1e-5 (eigenvalue error about 1e-10 Ha), hence their bar. Four commutators have no external record:
+their pin is this code's own (OWN_PINS), checked against the generated-vs-oracle test of test_dyson_ucc.py only.
 
 The pin file tests/data/dyson_ucc_pins.json is written by `record()` and names its BLAS.
 """
@@ -24,7 +25,9 @@ PIN_FILE = pathlib.Path(__file__).resolve().parent / 'data' / 'dyson_ucc_pins.js
 #: the SupInf records against the pins here (eV)
 RECORD_BAR_EV = 1e-6
 #: bch of the variants (satellites 2h1p + 2p1h)
-VARIANTS = {'dyson_m2_k2': 2, 'dyson_m3_k2': 3}
+VARIANTS = {'dyson_m2_k2': 2, 'dyson_m3_k2': 3, 'dyson_m4_k2': 4}
+#: variants pinned without an external record (own pin, no SupInf run)
+OWN_PINS = ('dyson_m4_k2',)
 #: SupInf aug-cc-pVDZ Dyson-UCC records (eV): 2p IP, 2s IP, 3s EA
 RECORDS_EV = {'dyson_m2_k2': (21.67852465305835, 49.08225149622597, -7.364035692067156),
               'dyson_m3_k2': (21.696837573556856, 49.111322327449955, -7.35790395659938)}
@@ -54,8 +57,8 @@ def record(path=PIN_FILE):
     """Write the pin file from this machine."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'w') as fh:
-        json.dump(dict(system='Ne', basis='aug-cc-pvdz', frozen_core=1, blas=blas_identity(), pins=compute()), fh,
-                  indent=1)
+        json.dump(dict(system='Ne', basis='aug-cc-pvdz', frozen_core=1, blas=blas_identity(), pins=compute(),
+                       own_pins=list(OWN_PINS)), fh, indent=1)
         fh.write('\n')
 
 
@@ -76,7 +79,11 @@ def test_pins_hold(computed, pins, name):
     assert_pin(computed[name]['roots'], pins[name]['roots'], blas, quantity='root', label=f'{name} roots')
 
 
-@pytest.mark.parametrize('name', list(VARIANTS))
+@pytest.mark.parametrize('name', list(RECORDS_EV))
 def test_supinf_records_reproduced(computed, name):
     for got, want in zip(computed[name]['roots'], RECORDS_EV[name]):
         assert abs(got * HARTREE_TO_EV - want) < RECORD_BAR_EV, (name, got * HARTREE_TO_EV - want)
+
+
+def test_every_variant_has_a_record_or_is_an_own_pin():
+    assert sorted(VARIANTS) == sorted(set(RECORDS_EV) | set(OWN_PINS)) and not set(RECORDS_EV) & set(OWN_PINS)

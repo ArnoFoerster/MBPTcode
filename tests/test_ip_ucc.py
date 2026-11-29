@@ -6,13 +6,13 @@ projective ground state and cation matrix without any generated code. Checked he
   * the oracle's exact transform e^{-sigma} H e^{sigma} over every ion class is unitarily equivalent to H: E_0 + IP
     is the full-CI cation energy for the oracle's sigma;
   * the generated equations at M = 2 and 3 nested commutators reproduce the oracle's E_0 and the 2p and 2s IPs,
-    cation spaces 1h + 2h1p and + 3h2p;
+    cation spaces 1h + 2h1p and + 3h2p, and at M = 4 on 1h + 2h1p (M >= 4 with 3h2p is not built);
   * the series in M converges to the exact exponential (3h2p);
   * the cation matrix is symmetric; dense and Davidson roots agree and stay in the hole's M_s sector;
   * an unconverged ground state or root is kept and flagged; inputs outside the method are refused.
 
 The same checks on water are in test_ip_ucc_water.py (heavy tier); the cache and the generator in test_ucc_cache.py.
-Every module the tests use is generated here (pure Python, about 90 s).
+Every module the tests use is generated here (pure Python, a few minutes, most of it M = 4).
 """
 import os
 import sys
@@ -37,8 +37,8 @@ HERMITIAN_TOL = 1e-12
 #: the exact transform over every class against full CI (Ha)
 FCI_TOL = 1e-9
 
-BCHS = (2, 3)
-KMAXES = (2, 3)
+#: (bch, kmax) of the generated variants
+VARIANTS = ((2, 2), (2, 3), (3, 2), (3, 3), (4, 2))
 
 
 def rhf(atom):
@@ -49,7 +49,7 @@ def rhf(atom):
 
 @pytest.fixture(scope='module', autouse=True)
 def generated():
-    GenerateUCC(*[UCCSpec(rank=2, bch=m, kmax=k) for m in BCHS for k in KMAXES], log=None)
+    GenerateUCC(*[UCCSpec(rank=2, bch=m, kmax=k) for m, k in VARIANTS], log=None)
 
 
 @pytest.fixture(scope='module')
@@ -74,12 +74,12 @@ def test_exact_transform_over_every_class_is_full_ci(neon):
         assert abs((e0 + ip) - (e0_fci + ip_fci)) < FCI_TOL
 
 
-@pytest.mark.parametrize('bch', BCHS)
+@pytest.mark.parametrize('bch', sorted({m for m, _ in VARIANTS}))
 def test_generated_equations_reproduce_the_oracle_neon(neon, bch):
     mf, oracle = neon
     e0 = oracle.solve_ground(bch)
     holes = [oracle.nocc - 1, 0]                               # 2p, 2s (spin-orbital = spatial index, alpha)
-    for kmax in KMAXES:
+    for kmax in [k for m, k in VARIANTS if m == bch]:
         ucc, ips = generated_ips(mf, bch, kmax, holes)
         assert abs(ucc.ground['e0'] - e0) < ORACLE_TOL
         for h, ip in zip(holes, ips):

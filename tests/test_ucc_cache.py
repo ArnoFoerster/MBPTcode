@@ -35,7 +35,8 @@ GENERATOR_SOURCES = [
     'src/SingleReference/CC/ucc/cache.py',       # spin_blocks fixes the restricted argument order and names
 ]
 #: GENERATOR_VERSION -> sha256 of GENERATOR_SOURCES (path, then bytes, in this order)
-SOURCE_DIGEST = {5: 'f8311cfe5eacda441a6253d7c47062f7b6d8bf1765d31815264243dcaa8532b5'}
+SOURCE_DIGEST = {5: 'f8311cfe5eacda441a6253d7c47062f7b6d8bf1765d31815264243dcaa8532b5',
+                 6: '062f4f2dcc837e3df1e8c95017c3246c6624d5515fb86071fc0956f618755692'}
 
 
 def generator_digest():
@@ -76,7 +77,8 @@ def test_cache_refuses_missing_and_stale_modules_and_rewrites_them():
 
 @pytest.mark.parametrize('bad', [dict(dyson=True), dict(dyson=True, spin='restricted', kmax=1), dict(dyson=1),
                                  dict(spin='unrestricted'), dict(sector='ea'), dict(bch=1),
-                                 dict(rank=0), dict(kmax=True)])
+                                 dict(rank=0), dict(kmax=True), dict(bch=4, kmax=3),
+                                 dict(bch=5, kmax=3, spin='restricted', dyson=True)])
 def test_variants_not_built_are_refused(bad):
     with pytest.raises(ValueError):
         UCCSpec(**dict(dict(rank=2, bch=2, kmax=2), **bad))
@@ -130,3 +132,31 @@ def test_sigma_functions_free_each_prefix_after_its_last_read():
             assert len(deleted.get(var, [])) == 1 and deleted[var][0] > max(reads, default=n), (function[:40], var)
             checked += 1
     assert checked
+
+
+def test_four_commutators_with_3h2p_are_refused_naming_the_cause():
+    with pytest.raises(ValueError, match='share almost no contraction prefixes'):
+        UCCSpec(rank=2, bch=4, kmax=3, spin='restricted')
+    UCCSpec(rank=2, bch=4, kmax=2, spin='restricted')
+
+
+@pytest.mark.parametrize('kind,a,b,cap', [('ground', 2, None, 2), ('ion', 1, 2, 2), ('ion', 2, 2, 1)])
+def test_order_pruning_equals_filtering_the_whole_element(kind, a, b, cap):
+    """Dropping terms above the order cap while the commutators are expanded keeps exactly the terms of the whole
+    element through that order (UCCSD, three commutators)."""
+    order = {'g': 1, 'f': 0, 't2': 1, 'l2': 1}
+    out = []
+    for pruned in (False, True):
+        labels = engine.Labels()
+        if kind == 'ground':
+            bra, _ = engine.ground_bra(a, labels)
+            ket = None
+        else:
+            bra, _ = engine.ip_bra(a, labels)
+            ket = engine.ip_ket(b, labels)
+        extra = dict(order_cap=cap, factor_order=order) if pruned else {}
+        terms = engine.hbar_element(bra, ket, 3, (2,), labels, set(labels.name), **extra)
+        if not pruned:
+            terms = [t for t in terms if engine.term_order(t, order) <= cap]
+        out.append(sorted(map(tuple, engine.to_strings(terms, labels, exact=True))))
+    assert out[0] == out[1] and out[0]

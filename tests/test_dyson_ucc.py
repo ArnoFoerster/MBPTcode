@@ -4,9 +4,10 @@ DysonOracle) and full CI.
   * The oracle's Dyson matrix with every satellite class and the exact transform has the full-CI spectrum of the
     (N+1) and (N-1) sectors on two-electron systems (H2/cc-pVDZ, LiH/6-31G with the 1s frozen), where projective UCCSD
     is exact: the construction (superoperator elements, orthogonalization, signs) is right.
-  * Ne/6-31G with the 1s frozen, UCCSD at two and three nested commutators with 2h1p + 2p1h and with + 3h2p + 3p2h:
-    with the oracle's amplitudes, every generated block (F, S, U) equals the oracle's element by element, the
-    satellite block (C+, C-) on random vectors, and the doublet Davidson roots are the oracle's dense ones.
+  * Ne/6-31G with the 1s frozen, UCCSD at two and three nested commutators with 2h1p + 2p1h and with + 3h2p + 3p2h,
+    and at four with 2h1p + 2p1h (merged restricted terms): with the oracle's amplitudes, every generated block
+    (F, S, U) equals the oracle's element by element, the satellite block (C+, C-) on random vectors, and the
+    doublet Davidson roots are the oracle's dense ones.
   * The Dyson matrix is symmetric; doublet relations (class 3 included) hold for the orbital-satellite rows and the
     matrix images of doublets; the doublet Davidson equals the dense roots and the dense branch.
   * Shortfalls are kept and flagged; inputs outside the method are refused.
@@ -42,7 +43,7 @@ DEGENERATE_HA = 1e-8
 #: pole strengths of a Davidson root (residual 1e-7) against a dense eigenvector
 Z_TOL = 1e-6
 
-VARIANTS = ((2, 2), (2, 3), (3, 2), (3, 3))
+VARIANTS = ((2, 2), (2, 3), (3, 2), (3, 3), (4, 2))
 
 
 def rhf(atom, basis):

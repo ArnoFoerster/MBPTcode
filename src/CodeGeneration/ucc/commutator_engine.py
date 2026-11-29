@@ -313,8 +313,22 @@ def merge(terms, L, free):
     return out
 
 
-def hbar_element(bra_ops, ket_term, M, ranks, L, free, log=None):
-    """<bra| Hbar_M |ket> as a list of fully contracted Terms (bra_ops: string of the bra, free labels)."""
+def term_order(term, factor_order):
+    """Perturbation order of a term: the sum of factor_order over its tensors (tensors not named there count 0)."""
+    return sum(factor_order.get(name, 0) for name, _ in term.tensors)
+
+
+def hbar_element(bra_ops, ket_term, M, ranks, L, free, log=None, order_cap=None, factor_order=None):
+    """<bra| Hbar_M |ket> as a list of fully contracted Terms (bra_ops: string of the bra, free labels).
+
+    order_cap: keep only terms of perturbation order <= order_cap, the order of a term being the sum of factor_order
+    {tensor name: order} over its tensors. Every contraction adds tensors of order >= 0, so an operator term above the
+    cap is dropped as soon as it appears, with the same result as filtering the finished element."""
+    if (order_cap is None) != (factor_order is None):
+        raise ValueError('order_cap and factor_order go together')
+
+    def within(terms):
+        return terms if order_cap is None else [t for t in terms if term_order(t, factor_order) <= order_cap]
     bra = Term(Fraction(1), [], bra_ops)
     # bra quasi-annihilators and ket quasi-creators per space
     bv = sum(1 for lab, c in bra_ops if L.space[lab] == VIR)
@@ -324,7 +338,7 @@ def hbar_element(bra_ops, ket_term, M, ranks, L, free, log=None):
     # final operator: bra = (cv, co) + direct bra-ket contractions (s_v, s_o), ket = (av, ao) + the same
     finals = {(bv - sv, bo - so, kv - sv, ko - so) for sv in range(min(bv, kv) + 1) for so in range(min(bo, ko) + 1)}
     keep = [reachable(finals, ranks, M - m) for m in range(M + 1)]
-    A = [t for t in hamiltonian(L) if counts(t, L) in keep[0]]
+    A = within([t for t in hamiltonian(L) if counts(t, L) in keep[0]])
     result = []
     for m in range(M + 1):
         if m:
@@ -333,7 +347,7 @@ def hbar_element(bra_ops, ket_term, M, ranks, L, free, log=None):
                 for n in ranks:
                     nxt += contract(O, amplitude('t', n, L), L, min_c=1)
                     nxt += contract(amplitude('l', n, L), O, L, min_c=1)
-            A = merge([t for t in nxt if counts(t, L) in keep[m]], L, free)
+            A = merge(within([t for t in nxt if counts(t, L) in keep[m]]), L, free)
         w = Fraction(1, factorial(m))
         for O in A:
             if counts(O, L) not in finals:
@@ -376,8 +390,9 @@ def ground_bra(n, L):
     return [(x, True) for x in occ] + [(x, False) for x in reversed(vir)], [L.name[x] for x in vir + occ]
 
 
-def to_strings(terms, L):
-    """pdaggerq-style term lists."""
+def to_strings(terms, L, exact=False):
+    """pdaggerq-style term lists; exact=True writes each coefficient as an exact fraction ('+1/24'), for the spin
+    integration (spin.py), which sums terms before it prints them."""
     out = []
     for t in terms:
         loc = {}
@@ -391,7 +406,8 @@ def to_strings(terms, L):
                 else:
                     loc[x] = f'e{len([1 for v in loc.values() if v[0] == "e"])}'
             return loc[x]
-        fac = [f'{float(t.coef):+.17g}']
+        c = Fraction(t.coef)
+        fac = [('+' if c >= 0 else '') + str(c) if exact else f'{float(t.coef):+.17g}']
         for name, ix in t.tensors:
             if name == 'g':
                 p, q, r, s = (nm(x) for x in ix)

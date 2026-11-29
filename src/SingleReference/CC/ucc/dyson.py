@@ -351,7 +351,11 @@ class DysonUCC:
 
     def ea(self, a):
         """(electron affinity E_0 - E_{N+1} in Hartree, pole strength) of virtual orbital a (active-space index, no <=
-        a < n): minus the principal root."""
+        a < n): minus the principal root.
+
+        Sign: positive for a bound anion (E_{N+1} below E_0), negative for an unbound N+1 state; a large negative
+        value (tens of eV) is an attachment root far above E_0, typically a continuum-like state of a diffuse basis,
+        not a root below E_0."""
         if not (isinstance(a, (int, np.integer)) and self.ham.no <= a < self.n):
             raise ValueError(f'a={a!r}: a virtual active orbital index in [{self.ham.no}, {self.n})')
         e, _, z = self.principal_root(a)

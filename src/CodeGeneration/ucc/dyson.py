@@ -19,6 +19,7 @@ from math import factorial
 
 from src.CodeGeneration.ucc import commutator_engine as engine
 from src.CodeGeneration.ucc.commutator_engine import OCC, VIR, Term
+from src.CodeGeneration.ucc.spin import MERGE_FROM_BCH
 
 #: name of the free orbital label of an orbital vector (srow, urow), by space; never a bra or summed label name
 ORBITAL_NAME = {OCC: 'k0', VIR: 'c0'}
@@ -84,7 +85,7 @@ def attachment_block(K, Lcls, M, ranks):
     L = engine.Labels()
     bra, out = ea_bra(K, L)
     terms = engine.hbar_element(bra, ea_ket(Lcls, L), M, ranks, L, set(L.name))
-    return out, engine.to_strings(terms, L)
+    return out, engine.to_strings(terms, L, exact=M >= MERGE_FROM_BCH)
 
 
 def orbital_row(kind, sector, space, K, M, ranks):
@@ -102,7 +103,7 @@ def orbital_row(kind, sector, space, K, M, ranks):
         if sector == 'ip':
             O = [Term(-t.coef, t.tensors, t.ops) for t in O]
     terms = operator_element(bra, O, M, ranks, L, set(L.name))
-    return [ORBITAL_NAME[space]] + out, engine.to_strings(terms, L)
+    return [ORBITAL_NAME[space]] + out, engine.to_strings(terms, L, exact=M >= MERGE_FROM_BCH)
 
 
 def density_block(sp, sq, M, ranks):
@@ -113,4 +114,4 @@ def density_block(sp, sq, M, ranks):
     p = L.new(sp, next(names[sp]))
     q = L.new(sq, next(names[sq]))
     terms = operator_element([], [Term(Fraction(1), [], [(p, True), (q, False)])], M, ranks, L, set(L.name))
-    return [L.name[p], L.name[q]], engine.to_strings(terms, L)
+    return [L.name[p], L.name[q]], engine.to_strings(terms, L, exact=M >= MERGE_FROM_BCH)

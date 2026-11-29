@@ -177,6 +177,7 @@ script test_numroc.py
 pytest test_one_property_helper.py
 pytest test_one_rate_table.py
 pytest test_rate_table_entries.py
+pytest test_vertical_layer.py
 pytest test_duschinsky_rates.py
 pytest test_optimize_refreeze.py
 pytest test_orbital_response_distributed.py
@@ -574,6 +575,7 @@ pytest test_u3_matrix_free_operator.py
 pytest test_u_isr_order_general.py
 pytest test_ucc_cache.py
 pytest test_ucc_spin_mirrors.py
+pytest test_ucc_spin_merge.py
 pytest test_ucc_pole_form.py
 pytest test_union_element_terms.py
 pytest test_generated_runtime_refusals.py

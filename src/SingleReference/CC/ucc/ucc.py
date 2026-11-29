@@ -23,8 +23,8 @@ spin='so' works in spin orbitals, laid out [occ_a, occ_b, vir_a, vir_b], and hol
 spin='restricted' works in the spin blocks of the closed-shell reference (cache.spin_blocks): the same equations
 integrated over spin, on spatial integrals, with the alpha-hole cation (M_s = -1/2); holes are spatial indices of
 the active occupied orbitals. Both give the same energies; at small bases the restricted path is the slower one,
-because the spin-integrated terms are not merged yet (many small contractions). frozen_core removes the lowest
-spatial orbitals, which enter only through the core Fock operator and the constant energy.
+because below four commutators the spin-integrated terms are not merged (many small contractions). frozen_core
+removes the lowest spatial orbitals, which enter only through the core Fock operator and the constant energy.
 """
 from itertools import combinations, permutations, product
 
@@ -189,6 +189,8 @@ class IPUCC:
     mf: the converged RHF. rank: cluster rank r. bch: nested commutators M. kmax: highest ion class K.
     dyson: the Dyson form (not built here, refused). spin: 'so' or 'restricted'. manifold: 'ip'.
     frozen_core: spatial orbitals left out of the correlation. numerics: the Numerics object (its `ucc` section).
+    Restricted spin at bch >= 4 runs merged equations that take each abab block equal to its spin flip
+    (t2_abab(a,b,i,j) = t2_abab(b,a,j,i)); the iteration keeps that symmetry, and it is not checked.
     """
 
     def __init__(self, mf, rank=2, bch=2, kmax=2, dyson=False, spin='so', manifold='ip', frozen_core=0,
@@ -202,7 +204,11 @@ class IPUCC:
         hamiltonian = RestrictedHamiltonian if self.restricted else SpinOrbitalHamiltonian
         self.ham = hamiltonian.from_mf(mf, frozen_core)
         self.frozen_core = frozen_core
-        no, nv = self.ham.no, self.ham.nv
+        self._layout()
+
+    def _layout(self):
+        """Amplitude and ion blocks of self.spec on self.ham, and an empty state."""
+        no, nv, kmax = self.ham.no, self.ham.nv, self.spec.kmax
         # amplitude blocks (rank n, spin pattern, antisymmetric groups); ion blocks (class k, pattern, packing).
         # Spin orbitals: one block per rank and class, pattern ''.
         if self.restricted:
@@ -223,7 +229,7 @@ class IPUCC:
 
     @property
     def ranks(self):
-        return tuple(range(1, self.spec.rank + 1))
+        return self.spec.ranks
 
     def amp_args(self, t):
         """(t blocks, l blocks, integrals, o, v), l = t^dagger in (occ.., vir..) order; the integrals are f, g in
@@ -303,11 +309,15 @@ class IPUCC:
         by_class = {l: [r[i] for i, (k, _, _) in enumerate(self.ion) if k == l] for l in range(1, kmax + 1)}
         out = []
         for i, (k, p, block) in enumerate(self.ion):
-            s = -self.ground['e0'] * r[i]
+            s = -self.class_energy(k) * r[i]
             for l in range(1, kmax + 1):
                 s = s + getattr(self.eqs, f'sigma{k}{l}{self._suffix(p)}')(*by_class[l], *self._args, self._inter)
             out.append(block.pack(s))
         return np.concatenate(out)
+
+    def class_energy(self, k):
+        """E_0 subtracted from the diagonal block of ion class k (the same for every class here)."""
+        return self.ground['e0']
 
     def diagonal(self):
         """Zeroth-order diagonal: sum eps_a - sum eps_i of every ion determinant."""

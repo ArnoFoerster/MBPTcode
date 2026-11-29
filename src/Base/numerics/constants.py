@@ -3490,3 +3490,14 @@ UCC_FOLD_POLE_MERGE_TOL = 1e-12
 # A diagonal root holding less than UCC_FOLD_DIAG_Z_MIN of its orbital after the window is searched sends the search to
 # every interval between the poles, and is flagged if no heavier root is found there.
 UCC_FOLD_DIAG_Z_MIN = 0.5
+
+# The +T / CC3 vertical layer of the rate table (`photophysics.vertical_layer`): a correction record belongs to a
+# CC2 point when the atoms agree and every coordinate agrees within VERTICAL_LAYER_GEOMETRY_TOL_BOHR in the same frame
+# (the record's geometry is the point's own, written at 1e-12 Angstrom; no superposition); the record's own CC2
+# energies (E_0 and every omega) must equal the point's within VERTICAL_LAYER_CC2_MATCH_TOL Hartree (the runner's CC2
+# roots equal the rate layer's CC2 to 3e-10 Ha, its ground state to 1e-13): a record of another basis, frozen core,
+# auxiliary basis or root order, or a stale one, misses that by far more. The geometry hash rounds the coordinates to
+# VERTICAL_LAYER_HASH_DECIMALS decimals of a Bohr.
+VERTICAL_LAYER_GEOMETRY_TOL_BOHR = 1e-8
+VERTICAL_LAYER_CC2_MATCH_TOL = 1e-6
+VERTICAL_LAYER_HASH_DECIMALS = 8

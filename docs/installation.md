@@ -136,14 +136,26 @@ equations in the spin blocks of the closed-shell reference, with the same
 energies and a smaller cation space; its holes are spatial orbital indices.
 `src/SingleReference/CC/ucc/presets.py` names the members of the ladder
 (`ip_ucc_preset(mf, 'qucc')` is UCCSD with two commutators, `'ucc2'` is IP-UCC2,
-`src/SingleReference/CC/ucc/ucc2.py`, which needs no generated code).
+`src/SingleReference/CC/ucc/ucc2.py`, which needs no generated code, and
+`'ucc3'` is IP-UCC3, `src/SingleReference/CC/ucc/ucc3.py`, exact through fourth
+order, from `GenerateUCC(UCCSpec(rank=3, bch=4, kmax=3, spin='restricted',
+truncation='ucc3'))`, 40 s on a workstation with two threads).
 The Dyson form (`src/SingleReference/CC/ucc/dyson.py`, `DysonUCC`) adds the
 electron-attachment satellites and gives IPs and electron affinities from one
-matrix; it reads the restricted module and a Dyson module of the same variant,
+matrix (`ea(a)` returns E_0 - E_{N+1}: positive for a bound anion, negative
+for an unbound attachment state above E_0); it reads the restricted module and
+a Dyson module of the same variant,
 `GenerateUCC(UCCSpec(rank=2, bch=2, kmax=2, spin='restricted'),
 UCCSpec(rank=2, bch=2, kmax=2, spin='restricted', dyson=True))`.
 `src/SingleReference/CC/ucc/folded.py` folds either matrix onto the orbitals,
 the self-energy in pole form.
+Four or more nested commutators (`bch >= 4`) are built with 1h + 2h1p only
+(`kmax=2`); `kmax=3` is refused there, because the 3h2p blocks would need
+intermediates shared across their amplitude chains, which the generator does
+not build yet. At four commutators the restricted module is about 40 MB of
+generated Python (about 2.5 minutes to generate); importing it compiles the
+code and peaks at about 4.5 GB of memory, more than any array of a small
+molecule needs.
 
 The generator tests skip when pdaggerq is missing. The diagram engine
 (`src/CodeGeneration/diagrammatic`) and the QDPT generator also need `networkx`
