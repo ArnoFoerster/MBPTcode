@@ -11,7 +11,9 @@ pin recorded on one machine moves on another. Both are read from max_memory
 
 Water/cc-pVDZ Hartree-Fock on the G1 grid, the core guess: J and K of two
 fresh handles, one built while the process reports almost nothing free and one
-while it reports far more than max_memory, are the same bits.
+while it reports far more than max_memory, take the same z mode and row block,
+and agree to well below any real change of arithmetic (threaded integrals
+are not bit-reproducible, so J and K are compared to a tolerance).
 """
 import numpy as np
 import pytest
@@ -36,9 +38,16 @@ def jk_with_free(monkeypatch, free_mb):
     return vj, vk, with_df._resolve_z_mode(), with_df._block()
 
 
+# Threaded pyscf integrals may differ in the last bit between two builds of
+# the same input (|J|, |K| ~ 10-20 here, observed spread ~1e-13), so J and K
+# are compared to a tolerance far above that noise. The choice of arithmetic
+# itself (z mode, row block) is still compared exactly.
+JK_ATOL = 1e-10
+
+
 def test_free_memory_does_not_choose_the_arithmetic(monkeypatch):
     scarce = jk_with_free(monkeypatch, 1.0)
     ample = jk_with_free(monkeypatch, 1e7)
     assert scarce[2:] == ample[2:], (scarce[2:], ample[2:])
-    assert np.array_equal(scarce[0], ample[0])
-    assert np.array_equal(scarce[1], ample[1])
+    np.testing.assert_allclose(scarce[0], ample[0], rtol=0, atol=JK_ATOL)
+    np.testing.assert_allclose(scarce[1], ample[1], rtol=0, atol=JK_ATOL)
