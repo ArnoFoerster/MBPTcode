@@ -25,6 +25,9 @@ evaluations are compared on an anchored bar. On the row fit (`fit='rows'`) the
 rows are the fit's own and no rank forms the fit whole; the force is then
 the derivative of that fit's estimator (`FrozenFactorization`).
 """
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
 
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting, rpa_counts
@@ -43,10 +46,39 @@ from src.Base.geometry.geometry import molecule_at
 from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
                                             OrbitalCapture)
 from src.gradients.mean_field_response import relaxed_multiplier
-from src.gradients.rpa.exchange_double_counting import exx_double_counting_Y
+from src.gradients.rpa.exchange_double_counting import (
+    exx_double_counting_skeleton, exx_double_counting_Y,
+    reference_skeleton_force, reference_skeleton_refusal)
 from src.gradients.rpa.solvated_energy import fold_bar_to_gauge
 from src.gradients.rpa.space_time_adjoint import rpa_energy_and_adjoint
 from src.gradients.surface import PotentialEnergySurface
+
+
+@dataclass
+class GroundAdjoints:
+    """E_c^dRPA's adjoints at one geometry, the inputs of its nuclear
+    assembly (`RPAGroundStateChain.correlation_adjoints`): on the orbital
+    energies, the factors X_mo and D, the double-counting term's
+    orbital-rotation gradient, the fold's bars on the dressed metric, and
+    what they were taken on (the mean field, the environment of the
+    dressed gauge, the auxiliary molecule, grid and X_mo of the
+    factorization), and the multiplier a relaxed density of E_c solved on
+    that mean field, if one did."""
+    mf: Any
+    e_c: float
+    eps_bar: Any
+    x_bar: Any
+    d_bar: Any
+    y_extra: Any
+    root_bar: Any
+    kernel_bar: Any
+    environment: Any
+    auxmol: Any
+    crd: Any
+    x_mo: Any
+    #: The multiplier a relaxed density of E_c solved on `mf`
+    #: (`correlation_density`), or None.
+    multiplier: Any = None
 
 
 class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
@@ -196,37 +228,74 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
 
     def correlation_gradient(self, mol=None, mf=None):
         """(dE_c/dR, E_c, diagnostics). Nothing larger than three-index."""
-        self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
-        self.flag_scf_quality(mf, 'correlation_gradient')
-        (e_c, eps_bar, x_bar, d_bar, fold_bar), (auxmol, crd, x_mo) = (
-            self._forward(mol, mf, True))
-        # THE EXACT-EXCHANGE / DOUBLE-COUNTING TERM RIDES ALONG. E_0 is
-        # E_HF + E_c^dRPA whatever the starting point, so on a Kohn-Sham
-        # reference the surface carries E_x^exact - E_xc as well. Its Y joins
-        # the Lagrangian BEFORE the multiplier solve because it shares Lambda,
-        # and its skeleton is added to the orbital branch -- the hooks
-        # `nuclear_gradient` documents for exactly this. On Hartree-Fock both
-        # are identically zero and the gradient is bitwise what it always was.
+        a = self.correlation_adjoints(mol, mf)
         if getattr(getattr(self, '_orbital_capture', None), 'density_only',
                    False):
             # a relaxed density reads the orbital response alone: the
             # skeleton (four-centre derivative exchange) is the force's
-            y_extra, g_extra = exx_double_counting_Y(mf, self.nocc), None
+            y_extra, g_extra = a.y_extra, None
         else:
-            y_extra, g_extra = self.kohn_sham_gradient_correction(mol, mf)
-        # THE FOLD'S OWN ADJOINTS. N = R^-1 vtilde R^-1 is not a function of the
-        # factors, so its adjoint leaves the frequency loop separately and lands
-        # on the dressed metric: on the root R, which D reads too, and on vtilde,
-        # which it does not. Both are None unless the fold is active.
-        root_bar, kernel_bar = fold_bar_to_gauge(auxmol,
-                                                 self.environment_at(mol),
+            with self.phase('ground_exx_skeleton'):
+                y_extra, g_extra = self.kohn_sham_gradient_correction(mol, mf)
+        with self.phase('ground_assembly'):
+            grad, diags = self.nuclear_gradient(
+                mol, mf, a.auxmol, a.crd, a.x_mo, a.eps_bar, a.x_bar, a.d_bar,
+                y_extra=y_extra, g_extra=g_extra,
+                root_bar=a.root_bar, kernel_bar=a.kernel_bar)
+        return grad, a.e_c, dict(diags, e_c=a.e_c)
+
+    def correlation_adjoints(self, mol, mf):
+        """The `GroundAdjoints` of E_c^dRPA at (mol, mf): everything
+        `correlation_gradient` hands its nuclear assembly but the
+        double-counting skeleton. They are linear inputs of that assembly,
+        so another target's assembly on the same factorization and mean
+        field may carry them (`ExcitedStateChain.excitation_gradient(
+        riding=)`), one multiplier solve and one fit adjoint for both.
+
+        THE EXACT-EXCHANGE / DOUBLE-COUNTING TERM RIDES ALONG. E_0 is
+        E_HF + E_c^dRPA whatever the starting point, so on a Kohn-Sham
+        reference the surface carries E_x^exact - E_xc as well. Its Y joins
+        the Lagrangian BEFORE the multiplier solve because it shares Lambda
+        (`y_extra`); its skeleton is the caller's (`correlation_gradient`, or
+        `reference_force`, which takes it together with the mean field's).
+        On Hartree-Fock both are identically zero.
+
+        THE FOLD'S OWN ADJOINTS. N = R^-1 vtilde R^-1 is not a function of
+        the factors, so its adjoint leaves the frequency loop separately and
+        lands on the dressed metric: on the root R, which D reads too, and on
+        vtilde, which it does not (`root_bar`, `kernel_bar`, None unless the
+        fold is active)."""
+        self.require_differentiable_environment()
+        self.flag_scf_quality(mf, 'correlation_gradient')
+        with self.phase('ground_forward'):
+            (e_c, eps_bar, x_bar, d_bar, fold_bar), (auxmol, crd, x_mo) = (
+                self._forward(mol, mf, True))
+        environment = self.environment_at(mol)
+        root_bar, kernel_bar = fold_bar_to_gauge(auxmol, environment,
                                                  fold_bar)
-        grad, diags = self.nuclear_gradient(
-            mol, mf, auxmol, crd, x_mo, eps_bar, x_bar, d_bar,
-            y_extra=y_extra, g_extra=g_extra,
-            root_bar=root_bar, kernel_bar=kernel_bar)
-        return grad, float(e_c), dict(diags, e_c=float(e_c))
+        held = getattr(self, '_density_multiplier', None)
+        return GroundAdjoints(
+            multiplier=held if held is not None and held.mf is mf else None,
+            mf=mf, e_c=float(e_c), eps_bar=eps_bar, x_bar=x_bar, d_bar=d_bar,
+            y_extra=exx_double_counting_Y(mf, self.nocc), root_bar=root_bar,
+            kernel_bar=kernel_bar, environment=environment, auxmol=auxmol,
+            crd=crd, x_mo=x_mo)
+
+    def reference_force(self, mf):
+        """d E_HF[D]/dR at fixed coefficients, D this mean field's density:
+        the part of dE_0/dR outside the Lagrangian, which `total_gradient`
+        takes as `mean_field_gradient(mf)` plus the double-counting skeleton
+        (`exx_double_counting_skeleton`, skel(HF) - skel(KS)). The KS members
+        cancel, so on a mean field the collapse covers
+        (`exchange_double_counting.reference_skeleton_refusal`) it is ONE
+        Hartree-Fock skeleton on the Kohn-Sham orbitals, with no xc grid term
+        at all; elsewhere the two of today. Rank 0's on every rank."""
+        self.require_scf_quality(mf, 'mean_field_gradient')
+        if reference_skeleton_refusal(mf) is None:
+            return np.asarray(reference_skeleton_force(mf, numerics=self.settings))
+        return (self.mean_field_gradient(mf)
+                + exx_double_counting_skeleton(mf, mf.mol))
 
     def correlation_density(self, mol=None, mf=None):
         """(D, E_c): D = d(E_0 - E_ref)/dh in the AO basis (spin-summed, nao^2): the
@@ -257,28 +326,40 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
                                            Y_extra=sum(y for _, y in capture),
                                            environment=False,
                                            numerics=self.settings)
+        # a force of E_0 + Omega on this mean field sums it with the
+        # excitation's held solve instead of solving (`SummedMultiplier`)
+        self._density_multiplier = solved
         C = np.asarray(mf.mo_coeff, float)
         return C @ (gamma + solved.lam) @ C.T, float(e_c)
 
     def total_gradient(self, mol=None, mf=None):
-        """(dE/dR, E, diagnostics): the mean field's own gradient plus dE_c/dR.
+        """(dE/dR, E, diagnostics): d E_HF[D]/dR at fixed coefficients
+        (`reference_force`) plus dE_c/dR with its orbital response.
 
         A density-fitted reference gets pyscf's density-fitted gradient,
         auxiliary-basis response included, so E_HF and its derivative are the
         same functional.
         """
         mol, mf = self.mean_field(mol, mf)
-        g_c, e_c, diags = self.correlation_gradient(mol, mf)
-        # paired with the double-counting skeleton by `mean_field_gradient`:
-        # the two are differenced, so the grid response cannot go on one alone
-        g_0 = self.mean_field_gradient(mf)
+        a = self.correlation_adjoints(mol, mf)
+        with self.phase('ground_assembly'):
+            g_c, diags = self.nuclear_gradient(
+                mol, mf, a.auxmol, a.crd, a.x_mo, a.eps_bar, a.x_bar, a.d_bar,
+                y_extra=a.y_extra, root_bar=a.root_bar,
+                kernel_bar=a.kernel_bar)
+        with self.phase('ground_reference_force'):
+            g_0 = self.reference_force(mf)
+        e_0, record = self.ground_record(mol, mf, a.e_c)
+        return g_0 + g_c, e_0, dict(diags, **record)
+
+    def ground_record(self, mol, mf, e_c):
+        """(E_0, the force record's ground-state fields) at (mol, mf) with
+        E_c = e_c: E_c, the mean field's energy, E_HF and the terms of E_0."""
         e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf, mol,
                                  e_corr=e_c)
         e_hf = e0.terms['E_ref'] + e0.terms['E_x^HF - E_xc']
-        diags = dict(diags, e_scf=mf.e_tot, e_hf=e_hf, e0_terms=e0.terms,
-                     grad_scf_max=float(np.abs(g_0).max()),
-                     grad_corr_max=float(np.abs(g_c).max()))
-        return g_0 + g_c, e0.total, diags
+        return e0.total, dict(e_c=float(e_c), e_scf=mf.e_tot, e_hf=e_hf,
+                              e0_terms=e0.terms)
 
     # ------------------------------------------- the potential-energy surface
     def total_energy(self, mol=None, mf=None):

@@ -2422,6 +2422,49 @@ FOV_MODES = ('none', 'rotated')
 
 STATIC_UPDATES = ('none', 'dlin', 'dyson')
 
+# The grid subspace of the space-time BSE (`IsdfNumerics.subspace`,
+# `LinearResponse.space_time_subspace`): the Casida problem projected on the
+# pair products u_P(ia) = X_Pi X_Pa of orbitals on space-time points
+# P = (r, tau), X_Pi = phi_i(r) e^{e_i tau}, X_Pa = phi_a(r) e^{-e_a tau}.
+# ST_SUBSPACE_RATIO is the number of space-time vectors per orbital before the
+# dependent ones are dropped (ratio n / len(taus) spatial points of the ISDF
+# grid, each at every tau); at 20 about 13 n of them stay, and the HOMO and
+# LUMO of octane (cc-pVDZ, GWGammaInf at HF with BSE screening) lie within
+# 0.05 meV of the full Casida problem. ST_SUBSPACE_TAUS are the tau values in
+# units of 1 / (e_LUMO - e_HOMO).
+ST_SUBSPACE_RATIO = 20.0
+
+ST_SUBSPACE_TAUS = (0.0, 0.5, 1.0, 2.0, 4.0)
+
+# The dependent vectors are dropped twice: a pivoted Cholesky factorization of
+# the metric S = (Xo Xo^T) o (Xv Xv^T) stops at ST_SUBSPACE_PRUNE_TOL times its
+# largest diagonal, and the eigenvectors of the kept metric below
+# ST_SUBSPACE_METRIC_TOL times its largest eigenvalue are left out of the
+# orthonormal basis (a Cholesky factor of a nearly singular S would amplify the
+# near dependence; at 1e-10 instead of 1e-14 the lowest exciton of ethane moved
+# by 1.2 eV with every grid point kept).
+ST_SUBSPACE_PRUNE_TOL = 1e-12
+
+ST_SUBSPACE_METRIC_TOL = 1e-14
+
+# Precision of the W^1/2-dressed three-index tensor and of the exchange rows of
+# the subspace build: 'double', or 'single' (half the memory of the tensor,
+# quasiparticle energies moved by a few 1e-5 meV on octane); the metric, the
+# Hartree rows, the closing products and the solve stay in double.
+ST_SUBSPACE_PRECISIONS = ('double', 'single')
+
+# The spatial points are the pivots of a column-pivoted QR of a random sketch of
+# the pair vectors weighted by 1/Delta_ia^2 (Delta^-2 = sum_k w_k tau_k
+# e^{-Delta tau_k} on the minimax time grid of ST_SUBSPACE_SKETCH_NODES nodes),
+# ST_SUBSPACE_SKETCH_OVERSAMPLE columns per point, drawn from the generator
+# seeded with ST_SUBSPACE_SKETCH_SEED, so the same molecule picks the same
+# points on every run.
+ST_SUBSPACE_SKETCH_NODES = 8
+
+ST_SUBSPACE_SKETCH_OVERSAMPLE = 1.25
+
+ST_SUBSPACE_SKETCH_SEED = 7
+
 # The Newton steps a group that stopped above QP_SUBSPACE_TOL takes once more
 # to report how far it is from self-consistency (the size of that step, Ha).
 QP_SUBSPACE_PROBE_STEPS = 1
@@ -3196,7 +3239,7 @@ SOLVATION_LOOP_STALL_CYCLES = 8
 SOLVATION_LOOP_DAMPING = 0.5
 # The response of a ground state's solvation loop to a fixed operator h,
 # Tr[h dD_0/dR] (src.environments.solvation_loop.loop_response_by_difference,
-# any ground state without an analytic response, B122b), is the five-point
+# any ground state without an analytic response), is the five-point
 # difference in lambda of the force of G_eq(S0) with lambda h added to the
 # core Hamiltonian, at +-lambda and +-2 lambda, lambda set so that
 # max |lambda h| is this (Ha). Water cc-pVDZ in toluene, HF S0 against its

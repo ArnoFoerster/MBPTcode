@@ -194,6 +194,8 @@ def gwbse_model(chain):
     model.spin, model.state, model.chain = 'singlet', 1, chain
     model._owns_chain, model._handover, model._absorbed = False, None, ()
     model._first, model._last = (np.zeros(1), 0.0), 'x'
+    # E_0 is E_KS: no dRPA ground chain to drop with the excited one
+    model.ground, model.ground_chain, model._owns_ground = 'dft', None, True
     return model
 
 

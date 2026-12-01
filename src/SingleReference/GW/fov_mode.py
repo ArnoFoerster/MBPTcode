@@ -73,7 +73,8 @@ from src.SingleReference.GW.density_matrix import (casida_density_blocks,
                                                    static_ov_term_unrelaxed)
 from src.SingleReference.GW.imaginary_axis import self_energy_matrix_imaginary_axis
 from src.SingleReference.GW.space_time import self_energy_matrix_space_time
-from src.SingleReference.GW.self_energy import get_method_info, pole_sum_terms
+from src.SingleReference.GW.self_energy import (get_method_info, pole_positions,
+                                                 pole_sum_terms)
 from src.SingleReference.common.mean_field_operators import (hartree_fock_operator,
                                                               mean_field_static_operator)
 from src.Solvers.qp_equation import solve_window_qp
@@ -211,8 +212,7 @@ class CasidaWindowSigma:
             view, mol, nocc, method, polarizability, df, tda)
         # restricted: the spin factor 2, as `SelfEnergySolver._spin`
         terms, self.weights = pole_sum_terms(mode, chi_a, chi_b, omega, chi_b_t, omega_t)
-        sign = np.where(np.arange(len(e)) < nocc, 1.0, -1.0)
-        self.terms = [(left, right, (e[None, :] - sign[None, :] * om[:, None]).ravel())
+        self.terms = [(left, right, pole_positions(e, nocc, om))
                       for left, right, om in terms]
         self.omega, self.chi_a, self.chi_b = omega, chi_a, chi_b
         self.e, self.nocc = e, nocc

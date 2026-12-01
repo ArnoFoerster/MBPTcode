@@ -1,5 +1,5 @@
 """A composed surface (E_0^dRPA + Omega, `RPABSESurface`) answers what a walk
-asks about the state it follows with its excited half's answers (B122c):
+asks about the state it follows with its excited half's answers:
 the quasiparticle branches switched or lost at a trial, the flags at a
 converged or non-finite geometry and the root-following record. Before, it
 answered the base class's [] and a walk on the dRPA ground state kept a
@@ -14,11 +14,21 @@ demotions, no refusal, the walk stalled).
      switch the excited half made to a quasiparticle stands on the composed
      surface, as on the half alone, and is recorded; before, the composed
      surface named no switch there and the walk ended.
+  4. a refreeze keeps the state the walk followed: the rebuilt excited half
+     takes the root it followed at the new geometry (`followed_root`, its
+     index there, which can differ from the one it started on) and the
+     rebuilt surface takes that half's state and spin. Before, the old
+     surface's state was passed beside it and refused (ozone T1 followed on
+     root 2, whose index at the minimum was 0: the walk converged and its
+     refreeze raised).
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from src.Base.numerical_flags import flag
+from src.gradients.gwbse import rpa_bse_surface
 from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
 from src.gradients.surface import protocol_member
 from src.properties import optimize
@@ -88,3 +98,53 @@ def test_a_switch_at_the_rebuilt_geometry_stands_on_the_composed_surface(monkeyp
                                          stood=stood)
     assert e == -1.0
     assert stood == Half().qp_switches_at(None)
+
+
+class Refrozen:
+    """A half as `refreeze` returns it: on the root it followed at `mol`."""
+
+    def __init__(self, state, spin, factorization=None):
+        self.state, self.spin, self.factorization = state, spin, factorization
+
+
+class Ground(Refrozen):
+    def __init__(self):
+        super().__init__(None, None, SimpleNamespace(rebuilt_at=lambda mol: 'new'))
+        self.mf0 = 'mf at mol'
+
+    def mean_field(self, mol, mf=None):
+        return mol, 'walked mf'
+
+    def refreeze(self, mol, factorization=None, mf=None):
+        out = Refrozen(None, None, factorization)
+        out.mf0 = 'mf at mol'
+        return out
+
+
+class Excited(Refrozen):
+    """An excited half on root 2 whose followed root at the new geometry has
+    index `there`."""
+
+    def __init__(self, there, spin='triplet'):
+        super().__init__(2, spin)
+        self.there = there
+
+    def refreeze(self, mol, factorization=None, mf=None, walked=None):
+        assert (factorization, mf, walked) == ('new', 'mf at mol', 'walked mf')
+        return Refrozen(self.there, self.spin, factorization)
+
+
+@pytest.mark.parametrize('there', [2, 0])
+def test_a_refreeze_keeps_the_followed_state(monkeypatch, there):
+    monkeypatch.setattr(rpa_bse_surface, '_halves',
+                        lambda mol, scf, mf, env, num, ground, excited, fac:
+                        (None, fac, ground))
+    monkeypatch.setattr(rpa_bse_surface, 'require_one_numerics',
+                        lambda ground, excited: None)
+    surface = object.__new__(RPABSESurface)
+    surface.mol0, surface._scf = 'mol0', None
+    surface.ground, surface.excited = Ground(), Excited(there)
+    assert (surface.state, surface.spin) == (2, 'triplet')
+    out = surface.refreeze('mol')
+    assert out.excited.factorization == out.ground.factorization == 'new'
+    assert (out.state, out.spin) == (there, 'triplet')

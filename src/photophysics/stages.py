@@ -291,9 +291,12 @@ STAGE_ORDER = ('s0', 'hess', 'vert', 's1', 't1', 'vib', 'rate')
 #: The parts of an excited-state evaluation the log announces as they start
 #: and end (`timing.announce_stages`): the loop's SCF, the chain's
 #: factorization, the factors at a geometry, the static screening, the
-#: quasiparticle set and the Casida (BSE) solve.
+#: quasiparticle set and the Casida (BSE) solve; on a dRPA ground state its
+#: force's parts (`RPAGroundStateChain.total_gradient`): its forward, its
+#: nuclear assembly (where it has its own) and its reference skeleton.
 PROGRESS_STAGES = ('loop_scf', 'chain_factorization', 't_factors',
-                   't_screening', 't_qp', 't_casida')
+                   't_screening', 't_qp', 't_casida', 'ground_forward',
+                   'ground_assembly', 'ground_reference_force')
 #: The stages whose geometry the ISDF-vs-DF acceptance check reads.
 CHECKED_STAGES = ('vert', 's1', 't1')
 

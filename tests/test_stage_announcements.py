@@ -65,4 +65,5 @@ def test_none_stops_the_announcements():
 def test_the_driver_announces_the_excited_state_parts():
     assert set(photophysics_stages.PROGRESS_STAGES) == {
         'loop_scf', 'chain_factorization', 't_factors', 't_screening', 't_qp',
-        't_casida'}
+        't_casida', 'ground_forward', 'ground_assembly',
+        'ground_reference_force'}

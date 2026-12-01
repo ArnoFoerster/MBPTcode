@@ -128,9 +128,9 @@ FD_COMPONENTS = ((2, 1), (0, 2), (3, 2))
 #: roots more than one reassociation of the fit does.
 GATE_BSE_CONV_TOL = 1e-9
 #: The whole-array gathers of one composed force on the row fit: the
-#: whole-fit chain's, less the X_mo of its two nuclear assemblies, which
-#: stream X_mo by tiles instead (`orbital_rotation_rows`).
-ROW_FIT_GATHERS = dict(COMPOSED_GATHERS, X_mo=COMPOSED_GATHERS['X_mo'] - 2)
+#: whole-fit chain's, less the X_mo of its one nuclear assembly, which
+#: streams X_mo by tiles instead (`orbital_rotation_rows`).
+ROW_FIT_GATHERS = dict(COMPOSED_GATHERS, X_mo=COMPOSED_GATHERS['X_mo'] - 1)
 
 
 def molecule(atom):
@@ -575,7 +575,11 @@ def test_state_pair_on_the_row_fit(size, monkeypatch):
         assert rows[r]['gathers'] == ROW_FIT_GATHERS
         assert whole[r]['gathers'] == COMPOSED_GATHERS
         scans = rows[r]['scans']
-        assert min(rows[r]['forces_scanned']) >= 2, rows[r]['forces_scanned']
+        # the ground's adjoints ride the excited half's assemblies; its own
+        # runs for the dRPA force alone
+        ground_scans, excited_scans = rows[r]['forces_scanned']
+        assert ground_scans >= 1 and excited_scans >= 2, (
+            rows[r]['forces_scanned'])
         assert len(scans) >= 10 and all(s == ([], []) for s in scans), (
             f'rank {r} of {size}: {[s for s in scans if s != ([], [])]}')
 

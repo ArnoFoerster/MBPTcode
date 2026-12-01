@@ -38,7 +38,7 @@ excited root, and moves with `at`; the reference's is its surface
 keys nothing to orbitals, so its loop may start from no charges. The
 response of S0's loop on E_0^dRPA (`loop_response`, the force of G_neq) is
 the five-point difference in lambda of the force of G_eq(S0) with lambda h
-in its core Hamiltonian (B122b; module docstring, The response of S0's
+in its core Hamiltonian (module docstring, The response of S0's
 loop).
 
 The response of S0's loop. The force of G_neq(X | S0)
@@ -171,6 +171,7 @@ from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
 from src.gradients.surface import composed_force, followed_root
+from src.gradients.gwbse.rpa_bse_surface import drpa_state_force
 
 
 
@@ -543,14 +544,19 @@ class GWBSEState:
         force (`mean_field_force`) on the mean field this call handed the chain
         (`HFState.force` would converge it once more), plus dOmega/dR."""
         r = self(h, e)
-        if self.ground == 'rpa':
-            # the mean field's own force plus dE_c/dR (and the KS
-            # double-counting term), in the charges held
+        if self.ground == 'rpa' and self.spin is not None:
+            # E_0 + Omega in the charges held, as one Lagrangian where it is
+            # defined (`rpa_bse_surface.drpa_state_force`)
+            F = np.asarray(drpa_state_force(self.ground_chain, self.chain,
+                                            self.mol, self.mf)[0], float)
+        elif self.ground == 'rpa':
+            # E_HF's coefficient-fixed derivative plus dE_c/dR, in the
+            # charges held
             F = np.asarray(self.ground_chain.total_gradient(self.mol, self.mf)[0],
                            float)
         else:
             F = np.asarray(mean_field_force(self.mf, self.numerics), float)
-        if self.spin is not None:
+        if self.spin is not None and self.ground != 'rpa':
             F = composed_force((F, self.mf.e_tot, {}),
                                self.chain.excitation_gradient(self.mol,
                                                               self.mf))[0]

@@ -102,11 +102,12 @@ H2O = WATER_ROUNDED
 #: on its own, away from the reference's cached rows.
 H2O_DISPLACED = 'O 0 0 0.117; H 0 0.787 -0.468; H 0 -0.757 -0.468'
 #: What one composed force at a displaced geometry gathers, by name: the dRPA
-#: sweep X_mo + D and its assembly X_mo; the Davidson D + X_o, the BSE cache
-#: X_mo + D, its adjoint X_mo + D and the excited assembly X_mo. The static
-#: W, its chi0 adjoint, the quasiparticle solve and its adjoint read the grid
-#: tiles and gather none.
-COMPOSED_GATHERS = {'X_mo': 5, 'D': 4, 'X_o': 1}
+#: sweep X_mo + D; the Davidson D + X_o, the BSE cache X_mo + D, its adjoint
+#: X_mo + D and the ONE nuclear assembly's X_mo, which E_c's adjoints ride
+#: (`rpa_bse_surface.single_lagrangian_force`). The static W, its chi0
+#: adjoint, the quasiparticle solve and its adjoint read the grid tiles and
+#: gather none.
+COMPOSED_GATHERS = {'X_mo': 4, 'D': 4, 'X_o': 1}
 
 
 def chain_scf(mol):

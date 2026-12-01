@@ -20,6 +20,10 @@ walk recipe's one realization choice.
     ignored there with a note and required only by isdf, a declaration
     naming a level is refused, so is the ISDF-vs-DF check, and the run's
     header and memory estimate name the density-fitted factor, not a grid;
+  * a density-fitted realization on the dRPA ground state (--ground rpa) is
+    refused at declaration with a message that names --ground dft, the dRPA
+    surface existing on the separable chain only, and so is one that names
+    no --ground (the default E_0 is dRPA); --ground dft declares;
   * the help text says df_tau exists to benchmark ISDF.
 """
 from dataclasses import replace
@@ -129,3 +133,18 @@ def test_the_help_says_what_df_tau_is_for():
 def test_chi0_summed_in_frequency_is_closed(recipe):
     with pytest.raises(DeclarationRefused, match="realization 'df_tau'"):
         declared(*recipe, '--realization', 'df')
+
+
+@pytest.mark.parametrize('recipe', [('--recipe', 'walk'),
+                                    ('--recipe', 'none', '--scf', 'df')])
+def test_a_density_fitted_run_on_the_drpa_ground_state_is_refused(recipe):
+    with pytest.raises(DeclarationRefused, match='Pass --ground dft'):
+        declared(*recipe, '--realization', 'df_tau', '--ground', 'rpa')
+    no_ground = argv(*recipe, '--realization', 'df_tau')
+    i = no_ground.index('--ground')
+    del no_ground[i:i + 2]
+    assert '--ground' not in no_ground
+    with pytest.raises(DeclarationRefused, match='Pass --ground dft'):
+        cli.declaration_of(cli.parser().parse_args(no_ground))
+    d = declared(*recipe, '--realization', 'df_tau', '--ground', 'dft')
+    assert (d.ground, d.realization) == ('dft', 'df_tau')

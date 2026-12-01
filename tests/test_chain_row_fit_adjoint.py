@@ -232,7 +232,9 @@ def test_the_force_on_the_row_fit_adjoint(size, monkeypatch):
         # the same run up to the assembly (two runs: to a few ulp)
         assert_same(new['energy'], old['energy'], label=(r, 'energy'))
         assert_same(new['root'], old['root'], label=(r, 'root'))
-        assert len(new['inputs']) == len(old['inputs']) == 3
+        # the state force's one assembly, E_c's adjoints riding it, and
+        # the dRPA force's own
+        assert len(new['inputs']) == len(old['inputs']) == 2
         for a, b in zip(new['inputs'], old['inputs']):
             assert len(a) == len(b) and all(
                 matches(x, y, RECORDING_BLAS, quantity='gradient')
@@ -253,7 +255,7 @@ def test_the_force_on_the_row_fit_adjoint(size, monkeypatch):
                     lines.append(f'assembly {i} {name} {dist:.2e}')
                 assert dist <= tol, (r, i, name, dist)
         if size > 1:
-            assert new['forces_scanned'] == [2, 1], new['forces_scanned']
+            assert new['forces_scanned'] == [1, 1], new['forces_scanned']
             assert all(s == ([], []) for s in new['scans']), (
                 r, [s for s in new['scans'] if s != ([], [])])
     print(f'\n{size} ranks: ' + '; '.join(lines))

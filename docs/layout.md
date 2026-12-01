@@ -51,7 +51,9 @@ src/Base/                      the foundation
                                blocked integral pass is cut into),
                                test_sets.py (the replicated and the
                                row fit of each ISDF test set, chosen by
-                               name)
+                               name), subspace_points.py (space-time
+                               vectors drawn from an ISDF grid: the
+                               particle-hole subspace of the space-time BSE)
     geometry/                  displaced geometries, body frames, Kabsch
     basis/                     CP2K's aug-MOLOPT orbital and RI sets, read at
                                run time (see basis-sets.md); the auxiliary
@@ -124,7 +126,9 @@ src/SingleReference/
                                sum-over-poles, the reaction field's shift,
                                the dense quasi-boson route
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA
-                               correlation energies
+                               correlation energies, the Casida problem in
+                               a grid subspace of space-time vectors
+                               (space_time_subspace.py)
     BSE/                       solve.py: the BSE drivers (solve_bse,
                                solve_bse_isdf, solve_bse_df); the dense
                                quasi-boson BSE; the upfolded BSE

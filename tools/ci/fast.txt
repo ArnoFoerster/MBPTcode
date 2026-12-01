@@ -644,3 +644,4 @@ pytest test_fov_mode_casida.py
 pytest test_fov_mode_routes.py
 pytest test_dyson_ir.py
 pytest test_fov_mode_dyson.py
+pytest test_space_time_subspace.py

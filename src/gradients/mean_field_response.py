@@ -33,13 +33,15 @@ from src.Base.factorization.isdf_jk import exchange_realization
 from src.environments.pcm_derivatives import reaction_field_fock_skeleton
 from src.Base.pyscf.pyscf_interface import fock_mo, response_kernel
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
+from src.Base.utils.timing import stage
 from src.Base.factorization.shell_runs import functions_to_atoms
 from src.gradients.skeleton_tiles import (exchange_skeleton_pass, exchange_skeleton_tiled,
                                          fitted_fock_skeleton, one_electron_skeleton_split,
                                          tile_sums, xc_grid_pass, xc_grid_skeleton)
 from src.gradients.isdf_derivatives import (isdf_fock_partial_exchange,
                                             require_fitted_coulomb)
-from src.gradients.multipliers import (close_lagrangian, lagrangian_ao_densities,
+from src.gradients.multipliers import (antisym_to_vec, close_lagrangian,
+                                       lagrangian_ao_densities,
                                        rotation_gradient, solve_orbital_multipliers)
 from src.Base.pyscf.pyscf_interface import (auxmol_of, exchange_channels, rsh_split,
                                             xc_hybrid_coeff)
@@ -68,6 +70,44 @@ class SolvedMultiplier:
         same = (self.mf is mf and self.y_e.shape == y_e.shape
                 and np.array_equal(self.y_e, y_e))
         return bool(lockstep(np.array([same]))[0])
+
+class SummedMultiplier:
+    """Lambda of a summed right-hand side as the sum of held solves of its
+    parts (`SolvedMultiplier`s on one mean field): the solve is linear, so
+    their sum solves the sum. A force whose right-hand side y_e is that sum
+    takes it where one matvec shows the summed Lambda's true residual on y_e
+    (the solve's own measure, `cphf.solve_operator`) within
+    SUMMED_RESIDUAL_FACTOR times the parts' residuals plus the roundoff of
+    the summation; anywhere else Lambda is solved (`eps_chain_gradient`).
+    `res` is that measured residual."""
+
+    #: How far above the parts' summed residuals the measured one may lie.
+    SUMMED_RESIDUAL_FACTOR = 10.0
+
+    def __init__(self, parts, nocc):
+        self.parts, self.nocc = tuple(parts), int(nocc)
+        self.mf = self.parts[0].mf
+        self.lam = sum(p.lam for p in self.parts)
+        self.res = None
+
+    def serves(self, mf, y_e):
+        """Whether the summed Lambda solves (mf, y_e), decided alike on
+        every rank."""
+        same = all(p.mf is mf for p in self.parts)
+        if same:
+            iu = np.triu_indices(len(mf.mo_energy), k=1)
+            rhs = antisym_to_vec(y_e, iu)
+            res = float(np.linalg.norm(
+                rhs + antisym_to_vec(fock_partial_Y(mf, self.lam, self.nocc),
+                                     iu)))
+            bar = (self.SUMMED_RESIDUAL_FACTOR
+                   * sum(float(p.res) for p in self.parts)
+                   + np.finfo(float).eps * max(1.0, np.linalg.norm(rhs))
+                   * 1e3)
+            same = res <= bar
+            self.res = res
+        return bool(lockstep(np.array([same]))[0])
+
 
 def require_no_range_separation(mf, what):
     """Refuse a derivative that would silently drop the long-range exchange.
@@ -305,7 +345,8 @@ def fock_partial_of(eps_bar):
 
 
 def eps_chain_gradient(mf, eps_bar, nocc, Y_extra=None, verbose=False, *,
-                       numerics, pending=None, multiplier=None, free=None):
+                       numerics, pending=None, multiplier=None, free=None,
+                       timer=None):
     """(natm, 3) of sum_pq gamma_pq dF_pq/dR, with no norb^4 tensor anywhere.
 
     The dense engine's Lagrangian, rebuilt on Coulomb/exchange builds. Fold the
@@ -323,23 +364,27 @@ def eps_chain_gradient(mf, eps_bar, nocc, Y_extra=None, verbose=False, *,
         else Lambda is solved here.
     free: the pairs the multiplier solve solves (`solve_orbital_multipliers`);
         the others keep Lambda at zero. None solves every pair.
+    timer: the chain's stage timer (`timing.stage`): the multiplier solve
+        is 't_multiplier', the skeleton contraction 't_fock_skeleton'.
     """
     gamma = fock_partial_of(eps_bar)
     Y_E = fock_partial_Y(mf, gamma, nocc)
     if Y_extra is not None:
         Y_E = Y_E + Y_extra
-    solved = (multiplier.lam, multiplier.res) if (
-        multiplier is not None and free is None
-        and multiplier.serves(mf, Y_E)) else solve_lambda(
-            mf, Y_E, nocc, numerics, verbose=verbose, free=free)
-    c = close_lagrangian(lambda Lam: fock_partial_Y(mf, Lam, nocc), Y_E,
-                         mf.mo_energy, gamma, numerics=numerics, verbose=verbose,
-                         solved=solved)
-    g2 = fock_partial_skeleton(mf, c.gamma, nocc, pending=pending,
-                               numerics=numerics)
-    g1 = one_electron_skeleton_split(mf.mol, mf,
-                                     *lagrangian_ao_densities(mf, [c]),
-                                     comm=current_comm())[0]
+    with stage(timer, 't_multiplier'):
+        solved = (multiplier.lam, multiplier.res) if (
+            multiplier is not None and free is None
+            and multiplier.serves(mf, Y_E)) else solve_lambda(
+                mf, Y_E, nocc, numerics, verbose=verbose, free=free)
+        c = close_lagrangian(lambda Lam: fock_partial_Y(mf, Lam, nocc), Y_E,
+                             mf.mo_energy, gamma, numerics=numerics,
+                             verbose=verbose, solved=solved)
+    with stage(timer, 't_fock_skeleton'):
+        g2 = fock_partial_skeleton(mf, c.gamma, nocc, pending=pending,
+                                   numerics=numerics)
+        g1 = one_electron_skeleton_split(mf.mol, mf,
+                                         *lagrangian_ao_densities(mf, [c]),
+                                         comm=current_comm())[0]
     return g1 + g2, {'stationarity': c.stationarity, 'multiplier_res': c.res}
 
 

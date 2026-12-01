@@ -83,6 +83,7 @@ NUMERICS_RETIRED = (('scf', 'cphf_tol', 1e-9), ('scf', 'cphf_max_cycle', 100),
 #: Fields left out of the identity at their default: an identity without one
 #: is the identity at that default.
 IDENTITY_AT_DEFAULT_OMITTED = (('isdf', 'test_set'), ('isdf', 'pivot_points'),
+                               ('isdf', 'subspace'),
                                ('solvent', 'loop_force_fraction'),
                                ('solvent', 'loop_multi_start'),
                                ('solvent', 'loop_start_spread'),

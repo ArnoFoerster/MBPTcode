@@ -1470,10 +1470,12 @@ class FactorChain(ReferenceMeanField):
                     mf, eps_bar, self.nocc, Y_extra=y, numerics=self.settings,
                     pending=pending,
                     multiplier=getattr(self, '_held_multiplier', None),
-                    free=getattr(self, '_multiplier_free', None))
+                    free=getattr(self, '_multiplier_free', None),
+                    timer=self.timer)
                 # the skeleton channels this force's terms held (g_extra's
                 # among them), one pass each
-                g_orb = g_orb + held_skeletons(mf, pending)
+                with self.phase('t_held_skeletons'):
+                    g_orb = g_orb + held_skeletons(mf, pending)
             if g_extra is not None:
                 g_orb = g_orb + g_extra
             held = None

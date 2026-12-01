@@ -79,7 +79,7 @@ SCF_FINISH = ('diis', 'newton')
 GROUNDS = ('dft', 'rpa')
 #: E_0 a command line that names none stands on (`cli`, `solvated`); both
 #: stay selectable, the other by name.
-GROUND_DEFAULT = 'dft'
+GROUND_DEFAULT = 'rpa'
 #: How the self-energy reaches the real axis on the chain: the three of the
 #: one vocabulary (`RESIDUE_ROUTES_ALL`) a production run declares, the pole
 #: model first (the default), then the explicit residues and the analytic
@@ -556,8 +556,9 @@ def refuse_states(d):
 
 def refuse_realization(d):
     """Refuse a realization not in REALIZATIONS or closed
-    (`recipes.CLOSED_REALIZATIONS`), and a density-fitted one
-    outside the gas phase, on a mean field of another route than
+    (`recipes.CLOSED_REALIZATIONS`), and a density-fitted one on the
+    dRPA ground state (it has no surface there), outside the gas phase, on a
+    mean field of another route than
     SCF_OF_REALIZATION names, fitted in another auxiliary basis than the
     basis's paired RI set, declaring an ISDF grid it would not read, or
     asking for the ISDF-vs-DF check."""
@@ -568,6 +569,12 @@ def refuse_realization(d):
         raise DeclarationRefused(CLOSED_REALIZATIONS[d.realization])
     if d.realization == 'isdf':
         return
+    if d.ground == 'rpa':
+        raise DeclarationRefused(
+            f"realization {d.realization!r} has no E_HF + E_c^dRPA ground "
+            "state (--ground rpa): the dRPA surface exists on the separable "
+            "chain (realization 'isdf') only. Pass --ground dft to stand on "
+            "E_KS, or take realization 'isdf'")
     if d.environment != GAS:
         raise DeclarationRefused(f'realization {d.realization!r} stands in '
                                  'the gas phase')

@@ -10,6 +10,9 @@ import numpy as np
 
 from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
 from src.Base.utils.parallel.mpi_grid import current_comm
+from src.Base.factorization.sliced_factors import GridTileRows
+from src.environments.environment import dresses_interaction
+from src.gradients.mean_field_response import SummedMultiplier
 from src.gradients.gwbse.bse_isdf import screening_backward
 from src.gradients.gwbse.bse_df import df_screening_backward
 from src.gradients.gwbse.qp_factors import is_density_fitted
@@ -367,13 +370,29 @@ class ReversePass:
             if lam is not None and self.chain.is_ks:
                 static = np.diag(st.w_corr) + lam - np.diag(np.diag(lam))
             y_xc, g_xc = self.chain.xc_chain(mf, static, pending=pending)
-            grad, diags = self.chain.nuclear_gradient(mol, mf, auxmol, crd, x_mo,
-                                                self._fock_partial(st), st.x_bar,
-                                                d_bar,
-                                                y_extra=y_xc, g_extra=g_xc,
-                                                d_bar_bare=st.d_bar_bare,
-                                                root_bar=root_bar,
-                                                gauges=gauges)
+            fock, x_bar = self._fock_partial(st), st.x_bar
+            riding = getattr(self.chain, '_riding', None)
+            d_bar_bare = st.d_bar_bare
+            if riding is not None:
+                fock, x_bar, d_bar, d_bar_bare, y_xc = riding_sums(
+                    riding, x_mo, fock, x_bar, d_bar, d_bar_bare, y_xc,
+                    split, root_bar,
+                    dresses_interaction(self.chain.environment_at(mol),
+                                        auxmol))
+            held = getattr(self.chain, '_held_multiplier', None)
+            if (riding is not None and held is not None
+                    and riding.multiplier is not None):
+                # both relaxed densities solved their parts: their sum
+                # serves the summed right-hand side (`SummedMultiplier`)
+                self.chain._held_multiplier = SummedMultiplier(
+                    (held, riding.multiplier), self.chain.nocc)
+            try:
+                grad, diags = self.chain.nuclear_gradient(
+                    mol, mf, auxmol, crd, x_mo, fock, x_bar, d_bar,
+                    y_extra=y_xc, g_extra=g_xc, d_bar_bare=d_bar_bare,
+                    root_bar=root_bar, gauges=gauges)
+            finally:
+                self.chain._held_multiplier = held
         return grad, dict(diags, **self.chain.conventions.outside_record())
 
     def root_gradient(self, shared, solution, root, release_tape=True):
@@ -431,3 +450,70 @@ class ReversePass:
         om = solution.omega
         return grad, dict(diags, omega_m=float(om[m]), omega_n=float(om[n]),
                           gap=float(om[n] - om[m]))
+
+
+def summed_adjoint(a, b):
+    """a + b of two adjoints on one grid array, either whole or in an
+    adjoint's grid tiles (`GridTileRows`, which adds a whole array's rows or
+    another of its layout in place); b None is a."""
+    if b is None:
+        return a
+    if a is None:
+        return b
+    if isinstance(a, GridTileRows):
+        a += b
+        return a
+    if isinstance(b, GridTileRows):
+        b += a
+        return b
+    return np.asarray(a) + np.asarray(b)
+
+
+def negated_adjoint(a):
+    """-a of an adjoint, whole or in grid tiles (`GridTileRows`, turned over
+    in place); None stays None."""
+    if a is None:
+        return None
+    if isinstance(a, GridTileRows):
+        a.rows *= -1.0
+        return a
+    return -np.asarray(a)
+
+
+def riding_sums(riding, x_mo, fock, x_bar, d_bar, d_bar_bare, y_extra,
+                split, root_bar, dressed):
+    """(Fock partial, X_bar, D_bar, bare D_bar, Y_extra) of a force's nuclear
+    assembly with another target's adjoints (`riding`, a `GroundAdjoints`)
+    added: its orbital-energy adjoint onto the Fock partial's diagonal, its
+    X adjoint onto this force's, its D adjoint onto the bare gauge's (this
+    force's D where it dresses nothing, its `d_bar_bare` where it dresses
+    the interaction), its orbital-rotation gradient onto Y_extra.
+
+    Only where the riding D is on the bare factor of the same fit: no
+    dressed interaction or fold there, the same X_mo (one factorization, one
+    mean field). A split continuum here (`split`, `root_bar`) dresses two
+    gauges and keeps the bare one, which takes the riding D."""
+    if (split is not None or root_bar is not None) and not dressed:
+        raise ValueError('a split continuum dresses the interaction')
+    if riding.root_bar is not None or riding.kernel_bar is not None:
+        raise ValueError('the riding adjoints carry the fold\'s bars on a '
+                         'dressed metric this force does not read')
+    if dresses_interaction(riding.environment, riding.auxmol):
+        raise ValueError('the riding adjoints are on a dressed gauge of '
+                         'their own')
+    if riding.x_mo is not x_mo and np.shape(riding.x_mo) != np.shape(x_mo):
+        raise ValueError('the riding adjoints are on other factors')
+    eps_g = np.asarray(riding.eps_bar, float)
+    fock = np.asarray(fock, float)
+    if fock.ndim == eps_g.ndim:
+        fock = fock + eps_g
+    elif fock.ndim == 2:
+        fock = fock + np.diag(eps_g)
+    else:
+        fock = np.diag(fock) + eps_g
+    if dressed:
+        d_bar_bare = summed_adjoint(d_bar_bare, riding.d_bar)
+    else:
+        d_bar = summed_adjoint(d_bar, riding.d_bar)
+    return (fock, summed_adjoint(x_bar, riding.x_bar), d_bar, d_bar_bare,
+            summed_adjoint(y_extra, riding.y_extra))

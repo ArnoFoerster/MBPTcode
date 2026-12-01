@@ -115,6 +115,43 @@ print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
                      numerics=numerics))      # HOMO, eV
 ```
 
+**The grid subspace (space-time BSE)** — on `mode='space-time'`, GWGammaInf
+with RPA or BSE screening and the BSE-screened GW, `'GW@BSE'`, solve the Casida
+problem in the span of space-time vectors u_P(ia) = φ_i(r) e^{ε_i τ}
+φ_a(r) e^{−ε_a τ} on points of the ISDF grid instead of building χ0(iτ): the
+Riccati equation of the response with tensor-hypercontracted amplitudes
+projected on that span (Pimpel, Morales, Grüneis and Pierce,
+[arXiv:2611.26871](https://arxiv.org/abs/2611.26871)) is the Casida problem
+of the projected blocks. The build costs N⁴ and the solve M³ in the number M
+of vectors kept. The self-energy is the Casida route's on that spectrum, its
+poles summed exactly (no broadening, no continuation); its amplitudes are
+formed from X and Y expanded to the particle-hole space, which costs ov·M² and
+holds 2·ov·M doubles. The grid is
+`numerics.isdf`'s; `numerics.isdf.subspace` sets the vectors per orbital
+(`ratio`, 20 by default: the HOMO and LUMO of octane within 0.05 meV of the
+full problem), the imaginary times (`taus`), the two cuts that drop
+dependent vectors and the precision of the dressed three-index tensor
+(`'double'` or `'single'`); `ratio=None` takes every grid point, which on a
+small molecule spans the particle-hole space and gives the Casida route's
+energies. GW with RPA screening stays on the χ0(iτ) route, and plain `'GW'`
+with `polarizability='BSE'` is refused there (its GW keeps RPA screening on
+every route);
+`out['space_time_route']` names the route taken:
+
+```python
+from pyscf import gto, scf
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW.qp_energy import calc_qp_energy
+
+mol = gto.M(atom='O 0 0 0; H 0 .757 .587; H 0 -.757 .587', basis='cc-pvdz')
+mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-ri').run()
+numerics = Numerics(isdf={'level': 'G2'})
+out = {}
+print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
+                     mode='space-time', numerics=numerics, out=out))  # HOMO, eV
+print(out['space_time_subspace'])   # vectors kept, roots, screening, Z
+```
+
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see

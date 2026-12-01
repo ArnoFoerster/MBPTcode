@@ -219,7 +219,8 @@ def test_scheme_b_hands_a_stored_minimum_to_the_walk(n2, monkeypatch):
     monkeypatch.setattr(stages, 'relax', relax_)
     run = SimpleNamespace(
         declaration=SimpleNamespace(scheme_b=True, policies=SimpleNamespace(
-            nudge_bohr=0.02, engine='cartesian', refreeze=True)),
+            nudge_bohr=0.02, engine='cartesian', refreeze=True,
+            hold_point_group=False)),
         molecule_at=lambda coords: n2, store=SimpleNamespace(root_rank=True))
     walk_state = {'pass': 1, 'coords': n2.atom_coords(), 'energy': 0.0,
                   'history': [], 'hessian': None, 'surface': None}

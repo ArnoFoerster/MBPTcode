@@ -305,10 +305,11 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 #: One hydrogen 0.03 A along y, where a surface fits and differentiates anew.
 WATER_DISPLACED = 'O 0 0 0.1173; H 0 0.7872 -0.4692; H 0 -0.7572 -0.4692'
 #: The whole-array gathers of one composed force on sliced factors: the dRPA
-#: sweep and assembly, the Davidson, the BSE cache and adjoint and the excited
-#: assembly, one each; the static W, its chi0 adjoint, the quasiparticle
-#: solve and its adjoint read the grid tiles and gather none.
-SLICED_CHAIN_GATHERS = {'X_mo': 5, 'D': 4, 'X_o': 1}
+#: sweep, the Davidson, the BSE cache and adjoint and the ONE nuclear
+#: assembly, which E_c's adjoints ride, one each; the static W, its chi0
+#: adjoint, the quasiparticle solve and its adjoint read the grid tiles and
+#: gather none.
+SLICED_CHAIN_GATHERS = {'X_mo': 4, 'D': 4, 'X_o': 1}
 #: The row fit's tile edge here: water's 444 points in 7 tiles, so every rank
 #: count owns a different set of them and the tiled Cholesky crosses ranks.
 ROW_FIT_BLOCK = 64
@@ -1827,11 +1828,11 @@ def row_fit_chain_routes(gate, mol):
                'row-fit state-pair surface holds no whole factor or fit '
                "array, only this rank's rows of the row fit",
                f'whole {whole}, {nrows} rows objects, faults {faults}')
-    adjoint_faults = [f for held, chain in zip(
-        ledgers, (surface.ground, surface.excited))
-        for f in ledger_faults(held, chain, gate.rank, gate.size,
-                               ROW_FIT_BLOCK)]
-    gate.check(not found and len(ledgers) == 2 and not adjoint_faults,
+    # one assembly: the excited half's, which E_c's adjoints ride
+    adjoint_faults = [f for held, chain in zip(ledgers, (surface.excited,))
+                      for f in ledger_faults(held, chain, gate.rank,
+                                             gate.size, ROW_FIT_BLOCK)]
+    gate.check(not found and len(ledgers) == 1 and not adjoint_faults,
                'row-fit nuclear assemblies form no array of the grid by a '
                'factor\'s, the fit\'s or the test set\'s width, their '
                "ledgers at this rank's tiles",

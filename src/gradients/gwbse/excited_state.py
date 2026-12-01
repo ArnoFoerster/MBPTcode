@@ -138,7 +138,8 @@ from src.SingleReference.GW.qp_solve import (add_reaction_field,
                                              static_exchange_diagonal)
 from src.gradients.gwbse.adaptive_selection import QuasiparticleSelection
 from src.gradients.gwbse.qp_set import QuasiparticleSet
-from src.gradients.gwbse.reverse_fold import HeldReverse, ReversePass
+from src.gradients.gwbse.reverse_fold import (HeldReverse, ReversePass,
+                                              negated_adjoint, riding_sums)
 from src.gradients.gwbse.state_following import StateFollower
 
 
@@ -906,39 +907,55 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         om = float(solution.omega[root])
         return mf.e_tot + om, mf.e_tot, om
 
-    def excitation_gradient(self, mol=None, mf=None):
+    def excitation_gradient(self, mol=None, mf=None, riding=None):
         """(dOmega/dR, diagnostics). Nothing larger than three-index; taken
         once per geometry and root, and read back after that.
 
         After a relaxed density of the root on the same mean field and
         solution (a solvation loop's last cycle), the force finishes that
         reverse pass: its integrals, with the multiplier the density solved
-        where the right-hand side is the same bits (`SolvedMultiplier`)."""
-        with progress.stage('gradient'):
-            return self._excitation_gradient(mol, mf)
+        where the right-hand side is the same bits (`SolvedMultiplier`).
 
-    def _excitation_gradient(self, mol, mf):
+        riding: another target's adjoints on the same factorization and mean
+        field (`RPAGroundStateChain.correlation_adjoints`), summed into this
+        force's nuclear assembly, so the gradient returned is d(Omega +
+        that target)/dR with ONE multiplier solve and one fit adjoint
+        (`rpa_bse_surface.single_lagrangian_force`). Exact by linearity:
+        everything after the adjoints is linear in them. Such a force is
+        neither read from nor kept in the root's held forces."""
+        with progress.stage('gradient'):
+            return self._excitation_gradient(mol, mf, riding)
+
+    def _excitation_gradient(self, mol, mf, riding=None):
         """`excitation_gradient` inside its progress stage."""
         self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
         self.require_scf_quality(mf, 'excitation_gradient')
+        if riding is not None and riding.mf is not mf:
+            raise ValueError('the riding adjoints were taken on another mean '
+                             'field than this force')
         root, shared, solution = self.follower.tracked(mol, mf)
         held = self.follower.held(mol, mf)
-        if held is not None and ('omega', root) in held.forces:
+        if (riding is None and held is not None
+                and ('omega', root) in held.forces):
             return held.forces[('omega', root)]
         kept = None if held is None else held.reverse.pop(root, None)
-        if kept is not None and kept.solution is solution:
-            # the quasiparticle tape the density kept is read no further
-            shared.release()
-            self._held_multiplier = kept.multiplier
-            try:
-                out = self.reverse.integrals_gradient(shared, solution, root,
-                                                      kept.state)
-            finally:
-                self._held_multiplier = None
-        else:
-            out = self.reverse.root_gradient(shared, solution, root)
-        if held is not None:
+        self._riding = riding
+        try:
+            if kept is not None and kept.solution is solution:
+                # the quasiparticle tape the density kept is read no further
+                shared.release()
+                self._held_multiplier = kept.multiplier
+                try:
+                    out = self.reverse.integrals_gradient(shared, solution,
+                                                          root, kept.state)
+                finally:
+                    self._held_multiplier = None
+            else:
+                out = self.reverse.root_gradient(shared, solution, root)
+        finally:
+            self._riding = None
+        if held is not None and riding is None:
             held.forces[('omega', root)] = out
         return out
 
@@ -1096,9 +1113,17 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         mol, mf = self.mean_field(mol, mf)
         return float(self._quasiparticle_solve(offset, mol, mf, False)[0][0])
 
-    def quasiparticle_gradient(self, offset=0, mol=None, mf=None):
+    def quasiparticle_gradient(self, offset=0, mol=None, mf=None,
+                               riding=None, sign=1.0):
         """(d eps^QP/dR, diagnostics) for one quasiparticle, its energy among
         the diagnostics (`qp_energy`).
+
+        riding: another target's adjoints on the same factorization and mean
+        field (`RPAGroundStateChain.correlation_adjoints`), summed into this
+        assembly as in `excitation_gradient`, with the level entering that
+        target's energy as `sign` * eps^QP: the gradient returned is then
+        d(eps^QP + target / sign)/dR, one multiplier solve for both
+        (`rpa_bse_surface.single_lagrangian_qp_force`).
 
         A separate entry point from `excitation_gradient` because it is a
         different physical quantity with a different chain: no BSE adjoint and
@@ -1137,12 +1162,29 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
                     reaction_field_backward(
                         w_env, x_mo, d, d_bare, eps, self.nocc,
                         grid=self.w_grid, screening=screening, block=block))
+        if riding is not None and riding.mf is not mf:
+            raise ValueError('the riding adjoints were taken on another mean '
+                             'field than this force')
+        flip = riding is not None and sign < 0
         with self.one_fit_adjoint(mf) as pending:
-            y_xc, g_xc = self.xc_chain(mf, w_corr, pending=pending)
+            y_xc, g_xc = self.xc_chain(
+                mf, -w_corr if flip else w_corr, pending=pending)
+            if riding is not None:
+                # E_0 - eps^QP = -(eps^QP - E_0): the level's adjoints turned
+                # over, the riding ones added, the gradient turned back
+                if flip:
+                    eps_bar, x_bar, d_bar, d_bar_bare = (
+                        negated_adjoint(a)
+                        for a in (eps_bar, x_bar, d_bar, d_bar_bare))
+                eps_bar, x_bar, d_bar, d_bar_bare, y_xc = riding_sums(
+                    riding, x_mo, eps_bar, x_bar, d_bar, d_bar_bare, y_xc,
+                    None, None, shift is not None)
             grad, diags = self.nuclear_gradient(mol, mf, auxmol, crd, x_mo,
                                                 eps_bar, x_bar, d_bar,
                                                 y_extra=y_xc, g_extra=g_xc,
                                                 d_bar_bare=d_bar_bare)
+            if flip:
+                grad = -np.asarray(grad)
         # Z enters dw/dR and not w, so a route with Sigma's value right and
         # its slope wrong returns an exact energy with a wrong force. Without
         # Z in the record nothing says so.

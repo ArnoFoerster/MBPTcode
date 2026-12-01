@@ -1,4 +1,4 @@
-"""Scheme B on the dRPA ground state (B122): `GWBSEState(ground='rpa')` in
+"""Scheme B on the dRPA ground state: `GWBSEState(ground='rpa')` in
 the self-consistent state-specific loop, E_0 = E_HF + E_c^dRPA on the
 orbitals converged in the charges held, E_c of the bare interaction.
 
@@ -28,7 +28,7 @@ E_HF of a Kohn-Sham density in fixed charges: test_reference_energy_fields.
      call; a dRPA chain handed to an E_ref model.
      The E_ref model's identity carries no ground key (its checkpoints keep
      their key).
-  9. the response of S0's loop (B122b, `GWBSEState.loop_response` on the
+  9. the response of S0's loop (`GWBSEState.loop_response` on the
      dRPA ground state): Tr[h dD_0/dR] against five-point differences of
      Tr[h D_0] of converged S0 loops (h fixed, 1e-3 Bohr), within 5e-8
      (the reference scatters by 1.4e-8 between steps; |Tr[h dD_0/dR]| 0.063).
@@ -53,6 +53,7 @@ from src.environments.solvent_screening import SolventScreening
 from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
 from src.gradients.gwbse.state_model import GWBSEState
 from src.gradients.solvated_surface import SolvatedSurface
+from src.gradients.mean_field_response import SummedMultiplier
 from src.photophysics.state_specific import gwbse_states
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from tests.adc_common import FD_STEP_SOLVATION, central, five_point
@@ -62,6 +63,9 @@ from tests.pins import assert_same
 ATOMS = [('O', (0.02, -0.01, 0.1173)), ('H', (0.0, 0.7672, -0.4592)),
          ('H', (0.01, -0.7472, -0.4792))]
 JKFIT = 'cc-pvdz-jkfit'
+#: The force on two summed held multipliers against one solve of their sum:
+#: the multiplier solve's tolerance (tests/test_drpa_single_lagrangian.py).
+SUMMED_FORCE_BAR = 1e-10
 
 
 def molecule(shift=None):
@@ -200,7 +204,11 @@ def test_the_force_of_g_eq(mol, loops, kind):
 
 
 @pytest.mark.parametrize('kind', ['ground', 'singlet', 'triplet'])
-def test_no_charges_is_the_gas_phase_surface(mol, kind):
+def test_no_charges_is_the_gas_phase_surface(mol, kind, monkeypatch):
+    """An excited model's force sums the two relaxed densities' held
+    multipliers (`SummedMultiplier`), where the gas surface solves
+    once: the two agree to the solve's tolerance (SUMMED_FORCE_BAR), and
+    with the sum declined, on the same one solve, to a few ulp."""
     gas = NoMedium(mol)
     state = model(mol, kind, gas)
     r = loop(state, gas)
@@ -213,6 +221,11 @@ def test_no_charges_is_the_gas_phase_surface(mol, kind):
                             numerics=num)
     g, e, _ = ref.total_gradient(mol, state.mf)
     assert_same(r.energy, e)
+    if kind != 'ground':
+        assert np.abs(np.asarray(F) - np.asarray(g)).max() < SUMMED_FORCE_BAR
+        monkeypatch.setattr(SummedMultiplier, 'serves',
+                            lambda self, mf, y_e: False)
+        F = sl.force(state, gas, r)
     assert_same(F, g, quantity='gradient')
 
 

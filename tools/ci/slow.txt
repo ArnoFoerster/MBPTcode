@@ -32,6 +32,7 @@ pytest test_dispersion_quick.py
 pytest test_distributed_df.py
 pytest test_distributed_scf_grid.py
 pytest test_distributed_trial_space.py
+pytest test_drpa_single_lagrangian.py
 pytest test_docs_property_examples.py
 pytest test_duschinsky.py
 pytest test_fitted_mean_field_force.py
@@ -217,3 +218,4 @@ pytest test_df_bse.py
 pytest test_df_excited_state.py
 pytest test_method_stages.py   # the ADC(2) stage driver's walks, minutes
 pytest test_adc2_noneq.py   # ADC(2) G_neq forces in toluene, loops at every FD point
+pytest test_space_time_subspace_alkane.py   # octane, minutes

@@ -6,6 +6,7 @@ and the reason, and its defaults are the chain's own -- a second default is
 exactly the inconsistency the object exists to remove. Memory and layout, and the
 properties pass's evaluation, are recorded and not hashed, and a bar is no choice.
 """
+import json
 from dataclasses import FrozenInstanceError, fields
 
 import pytest
@@ -66,6 +67,8 @@ def test_every_choice_moves_the_identity(section, name):
         other = 'all'
     if (section, name) == ('isdf', 'fit'):
         other = 'rows'
+    if (section, name) == ('isdf', 'subspace'):
+        other = {'ratio': 25.0}
     if (section, name) in (('isdf', 'test_set'), ('scf', 'test_set')):
         other = 'ao_products'
     if (section, name) == ('layout', 'z_mode'):
@@ -233,3 +236,19 @@ def test_a_retired_field_keeps_every_identity(case):
     old['scf']['cphf_tol'] = 1e-12
     with pytest.raises(ValueError, match='retired'):
         Numerics.from_record(old)
+
+
+def test_a_section_of_fields_is_derived_field_by_field():
+    """isdf.subspace: a derive names only the fields that change, the rest are
+    kept; the change is recorded as plain values, so the record goes through
+    JSON; deriving the values it already holds is refused."""
+    base = Numerics(isdf={'level': 'G2', 'subspace': {'precision': 'single'}})
+    child = base.derive('more vectors', isdf={'subspace': {'ratio': 25.0}})
+    assert child.isdf.subspace.ratio == 25.0
+    assert child.isdf.subspace.precision == 'single'
+    assert child.isdf.subspace.taus == base.isdf.subspace.taus
+    back = Numerics.from_record(json.loads(json.dumps(child.to_record())))
+    assert back.values() == child.values() and back.identity() == child.identity()
+    assert json.dumps(back.to_record()) == json.dumps(child.to_record())
+    with pytest.raises(ValueError, match='changes nothing'):
+        base.derive('nothing', isdf={'subspace': {'precision': 'single'}})

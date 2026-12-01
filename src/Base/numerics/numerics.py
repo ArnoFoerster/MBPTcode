@@ -17,7 +17,8 @@ and the reference, not chosen.
 
 The fields:
 
-    isdf        the post-SCF interpolation grid and its fit
+    isdf        the post-SCF interpolation grid and its fit, and the grid
+                subspace of the space-time BSE drawn from it
     scf         the reference mean field's route and convergence, and of
                 its orbital response (the CPHF / Z-vector solve)
     span        the canonical span cut of an augmented basis
@@ -40,7 +41,7 @@ its fields, `Numerics(bse={'solver': 'dense'})`, which the constructor turns
 into the section's record.
 """
 import math
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from numbers import Integral
 from typing import Optional, Tuple
 
@@ -80,6 +81,9 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          SOLVATION_LOOP_TOL_ENERGY,
                                          SOLVATION_LOOP_TOL_Q, LOOP_START_SPREAD,
                                          SOP_N_POLES, SOP_QP_REFIT_Z_MIN,
+                                         ST_SUBSPACE_METRIC_TOL, ST_SUBSPACE_PRECISIONS,
+                                         ST_SUBSPACE_PRUNE_TOL, ST_SUBSPACE_RATIO,
+                                         ST_SUBSPACE_TAUS,
                                          WALK_MAX_CYCLE, WALK_TRUST_BOHR,
                                          WALK_TRUST_MAX_BOHR, WALK_TRUST_MIN_BOHR,
                                          XC_GRID_LEVEL)
@@ -122,6 +126,53 @@ def _check_fit_points(test_set, pivot_points, section):
     if test_set == 'duchemin_blase':
         raise ValueError(f"{section}pivot_points selects points for "
                          "test_set='ao_products', not 'duchemin_blase'")
+
+
+@dataclass(frozen=True)
+class IsdfSubspaceNumerics:
+    """The grid subspace the space-time BSE is solved in
+    (`LinearResponse.space_time_subspace`), drawn from the interpolation grid
+    of the section it sits in.
+
+    ratio: space-time vectors per orbital before the dependent ones are
+        dropped (ST_SUBSPACE_RATIO): ratio n / len(taus) points of the grid,
+        each at every tau; None takes every point of the grid (the complete
+        span where the grid's pair products span the particle-hole space).
+    taus: the imaginary times of the vectors, in units of 1 / (e_LUMO -
+        e_HOMO) (ST_SUBSPACE_TAUS).
+    prune_tol: the pivoted Cholesky factorization of the metric stops at this
+        fraction of its largest diagonal (ST_SUBSPACE_PRUNE_TOL).
+    metric_tol: eigenvectors of the kept metric below this fraction of its
+        largest eigenvalue are left out of the orthonormal basis
+        (ST_SUBSPACE_METRIC_TOL).
+    precision: of the dressed three-index tensor and the exchange rows,
+        'double' or 'single' (ST_SUBSPACE_PRECISIONS).
+    """
+    ratio: Optional[float] = ST_SUBSPACE_RATIO
+    taus: Tuple[float, ...] = ST_SUBSPACE_TAUS
+    prune_tol: float = ST_SUBSPACE_PRUNE_TOL
+    metric_tol: float = ST_SUBSPACE_METRIC_TOL
+    precision: str = 'double'
+
+    def __post_init__(self):
+        if self.ratio is not None:
+            if not float(self.ratio) > 0.0:
+                raise ValueError(f'isdf subspace ratio={self.ratio!r}: vectors per '
+                                 f'orbital above zero, or None for every grid point')
+            object.__setattr__(self, 'ratio', float(self.ratio))
+        taus = tuple(float(t) for t in self.taus)
+        if not taus or min(taus) < 0.0 or len(set(taus)) != len(taus):
+            raise ValueError(f'isdf subspace taus={self.taus!r}: distinct '
+                             f'imaginary times, none below zero')
+        object.__setattr__(self, 'taus', taus)
+        for name in ('prune_tol', 'metric_tol'):
+            value = float(getattr(self, name))
+            if not 0.0 < value < 1.0:
+                raise ValueError(f'isdf subspace {name}={getattr(self, name)!r}: a '
+                                 f'fraction in (0, 1)')
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, 'precision', require_choice(
+            self.precision, ST_SUBSPACE_PRECISIONS, 'isdf subspace precision'))
 
 
 @dataclass(frozen=True)
@@ -173,6 +224,9 @@ class IsdfNumerics:
         row exists it changes nothing, and where none does the undeclared
         calculation does not exist, so it never tells two calculations
         apart; the grid itself is the factorization's radii_tag.
+    subspace: the grid subspace of the space-time BSE drawn from this grid
+        (`IsdfSubspaceNumerics`; a dict of its fields is read into one). The
+        identity leaves it out at its defaults.
     """
     level: Optional[str] = None
     counts: Optional[object] = None
@@ -187,8 +241,14 @@ class IsdfNumerics:
     runtime_radii: bool = False
     test_set: Optional[str] = None
     pivot_points: Optional[int] = None
+    subspace: IsdfSubspaceNumerics = field(default_factory=IsdfSubspaceNumerics)
 
     def __post_init__(self):
+        if isinstance(self.subspace, dict):
+            object.__setattr__(self, 'subspace', IsdfSubspaceNumerics(**self.subspace))
+        if not isinstance(self.subspace, IsdfSubspaceNumerics):
+            raise TypeError(f'isdf subspace is an IsdfSubspaceNumerics or a dict of '
+                            f'its fields, not {type(self.subspace).__name__}')
         if self.fit is not None and self.fit not in FIT_REALIZATIONS:
             raise ValueError(f'fit={self.fit!r} not in {FIT_REALIZATIONS}')
         _check_fit_points(self.test_set, self.pivot_points, '')
@@ -1107,6 +1167,11 @@ IDENTITY_FIELDS = tuple(name for name in SECTIONS
 # declarations that permit a calculation without changing any (the reason is
 # at each field)
 IDENTITY_EXCLUDED = (('isdf', 'runtime_radii'),)
+def _plain(value):
+    """A field's value as a record holds it: a section of fields as its dict."""
+    return asdict(value) if is_dataclass(value) else value
+
+
 @dataclass(frozen=True)
 class Numerics:
     """Every numerical choice of one calculation (module docstring).
@@ -1183,6 +1248,8 @@ class Numerics:
                 values[section].pop(name)
         for section, name in IDENTITY_AT_DEFAULT_OMITTED:
             default = getattr(SECTIONS[section](), name)
+            if is_dataclass(default):
+                default = asdict(default)
             if values[section][name] == default:
                 values[section].pop(name)
         for section, name, held in NUMERICS_RETIRED:
@@ -1217,8 +1284,10 @@ class Numerics:
     def derive(self, reason, **sections):
         """Other numerics for another task, written down: `sections` maps a
         section name to {field: value}; the child holds this object's
-        identity, every changed (field, old, new) and `reason`. A change of
-        nothing, or without a reason, is refused."""
+        identity, every changed (field, old, new) and `reason`. A field that
+        is itself a section of fields (isdf.subspace) takes a dict of the
+        fields that change, the rest kept, and is recorded as its dict. A
+        change of nothing, or without a reason, is refused."""
         if not reason or not str(reason).strip():
             raise ValueError('derive needs a reason: other numerics are a '
                              'different calculation, and the record must say '
@@ -1232,10 +1301,14 @@ class Numerics:
             bad = set(updates) - {f.name for f in fields(current)}
             if bad:
                 raise ValueError(f'{name} has no field {sorted(bad)}')
-            new[name] = replace(current, **updates)
-            change += [(f'{name}.{key}', getattr(current, key), value)
-                       for key, value in sorted(updates.items())
-                       if getattr(current, key) != value]
+            merged = {key: (replace(getattr(current, key), **value)
+                            if is_dataclass(getattr(current, key))
+                            and isinstance(value, dict) else value)
+                      for key, value in updates.items()}
+            new[name] = replace(current, **merged)
+            change += [(f'{name}.{key}', _plain(getattr(current, key)), _plain(value))
+                       for key, value in sorted(merged.items())
+                       if _plain(getattr(current, key)) != _plain(value)]
         if not change:
             raise ValueError('derive changes nothing: use the object itself')
         return replace(self, **new, parent=self.identity(),
