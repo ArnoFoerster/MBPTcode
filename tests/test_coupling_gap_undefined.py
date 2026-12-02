@@ -5,8 +5,9 @@ The vertical stage computes the T1-T2 and S1-S2 couplings and the
 spin-vibronic paths as properties of one evaluation. A pair closer than
 COUPLING_GAP_MIN has no coupling (it divides by their gap); before, that
 refused the whole vertical. Now (formaldehyde LRC-wPBEh/cc-pVDZ, ISDF-K GH,
-the pole model, R0 the input geometry, the triplet gap closed to 9e-5 Ha in
-the evaluation's spectrum after it was evaluated):
+the pole model, R0 the input geometry, the vertical declared to compute its
+derivatives (--vert-derivatives), the triplet gap closed to 9e-5 Ha in the
+evaluation's spectrum after it was evaluated):
   - the vertical record is written; T1-T2 is NaN, S1-S2 is finite; the
     spin-orbit derivative and its T2 path are NaN; the record's
     numerical_flags carry 'coupling_gap_undefined';
@@ -48,7 +49,8 @@ def test_the_vertical_keeps_its_record(tmp_path, monkeypatch):
         held['ev'] = ev
         return ev
     monkeypatch.setattr(StateManifold, 'evaluate', closed)
-    d = declaration('--r0', 'input', '--qp-states', 'admitted')
+    # the vertical computes R0's couplings only where declared
+    d = declaration('--r0', 'input', '--qp-states', 'admitted', '--vert-derivatives')
     store = run_in(tmp_path, d).store
     rec = run_tadf(d, store, max_memory=4000, stages=('vert',))['vert']
     props = rec['props']

@@ -63,6 +63,9 @@ Checks (path; standard):
     SCF runs are compared), mo_coeff across ranks (bitwise), the cderi slices
     tile naux (exact), PBE0 split_grid True against False (anchored, the same
     energy bar)
+  * the dRPA ground state's E_0^HF on a PBE0 ISDF-K mean field converged
+    over the ranks, `reference_energy` (context): against serial on rank 0's
+    orbitals (reduced, 1e-10 Ha); every rank holds rank 0's (bitwise)
   * the fixture's factors, `separable_factors` in the region (context):
     identical on every rank (bitwise)
   * the space-time GW window's low-memory path: `freq_block` (context),
@@ -222,6 +225,8 @@ from src.Base.declaration import QPStates
 from src.Base.factorization.distributed_df import distributed_df_storage, distributed_mean_field
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.gradients.isdf_mean_field import isdf_jk_with_force
+from src.gradients.reference_mean_field import converged_factory
+from src.SingleReference.LinearResponse.rpa_energy import reference_energy
 from src.Base.utils.grids.grids import gauss_legendre_grid, minimax_time_grid
 from src.Base.utils.parallel.mpi_grid import (
     broadcast, contiguous_block, distributed, grid_comm, lockstep_stats,
@@ -753,6 +758,39 @@ def scf_routes(gate, mol):
             gate.check(d_split < bar_e,
                        f'{label} split_grid True and False agree',
                        f'|dE| = {d_split:.2e} of {bar_e:.2e} Ha')
+
+
+def rpa_reference_routes(gate, mol):
+    """E_0^HF of the dRPA ground state on a Kohn-Sham ISDF-K mean field
+    converged over the ranks: the Hartree-Fock mirror's J and K from the
+    distributed SCF's slices, against the whole fit serially."""
+    gate.section('the dRPA reference energy on a distributed ISDF-K SCF')
+    counts, n_start = separable_ri.resolve_isdf_grid(
+        'G1', 'cc-pvdz', ['H', 'O'], auxbasis='cc-pvdz-ri')
+
+    def build(m):
+        out = isdf_jk_with_force(dft.RKS(m, xc='pbe0'), auxbasis='cc-pvdz-ri',
+                                 counts=counts, n_start=n_start)
+        out.conv_tol, out.conv_tol_grad, out.max_cycle = 1e-11, 1e-8, 100
+        return out
+
+    mf = converged_factory(build, Numerics())(mol)
+    e_ranks = reference_energy(mf)
+    n = gate.distinct(np.atleast_1d(e_ranks))
+    gate.check(n == 1, 'E_0^HF [context]: every rank holds rank 0\'s, bitwise',
+               f'{n} distinct of {gate.size}')
+    with distributed(None):
+        ref = build(mol)
+        ref.mo_coeff = np.array(mf.mo_coeff, copy=True)
+        ref.mo_occ = np.array(mf.mo_occ, copy=True)
+        ref.mo_energy = np.array(mf.mo_energy, copy=True)
+        ref.e_tot, ref.converged = mf.e_tot, True
+        e_serial = reference_energy(ref)
+    gap = abs(e_ranks - e_serial)
+    gate.check(gap < 1e-10, f'E_0^HF [context] over {gate.size} ranks == '
+               'serial on the same orbitals',
+               f'|dE| {gap:.2e} of 1e-10 Ha; E_0^HF - E_KS '
+               f'{e_serial - mf.e_tot:.4e} Ha')
 
 
 def gw_low_memory(gate, mf, mol, F):
@@ -2258,6 +2296,7 @@ def main(comm):
         F = region_factors(gate, mf, mol)
 
         scf_routes(gate, mol)
+        rpa_reference_routes(gate, mol)
         gw_low_memory(gate, mf, mol, F)
         static_w(gate, mf, mol, F)
         bse_routes(gate, mf, mol, F)

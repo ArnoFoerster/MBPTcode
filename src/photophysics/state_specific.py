@@ -224,6 +224,9 @@ def in_slow_charges(make_state, kind, m, field, slow, q0, loop_kw):
     equilibrium there (`solvation_loop.slow_charges`), started from the
     charges q0: G_neq(kind | that state) (a `LoopResult`), the vertical
     energy of a state above the one the solvent equilibrated with, e.g. T2
-    and T3 at the T1 minimum."""
+    and T3 at the T1 minimum. A surface the loop's charges make unreadable
+    is rebuilt once at m (`equilibrate`'s refreeze, as the vertical's loops
+    are); one that cannot be rebuilt ends the loop unconverged and flagged
+    'solvation_loop_refreeze_failed'."""
     return sl.equilibrate(make_state(kind)(m, field), field, slow=slow, q0=q0,
-                          **loop_kw)
+                          refreeze=True, **loop_kw)

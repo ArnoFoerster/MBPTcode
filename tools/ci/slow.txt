@@ -100,6 +100,7 @@ pytest test_pcm_bilinear_gradient.py
 pytest test_photophysics_scheme_b_forces.py
 pytest test_photophysics_scheme_b_saddle.py
 pytest test_photophysics_scheme_b_stages.py
+pytest test_minimum_diagnostics_refusal.py
 pytest test_polarizable_sites_shift.py
 pytest test_probe_after_davidson.py
 pytest test_production_walk_gate.py
@@ -186,6 +187,10 @@ pytest test_scs_adc2_solvation.py
 pytest test_adc2_lr_arms.py
 # the solvated driver's T1 walk from a given start reaches the S0-nudge minimum (formaldehyde ADC(2) cc-pVDZ, gas and toluene)
 pytest test_solvated_walk_start_walks.py
+# the photophysics T1 walk from --t1-far-start reaches the minimum of the T1 walk from R0 (formaldehyde GW-BSE cc-pVDZ, gas)
+pytest test_t1_far_start.py
+# the scheme-B S1 walk from --far-start reaches the stationary point of the walk from R0 (formaldehyde GW-BSE cc-pVDZ, toluene, held in C2v)
+pytest test_s1_far_start_scheme_b.py
 pytest test_generated_committed.py   # regenerates the committed CC, MPn and QDPT modules (pdaggerq; ~8 min)
 # Faddeev-ADC(4): slow by the 60 s rule (workstation: test_faddeev_adc4 ~4 min, test_faddeev_adc4_restricted ~3 min and test_adc4_scale_walls ~2 min on LiH/STO-3G; the complete settings are the _full twins in heavy.txt)
 pytest test_faddeev_adc4.py

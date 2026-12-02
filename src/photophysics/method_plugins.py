@@ -104,7 +104,8 @@ class ADC2Plugin(MethodPlugin):
             return None
         return field.transition_environment()
 
-    def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas'):
+    def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas',
+                derivatives=True):
         mp2 = self.mp2(mol)
         if field is None:
             spec = adc2_spectrum(mp2, n_states)
@@ -113,4 +114,4 @@ class ADC2Plugin(MethodPlugin):
             spec = adc2_spectrum(mp2, n_states, h, e,
                                  lr_environment=self.lr('singlet', field))
         return from_adc2_spectrum(spec, where, n_states, solvation=solvation,
-                                  numerics=self.numerics)
+                                  derivatives=derivatives, numerics=self.numerics)

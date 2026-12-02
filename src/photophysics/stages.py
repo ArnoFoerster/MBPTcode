@@ -15,15 +15,17 @@ of a `Run` that returns its record, and `run_tadf`, which runs them in order.
                            E_HF + E_c^dRPA's, on `hessian_numerics`)
     vertical         vert  ONE shared evaluation at R0
                            (`StateManifold.evaluate`): both spectra, the
-                           oscillator strengths, the spin-orbit table,
-                           d(S0,S1), d(S1,S2), d(T1,T2), the second-order
-                           spin-vibronic derivative of <S1|H_SO|T1>, and with
-                           a zero nudge the S1 force, the S1 walk's first
-                           point
+                           oscillator strengths, the spin-orbit table, and
+                           with a zero nudge the S1 force, the S1 walk's
+                           first point; d(S0,S1), d(S1,S2), d(T1,T2) and the
+                           spin-vibronic derivatives at R0 only under
+                           policies.vert_derivatives (no rate reads them),
+                           withheld and marked otherwise
     s1_minimum       s1    the S1 walk from R0 (or from the far start), then
                            one shared evaluation at its minimum
     t1_minimum       t1    the T1 walk from the S1 minimum, started on the S1
-                           walk's final Hessian, then one evaluation there
+                           walk's final Hessian (or from R0, or from the T1
+                           far start), then one evaluation there
     uisc.vib         vib   the UISC model's promoting-mode derivatives at
                            the S1 and T1 minima (`uisc`)
     rates            rate  the rate table off the records: the declared
@@ -40,7 +42,12 @@ declaration's stamp. The physics of each policy is written on its field in
                  (`Run.started_at`), its own reference (R0's conventions
                  refrozen by orbital identity do not carry that far); its
                  record is
-                 's1_start_chain', from which a later T1 rebuild starts
+                 's1_start_chain', from which a later T1 rebuild starts;
+                 under scheme B on a loop surface built at the start
+    T1 far start the T1 walk starts at its own geometry
+                 (`Policies.t1_far_start`), on a chain built there in the
+                 same way ('t1_start_chain'), under scheme B on a loop
+                 surface there; no S1 walk is needed
     refreeze     the conventions frozen at R0 are rebuilt at each minimum
                  and the walk goes again while the drift exceeds
                  REFREEZE_TOL_MEV (at most REFREEZE_MAX_PASSES); a drift
@@ -130,7 +137,7 @@ gradient-tied, `SolvatedSurface`; every gradient's loop is in the record's
            the central differences of the force of G_eq(S0), the surface the
            s0 walk relaxed, on the run's Numerics
     vert   at R0, ONE shared evaluation of every property in S0's
-           equilibrium charges, and the absorption of the singlet and the
+           equilibrium charges (R0's derivatives as above), and the absorption of the singlet and the
            triplet followed, G_neq(X | S0) - G_eq(S0), each on a chain built
            at R0 (`state_specific.vertical`)
     s1,t1  the walk of G_eq(X) (G_neq(X | S0) out of equilibrium), its
@@ -252,7 +259,7 @@ from src.photophysics.rank_memory import (excited_step_estimate,
                                           require_excited_step_fits)
 from src.photophysics.recipes import resolved_declaration
 from src.photophysics.minimum import (GW_BSE, GroundModes,
-                                      from_gw_bse_record)
+                                      from_gw_bse_record, withheld_at_r0)
 from src.Base.utils.timing import announce_stages
 from src.photophysics.records import (StageRefused, following, label, log, stamped,
                                       refreeze_summary, walk_fields)
@@ -388,6 +395,8 @@ class Stamps:
                                {'loop_starts': {
                                    'multi': True,
                                    'spread': n.solvent.loop_start_spread}}))
+        vert = stamp_unless(vert, 'vert_derivatives',
+                            d.policies.vert_derivatives)
         p = d.policies
         walk = dict(common, solvation=d.solvation, nudge_bohr=p.nudge_bohr,
                     refreeze=p.refreeze, saddle_check=p.saddle_check,
@@ -401,6 +410,8 @@ class Stamps:
                else {'tda_t1_minimum': p.tda_t1_minimum.sha256()})
         # where the T1 walk starts, for every stage that reads t1
         tda = stamp_unless(tda, 't1_start', p.t1_start)
+        tda = stamp_unless(tda, 't1_far_start', (
+            None if p.t1_far_start is None else p.t1_far_start.sha256()))
         t1 = dict(walk, **tda)
         vib = dict(walk, hess=hess, rate_model=asdict(d.rate_model), **tda)
         rate = dict(vib, temperature=d.temperature,
@@ -743,20 +754,21 @@ class Run:
                 f'({exc}); it selects its own')
             return surface_of(spec, excitation, mol, self.factory, mf=mf)
 
-    def started_at(self, mol):
+    def started_at(self, mol, record='s1_start_chain'):
         """The manifold of the relaxed chain built AT the far start `mol`,
         which is its own reference: the relaxed declaration on its own mean
         field there, the window, the adaptive selection and every convention
         resolved at `mol` by one evaluation there, nothing taken from R0's
-        chain. The chain's record is kept in 's1_start_chain', from which a
-        later launch's T1 rebuild starts."""
+        chain. The chain's record is kept in `record`: 's1_start_chain' for
+        the S1 walk's start, from which a later launch's T1 rebuild starts;
+        't1_start_chain' for the T1 walk's own."""
         spec = self.relaxed_spec
         mf = reference_mean_field(mol, self.factory, spec.environment,
                                   self.declaration.numerics)
         man = self.manifold(self.s_key, self.t_key, chain=driven_chain(
             self.excited_at(spec, mol, mf)))
         man.evaluate(mol, mf)
-        self.write('s1_start_chain', {
+        self.write(record, {
             'start_bohr': np.array(mol.atom_coords(), float),
             'surface': surface_record(man.driven)})
         return man
@@ -853,13 +865,14 @@ class Run:
         return self.start_chain(self.start_molecule()).refreeze(
             mol, qp_floor=qp_floor)
 
-    def start_molecule(self):
-        """The far start's geometry, in the atom order of the input."""
-        far = self.declaration.policies.far_start
+    def start_molecule(self, far=None, name='the far start'):
+        """The geometry of the `FarStart` `far` (the S1 walk's by default),
+        in the atom order of the input."""
+        far = self.declaration.policies.far_start if far is None else far
         start = gto.M(atom=far.atom, basis=self.declaration.system.basis,
                       verbose=0)
         if start.natm != self.mol_in.natm:
-            raise StageRefused(f'the far start has {start.natm} atoms, the '
+            raise StageRefused(f'{name} has {start.natm} atoms, the '
                                f'system {self.mol_in.natm}')
         return self.molecule_at(start.atom_coords())
 
@@ -1610,6 +1623,8 @@ def vertical(run, walks_next=False):
                    and spin_orbit)
     walks = (shared and walks_next and derivatives
              and d.policies.far_start is None and not run.reusable('s1'))
+    # R0's own derivatives, which no rate reads, only where declared
+    at_r0 = derivatives and d.policies.vert_derivatives
     want_force = walks and d.handover
     if run.reusable('vert') and not want_force:
         run.accept('vert')
@@ -1617,10 +1632,10 @@ def vertical(run, walks_next=False):
         return run.read('vert')
     t0 = time.time()
     man, ev = run.reference(gradients=(run.s_key,) if want_force else (),
-                            couplings=run.couplings if derivatives else (),
+                            couplings=run.couplings if at_r0 else (),
                             relaxed=shared,
                             elements=(run.soc_elements(run.s_key, run.t_key)
-                                      if derivatives else None))
+                                      if at_r0 else None))
     if walks:
         run.first['s1'] = (man, ev)
     if run.store.has('vert'):
@@ -1628,9 +1643,10 @@ def vertical(run, walks_next=False):
             t0)
         return run.read('vert')
     props = geometry_properties(ev, run.s_key, run.t_key, d.n_states,
-                                derivatives=derivatives,
+                                derivatives=at_r0,
                                 spin_orbit=spin_orbit, numerics=d.numerics)
     record = {'props': props, 'seconds': time.time() - t0,
+              **withheld_at_r0(derivatives and not at_r0),
               'residues': d.numerics.qp.residue_route,
               'qp_states': man.chain.realization.qp_states,
               'qp_bookkeeping': qp_bookkeeping(man.chain, run.mol0),
@@ -1667,14 +1683,16 @@ def scheme_b_vertical(run):
         make_field, make_state, 'triplet', run.mol0, loop_kw,
         starts={'partner': r['singlet']['loops']['eq_state'].q})
 
+    # R0's own derivatives, which no rate reads, only where declared
+    at_r0 = d.policies.properties == 'all' and d.policies.vert_derivatives
+
     def evaluated(chain_, mf):
         man_ = run.manifold(run.s_key, run.t_key, chain=chain_)
         return man_, man_.evaluate(
             run.mol0, mf,
-            couplings=(run.couplings
-                       if d.policies.properties == 'all' else ()),
+            couplings=run.couplings if at_r0 else (),
             elements=(run.soc_elements(run.s_key, run.t_key)
-                      if d.policies.properties == 'all' else None))
+                      if at_r0 else None))
     # the ground state's equilibrium loop ended in S0's converged charges;
     # a singlet chain that cannot be read there is rebuilt there once
     (man, ev), props_chain, props_event = \
@@ -1690,7 +1708,7 @@ def scheme_b_vertical(run):
     e0 = r['singlet']['G']['eq_ground']
     props = free_energies(
         geometry_properties(ev, run.s_key, run.t_key, d.n_states,
-                            derivatives=d.policies.properties == 'all',
+                            derivatives=at_r0,
                             spin_orbit=d.policies.properties == 'all',
                             numerics=d.numerics),
         {label(run.s_key): e0 + r['singlet']['absorption'],
@@ -1699,6 +1717,7 @@ def scheme_b_vertical(run):
                         for k in (run.s_key, run.t_key)}
     partition = man.driven.resolved.qp_partition
     record = {'props': props, 'seconds': time.time() - t0,
+              **withheld_at_r0(d.policies.properties == 'all' and not at_r0),
               'solvent_scheme': d.solvent_scheme, 'solvation': d.solvation,
               'absorption_eV': {label(k): r[k[0]]['absorption'] * HARTREE_TO_EV
                                 for k in (run.s_key, run.t_key)},
@@ -1974,7 +1993,15 @@ def triplets_above(run, mol, r, t_label):
     followed triplet stands in: its own equilibrium's, or S0's under a
     non-equilibrium scheme. The vertical energy is G_neq(T<k> | ...) minus
     the followed triplet's G in the same charges on the vertical's chain
-    built there (`state_specific.vertical`'s 'eq_state', or 'neq_state')."""
+    built there (`state_specific.vertical`'s 'eq_state', or 'neq_state').
+
+    Each state is a diagnostic of the minimum and fails alone. Its loop
+    rebuilds a surface its charges make unreadable once
+    (`state_specific.in_slow_charges`). A refusal of the frozen conventions
+    that still escapes (`END_POINT_REFUSALS`), or a loop that ends with no
+    energy, records that state as not evaluated ('evaluated' False, the
+    refusal named), warned about and flagged 'triplet_above_not_evaluated',
+    and the next state and the minimum's own record go on."""
     d = run.declaration
     loops, field = r['loops'], r['field']
     noneq = d.scheme_b_noneq
@@ -1985,21 +2012,50 @@ def triplets_above(run, mol, r, t_label):
     out = {}
     for k in (d.triplet, d.triplet + 1):
         make_state = run.loop_states({'singlet': d.singlet - 1, 'triplet': k})
-        res = state_specific.in_slow_charges(make_state, 'triplet', mol, field,
-                                             slow, q0, run.loop[2])
         name = f'T{k + 1}'
+        try:
+            res = state_specific.in_slow_charges(make_state, 'triplet', mol,
+                                                 field, slow, q0, run.loop[2])
+        except END_POINT_REFUSALS as exc:
+            out[name] = triplet_not_evaluated(name, k, t_label,
+                                              f'{type(exc).__name__}: {exc}')
+            continue
+        flags = sorted({f['flag'] for f in res.flags})
+        if not np.isfinite(res.energy):
+            out[name] = triplet_not_evaluated(
+                name, k, t_label, 'its loop ended with no energy', flags,
+                res.refreezes)
+            continue
         out[name] = {'root': k + 1, 'G_neq': res.energy,
                      'vertical_eV': (res.energy - reference) * HARTREE_TO_EV,
-                     'converged': bool(res.converged),
-                     'flags': sorted({f['flag'] for f in res.flags})}
+                     'converged': bool(res.converged), 'evaluated': True,
+                     'flags': flags,
+                     **({'refreezes': res.refreezes} if res.refreezes
+                        else {})}
         log(f'{name} at the {t_label} minimum: {out[name]["vertical_eV"]:.4f} eV '
             f'above {t_label} in its slow charges')
     return out
 
 
+def triplet_not_evaluated(name, k, t_label, why, flags=(), refreezes=None):
+    """The `triplets_above` entry of a state `name` (root k + 1) whose loop
+    at the minimum could not be evaluated (`why`): no energy, the refusal
+    named, warned about and flagged 'triplet_above_not_evaluated' beside
+    its loop's own `flags`; the minimum's record goes on without it."""
+    flag('triplet_above_not_evaluated',
+         f'{name} at the {t_label} minimum was not evaluated ({why}); the '
+         f'minimum\'s own record goes on without it and is flagged',
+         RuntimeWarning, stacklevel=2)
+    return {'root': k + 1, 'G_neq': None, 'vertical_eV': None,
+            'converged': False, 'evaluated': False, 'refusal': why,
+            'flags': sorted(set(flags) | {'triplet_above_not_evaluated'}),
+            **({'refreezes': refreezes} if refreezes else {})}
+
+
 def s1_minimum(run):
     """s1: the S1 walk from R0 (or from the far start, on a chain built
-    there) and one shared evaluation at its minimum."""
+    there, under scheme B on a loop surface built there) and one shared
+    evaluation at its minimum."""
     d = run.declaration
     far = d.policies.far_start
     stored = stored_stage(run, 's1')
@@ -2016,7 +2072,8 @@ def s1_minimum(run):
             surface, resume = held
         elif d.scheme_b:
             resume = None
-            # the groups the vertical rebuilt S1's surface with at R0
+            # the groups the vertical rebuilt S1's surface with at R0;
+            # none at a far start, whose loop surface is built there
             surface = run.loop_surface('singlet', start, where,
                                        run.vert_absorbed(run.s_key, start))
         elif far is not None:
@@ -2047,20 +2104,23 @@ def s1_minimum(run):
                 'chain_reference': ({'built_at': 'R0'} if far is None else
                                     {'built_at': 'start',
                                      'sha256': far.sha256(),
-                                     'record': 's1_start_chain'})}
+                                     'record': (None if d.scheme_b
+                                                else 's1_start_chain')})}
     return finish_minimum(run, 's1', walked, t0, extra)
 
 
 def t1_minimum(run):
     """t1: the T1 walk from the S1 minimum, started on the S1 walk's final
     Hessian, and one shared evaluation at its minimum; under
-    `Policies.t1_start` 'r0' the T1 walk from R0 instead (`t1_from_r0`)."""
+    `Policies.t1_start` 'r0' the T1 walk from R0 instead, and under 'far'
+    from `Policies.t1_far_start` (`t1_from_start`). The record names where
+    the walk started ('t1_start')."""
     d = run.declaration
     stored = stored_stage(run, 't1')
     if stored is not None:
         return stored
-    if d.policies.t1_start == 'r0':
-        return t1_from_r0(run)
+    if d.policies.t1_start in ('r0', 'far'):
+        return t1_from_start(run)
     if not run.reusable('s1'):
         raise StageRefused('t1 walks from the S1 minimum: run s1 first')
     t0 = time.time()
@@ -2107,7 +2167,8 @@ def t1_minimum(run):
         return tda_single_point(run, walked, walked[1]['status'], t0)
     if s1.get('end_point') == 'not evaluated':
         started_from_unevaluated(walked[1], s1)
-    return finish_minimum(run, 't1', walked, t0, lambda info: {})
+    return finish_minimum(run, 't1', walked, t0,
+                          lambda info: {'t1_start': {'from': 's1'}})
 
 
 def started_from_unevaluated(info, s1):
@@ -2125,30 +2186,48 @@ def started_from_unevaluated(info, s1):
                                    start_from_unevaluated_end_point=refusal)
 
 
-def t1_from_r0(run):
-    """t1 under `Policies.t1_start` 'r0': the T1 walk from R0, as the S1
-    walk starts there (nudged, on no prior Hessian; under scheme B on a loop
-    surface with the groups the vertical's triplet loop absorbed), with no
-    S1 walk, and one shared evaluation at its minimum. The same checkpoint,
-    resume, refreeze and Tamm-Dancoff fallback as the walk from S1."""
+def t1_from_start(run):
+    """t1 under `Policies.t1_start` 'r0' or 'far': the T1 walk from R0, as
+    the S1 walk starts there (nudged, on no prior Hessian; under scheme B on
+    a loop surface with the groups the vertical's triplet loop absorbed), or
+    from the geometry of `Policies.t1_far_start` on a chain built there, its
+    own reference as the S1 walk's far start is ('t1_start_chain'; under
+    scheme B a loop surface there), with no S1 walk, and one shared
+    evaluation at its minimum. The same checkpoint, resume, refreeze and
+    Tamm-Dancoff fallback as the walk from S1. The record names the start
+    ('t1_start')."""
     d = run.declaration
     t0 = time.time()
-    start = run.mol0
+    far = d.policies.t1_far_start
+    start, where = run.mol0, 'R0'
+    source = {'from': 'r0'}
+    if far is not None:
+        start = run.start_molecule(far, 'the T1 far start')
+        where = f'the T1 far start (sha256 {far.sha256()[:12]})'
+        source = {'from': 'far', 'atom': far.atom, 'sha256': far.sha256(),
+                  'record': None if d.scheme_b else 't1_start_chain'}
     walked, held = resume_point(run, 't1', start)
     if walked is None:
         if held is not None:
             surface, resume = held
         elif d.scheme_b:
             resume = None
-            surface = run.loop_surface('triplet', start, 'R0',
-                                       run.vert_absorbed(run.t_key, start))
+            surface = run.loop_surface(
+                'triplet', start, where,
+                () if far is not None else run.vert_absorbed(run.t_key, start))
+        elif far is not None:
+            # the start is its own reference: a chain built there
+            resume = None
+            surface = run.started_at(start, 't1_start_chain').surface(
+                run.t_key)
         else:
             resume = None
             man, ev = run.reference(
                 gradients=(run.t_key,) if d.handover else ())
             surface = man.surface(run.t_key, first_point=(
                 ev if d.handover else None))
-        log(f't1: relaxing {label(run.t_key)} from R0 on {surface.label()}'
+        log(f't1: relaxing {label(run.t_key)} from {where} on '
+            f'{surface.label()}'
             + ('' if d.handover and not d.scheme_b
                else f', start nudged by {d.policies.nudge_bohr} Bohr'))
         try:
@@ -2161,7 +2240,8 @@ def t1_from_r0(run):
     if d.policies.tda_t1_minimum is not None and \
             stopped_at_instability(walked[1]):
         return tda_single_point(run, walked, walked[1]['status'], t0)
-    return finish_minimum(run, 't1', walked, t0, lambda info: {})
+    return finish_minimum(run, 't1', walked, t0,
+                          lambda info: {'t1_start': source})
 
 
 #: The failures of a full-BSE triplet at its instability (min eig(A - B) <= 0

@@ -48,6 +48,30 @@ class GroundModes:
                    np.asarray(record['masses'], float), str(record['route']))
 
 
+#: The derivative fields of a `StateMinimum`, which the vertical stage
+#: withholds at R0 unless the run declares vert_derivatives.
+DERIVATIVE_FIELDS = ('soc_dv_cart', 'soc_dv_paths', 'soc_dv_up_cart',
+                     'soc_dv_up_paths', 'soc_dv_parts', 'soc_dv_up_parts',
+                     'd_ground', 'd_ground_reverse')
+#: Where a vert record and its minimum's provenance say R0's derivatives
+#: were withheld, and what they say.
+WITHHELD_KEY = 'derivatives_withheld'
+R0_DERIVATIVES_WITHHELD = ('withheld at R0: no rate reads them; the '
+                           'vertical stage computes them under '
+                           'vert_derivatives')
+
+
+class DerivativesWithheld(LookupError):
+    """A derivative of R0 asked of a vertical stage that withheld it."""
+
+
+def withheld_at_r0(withheld):
+    """{WITHHELD_KEY: R0_DERIVATIVES_WITHHELD} for a vertical record whose
+    derivatives the policy withheld, {} otherwise (none were possible, or
+    they were computed)."""
+    return {WITHHELD_KEY: R0_DERIVATIVES_WITHHELD} if withheld else {}
+
+
 @dataclass(frozen=True)
 class StateMinimum:
     """One geometry's ingredients of the rate table, method-neutral.
@@ -128,29 +152,54 @@ class StateMinimum:
         """The minimum as a record: {field: value}."""
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
+    def derivative(self, name):
+        """The derivative field `name` (DERIVATIVE_FIELDS), None where the
+        method has none; refused (`DerivativesWithheld`, naming the policy)
+        where the vertical stage withheld it at R0."""
+        if name not in DERIVATIVE_FIELDS:
+            raise ValueError(f'{name!r} is not a derivative field: one of '
+                             f'{DERIVATIVE_FIELDS}')
+        value = getattr(self, name)
+        if value is None and (self.provenance or {}).get(WITHHELD_KEY):
+            raise DerivativesWithheld(
+                f'{self.method} at {self.where}: {name} was not computed '
+                f'({(self.provenance or {})[WITHHELD_KEY]}); declare '
+                f'policies.vert_derivatives (vert_derivatives=True) to '
+                f'compute it there')
+        return value
+
 
 def from_gw_bse_record(record, where):
     """The `StateMinimum` of a stage record (vert, s1 or t1) of
-    `stages`."""
+    `stages`. A derivative the record does not hold (a vert record whose
+    derivatives were withheld) is None, and the record's
+    `WITHHELD_KEY` goes to the provenance."""
     props = record['props']
+
+    def array(name):
+        return None if props.get(name) is None else np.asarray(props[name])
+    d_ground = array('d_ground')
+    provenance = {'kernel': record.get('kernel')}
+    if record.get(WITHHELD_KEY):
+        provenance[WITHHELD_KEY] = record[WITHHELD_KEY]
     return StateMinimum(
         method=record.get('method', GW_BSE), where=where,
         coords_bohr=np.asarray(props['coords_bohr'], float),
         e0=float(props['e0']), energy=dict(props['energy']),
         omega=dict(props['omega']), emitter=props['emitter'],
         reservoir=props['reservoir'], socme=np.asarray(props['socme']),
-        soc_dv_cart=np.asarray(props['soc_dv_cart']),
-        soc_dv_paths=dict(props['soc_dv_paths']),
+        soc_dv_cart=array('soc_dv_cart'),
+        soc_dv_paths=(None if props.get('soc_dv_paths') is None
+                      else dict(props['soc_dv_paths'])),
         dipole=np.asarray(props['dipole']),
         f_osc=np.asarray(props['f_osc']),
-        d_ground=np.asarray(props['d_ground']),
+        d_ground=d_ground,
         # GW-BSE is Hermitian: F_n0 = -F_0n (a record holds none of its own)
-        d_ground_reverse=-np.asarray(props['d_ground']),
+        d_ground_reverse=None if d_ground is None else -d_ground,
         solvation=record.get('solvation') or 'gas',
-        provenance={'kernel': record.get('kernel')},
+        provenance=provenance,
         # a record written before the T2 channel had a derivative holds none
-        soc_dv_up_cart=(None if props.get('soc_dv_up_cart') is None
-                        else np.asarray(props['soc_dv_up_cart'])),
+        soc_dv_up_cart=array('soc_dv_up_cart'),
         soc_dv_up_paths=(None if props.get('soc_dv_up_paths') is None
                          else dict(props['soc_dv_up_paths'])),
         soc_dv_model=('complete' if props.get('soc_dv_model') == 'complete'

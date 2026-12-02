@@ -131,14 +131,16 @@ def rate_minimum(minimum, modes, rotation, emits=False):
                                 modes.omega, rotation=rotation)[1]
 
     derivative = {}
-    if (minimum.soc_dv_cart is not None
+    # a minimum whose derivatives were withheld (the vertical stage's, R0)
+    # is refused by name rather than read as Condon only
+    if (minimum.derivative('soc_dv_cart') is not None
             and undefined_derivative(minimum) is None):
         derivative.update(
             dv_dq=per_mode(minimum.soc_dv_cart),
             omega_promoting=np.asarray(modes.omega),
             dv_dq_paths={path: per_mode(dv) for path, dv in
                          contributions(minimum).items()})
-    if (minimum.soc_dv_up_cart is not None
+    if (minimum.derivative('soc_dv_up_cart') is not None
             and undefined_derivative(minimum, up=True) is None):
         derivative.update(
             up_dv_dq=per_mode(minimum.soc_dv_up_cart),

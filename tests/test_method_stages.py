@@ -55,6 +55,13 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      starts (toluene: the vert's loop starts recorded), and 'noneq' refused by
      name for a plug-in whose ground state has no loop response and in the
      gas phase (ADC(2)'s G_neq force: tests/test_adc2_noneq).
+  10. R0's derivatives (vert_derivatives): by default the vert record holds
+     the spectrum and the spin-orbit table, every derivative field None and
+     marked withheld; asking it for one (`StateMinimum.derivative`, and the
+     rate code's `rate_minimum`) is refused naming the policy. On a copy of
+     the store without vert and rate, vert_derivatives=True computes them at
+     R0 (soc_dv_cart, d_ground) and the rate table is the default's, bit for
+     bit (`record_hash`): no rate reads R0's derivatives.
 
 Run: python -m pytest tests/test_method_stages.py
 """
@@ -271,8 +278,12 @@ def test_continuum(done, tmp_path):
         a, b = vac[st]['minimum'], gas[st]['minimum']
         for k in ('S1', 'T1'):
             assert abs(a['energy'][k] - b['energy'][k]) * HARTREE_TO_EV < 1e-6, (st, k)
-        da, db = (np.abs(np.asarray(m['d_ground'])).max() for m in (a, b))
-        assert abs(da - db) < 1e-5 * db, (st, da, db)
+        if st == 'vert':
+            # R0's derivatives are withheld by default
+            assert a['d_ground'] is None and b['d_ground'] is None
+        else:
+            da, db = (np.abs(np.asarray(m['d_ground'])).max() for m in (a, b))
+            assert abs(da - db) < 1e-5 * db, (st, da, db)
         assert a['solvation'] == 'equilibrium'
     assert 'absorption_eV' in vac['vert'] and 'emission_eV' in vac['s1']
     for k in ('S1_adiabatic_eV', 'T1_adiabatic_eV', 'dE_ST_adiabatic_eV'):
@@ -319,3 +330,40 @@ def test_vib_noise_check():
     info, why = ms.vib_noise_check(1e-5, 1.48e-9, 1.34e-9, 'breit-pauli')
     assert why is not None and 'Richardson' in why and info['richardson_rel'] > 1e-2
     assert ms.vib_noise_check(1e-5, 1.401e-9, 1.400e-9, 'x2c')[1] is None
+
+
+def test_r0_derivatives_are_withheld_unless_declared(done, tmp_path):
+    import shutil
+    from src.Base.utils.record_io import record_hash
+    from src.photophysics.minimum import (DERIVATIVE_FIELDS, DerivativesWithheld,
+                                          GroundModes, StateMinimum, WITHHELD_KEY)
+    from src.photophysics.rate_models import rate_minimum
+    d, _, out = done
+    vert = StateMinimum(**out['vert']['minimum'])
+    assert vert.socme is not None
+    assert all(getattr(vert, f) is None for f in DERIVATIVE_FIELDS)
+    assert WITHHELD_KEY in vert.provenance
+    with pytest.raises(DerivativesWithheld, match='vert_derivatives'):
+        vert.derivative('soc_dv_cart')
+    modes = GroundModes.from_record(out['hess'])
+    with pytest.raises(DerivativesWithheld, match='vert_derivatives'):
+        rate_minimum(vert, modes, np.eye(3))
+    # the minima keep theirs
+    s1 = StateMinimum(**out['s1']['minimum'])
+    assert s1.derivative('soc_dv_cart') is not None
+    assert s1.derivative('d_ground') is not None
+
+    copy = tmp_path / 'with_r0_derivatives'
+    shutil.copytree(d, copy)
+    for f in copy.iterdir():
+        if f.is_file() and f.name.split('.')[0] in ('vert', 'rate'):
+            f.unlink()
+    again = ms.run_stages(new_run(copy, vert_derivatives=True), ('vert', 'rate'))
+    held = StateMinimum(**again['vert']['minimum'])
+    assert WITHHELD_KEY not in held.provenance
+    assert held.derivative('soc_dv_cart') is not None
+    assert held.derivative('d_ground') is not None
+    assert record_hash(again['rate']) == record_hash(out['rate'])
+    # the policy is in vert's stamp alone: the default store refuses it there
+    with pytest.raises(StoreRefused):
+        ms.run_stages(new_run(d, vert_derivatives=True), ('vert',))

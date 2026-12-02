@@ -758,13 +758,47 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
     return mol_opt, info
 
 
+def held_coordinates(coords):
+    """(3 natm,) Bohr: `coords` symmetrized onto the group the walk in flight
+    is held in (`held`), or `coords` as they are in a walk held in none.
+
+    geomeTRIC steps in its own internal coordinates, whose back-transformation
+    does not keep a point group: a held walk handed only the totally
+    symmetric force still drifts off the group (formaldehyde in C2v, by
+    0.04 Bohr on a Hartree-Fock surface). Evaluated at the symmetrized point
+    P x, the walk minimizes E(P x), whose gradient P g(P x) is the projected
+    force it is handed, so every evaluated geometry, and the minimum, is in
+    the group."""
+    hold = held()
+    if hold is None:
+        return coords
+    return hold.symmetrize(coords).ravel()
+
+
+class HeldWalkLeftGroup(RuntimeWarning):
+    """A walk held in a point group ended further than
+    HOLD_POINT_GROUP_TOL_BOHR from it (flag 'held_walk_left_group')."""
+
+
 def held_record(info, hold, mol_opt):
     """`info['held_point_group']`: the group a held walk was held in and the
     largest asymmetry of its last geometry (Bohr); nothing for a walk held in
-    none."""
-    if hold is not None:
-        info['held_point_group'] = dict(
-            hold.record(), asymmetry_bohr=hold.asymmetry(mol_opt.atom_coords()))
+    none. An asymmetry above HOLD_POINT_GROUP_TOL_BOHR is warned about
+    (`HeldWalkLeftGroup`) and named in `info['walk_flags']`
+    ('held_walk_left_group'): the walk ended outside the group it was held
+    in, and its geometry is not the group's stationary point."""
+    if hold is None:
+        return
+    asymmetry = hold.asymmetry(mol_opt.atom_coords())
+    info['held_point_group'] = dict(hold.record(), asymmetry_bohr=asymmetry)
+    if asymmetry > HOLD_POINT_GROUP_TOL_BOHR:
+        walk_flags = list(info.get('walk_flags') or [])
+        flag('held_walk_left_group',
+             f'a walk held in {hold.group} ended {asymmetry:.2e} Bohr off '
+             f'the group, above HOLD_POINT_GROUP_TOL_BOHR = '
+             f'{HOLD_POINT_GROUP_TOL_BOHR:.0e} Bohr: its geometry is not the '
+             f"group's stationary point", HeldWalkLeftGroup, into=walk_flags)
+        info['walk_flags'] = walk_flags
 
 
 def convention_refreeze(surface, mol, exc):
@@ -1507,6 +1541,8 @@ class GeometricWalk:
                 coords = np.asarray(coords, float).ravel()
                 if np.abs(coords - self.start).max() < GEOMETRIC_START_TOL:
                     coords = self.start
+                else:
+                    coords = held_coordinates(coords)
                 return walk.evaluate_at(coords, coords is self.start)
 
         return _Surface

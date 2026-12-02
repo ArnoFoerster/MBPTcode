@@ -1388,13 +1388,17 @@ def distributed_numint(mf, comm=None, timings=None, split=True):
                              split=split).install(mf)
 
 
-def share_distributed(source, *targets):
+def share_distributed(source, *targets, quadrature=True):
     """Hand `source`'s distributed handles (`distributed_handles`) to each of
     `targets` that holds none: mean fields on the same fit, so a stage that
-    differences two of them reads the one distributed SCF's slices."""
+    differences two of them reads the one distributed SCF's slices.
+    quadrature=False hands the J/K handle alone, for a Hartree-Fock target
+    of a Kohn-Sham source: it has no grid to answer."""
     handles = getattr(source, '_distributed', None)
     if handles is None:
         return
+    if not quadrature:
+        handles = (handles[0], None, handles[2])
     for target in targets:
         if getattr(target, '_distributed', None) is None:
             target._distributed = handles

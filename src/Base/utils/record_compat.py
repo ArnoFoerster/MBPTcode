@@ -145,11 +145,14 @@ def numerics_sections_as_read(record, sections):
 #: A stage stamp's field -> the value its absence means: it is written only
 #: away from that value. r0: R0 walked; properties: every property;
 #: solvent_scheme: not scheme B (the environment tells gas and scheme A
-#: apart); an scf section's own fit (test_set, pivot_points): undeclared.
+#: apart); an scf section's own fit (test_set, pivot_points): undeclared;
+#: vert_derivatives: the vertical stage withholds R0's derivatives (a vert
+#: record from before the policy holds them, which no rate reads).
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
                       'ground_state': None, 't1_start': 's1',
-                      'realization': 'isdf', 'hold_point_group': False}
+                      'realization': 'isdf', 'hold_point_group': False,
+                      't1_far_start': None, 'vert_derivatives': False}
 
 
 def stamp_unless(stamp, name, value):

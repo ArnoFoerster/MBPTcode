@@ -272,10 +272,21 @@ def add_policies(ap):
                          "state (the s0 stage), 'input' takes the input "
                          'geometry as it is (a film or trajectory frame); '
                          'the s0 stage then only records it')
-    ap.add_argument('--t1-start', default='s1', choices=T1_STARTS,
+    ap.add_argument('--t1-start', default=None,
+                    choices=[t for t in T1_STARTS if t != 'far'],
                     help="where the T1 walk starts: 's1' the S1 minimum on "
-                         "the S1 walk's Hessian (run s1 first), 'r0' R0, "
-                         'nudged as the S1 walk is, with no S1 walk')
+                         "the S1 walk's Hessian (run s1 first; the "
+                         "default), 'r0' R0, nudged as the S1 walk is, with "
+                         'no S1 walk')
+    ap.add_argument('--t1-far-start', metavar='XYZ', default=None,
+                    help='start the T1 walk at this geometry, on a chain '
+                         'built there (under scheme B a loop surface '
+                         'there), nudged, with no S1 walk; not with '
+                         '--t1-start')
+    ap.add_argument('--vert-derivatives', action='store_true',
+                    help="the vertical stage also computes R0's derivatives "
+                         '(spin-orbit derivatives, derivative couplings), '
+                         'which no rate reads; for diagnostics')
     ap.add_argument('--hold-point-group', action='store_true',
                     help='hold every excited walk in the point group of its '
                          'start: symmetric nudge and force, so the state '
@@ -802,6 +813,18 @@ def policies_of(args):
     if (args.hessian == 'external') != (args.hessian_file is not None):
         raise SystemExit('--hessian external reads --hessian-file, and only '
                          'it does')
+    t1_far = None
+    if args.t1_far_start is not None:
+        if args.t1_start is not None:
+            raise SystemExit(
+                f'--t1-far-start starts the T1 walk at its geometry and '
+                f'--t1-start {args.t1_start} at '
+                + ('the S1 minimum' if args.t1_start == 's1' else 'R0')
+                + ': give one of them')
+        t1_far = FarStart(xyz_atoms(
+            pathlib.Path(args.t1_far_start).read_text()))
+    t1_start = ('far' if t1_far is not None
+                else args.t1_start if args.t1_start is not None else 's1')
     return Policies(
         nudge_bohr=args.nudge, far_start=far, refreeze=bool(args.refreeze),
         saddle_check=bool(args.saddle_check), df_check=bool(args.df_check),
@@ -812,8 +835,9 @@ def policies_of(args):
                           else ExternalHessian.of(args.hessian_file)),
         tda_t1_minimum=(None if args.tda_t1_minimum is None else TdaMinimum(
             xyz_atoms(pathlib.Path(args.tda_t1_minimum).read_text()))),
-        r0=args.r0, properties=args.properties, t1_start=args.t1_start,
-        hold_point_group=args.hold_point_group)
+        r0=args.r0, properties=args.properties, t1_start=t1_start,
+        hold_point_group=args.hold_point_group, t1_far_start=t1_far,
+        vert_derivatives=args.vert_derivatives)
 
 
 def qp_states_of(args):

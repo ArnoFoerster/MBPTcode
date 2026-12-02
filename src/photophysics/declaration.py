@@ -69,7 +69,7 @@ ENERGY_STAGES = ('s0', 'hess', 'vert', 's1', 't1')
 R0_ROUTES = ('walk', 'input')
 #: Where the T1 walk starts: 's1' the S1 minimum, on the S1 walk's Hessian
 #: (the s1 stage runs first); 'r0' R0, as the S1 walk does, with no S1 walk.
-T1_STARTS = ('s1', 'r0')
+T1_STARTS = ('s1', 'r0', 'far')
 #: The geometry optimizers (`properties.optimize.relax`).
 ENGINES = ('auto', 'cartesian', 'geometric')
 #: How each SCF is finished.
@@ -96,7 +96,8 @@ CONTINUATION_STAGES = ('s0', 'hess', 'vert')
 #: The mean-field routes of the production chain.
 SCF_ROUTES = ('isdf', 'df')
 #: The fields that admit None ('Class.field'); every other is required.
-OPTIONAL = ('Policies.far_start', 'Policies.external_hessian',
+OPTIONAL = ('Policies.far_start', 'Policies.t1_far_start',
+            'Policies.external_hessian',
             'Policies.tda_t1_minimum', 'Declaration.hessian_numerics',
             'Declaration.recipe')
 
@@ -133,9 +134,10 @@ class System:
 
 @dataclass(frozen=True)
 class FarStart:
-    """A start of the S1 walk away from R0: the geometry (Angstrom, the atom
-    order of the input) as a pyscf atom string. The start is its own
-    reference: its chain is built there (`stages.Run.started_at`)."""
+    """A start of the S1 or the T1 walk away from R0: the geometry
+    (Angstrom, the atom order of the input) as a pyscf atom string. The start
+    is its own reference: its chain is built there (`stages.Run.started_at`),
+    or under scheme B its loop surface."""
     atom: str
 
     def sha256(self):
@@ -181,7 +183,8 @@ class Policies:
         symmetry-breaking start of every excited walk (`start_nudge`); 0
         starts each walk exactly at its geometry and hands it the evaluation
         there as its first point.
-    far_start: a `FarStart` for the S1 walk, or None to walk from R0.
+    far_start: a `FarStart` for the S1 walk, or None to walk from R0; under
+        scheme B the walk starts on a loop surface built there.
     refreeze: rebuild the frozen conventions at each excited minimum and walk
         again while the drift exceeds REFREEZE_TOL_MEV (`refreeze_pass`).
     saddle_check: difference the state's force into its Hessian at each
@@ -212,7 +215,11 @@ class Policies:
     t1_start: T1_STARTS, where the T1 walk starts: 's1' the S1 minimum,
         on the S1 walk's final Hessian; 'r0' R0, nudged as the S1 walk is,
         on no prior Hessian, and no S1 walk needed (a triplet's own
-        relaxation from the ground-state structure).
+        relaxation from the ground-state structure); 'far' the geometry of
+        `t1_far_start`, nudged, on no prior Hessian, and no S1 walk needed.
+    t1_far_start: the `FarStart` of the T1 walk under t1_start 'far' (and
+        only there), else None: a chain built at that geometry, or under
+        scheme B a loop surface there, and the walk starting there.
     hold_point_group: hold every excited walk in the point group of its
         start (`Base.geometry.point_group`): the start symmetrized onto it, the
         nudge and the force projected onto its totally symmetric
@@ -220,6 +227,13 @@ class Policies:
         cannot mix into it. For a state whose minimum keeps the group; one
         that distorts out of it ends on the symmetric saddle. Refused with
         the saddle check, whose escape leaves the group.
+    vert_derivatives: whether the vertical stage at R0 also computes the
+        derivatives (the spin-orbit derivatives and the derivative
+        couplings). No rate reads them: Herzberg-Teller and internal
+        conversion take theirs from the S1 and T1 minima. Off by default
+        (the R0 record holds the spectrum and the spin-orbit table, its
+        derivatives withheld, `minimum.R0_DERIVATIVES_WITHHELD`); on for
+        diagnostics.
     """
     nudge_bohr: float
     far_start: Optional[FarStart]
@@ -237,6 +251,8 @@ class Policies:
     properties: str = 'all'
     t1_start: str = 's1'
     hold_point_group: bool = False
+    t1_far_start: Optional[FarStart] = None
+    vert_derivatives: bool = False
 
 
 @dataclass(frozen=True)
@@ -498,6 +514,12 @@ def refuse_choices(d):
     choose('policies.engine', p.engine, ENGINES)
     choose('policies.r0', p.r0, R0_ROUTES)
     choose('policies.t1_start', p.t1_start, T1_STARTS)
+    if (p.t1_start == 'far') != (p.t1_far_start is not None):
+        raise DeclarationRefused(
+            f'policies.t1_start {p.t1_start!r} with '
+            f'policies.t1_far_start {"set" if p.t1_far_start else "None"}: '
+            f"the T1 walk starts at the geometry of t1_far_start under "
+            f"t1_start 'far', and t1_far_start is read nowhere else")
     choose('policies.properties', p.properties, PROPERTY_SETS)
     choose('policies.scf_finish', p.scf_finish, SCF_FINISH)
     choose('solvent_scheme', d.solvent_scheme, SOLVENT_SCHEMES)
@@ -659,8 +681,6 @@ SCHEME_B_REFUSES = (
     (lambda d: d.numerics.solvent.loop_tol_energy < d.numerics.scf.conv_tol,
      'numerics.solvent.loop_tol_energy: below the SCF\'s conv_tol the loop\'s G '
      'cannot settle and every loop runs to its cycle cap'),
-    (lambda d: d.policies.far_start is not None,
-     'policies.far_start: a far start\'s chain is not a loop\'s surface'),
     (lambda d: d.policies.df_check,
      'policies.df_check: scheme B has no density-fitted route to check '
      'against (its forces are gated against their own differences)'),

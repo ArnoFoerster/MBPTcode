@@ -51,6 +51,9 @@ def parser():
     p.add_argument('--saddle-check', required=True, type=int, choices=(0, 1))
     p.add_argument('--hessian', required=True, choices=HESSIAN_ROUTES)
     p.add_argument('--external-hessian', default=None, help='an ORCA .hess at R0')
+    p.add_argument('--vert-derivatives', action='store_true',
+                   help="the vert stage also computes R0's derivatives (spin-orbit "
+                        'derivatives, d_ground), which no rate reads; for diagnostics')
     p.add_argument('--excited-hessians', required=True, type=int, choices=(0, 1),
                    help='1: the S1 and T1 Hessians by central differences of the '
                         'method\'s forces (stages hess_s1, hess_t1), and the '
@@ -112,6 +115,7 @@ def main(argv=None):
                     n_states=args.n_states, temperature=args.temperature,
                     lambda_env_ev=args.lambda_env, manifold_gaps=args.manifold_gaps,
                     excited_hessians=bool(args.excited_hessians),
+                    vert_derivatives=args.vert_derivatives,
                     rate_model=(None if args.rate_model == 'tadf' else rate_model_of(args)))
     run_stages(run, args.stages)
     return 0

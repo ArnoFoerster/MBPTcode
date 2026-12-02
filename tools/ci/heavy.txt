@@ -26,6 +26,7 @@ script test_response_kernel_mpi.py  # real MPI: mpirun script
 pytest test_laplace_df_twins.py  # generated ADC(5) Laplace DF twins, about 16 minutes on a cluster node; skips without the generated modules
 pytest test_ee_adc_transition_density_heavy.py  # the exact-ISR oracle on LiH/6-31G, about 15 minutes on a workstation
 pytest test_faddeev_adc4_restricted_full.py  # complete setting of the restricted Faddeev-ADC(4) checks (H2O, LiH, LiH/6-31+G, DF H2O/6-31G), about 45 minutes on a workstation
+pytest test_faddeev_barbieri_neon.py  # Barbieri FTDA/FRPA Ne aug-cc-pVTZ against Phys. Rev. A 76, 052503 (2007), dense 13,805 configurations, about 30 minutes and 8 GB on a workstation
 pytest test_adc4_scale_walls_full.py  # complete setting of the ADC(4) memory-wall checks (dense eigh poles on H2O/STO-3G, g-free pool on H2O/6-31G), about 2 hours on a workstation
 pytest test_photophysics_scheme_b_restart.py  # a scheme-B T1 walk stopped and resumed on formaldehyde/cc-pVDZ in toluene, about 41 minutes on a cluster node
 pytest test_scheme_b_resume_restores_surface.py  # a scheme-B walk resumed in another process restores its surface from the checkpoint record, about 58 minutes on a workstation

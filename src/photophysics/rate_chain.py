@@ -445,7 +445,7 @@ def _pair_rate(at, de, average, model, omega_modes, modes, masses, rotation,
     w = np.zeros(0)
     rec, mixing = {}, None
     if model.coupling == 'spin_vibronic':
-        if at.soc_dv_cart is None:
+        if at.derivative('soc_dv_cart') is None:
             raise RateRefused(f'{at.method} at {at.where} has no derivative '
                               f"of its element: coupling='spin_vibronic' "
                               f"needs one, 'condon' does not")

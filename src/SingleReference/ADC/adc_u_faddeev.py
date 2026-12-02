@@ -242,12 +242,19 @@ def ccd_channels(eps, g, nocc, t):
             'hh': {'T': T_pp.T, 'dH': dH_hh, 'dN': dN_hh}}
 
 
+COUPLINGS = ('dressed', 'bare')
+
+
 def build_pencil(s, nocc, static_correction=None, route='phonon',
-                 channels=None):
+                 channels=None, coupling='dressed'):
     """(H, S) of the Faddeev-ADC(3) Dyson pencil: H z = E S z with
     S = diag(1, N_I, N_II), over the ADC(3) segments (orbitals, 2h1p, 2p1h).
-    H is the dense ADC(3) supermatrix (adc_u_dense_full) with the channel
-    coupling U in place of ADC(3)'s and the pair corrections dH added."""
+    H is the dense ADC(3) supermatrix (adc_u_dense_full) with the pair
+    corrections dH added and, for coupling='dressed', the channel coupling U
+    in place of ADC(3)'s. coupling='bare' keeps the ADC(3) coupling M:
+    Barbieri's Sigma = M^T (omega N - H)^{-1} M (adc_r_faddeev docstring)."""
+    if coupling not in COUPLINGS:
+        raise ValueError(f"coupling={coupling!r}; expected one of {COUPLINGS}")
     s.require_dense_g('Faddeev-ADC(3) (dense spin-orbital reference)')
     eps, g, norb = s.eps, s.g, s.norb
     if channels is None:
@@ -256,13 +263,13 @@ def build_pencil(s, nocc, static_correction=None, route='phonon',
     off1, off2 = norb, norb + d['n2h1p']
 
     dH_I, dN_I, dH_II, dN_II = correction_blocks(eps, nocc, channels)
-    U_I, U_II = coupling_blocks(s, nocc, channels)
-
     H = adc_u_dense_full.build_supermatrix(s, nocc, static_correction)
-    H[off1:off2, :norb] = U_I
-    H[:norb, off1:off2] = U_I.T
-    H[off2:, :norb] = U_II
-    H[:norb, off2:] = U_II.T
+    if coupling == 'dressed':
+        U_I, U_II = coupling_blocks(s, nocc, channels)
+        H[off1:off2, :norb] = U_I
+        H[:norb, off1:off2] = U_I.T
+        H[off2:, :norb] = U_II
+        H[:norb, off2:] = U_II.T
     H[off1:off2, off1:off2] += dH_I
     H[off2:, off2:] += dH_II
     S = np.eye(d['nH'])
@@ -272,10 +279,10 @@ def build_pencil(s, nocc, static_correction=None, route='phonon',
 
 
 def build_supermatrix(s, nocc, static_correction=None, route='phonon',
-                      channels=None):
+                      channels=None, coupling='dressed'):
     """(nH, nH) symmetric Faddeev-ADC(3) supermatrix: the pencil
     of build_pencil transformed with S^{-1/2}; same segments as ADC(3)."""
-    H, S = build_pencil(s, nocc, static_correction, route, channels)
+    H, S = build_pencil(s, nocc, static_correction, route, channels, coupling)
     norb = s.norb
     off1 = norb + s.dimensions(nocc)['n2h1p']
     Sm = np.eye(len(S))

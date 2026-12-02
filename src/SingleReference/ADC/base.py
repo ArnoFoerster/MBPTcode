@@ -165,13 +165,17 @@ class ADCSolverUnrestricted(_DysonADCEntry, NoccCache):
     def __init__(self, mf=None, mol=None, level='adc3', df=False,
                  matrix_free=True, en_dress=None, screening=None, nocc=None,
                  pair_route=None, pdaggerq=False, delta_u3_dress=False,
-                 construction=None):
+                 construction=None, faddeev_coupling=None,
+                 faddeev_phonons=None):
         """mf=None is internal -- from_arrays supplies the arrays instead.
 
         level='faddeev_adc3' is the dense spin-orbital Faddeev-ADC(3)
         (adc_u_faddeev, the reference the restricted route is checked
         against): matrix_free=False and dense integrals only; pair_route
-        'phonon' (default) or 'riccati'.
+        'phonon' (default) or 'riccati'. faddeev_coupling and
+        faddeev_phonons (Barbieri's FTDA/FRPA) are solver options of the
+        restricted branch only and are refused here; the spin-orbital
+        pencil is adc_u_faddeev.build_pencil(coupling='bare').
 
         pdaggerq=True: the generated (determinant-wise) blocks, levels adc2,
         adc2x (dense), adc3 and adc4 (matrix-free). construction (required
@@ -181,6 +185,12 @@ class ADCSolverUnrestricted(_DysonADCEntry, NoccCache):
         block decoupled into its order-3 image on the k1 couplings); generated
         ADC(4) only, where the block first enters. delta_u3_dress: the same
         order-4 rows evaluated from Goldstone diagrams (delta_u3_dressing)."""
+        if faddeev_coupling is not None or faddeev_phonons is not None:
+            raise ValueError("faddeev_coupling and faddeev_phonons are options "
+                             "of the restricted branch (ADCSolverRestricted, "
+                             "an RHF reference with spin='auto' or "
+                             "'restricted'); the spin-orbital solver refuses "
+                             "them")
         if pdaggerq:
             if level == 'faddeev_adc3':
                 raise ValueError("faddeev_adc3 is hand-written; pdaggerq=True does "
@@ -615,6 +625,7 @@ class ADCSolverRestricted(_DysonADCEntry):
     def __init__(self, mf=None, mol=None, level='adc3', df=False,
                  matrix_free=True, en_dress=None, screening=None, nocc=None,
                  pair_route=None, eh_triplet=None, eh_kernel=None,
+                 faddeev_coupling=None, faddeev_phonons=None,
                  pdaggerq=False, diagonal=False, on_shell=False, ntau=None,
                  amplitudes=None, construction=None):
         """mf=None is internal -- from_arrays supplies the arrays instead.
@@ -629,7 +640,20 @@ class ADCSolverRestricted(_DysonADCEntry):
         TDHF), 'first_order' (ADC(3) level) or 'off' (singlet eh pairs only,
         as in the PSD self-energies); eh_kernel 'tdhf' (default) or 'drpa'
         (both eh channels by direct RPA: stable for any reference, exact
-        through second order only).
+        through second order only). faddeev_coupling 'dressed' (default, the
+        channel coupling) or 'bare' (Barbieri, Van Neck and Dickhoff: the
+        ADC(3) coupling M around the Faddeev propagator, Sigma =
+        M^T (omega N - H)^{-1} M); faddeev_phonons 'rpa' (default) or 'tda'
+        (TDA phonons, dH = dN = 0; with the bare coupling this is Barbieri's
+        FTDA, ADC(3) with the same static self-energy, the static_correction
+        passed to solve(): None is Hartree-Fock, production passes the
+        MP2-relaxed one; 'tda' takes the bare coupling only and no
+        pair_route, eh_triplet or eh_kernel). The bare coupling takes only
+        Barbieri's channels: pair_route 'phonon' or 'riccati', eh_triplet
+        'rpa', eh_kernel 'tdhf'; every other combination is refused. Memory:
+        the bare coupling and 'tda' build the dense first-order pp/hh pair
+        matrices (first_order_channels, O(nv^4) per spin, twice under 'tda')
+        on every pair_route, riccati included.
 
         pdaggerq=True: the generated blocks (levels adc2 dense, adc3, adc4,
         adc4t2, adc5 matrix-free; adc4/adc5 are generated-only). diagonal:
@@ -721,6 +745,8 @@ class ADCSolverRestricted(_DysonADCEntry):
         if screening is not None and pdaggerq:
             raise ValueError("screening is hand-written-restricted only")
         if level == 'faddeev_adc3':
+            explicit_pair_options = (pair_route is not None or eh_triplet is not None
+                                     or eh_kernel is not None)
             pair_route = 'phonon' if pair_route is None else pair_route
             if pair_route not in adc_r_faddeev.PAIR_ROUTES:
                 raise ValueError(f"pair_route={pair_route!r}; expected one of "
@@ -732,12 +758,37 @@ class ADCSolverRestricted(_DysonADCEntry):
             if en_dress is not None or screening is not None:
                 raise ValueError("faddeev_adc3 takes no en_dress or screening: "
                                  "its pair channels replace both")
+            if faddeev_phonons == 'tda' and (
+                    explicit_pair_options or faddeev_coupling != 'bare'):
+                raise ValueError("faddeev_phonons='tda' is Barbieri's FTDA: it "
+                                 "takes faddeev_coupling='bare' and no "
+                                 "pair_route, eh_triplet or eh_kernel")
             eh_kernel = 'tdhf' if eh_kernel is None else eh_kernel
             if eh_kernel not in adc_r_faddeev.EH_KERNELS:
                 raise ValueError(f"eh_kernel={eh_kernel!r}; expected one of "
                                  f"{adc_r_faddeev.EH_KERNELS}")
-        elif pair_route is not None or eh_triplet is not None or eh_kernel is not None:
-            raise ValueError("pair_route, eh_triplet and eh_kernel are faddeev_adc3 options")
+            faddeev_coupling = ('dressed' if faddeev_coupling is None
+                                else faddeev_coupling)
+            if faddeev_coupling not in adc_r_faddeev.COUPLINGS:
+                raise ValueError(f"faddeev_coupling={faddeev_coupling!r}; expected "
+                                 f"one of {adc_r_faddeev.COUPLINGS}")
+            faddeev_phonons = 'rpa' if faddeev_phonons is None else faddeev_phonons
+            if faddeev_phonons not in adc_r_faddeev.PHONONS:
+                raise ValueError(f"faddeev_phonons={faddeev_phonons!r}; expected "
+                                 f"one of {adc_r_faddeev.PHONONS}")
+            if faddeev_coupling == 'bare' and (
+                    pair_route not in ('phonon', 'riccati')
+                    or eh_triplet != 'rpa' or eh_kernel != 'tdhf'):
+                raise ValueError(
+                    "faddeev_coupling='bare' is Barbieri's FTDA/FRPA: it takes "
+                    "pair_route 'phonon' or 'riccati', eh_triplet='rpa' and "
+                    "eh_kernel='tdhf' only (got pair_route="
+                    f"{pair_route!r}, eh_triplet={eh_triplet!r}, "
+                    f"eh_kernel={eh_kernel!r})")
+        elif (pair_route is not None or eh_triplet is not None or eh_kernel is not None
+              or faddeev_coupling is not None or faddeev_phonons is not None):
+            raise ValueError("pair_route, eh_triplet, eh_kernel, faddeev_coupling "
+                             "and faddeev_phonons are faddeev_adc3 options")
         en_dress = validate_en_dress(en_dress)
         W_chemist = W_aux = None
         screen_coupling = False
@@ -783,6 +834,8 @@ class ADCSolverRestricted(_DysonADCEntry):
         self.pair_route = pair_route
         self.eh_triplet = eh_triplet
         self.eh_kernel = eh_kernel
+        self.faddeev_coupling = faddeev_coupling
+        self.faddeev_phonons = faddeev_phonons
         self.ccd_t2 = None
         self.last_result = {}
 
@@ -922,7 +975,8 @@ class ADCSolverRestricted(_DysonADCEntry):
         if self.level == 'faddeev_adc3':
             return adc_r_faddeev.build_supermatrix(
                 self, nocc, static_correction,
-                channels=self.faddeev_pair_channels(nocc))
+                channels=self.faddeev_pair_channels(nocc),
+                coupling=self.faddeev_coupling)
         mod = adc_r_dense_df if self.B_aa is not None else adc_r_dense_full
         return mod.build_supermatrix(self, nocc, static_correction)
 
@@ -931,7 +985,8 @@ class ADCSolverRestricted(_DysonADCEntry):
         if self.level == 'faddeev_adc3':
             return adc_r_faddeev.build_operator(
                 self, nocc, static_correction,
-                channels=self.faddeev_pair_channels(nocc))
+                channels=self.faddeev_pair_channels(nocc),
+                coupling=self.faddeev_coupling)
         mod = adc_r_sigma_df if self.B_aa is not None else adc_r_sigma_full
         return mod.build_operator(self, nocc, static_correction)
 
@@ -944,6 +999,10 @@ class ADCSolverRestricted(_DysonADCEntry):
         cache = self.__dict__.setdefault('_faddeev_channels', {})
         if nocc not in cache:
             eri = self.eri if self.B_aa is None else None
+            if self.faddeev_phonons == 'tda':
+                cache[nocc] = adc_r_faddeev.first_order_channels(
+                    self.eps, nocc, self.B_aa, eri)
+                return cache[nocc]
             t2 = self._faddeev_ccd_t2() if self.pair_route == 'ccd' else None
             cache[nocc] = adc_r_faddeev.pair_channels(
                 self.eps, nocc, self.B_aa, eri, route=self.pair_route,

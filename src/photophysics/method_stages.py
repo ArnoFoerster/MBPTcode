@@ -11,8 +11,10 @@ records, the store and the relaunch of the GW-BSE stages (`stages`).
           flagged 'hess_ground_mismatch'); a saddle point at R0 is kept as
           'hess_failed' and refused
     vert  ONE evaluation at R0: the method's `StateMinimum` (energies of both
-          spins, the spin-orbit table, the transition dipoles, d(S0,S1) and the
-          second-order spin-vibronic derivative of <S1|H_SO|T1>)
+          spins, the spin-orbit table, the transition dipoles); d(S0,S1) and
+          the spin-vibronic derivatives there only under vert_derivatives (no
+          rate reads them: the minima carry the rates' own), withheld and
+          marked otherwise
     s1    the S1 walk from R0 (nudged off it), saddle-checked when declared,
           then ONE evaluation at its minimum
     t1    the T1 walk from the S1 minimum (nudged), then ONE evaluation there
@@ -125,7 +127,8 @@ from src.photophysics.rate_models import aligned_minima
 from src.properties.curvilinear import huang_rhys_curvilinear
 from src.properties.spin_orbit import slope_from_squares
 from src.properties.vibronic import displace_along_mode
-from src.photophysics.minimum import GroundModes, StateMinimum
+from src.photophysics.minimum import GroundModes, StateMinimum, withheld_at_r0
+from src.Base.utils.record_compat import stamp_unless
 from src.Base.utils.record_io import record_hash
 from src.photophysics.records import StageRefused, log
 from src.photophysics.walks import (checked_minimum, progress_writer, restart_from,
@@ -175,15 +178,18 @@ class MethodPlugin:
                            'singles': {spin: (n_states, no nv) unit singles},
                            'mol', 'mo' (the MO coefficients), 'frozen',
                            'nocc'}: one displaced evaluation of the vib stage
-    minimum(mol, where, n_states, field=None, charges=None, solvation='gas')
+    minimum(mol, where, n_states, field=None, charges=None, solvation='gas',
+            derivatives=True)
                            the `StateMinimum` of the geometry mol (in a
                            continuum: in the frozen reaction field
                            field.operator(charges), solvation
                            'equilibrium'), where
                            'R0', 'S1' or 'T1', the n_states lowest roots of
                            each spin, emitter 'S1' and reservoir 'T1', with
-                           the spin-orbit table and every derivative the
-                           method has (d_ground included)
+                           the spin-orbit table and, with derivatives, every
+                           derivative the method has (d_ground included);
+                           the vert stage asks for none unless the run
+                           declares vert_derivatives
     numerics               the run's `Numerics` (its walk section every walk's)
     """
     name = None
@@ -197,7 +203,8 @@ class MethodPlugin:
     def make_state(self, kind, n_states, root=0):
         raise NotImplementedError
 
-    def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas'):
+    def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas',
+                derivatives=True):
         raise NotImplementedError
 
 
@@ -218,13 +225,15 @@ class MethodRun:
     itself (stages hess_s1 and hess_t1) and the table carries the
     Duschinsky block on them and its own S0 Hessian; rate_model: None (the
     TADF table) or a `declaration.UiscModel` (the vib stage and the UISC
-    table)."""
+    table); vert_derivatives: the vert stage also computes R0's derivatives
+    (spin-orbit derivatives, d_ground), which no rate reads; off by default,
+    their fields then None and refused by name (`StateMinimum.derivative`)."""
 
     def __init__(self, plugin, mol, store, *, saddle_check, temperature, lambda_env_ev,
                  hessian='numerical', external_hessian=None, n_states=3,
                  manifold_gaps='stacked', environment='gas', hessians=None,
                  excited_hessians=False, rate_model=None, cavity=None,
-                 solvent_scheme='eq'):
+                 solvent_scheme='eq', vert_derivatives=False):
         self.environment = str(environment)
         self.medium = (None if self.environment == 'gas'
                        else parse_medium(self.environment, cavity))
@@ -271,6 +280,7 @@ class MethodRun:
             raise StageRefused('the UISC table carries no Duschinsky block: declare '
                                'excited Hessians under the TADF model')
         self.rate_model = rate_model
+        self.vert_derivatives = bool(vert_derivatives)
 
     # ------------------------------------------------------------ stamps
     def stamp(self, stage):
@@ -286,7 +296,8 @@ class MethodRun:
                         'external_hessian': (None if self.external_hessian is None else
                                              hashlib.sha256(pathlib.Path(
                                                  self.external_hessian).read_bytes()).hexdigest())},
-               'vert': {'n_states': self.n_states},
+               'vert': stamp_unless({'n_states': self.n_states}, 'vert_derivatives',
+                                    self.vert_derivatives),
                's1': {'n_states': self.n_states, 'saddle_check': self.saddle_check},
                't1': {'n_states': self.n_states, 'saddle_check': self.saddle_check},
                'hess_s1': {'n_states': self.n_states, 'saddle_check': self.saddle_check},
@@ -520,14 +531,19 @@ def _evaluated(run, stage, mol, where, extra, field=None, free=None):
     walk, and the flags of both. field: (the medium, the charges) of the
     frozen reaction field the evaluation stands in, None in the gas phase;
     free: (anchors, e0) of its free energies."""
+    # R0's own derivatives, which no rate reads, only where declared
+    derivatives = stage != 'vert' or run.vert_derivatives
     got = []
     with collecting(got):
         if field is None:
-            m = run.plugin.minimum(mol, where, run.n_states)
+            m = run.plugin.minimum(mol, where, run.n_states, derivatives=derivatives)
         else:
             m = run.plugin.minimum(mol, where, run.n_states, field=field[0],
-                                   charges=field[1], solvation='equilibrium')
+                                   charges=field[1], solvation='equilibrium',
+                                   derivatives=derivatives)
             m = _in_free_energies(m, *free)
+    if not derivatives:
+        m = replace(m, provenance=dict(m.provenance, **withheld_at_r0(True)))
     flags = dict(extra.get('numerical_flags') or {})
     flags.update({f['flag']: f['message'] for f in got})
     record = dict(extra, minimum=m.to_record(), numerical_flags=flags)

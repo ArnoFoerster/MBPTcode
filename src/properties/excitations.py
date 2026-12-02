@@ -42,6 +42,7 @@ import numpy as np
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (HARTREE_TO_EV, HARTREE_TO_MEV,
+                                         HOLD_POINT_GROUP_TOL_BOHR,
                                          SURFACE_GRID_ACCURACY,
                                          WALK_DESCENDING_STEPS)
 from src.Base.declaration import (Excitation, GroundState, PhysicsMismatch,
@@ -434,7 +435,9 @@ def relaxation_flags(stage, info):
     'walk_budget_exhausted_descending' for a walk that reached its iteration
     cap still on its way down (`still_descending`), and
     'refreeze_not_converged' (the drift, meV, or the pass that raised and
-    why). Empty for a relaxed walk; the stage
+    why), and 'held_walk_left_group' (Bohr) for a walk held in a point group
+    that ended further than HOLD_POINT_GROUP_TOL_BOHR from it. Empty for a
+    relaxed walk; the stage
     carries on where the walk stopped (the policy: refuse inputs, warn
     numerics)."""
     name = stage.upper()
@@ -475,6 +478,14 @@ def relaxation_flags(stage, info):
              f'its energy by {drift:+.3f} meV, above '
              f'REFREEZE_TOL_MEV; the stage carries on and its '
              f'record is flagged', WalkNotRelaxed, stacklevel=2)
+    group = info.get('held_point_group') or {}
+    asymmetry = group.get('asymmetry_bohr')
+    if asymmetry is not None and asymmetry > HOLD_POINT_GROUP_TOL_BOHR:
+        flags['held_walk_left_group'] = asymmetry
+        flag('held_walk_left_group',
+             f'{name}: the walk held in {group.get("group")} ended '
+             f'{asymmetry:.2e} Bohr off the group; the stage carries on and '
+             f'its record is flagged', WalkNotRelaxed, stacklevel=2)
     return flags
 
 def still_descending(info, n=WALK_DESCENDING_STEPS):
