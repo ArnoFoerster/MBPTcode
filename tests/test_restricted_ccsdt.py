@@ -32,8 +32,9 @@ Validation ladder (cheapest/most-trusted oracle first):
    tests/test_ccsdt_lambda.py): T-CCSDT correlation energy
    vs the generalized pipeline to ~1e-10; AO density difference vs the
    generalized pipeline (which also includes genuine Lambda3) matches
-   to ~1e-9 as well, since both pipelines solve the same physical Lambda3
-   equations end-to-end (DIIS solve + density), not just the T-only energy.
+   to ~1e-12 when both are converged to 1e-11, since both pipelines solve
+   the same physical Lambda3 equations end-to-end (DIIS solve + density),
+   not just the T-only energy.
 5. Timing comparison, restricted vs generalized, on LiH/sto-3g -- reports the
    actual measured speedup rather than a-priori literature estimates.
 """
@@ -368,18 +369,27 @@ def check_lih_sto3g_density_matches_generalized():
     """With Lambda3 included on both sides, the restricted (spin-blocked)
     and generalized (spin-orbital) full-CCSDT densities solve the exact
     same physical Lambda-CCSDT equations, so the AO density should
-    match to ~1e-9 (float-roundoff / DIIS-convergence level), not just be
-    'small but nonzero'."""
+    match to DIIS-convergence level, not just be 'small but nonzero'.
+
+    Both solves are converged to 1e-11 here. At the default
+    l_stopping_eps=1e-8 each density is only good to ~1e-7, and two
+    independently stopped DIIS histories differed by 1.44e-7 on CI (the SCF,
+    and with it the DIIS path, moves in the last bits between processes with
+    threaded integrals). Tightly converged, the diff is ~2e-12."""
     mol = pyscf.M(atom='Li 0 0 0; H 0 0 1.5957', basis='sto-3g')
     mf = mol.RHF(); mf.verbose = 0; mf.run()
 
-    dm_restricted = compute_ccsdt_density_matrix_restricted(mf, verbose=False)
-    dm_generalized = compute_ccsdt_density_matrix(mf, verbose=False)
+    tight = dict(t_stopping_eps=1e-11, l_stopping_eps=1e-11, verbose=False)
+    out_r, out_g = {}, {}
+    dm_restricted = compute_ccsdt_density_matrix_restricted(mf, out=out_r, **tight)
+    dm_generalized = compute_ccsdt_density_matrix(mf, out=out_g, **tight)
     diff = np.max(np.abs(dm_restricted - dm_generalized))
+    converged = all(out_r.values()) and all(out_g.values())
 
-    ok = diff < 1e-7
+    ok = converged and diff < 1e-9
     print(f"LiH/sto-3g: restricted vs generalized full-Lambda3 CCSDT density, "
-          f"max diff {diff:.2e} (expect ~1e-9, DIIS-convergence level): "
+          f"max diff {diff:.2e} (expect ~1e-12 at 1e-11 convergence), "
+          f"converged restricted={out_r} generalized={out_g}: "
           f"{'OK' if ok else 'FAIL'}")
     return ok
 
