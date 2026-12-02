@@ -2465,6 +2465,73 @@ ST_SUBSPACE_SKETCH_OVERSAMPLE = 1.25
 
 ST_SUBSPACE_SKETCH_SEED = 7
 
+# The linearized density of the grid-subspace route (`GW.space_time_vertex`)
+# writes every pole denominator as an exponential sum, 1/x ~ sum_k w_k
+# e^{-x s_k} and 1/x^2 ~ sum_k w_k s_k e^{-x s_k} (the second for the
+# divided differences of the occupied-occupied and virtual-virtual double
+# poles), fitted on the pole range of the run
+# (`Base.utils.grids.laplace_fit`). ST_SUBSPACE_LAPLACE_NODES is the node
+# count asked for: 12 fit octane's range (cc-pVDZ, 1 to 28 Ha) to a relative
+# error of 1e-6 and leave its one-shot energies equal to the explicit pole
+# sum to 1e-6 eV; the fit takes fewer where no set of that many is well
+# conditioned.
+ST_SUBSPACE_LAPLACE_NODES = 12
+
+# The node fit is a nonlinear least-squares problem with many local minima:
+# unguarded, pole ranges that differ by roundoff (1e-8) gave other node sets
+# whose cancellation, max_x sum_k |w_k e^{-x s_k}| / |sum_k w_k e^{-x s_k}|,
+# ran from 1 to 4e4, and a single-precision density summed node by node
+# carries its roundoff amplified by that factor (a dodecane linearized density
+# moved by 2e-5 eV between two runs on one such set). So the fit runs on the
+# range ratio rounded up to three significant digits (runs whose poles differ
+# by roundoff fit the same input), from LAPLACE_FIT_STARTS fixed starts, and
+# takes the smallest error among the node sets with cancellation at most
+# LAPLACE_CANCEL_MAX, one node fewer where none has it.
+LAPLACE_FIT_STARTS = 12
+
+LAPLACE_CANCEL_MAX = 3.0
+
+# A restart of the linearized density reads partial sums only from a run with
+# the same pole energies: their sum, smallest and largest must agree to
+# CKPT_POLE_RTOL relative. The same points and orbitals reproduce the poles
+# only to about 1e-8 relative under threaded BLAS (1.4e-8 measured on
+# dodecane over four ranks), and partial sums mixed at that level move the
+# density by as little; another point set moves the count or the poles by far
+# more.
+CKPT_POLE_RTOL = 1e-6
+
+# The orbital gauge of a run that wrote space-time vectors or partial sums is
+# carried into a reading run by U = C_old^T S C, block by block (occupied,
+# virtual). U is snapped to its signed permutation where it is one to
+# MO_GAUGE_SNAP_TOL (the same gauge or flipped signs: unsnapped, its 1e-16
+# noise reaches the window Newton and moves a restarted energy by 5e-8 eV),
+# and a U that is not orthogonal to MO_GAUGE_ORTHO_TOL (another orbital space)
+# is refused.
+MO_GAUGE_SNAP_TOL = 1e-8
+
+MO_GAUGE_ORTHO_TOL = 1e-6
+
+# A U that mixes orbitals of different energies is refused as well: the
+# vectors and partial sums carry factors of e^{e tau} per orbital, which a
+# rotation carries over only within (near-)degenerate levels. The test is
+# max |U^T diag(e) U - diag(e)| <= MO_GAUGE_ENERGY_TOL (Ha); degenerate pairs
+# split by the SCF convergence (1e-6 Ha) and rotated give 1e-6 at most.
+MO_GAUGE_ENERGY_TOL = 1e-5
+
+# A points file of the subspace vectors or a checkpoint of the linearized
+# density is read only at the geometry it was written at, every coordinate
+# within SUBSPACE_FILE_GEOMETRY_TOL_BOHR (Bohr): a displaced geometry moves the
+# poles by less than CKPT_POLE_RTOL long before the vectors are right.
+SUBSPACE_FILE_GEOMETRY_TOL_BOHR = 1e-8
+
+# The linearized density of the grid-subspace route prints a progress line at
+# most every DLIN_PROGRESS_S seconds (the row blocks done and an estimate of
+# the rest), and with a checkpoint path writes its partial sums at most every
+# DLIN_CHECKPOINT_S seconds, at a row-block boundary.
+DLIN_PROGRESS_S = 300.0
+
+DLIN_CHECKPOINT_S = 1800.0
+
 # The Newton steps a group that stopped above QP_SUBSPACE_TOL takes once more
 # to report how far it is from self-consistency (the size of that step, Ha).
 QP_SUBSPACE_PROBE_STEPS = 1

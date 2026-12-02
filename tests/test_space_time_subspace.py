@@ -154,7 +154,7 @@ def test_the_settings():
     assert Numerics.from_record(record).isdf.subspace == IsdfSubspaceNumerics()
     for bad in ({'ratio': 0.0}, {'taus': ()}, {'taus': (0.0, 0.0)},
                 {'taus': (-1.0,)}, {'prune_tol': 1.0}, {'metric_tol': 0.0},
-                {'precision': 'half'}):
+                {'precision': 'half'}, {'laplace_nodes': 3}, {'laplace_nodes': 4.5}):
         with pytest.raises(ValueError):
             IsdfSubspaceNumerics(**bad)
     with pytest.raises(TypeError):
@@ -172,8 +172,9 @@ def test_the_settings():
     ({'nroots': 3}, TypeError, 'nroots'),
     ({'n_workers': 2}, TypeError, 'n_workers'),
     ({'equilibrium': True}, NotImplementedError, 'equilibrium'),
-    ({'numerics': Numerics(isdf={'level': 'G2'}, qp={'static_update': 'dlin'})},
-     NotImplementedError, 'window problem'),
+    ({'numerics': Numerics(isdf={'level': 'G2'}, qp={'static_update': 'dyson'})},
+     NotImplementedError, 'dyson'),
+    ({'dlin_checkpoint': 'ck'}, ValueError, 'dlin_checkpoint'),
     ({'numerics': Numerics()}, ValueError, 'names none'),
 ])
 def test_refusals(mf, kwargs, error, match):

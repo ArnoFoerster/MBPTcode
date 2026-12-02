@@ -27,7 +27,16 @@ section names (`separable_ri.resolve_grid`, the points of
             kept metric's eigenvectors above its eigenvalue cut
             (`independent_vectors`): x -> V x maps an orthonormal coordinate
             onto the vectors' coefficients.
+
+A points file keeps the kept vectors of one run for the next (`points_file`):
+the vectors are in the orbital gauge of the run that wrote them, so the file
+holds its orbitals too, and a reading run rotates them into its own gauge by
+U = C_old^T S C (`orbital_spaces.gauge_rotation`; the metric and V do not
+change). A file of another basis, geometry, orbital count or grid setting is
+refused.
 """
+import os
+from dataclasses import replace
 from typing import NamedTuple
 
 import numpy as np
@@ -36,7 +45,10 @@ from scipy.linalg.lapack import dpstrf
 
 from src.Base.factorization.separable_ri import (ao_values, molecular_points_covariant,
                                                  resolve_grid)
-from src.Base.numerics.constants import (ST_SUBSPACE_SKETCH_NODES,
+from src.Base.orbital_spaces import gauge_rotation
+from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root
+from src.Base.numerics.constants import (SUBSPACE_FILE_GEOMETRY_TOL_BOHR,
+                                         ST_SUBSPACE_SKETCH_NODES,
                                          ST_SUBSPACE_SKETCH_OVERSAMPLE,
                                          ST_SUBSPACE_SKETCH_SEED)
 from src.Base.utils.grids.grids import minimax_time_grid
@@ -107,10 +119,24 @@ def independent_vectors(xo, xv, settings):
     return keep, Q[:, good] / np.sqrt(s[good])
 
 
-def subspace_vectors(mol, mo_coeff, mo_energy, nocc, isdf):
+def subspace_vectors(mol, mo_coeff, mo_energy, nocc, isdf, points_file=None):
     """`SubspaceVectors` of a closed-shell reference (orbitals `mo_coeff`,
     energies `mo_energy`, `nocc` occupied) on the grid `isdf` names, by its
-    `subspace` settings (module docstring)."""
+    `subspace` settings (module docstring). points_file: a path (.npz) read
+    where it exists (`read_points`) and written otherwise (`write_points`);
+    over several ranks rank 0 decides which and alone writes."""
+    comm = current_comm()
+    exists = broadcast(points_file is not None and os.path.exists(points_file), comm)
+    if exists:
+        return read_points(points_file, mol, mo_coeff, mo_energy, nocc, isdf)
+    vectors = draw_vectors(mol, mo_coeff, mo_energy, nocc, isdf)
+    if points_file is not None and is_root():
+        write_points(points_file, vectors, mol, mo_coeff, isdf)
+    return vectors
+
+
+def draw_vectors(mol, mo_coeff, mo_energy, nocc, isdf):
+    """`SubspaceVectors` drawn afresh from the grid (`subspace_vectors`)."""
     settings = isdf.subspace
     e = np.asarray(mo_energy, float)
     eo, ev = e[:nocc], e[nocc:]
@@ -129,3 +155,66 @@ def subspace_vectors(mol, mo_coeff, mo_energy, nocc, isdf):
               'vectors': xo.shape[0], 'kept': len(keep), 'dim': basis.shape[1]}
     return SubspaceVectors(np.ascontiguousarray(xo[keep]), np.ascontiguousarray(xv[keep]),
                            np.ascontiguousarray(basis), record)
+
+
+#: the record's counts, in the order a points file keeps them
+_RECORD_KEYS = ('grid_points', 'points', 'vectors', 'kept', 'dim')
+
+
+def _geometry(mol):
+    """What a points file must share with the reading run: the basis (as
+    pyscf states it), the atomic numbers and coordinates (Bohr)."""
+    return str(mol.basis), np.asarray(mol.atom_charges()), np.asarray(mol.atom_coords())
+
+
+def _vector_settings(isdf):
+    """The grid and subspace settings the vectors depend on, as text: the
+    precision of the build and the node count of the density are not."""
+    fields = type(isdf.subspace).__dataclass_fields__
+    neutral = replace(isdf.subspace, precision=fields['precision'].default,
+                      laplace_nodes=fields['laplace_nodes'].default)
+    return repr(replace(isdf, subspace=neutral))
+
+
+def write_points(path, vectors, mol, mo_coeff, isdf):
+    """Write `vectors` (kept rows, basis, record) with the orbitals they are in,
+    the geometry and the grid settings to `path` (.npz)."""
+    basis, charges, coords = _geometry(mol)
+    tmp = path + '.tmp.npz'
+    np.savez(tmp, xo=vectors.xo, xv=vectors.xv, basis_vectors=vectors.basis,
+             record=np.array([vectors.record[k] for k in _RECORD_KEYS]),
+             mo_coeff=np.asarray(mo_coeff), basis=basis, charges=charges,
+             coords=coords, isdf=_vector_settings(isdf))
+    os.replace(tmp, path)
+
+
+def read_points(path, mol, mo_coeff, mo_energy, nocc, isdf):
+    """`SubspaceVectors` of a points file, rotated into the gauge of
+    `mo_coeff` (U = C_old^T S C by block). Refused for another basis,
+    geometry (any coordinate off by more than SUBSPACE_FILE_GEOMETRY_TOL_BOHR),
+    orbital count or grid setting, orbitals that do not span the same spaces,
+    or a U that mixes orbitals of different energy (`gauge_rotation`)."""
+    with np.load(path) as f:
+        data = {k: f[k] for k in f.files}
+    basis, charges, coords = _geometry(mol)
+    where = f'the points file {path}'
+    if str(data['basis']) != basis or not np.array_equal(data['charges'], charges):
+        raise ValueError(f'{where} was written for basis {str(data["basis"])!r} and atoms '
+                         f'{data["charges"].tolist()}; this run has {basis!r} and '
+                         f'{charges.tolist()}')
+    if data['coords'].shape != coords.shape or np.abs(data['coords'] - coords).max() > SUBSPACE_FILE_GEOMETRY_TOL_BOHR:
+        raise ValueError(f'{where} was written at another geometry')
+    if str(data['isdf']) != _vector_settings(isdf):
+        raise ValueError(f'{where} was written with other grid settings '
+                         f'({str(data["isdf"])}); this run has {_vector_settings(isdf)}')
+    o, v = data['xo'].shape[1], data['xv'].shape[1]
+    if (o, v) != (nocc, mo_coeff.shape[1] - nocc):
+        raise ValueError(f'{where} holds vectors of {o} occupied and {v} virtual '
+                         f'orbitals; this run has {nocc} and {mo_coeff.shape[1] - nocc}')
+    u_oo, u_vv = gauge_rotation(data['mo_coeff'], mo_coeff,
+                                mol.intor_symmetric('int1e_ovlp'), nocc, where,
+                                energies=mo_energy)
+    record = dict(zip(_RECORD_KEYS, (int(x) for x in data['record'])), read=True)
+    return SubspaceVectors(np.ascontiguousarray(data['xo'] @ u_oo),
+                           np.ascontiguousarray(data['xv'] @ u_vv),
+                           np.ascontiguousarray(data['basis_vectors']), record)

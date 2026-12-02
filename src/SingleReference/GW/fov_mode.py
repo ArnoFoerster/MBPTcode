@@ -51,7 +51,12 @@ points:
                    continued element by element by the route's Thiele-Pade;
                    D_lin from the route's own `*_unrelaxed_blocks`; the same
                    matrix builders on the IR points. GW@RPA only, as the
-                   routes themselves.
+                   routes themselves;
+    space-time     the pairs of its grid-subspace route (GWGammaInf with
+    (subspace)     RPA or BSE screening, GW@BSE): the amplitudes on the
+                   window vectors in row form and D_lin by its exponential
+                   sums (`GW.space_time_vertex`), exact poles at eta = 0;
+                   'dyson' is not built there.
 
 A combination a route cannot do is refused by name.
 """
@@ -73,6 +78,8 @@ from src.SingleReference.GW.density_matrix import (casida_density_blocks,
                                                    static_ov_term_unrelaxed)
 from src.SingleReference.GW.imaginary_axis import self_energy_matrix_imaginary_axis
 from src.SingleReference.GW.space_time import self_energy_matrix_space_time
+from src.SingleReference.GW.space_time_vertex import (LaplaceDensity, VertexFactors,
+                                                      window_amplitudes)
 from src.SingleReference.GW.self_energy import (get_method_info, pole_positions,
                                                  pole_sum_terms)
 from src.SingleReference.common.mean_field_operators import (hartree_fock_operator,
@@ -87,6 +94,9 @@ SPACE_TIME_KEYWORDS = frozenset({'auxbasis', 'screen_r_cut'})
 UPDATES = ('none', 'dlin', 'dyson')
 #: the self-energies whose linearized density the Casida route builds
 DLIN_VERTEX_MODES = ('GW', 'GWGammaInf')
+#: route keywords the grid-subspace route of the mode reads: a points file of
+#: its vectors and a checkpoint prefix of its linearized density
+SUBSPACE_KEYWORDS = frozenset({'subspace_points', 'dlin_checkpoint'})
 
 
 def active(numerics):
@@ -195,7 +205,25 @@ def window_levels(levels, nocc, qp):
     return keep[levels[keep] > mu - qp.matrix_valence]
 
 
-class CasidaWindowSigma:
+class PoleWindowSigma:
+    """Sigma_c(w) on a window as exact pole sums at eta = 0: `project` sets
+    `weights` and `_window`, [(left, right, poles)] with the amplitudes
+    (state x internal r, window w) flattened over (state, r) as the poles."""
+
+    def __call__(self, w):
+        """(Sigma_c(w), dSigma_c/dw) on the window."""
+        s = 0.0
+        ds = 0.0
+        for c, (left, right, poles) in zip(self.weights, self._window):
+            d = 1.0 / (w - poles)
+            m = (left * d[:, None]).T @ right
+            m2 = (left * (d * d)[:, None]).T @ right
+            s = s + 0.5 * c * (m + m.T)
+            ds = ds - 0.5 * c * (m2 + m2.T)
+        return s, ds
+
+
+class CasidaWindowSigma(PoleWindowSigma):
     """Sigma_c(w) of the Casida route as exact pole sums at eta = 0: per pole
     sum k of the method, amplitudes left_k, right_k (state, internal r,
     external p) at the poles P_Sr = e_r - s_r Omega_S and a weight c_k
@@ -224,18 +252,6 @@ class CasidaWindowSigma:
                          np.ascontiguousarray((right @ U).reshape(-1, nw)), poles)
                         for left, right, poles in self.terms]
 
-    def __call__(self, w):
-        """(Sigma_c(w), dSigma_c/dw) on the window."""
-        s = 0.0
-        ds = 0.0
-        for c, (left, right, poles) in zip(self.weights, self._window):
-            d = 1.0 / (w - poles)
-            m = (left * d[:, None]).T @ right
-            m2 = (left * (d * d)[:, None]).T @ right
-            s = s + 0.5 * c * (m + m.T)
-            ds = ds - 0.5 * c * (m2 + m2.T)
-        return s, ds
-
     def imaginary_axis(self, freqs):
         """(Sigma_c,pq(mu + i freqs), mu), (nfreq, nmo, nmo), mu at mid-gap:
         the full pole sum, every orbital."""
@@ -258,6 +274,52 @@ class CasidaWindowSigma:
         oo, ov, vv = casida_density_blocks(self.e, self.nocc, self.omega, self.chi_a,
                                            left)
         return oo, ov + reference.singles_density(), vv
+
+
+class SubspaceWindowSigma(PoleWindowSigma):
+    """Sigma_c(w) of the grid-subspace route of mode='space-time' (GWGammaInf
+    with RPA or BSE screening, GW@BSE) as exact pole sums at eta = 0: the
+    subspace solution of the reference (`qp_energy.subspace_spectrum_setup`),
+    its amplitudes on the window vectors in row form (`window_amplitudes`),
+    D_lin by exponential sums (`LaplaceDensity`, restartable from
+    `checkpoint`). points_file: the subspace vectors read from or written to
+    this path. `record` holds the subspace's counts and, after
+    `dlin_blocks`, the density's nodes and resume."""
+
+    def __init__(self, view, mol, nocc, method, polarizability, numerics,
+                 points_file=None, checkpoint=None):
+        setup, spectrum, info = qp_energy.subspace_spectrum_setup(
+            view, mol, method, polarizability, numerics, points_file)
+        self.mode, self.vertex = info['vertex_mode'], info['needs_vertex']
+        self.e, self.nocc, self.omega = np.asarray(setup['eps'], float), nocc, spectrum.omega
+        self.factors = VertexFactors(setup['df_coeff'], setup['w_aux'], nocc, spectrum,
+                                     numerics)
+        self.mol, self.checkpoint = mol, checkpoint
+        self.record = dict(spectrum.record, roots=len(spectrum.omega),
+                           omega1_eV=float(spectrum.omega[0] * HARTREE_TO_EV),
+                           screening=qp_energy.subspace_screening(polarizability))
+
+    def project(self, U):
+        """The amplitudes on the window of orthonormal columns U (nmo, nw)."""
+        nw = U.shape[1]
+        chi_a, chi_b = window_amplitudes(self.factors, U, self.vertex)
+        terms, self.weights = pole_sum_terms(self.mode, chi_a, chi_b, self.omega)
+        self._window = [(np.ascontiguousarray(left.reshape(-1, nw)),
+                         np.ascontiguousarray(right.reshape(-1, nw)),
+                         pole_positions(self.e, self.nocc, om))
+                        for left, right, om in terms]
+
+    def dlin_blocks(self, reference):
+        """The per-spin (oo, ov, vv) of D_lin by `LaplaceDensity` on the
+        reference's orbitals, with the reference's singles term."""
+        density = LaplaceDensity(self.factors, self.e, self.vertex,
+                                 checkpoint=self.checkpoint, mo_coeff=reference.C,
+                                 overlap=self.mol.intor_symmetric('int1e_ovlp'),
+                                 coords=self.mol.atom_coords())
+        dD = density.density()
+        self.record['dlin'] = density.record
+        o = self.nocc
+        return dD[:o, :o], dD[:o, o:] + reference.singles_density(), dD[o:, o:]
 
 
 class ContinuedWindowSigma:
@@ -325,25 +387,30 @@ def refuse_unsupported(mode_key, continuation, selfenergy, polarizability, df, t
                        printSpectralFunction, route_kwargs, numerics):
     """Everything the mode does not run, refused by name before any build."""
     where = 'numerics.qp f_ov/static_update (the window problem)'
+    subspace = (mode_key == 'space-time'
+                and qp_energy.space_time_route(selfenergy, polarizability) == 'subspace')
     if numerics.qp.static_update not in UPDATES:
         raise NotImplementedError(
             f'{where}: static_update={numerics.qp.static_update!r} is not built; '
             f'choose one of {UPDATES}')
     if mode_key not in ROUTES:
         raise NotImplementedError(f'{where} runs on mode={ROUTES}, not {mode_key!r}')
-    if continuation != qp_energy.MODE_CONTINUATIONS[mode_key][0]:
+    if subspace:
+        _refuse_subspace(numerics, route_kwargs, where)
+    elif continuation != qp_energy.MODE_CONTINUATIONS[mode_key][0]:
         raise NotImplementedError(
             f'{where} continues Sigma_c by the default of mode={mode_key!r}, not '
             f'continuation={continuation!r}')
     if isinstance(selfenergy, list):
         raise NotImplementedError(f'{where} solves one self-energy per call, not '
                                   f'{selfenergy!r}')
-    if mode_key != 'casida' and (str(selfenergy).upper() != 'GW'
-                                 or str(polarizability).upper() != 'RPA'):
+    if mode_key != 'casida' and not subspace and (str(selfenergy).upper() != 'GW'
+                                                  or str(polarizability).upper() != 'RPA'):
         raise NotImplementedError(
-            f'{where} on mode={mode_key!r} is GW@RPA, as the route itself; '
-            f'selfenergy={selfenergy!r} polarizability={polarizability!r} '
-            f"(a vertex, a BSE or TDHF screening) needs mode='casida'")
+            f'{where} on mode={mode_key!r} is GW@RPA on its chi0 route and '
+            f'{sorted(qp_energy.SPACE_TIME_SUBSPACE_PAIRS)} on its grid-subspace '
+            f'route; selfenergy={selfenergy!r} polarizability={polarizability!r} '
+            f"needs mode='casida'")
     if mode_key != 'casida' and not df:
         raise ValueError(f'mode={mode_key!r} requires density fitting (df=True)')
     if mode_key != 'casida' and tda:
@@ -371,10 +438,25 @@ def refuse_unsupported(mode_key, continuation, selfenergy, polarizability, df, t
         raise NotImplementedError(f'{where} returns the energies; return_z is refused')
     if printSpectralFunction:
         raise NotImplementedError(f'{where} prints no spectral function')
-    extra = sorted(set(route_kwargs) - {'numerics'}
-                   - (SPACE_TIME_KEYWORDS if mode_key == 'space-time' else set()))
+    allowed = (SUBSPACE_KEYWORDS if subspace
+               else SPACE_TIME_KEYWORDS if mode_key == 'space-time' else set())
+    extra = sorted(set(route_kwargs) - {'numerics'} - allowed)
     if extra:
         raise TypeError(f'{where} on mode={mode_key!r} does not read {extra}')
+
+
+def _refuse_subspace(numerics, route_kwargs, where):
+    """What the grid-subspace route does not build in the window problem."""
+    if numerics.qp.static_update == 'dyson':
+        raise NotImplementedError(
+            f"{where}: static_update='dyson' needs Sigma_c,pq on the imaginary "
+            f"axis, which the grid-subspace route of mode='space-time' does not "
+            f"build; 'dlin' and 'none' run there, 'dyson' on mode='casida'")
+    if (route_kwargs.get('dlin_checkpoint') is not None
+            and numerics.qp.static_update != 'dlin'):
+        raise ValueError(f"{where}: dlin_checkpoint restarts the linearized density "
+                         f"of static_update='dlin', not of "
+                         f"{numerics.qp.static_update!r}")
 
 
 def qp_energies(mf, mol, mode_key, selfenergy, polarizability, df, state, tda,
@@ -389,12 +471,18 @@ def qp_energies(mf, mol, mode_key, selfenergy, polarizability, df, state, tda,
     reference = Reference(mf, mol, qp.f_ov)
     nocc, e = reference.nocc, reference.e
     states = qp_energy.resolve_states(state, nocc)
+    kwargs = {k: v for k, v in (route_kwargs or {}).items() if k != 'numerics'}
     if mode_key == 'casida':
         sigma = CasidaWindowSigma(reference.view, mol, nocc, selfenergy,
                                   polarizability, df, tda)
+    elif (mode_key == 'space-time'
+          and qp_energy.space_time_route(selfenergy, polarizability) == 'subspace'):
+        sigma = SubspaceWindowSigma(reference.view, mol, nocc, selfenergy,
+                                    polarizability, numerics,
+                                    points_file=kwargs.get('subspace_points'),
+                                    checkpoint=kwargs.get('dlin_checkpoint'))
     else:
         mode_key = 'imagfrequency' if mode_key == 'imag-frequency' else mode_key
-        kwargs = {k: v for k, v in (route_kwargs or {}).items() if k != 'numerics'}
         sigma = ContinuedWindowSigma(reference.view, mol, nocc, mode_key, numerics,
                                      kwargs)
     zero = (np.zeros((nocc, nocc)), np.zeros((nocc, len(e) - nocc)),
@@ -429,6 +517,9 @@ def qp_energies(mf, mol, mode_key, selfenergy, polarizability, df, state, tda,
                 for p in states}
     if out is not None:
         out['fov_mode'] = record
+        if isinstance(sigma, SubspaceWindowSigma):
+            out['space_time_route'] = 'subspace'
+            out['space_time_subspace'] = sigma.record
     if mode_key != 'casida':
         # as the imaginary-axis routes return: a list for a list of states
         values = [energies[p] * HARTREE_TO_EV for p in states]

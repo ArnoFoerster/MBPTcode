@@ -125,15 +125,16 @@ projected on that span (Pimpel, Morales, Grüneis and Pierce,
 of the projected blocks. The build costs N⁴ and the solve M³ in the number M
 of vectors kept. The self-energy is the Casida route's on that spectrum, its
 poles summed exactly (no broadening, no continuation); its amplitudes are
-formed from X and Y expanded to the particle-hole space, which costs ov·M² and
-holds 2·ov·M doubles. The grid is
+formed in row form on the coefficients of X and Y in the vectors, never
+expanded to the particle-hole space. The grid is
 `numerics.isdf`'s; `numerics.isdf.subspace` sets the vectors per orbital
 (`ratio`, 20 by default: the HOMO and LUMO of octane within 0.05 meV of the
 full problem), the imaginary times (`taus`), the two cuts that drop
 dependent vectors and the precision of the dressed three-index tensor
-(`'double'` or `'single'`); `ratio=None` takes every grid point, which on a
-small molecule spans the particle-hole space and gives the Casida route's
-energies. GW with RPA screening stays on the χ0(iτ) route, and plain `'GW'`
+(`'double'` or `'single'`) and the exponential-sum nodes of the
+linearized density (`laplace_nodes`); `ratio=None` takes every grid point,
+which on a small molecule spans the particle-hole space and gives the Casida
+route's energies. GW with RPA screening stays on the χ0(iτ) route, and plain `'GW'`
 with `polarizability='BSE'` is refused there (its GW keeps RPA screening on
 every route);
 `out['space_time_route']` names the route taken:
@@ -150,6 +151,29 @@ out = {}
 print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
                      mode='space-time', numerics=numerics, out=out))  # HOMO, eV
 print(out['space_time_subspace'])   # vectors kept, roots, screening, Z
+```
+
+The window problem of `numerics.qp` (`f_ov` and `static_update='dlin'`, the
+one-shot static self-energy) runs on this route too: the amplitudes on the
+window vectors in row form, and the linearized density with every pole
+denominator written as an exponential sum fitted on the run's pole range
+(N⁴, no amplitude array). The fit is deterministic and well conditioned
+(the range rounded to three digits, fixed starts, a bound on the
+cancellation). `static_update='dyson'` is not built there. Two route
+keywords make a long run restartable: `subspace_points` (a file the vectors
+are written to, and read from by a later run, rotated into its orbital
+gauge) and `dlin_checkpoint` (a path prefix: the linearized density saves
+its partial sums and resumes from them, with the same nodes):
+
+```python
+numerics = Numerics(isdf={'level': 'G2'},
+                    qp={'f_ov': 'rotated', 'static_update': 'dlin'})
+out = {}
+print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
+                     mode='space-time', numerics=numerics, out=out,
+                     subspace_points='water_points.npz',
+                     dlin_checkpoint='water_dlin'))       # HOMO, eV
+print(out['space_time_subspace']['dlin'])   # nodes, fit error, cancellation
 ```
 
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes

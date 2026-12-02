@@ -83,7 +83,7 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          SOP_N_POLES, SOP_QP_REFIT_Z_MIN,
                                          ST_SUBSPACE_METRIC_TOL, ST_SUBSPACE_PRECISIONS,
                                          ST_SUBSPACE_PRUNE_TOL, ST_SUBSPACE_RATIO,
-                                         ST_SUBSPACE_TAUS,
+                                         ST_SUBSPACE_LAPLACE_NODES, ST_SUBSPACE_TAUS,
                                          WALK_MAX_CYCLE, WALK_TRUST_BOHR,
                                          WALK_TRUST_MAX_BOHR, WALK_TRUST_MIN_BOHR,
                                          XC_GRID_LEVEL)
@@ -147,12 +147,17 @@ class IsdfSubspaceNumerics:
         (ST_SUBSPACE_METRIC_TOL).
     precision: of the dressed three-index tensor and the exchange rows,
         'double' or 'single' (ST_SUBSPACE_PRECISIONS).
+    laplace_nodes: the exponential-sum nodes of the linearized density's pole
+        denominators (ST_SUBSPACE_LAPLACE_NODES), at least 4; the fit takes
+        fewer where no set of this many is well conditioned
+        (`Base.utils.grids.laplace_fit`).
     """
     ratio: Optional[float] = ST_SUBSPACE_RATIO
     taus: Tuple[float, ...] = ST_SUBSPACE_TAUS
     prune_tol: float = ST_SUBSPACE_PRUNE_TOL
     metric_tol: float = ST_SUBSPACE_METRIC_TOL
     precision: str = 'double'
+    laplace_nodes: int = ST_SUBSPACE_LAPLACE_NODES
 
     def __post_init__(self):
         if self.ratio is not None:
@@ -173,6 +178,11 @@ class IsdfSubspaceNumerics:
             object.__setattr__(self, name, value)
         object.__setattr__(self, 'precision', require_choice(
             self.precision, ST_SUBSPACE_PRECISIONS, 'isdf subspace precision'))
+        if isinstance(self.laplace_nodes, bool) or int(self.laplace_nodes) != self.laplace_nodes \
+                or int(self.laplace_nodes) < 4:
+            raise ValueError(f'isdf subspace laplace_nodes={self.laplace_nodes!r}: an '
+                             f'integer of at least 4')
+        object.__setattr__(self, 'laplace_nodes', int(self.laplace_nodes))
 
 
 @dataclass(frozen=True)

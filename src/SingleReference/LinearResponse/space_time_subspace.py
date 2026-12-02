@@ -11,10 +11,11 @@ S = (Xo Xo^T) o (Xv Xv^T); in the orthonormal basis V of the span
 B' = V^T u^T B u V, solved by `CasidaSolver`, and its amplitudes are
 X_ia = sum_P u_P(ia) (V x)_P. Where the vectors span the particle-hole space
 it is the full problem; at M vectors the build costs N^4 and the solve
-dim^3 (dim <= M the orthonormal basis' size). The amplitudes are handed on
-expanded to the particle-hole space (`expand`): X and Y, (ov, dim) each, cost
-ov M dim to form and hold 2 ov dim doubles; a closing in row form, on the
-vectors' coefficients, is not built here.
+dim^3 (dim <= M the orthonormal basis' size). The solution is handed on as
+the vectors' coefficients xi = V x, eta = V y with the vectors and their
+Hartree rows (`SubspaceSpectrum`), never as (ov, dim) amplitudes: the
+self-energy closes on them in row form (`GW.space_time_vertex`). `expand`
+forms X itself, ov M dim, for a check against the dense problem.
 
 Singlet blocks, B^K_pq the three-index factors of the reference
 ((pq|rs) = sum_K B^K_pq B^K_rs) and W the static RPA screening in their
@@ -35,12 +36,16 @@ of grid rows at a time (numerics.layout.tile_gb, ISDF_TILE_GB where None,
 `space_time.tile_rows`): no (ov, ov) array and no (M, ov) array beyond one
 block. The dressed factors are formed a block of orbitals at a time and held
 at numerics.isdf.subspace.precision, as are H and L; the metric, the Hartree
-rows, the closing products and the solve run in double. Serial: a Casida
+rows, the closing products and the solve run in double. The self-energy
+closes on the dressed factors (`GW.space_time_vertex`), so in 'single' its
+amplitudes carry single-precision roundoff too (1e-7 relative). Serial: a Casida
 problem the eigensolver would distribute over several ranks is refused.
 """
+from typing import NamedTuple
+
 import numpy as np
 
-from src.Base.factorization.subspace_points import subspace_vectors
+from src.Base.factorization.subspace_points import SubspaceVectors, subspace_vectors
 from src.Base.utils.linear_algebra.matrix_functions import sqrtm_sym
 from src.Base.utils.parallel.mpi_grid import grid_comm
 from src.SingleReference.LinearResponse.casida import CasidaSolver
@@ -127,10 +132,32 @@ def exchange_blocks(coeff_df, w_aux, nocc, xo, xv, numerics):
     return KA, KB
 
 
+class SubspaceSpectrum(NamedTuple):
+    """The singlet Casida solution in the grid subspace.
+
+    omega: (nroots,) excitation energies, one root per dimension of the
+    subspace; xi, eta: (M, nroots) the vectors' coefficients of X and Y,
+    X_ia = sum_P u_P(ia) xi_P (X^T X - Y^T Y = 1); vectors: the kept
+    `SubspaceVectors`; hartree: (naux, M) the Hartree rows R_KP = sum_ia
+    B^K_ia u_P(ia); record: the vector counts and the precision."""
+    omega: np.ndarray
+    xi: np.ndarray
+    eta: np.ndarray
+    vectors: SubspaceVectors
+    hartree: np.ndarray
+    record: dict
+
+
 def subspace_casida_matrices(eps, nocc, coeff_df, xo, xv, w_aux, numerics):
     """(A, B), (M, M): the singlet Casida blocks projected on the space-time
     vectors (xo, xv), u^T A u and u^T B u; with the screened exchange of
     `w_aux` (BSE), without it where `w_aux` is None (RPA)."""
+    A, B, _ = _casida_matrices(eps, nocc, coeff_df, xo, xv, w_aux, numerics)
+    return A, B
+
+
+def _casida_matrices(eps, nocc, coeff_df, xo, xv, w_aux, numerics):
+    """(A, B, R): `subspace_casida_matrices` and the Hartree rows R."""
     e = np.asarray(eps, float)
     eo, ev = e[:nocc], e[nocc:]
     so, sv = xo @ xo.T, xv @ xv.T
@@ -138,7 +165,6 @@ def subspace_casida_matrices(eps, nocc, coeff_df, xo, xv, w_aux, numerics):
     del so, sv
     R = hartree_rows(coeff_df, nocc, xo, xv, numerics)
     coulomb = 2.0 * (R.T @ R)
-    del R
     A += coulomb
     B = coulomb
     if w_aux is not None:
@@ -146,7 +172,7 @@ def subspace_casida_matrices(eps, nocc, coeff_df, xo, xv, w_aux, numerics):
         A -= KA
         B -= KB
         del KA, KB
-    return 0.5 * (A + A.T), 0.5 * (B + B.T)
+    return 0.5 * (A + A.T), 0.5 * (B + B.T), R
 
 
 def solve_subspace(A, B, basis, numerics):
@@ -178,17 +204,18 @@ def expand(xo, xv, coef):
     return out.reshape(o * v, -1)
 
 
-def subspace_spectrum(mol, mo_coeff, eps, nocc, coeff_df, w_aux, numerics):
-    """(omega, X, Y, record): the singlet Casida spectrum of a closed-shell
-    reference in the grid subspace numerics.isdf names (its grid and its
-    `subspace` settings), with BSE screening by `w_aux` or RPA screening where
-    it is None; X, Y (nocc * nvir, nroots) with X^T X - Y^T Y = 1, one root per
-    dimension of the subspace. record: the vector counts
-    (`SubspaceVectors.record`) and the precision of the build."""
-    vectors = subspace_vectors(mol, mo_coeff, eps, nocc, numerics.isdf)
-    A, B = subspace_casida_matrices(eps, nocc, coeff_df, vectors.xo, vectors.xv,
-                                    w_aux, numerics)
+def subspace_solution(mol, mo_coeff, eps, nocc, coeff_df, w_aux, numerics,
+                      points_file=None):
+    """`SubspaceSpectrum` of a closed-shell reference in the grid subspace
+    numerics.isdf names (its grid and its `subspace` settings), with BSE
+    screening by `w_aux` or RPA screening where it is None. points_file: the
+    kept vectors read from or written to this path
+    (`subspace_points.subspace_vectors`)."""
+    vectors = subspace_vectors(mol, mo_coeff, eps, nocc, numerics.isdf,
+                               points_file=points_file)
+    A, B, R = _casida_matrices(eps, nocc, coeff_df, vectors.xo, vectors.xv, w_aux,
+                               numerics)
     omega, xi, eta = solve_subspace(A, B, vectors.basis, numerics)
     del A, B
     record = dict(vectors.record, precision=numerics.isdf.subspace.precision)
-    return omega, expand(vectors.xo, vectors.xv, xi), expand(vectors.xo, vectors.xv, eta), record
+    return SubspaceSpectrum(omega, xi, eta, vectors, R, record)

@@ -49,7 +49,8 @@ from src.SingleReference.GW.reaction_field import (
     shift_after_solve)
 from src.SingleReference.LinearResponse.casida import CasidaSolver, solver_choice
 from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
-from src.SingleReference.LinearResponse.space_time_subspace import subspace_spectrum
+from src.SingleReference.LinearResponse.space_time_subspace import subspace_solution
+from src.SingleReference.GW.space_time_vertex import VertexFactors, window_amplitudes
 from src.SingleReference.GW.self_energy import SelfEnergySolver
 from src.SingleReference.GW.cc_polarizability import GWCCSelfEnergy
 from src.SingleReference.GW.contour_deformation import solve_qp_energy_contour
@@ -358,7 +359,8 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
       1a. mode='space-time' with a pair of `SPACE_TIME_SUBSPACE_PAIRS` (a
          vertex, or a BSE screening) is the grid-subspace route
          (`_qp_energy_space_time_subspace`), which continues nothing:
-         `continuation` must stay None, and steps 3-5 do not apply.
+         `continuation` must stay None, and steps 4-5 do not apply; it
+         enters the window problem of step 3 itself.
       2. `solver` is checked (mode='casida': the dense-pair memory rule; any
          other mode: 'auto' only), and a non-default `eta` is refused on the
          imaginary-axis modes, which broaden nothing.
@@ -397,7 +399,13 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
                     are numerics.isdf's), which receives in `out`
                     'space_time_route' ('subspace', or 'chi0' on the chi0
                     route) and 'space_time_subspace' (the vector counts, the
-                    screening, the lowest excitation and each state's Z).
+                    screening, the lowest excitation and each state's Z; under
+                    static_update='dlin' the linearized density's nodes as
+                    'dlin'). Its route keywords: subspace_points, a path the
+                    subspace vectors are written to and read from by a later
+                    run; dlin_checkpoint, a path prefix the linearized
+                    density of static_update='dlin' saves its partial sums
+                    under and resumes from.
     continuation:   how that Sigma_c reaches the REAL axis, None taking each
                     mode's default. `MODE_CONTINUATIONS` is the table of pairs
                     that exist; a keyword another continuation reads is a
@@ -1373,6 +1381,30 @@ def _qp_energy_imaginary_axis_route(mf, mol, mode_key, continuation, selfenergy,
     return (out, z) if return_z else out
 
 
+def subspace_screening(polarizability):
+    """'RPA' or 'BSE': the screening of the grid-subspace route's spectrum."""
+    return 'RPA' if str(polarizability).upper() == 'RPA' else 'BSE'
+
+
+def subspace_spectrum_setup(mf, mol, selfenergy, polarizability, numerics,
+                            points_file=None):
+    """(setup, spectrum, info) of a pair of `SPACE_TIME_SUBSPACE_PAIRS` on a
+    closed-shell restricted mean field: the Casida route's setup
+    (`_casida_setup`, its DF factors and static W) on the mean field's
+    orbitals, the `SubspaceSpectrum` of the screening the pair takes
+    (`subspace_solution`, its vectors read from or written to `points_file`)
+    and the method's registry entry."""
+    nocc = mol.nelectron // 2
+    info = get_method_info(selfenergy)
+    rpa = subspace_screening(polarizability) == 'RPA'
+    setup = _casida_setup(mf, mol, True, DEFAULT_BROADENING_ETA, None, False, nocc,
+                          static_w=True)
+    spectrum = subspace_solution(mol, mf.mo_coeff, setup['eps'], nocc, setup['df_coeff'],
+                                 None if rpa else setup['w_aux'], numerics,
+                                 points_file=points_file)
+    return setup, spectrum, info
+
+
 def _qp_energy_space_time_subspace(mf, mol, selfenergy, polarizability, df, state,
                                    tda, dm_correction, self_consistency, eps_anchor,
                                    return_z, printSpectralFunction, ignored,
@@ -1382,15 +1414,18 @@ def _qp_energy_space_time_subspace(mf, mol, selfenergy, polarizability, df, stat
 
     The Casida problem is solved in the span of the space-time vectors drawn
     from the grid numerics.isdf names, by its `subspace` settings
-    (`LinearResponse.space_time_subspace.subspace_spectrum`); the screening is
-    the Casida route's for the pair (`casida_spectrum`), the vertex closes
-    with the static RPA W as there. The amplitudes are the Casida route's
-    (`_self_energy_amplitudes`), on X and Y expanded to the particle-hole
-    space: ov M dim to form and 2 ov dim doubles held, dim the subspace's
-    dimension. The diagonal equation w = eps_p + <Sigma_x - v_xc>_pp +
-    Sigma_c,pp(w) is solved on the exact pole sum (`diagonal_poles`,
-    `solve_qp_equation_poles`): where the vectors span the particle-hole space
-    the energies are the Casida route's at eta = 0. A gas-phase closed-shell
+    (`subspace_spectrum_setup`; route keyword subspace_points: a points file
+    the vectors are read from or written to); the screening is the Casida
+    route's for the pair, the vertex closes with the static RPA W as there.
+    The amplitudes of the states asked for are formed in row form on the
+    vectors' coefficients (`GW.space_time_vertex.window_amplitudes`), never
+    expanded to the particle-hole space. The diagonal equation w = eps_p +
+    <Sigma_x - v_xc>_pp + Sigma_c,pp(w) is solved on the exact pole sum
+    (`diagonal_poles`, `solve_qp_equation_poles`): where the vectors span the
+    particle-hole space the energies are the Casida route's at eta = 0. With
+    numerics.qp f_ov or static_update set it is the window problem of
+    `fov_mode` on this route instead (route keyword dlin_checkpoint: the
+    restart prefix of its linearized density). A gas-phase closed-shell
     restricted reference, G0W0, density fitting; the rest, and `ignored`
     (spin_channel, nroots, n_workers) away from their defaults, is refused by
     name before anything is built.
@@ -1418,7 +1453,7 @@ def _qp_energy_space_time_subspace(mf, mol, selfenergy, polarizability, df, stat
             raise TypeError(f'{where} does not read {name}={value!r}: a restricted '
                             f'reference, every root of the subspace, one serial '
                             f'state loop')
-    extra = sorted(set(route_kwargs) - {'numerics'})
+    extra = sorted(set(route_kwargs) - {'numerics'} - fov_mode.SUBSPACE_KEYWORDS)
     if extra:
         raise TypeError(f'{where} does not read {extra}: its grid and subspace are '
                         f'numerics.isdf')
@@ -1428,29 +1463,31 @@ def _qp_energy_space_time_subspace(mf, mol, selfenergy, polarizability, df, stat
                          f'numerics.isdf names, and it names none (a level, counts '
                          f'or radii)')
     if fov_mode.active(numerics):
-        raise NotImplementedError(f'{where}: the window problem of numerics.qp '
-                                  f'(f_ov, static_update) is not built on it')
+        # the Dyson equation of F[D] + Sigma_c on a window, Sigma_c and D_lin
+        # of this route
+        fov_mode.refuse_unsupported('space-time', None, selfenergy, polarizability, df,
+                                    tda, None, dm_correction, self_consistency,
+                                    eps_anchor, return_z, printSpectralFunction,
+                                    route_kwargs, numerics)
+        return fov_mode.qp_energies(mf, mol, 'space-time', selfenergy, polarizability,
+                                    df, state, tda, numerics, route_kwargs, out)
+    if route_kwargs.get('dlin_checkpoint') is not None:
+        raise ValueError(f"{where}: dlin_checkpoint restarts the linearized density of "
+                         f"numerics.qp static_update='dlin', which is not set")
     nocc = mol.nelectron // 2
     states = resolve_states(state, nocc)
-    info = get_method_info(selfenergy)
-    rpa = str(polarizability).upper() == 'RPA' or info['force_rpa_casida']
-    setup = _casida_setup(mf, mol, True, DEFAULT_BROADENING_ETA, None, False, nocc,
-                          static_w=not rpa or info['needs_vertex'])
-    eps = setup['eps']
-    omega, X, Y, record = subspace_spectrum(mol, mf.mo_coeff, eps, nocc,
-                                            setup['df_coeff'],
-                                            None if rpa else setup['w_aux'], numerics)
-    spectrum = {'lBSE': not rpa, 'singlet': (omega, X, Y),
-                'triplet': (None, None, None), 'rpa': (omega, X, Y)}
-    eri_w, _ = vertex_interaction(setup, True, nocc, 'alpha')
+    setup, spectrum, info = subspace_spectrum_setup(
+        mf, mol, selfenergy, polarizability, numerics, route_kwargs.get('subspace_points'))
+    eps, omega = setup['eps'], spectrum.omega
+    factors = VertexFactors(setup['df_coeff'], setup['w_aux'], nocc, spectrum, numerics)
+    chi_a, chi_b = window_amplitudes(factors, np.eye(len(eps))[:, states],
+                                     info['needs_vertex'])
+    del factors
     xc = _static_correction(mf, mol, None, None, 'alpha', False)
-    infos = {selfenergy: info}
     energies, weights = [], []
-    for p in states:
-        _, chi_a, chi_b, _, _ = _self_energy_amplitudes(
-            setup['se_solver'], nocc, spectrum, infos, [selfenergy], 'alpha', p,
-            eri_w, eri_w, False, True)[selfenergy]
-        num, pol = diagonal_poles(info['vertex_mode'], eps, nocc, chi_a, chi_b, omega)
+    for k, p in enumerate(states):
+        num, pol = diagonal_poles(info['vertex_mode'], eps, nocc, chi_a[:, :, k],
+                                  None if chi_b is None else chi_b[:, :, k], omega)
         w, z = solve_qp_equation_poles(num, pol, eps[p] + xc[p],
                                        label=f'orbital {p} ({selfenergy}, grid subspace)')
         energies.append(w * HARTREE_TO_EV)
@@ -1458,8 +1495,8 @@ def _qp_energy_space_time_subspace(mf, mol, selfenergy, polarizability, df, stat
     if out is not None:
         out['space_time_route'] = 'subspace'
         out['space_time_subspace'] = dict(
-            record, screening='RPA' if rpa else 'BSE', roots=len(omega),
-            omega1_eV=float(omega[0] * HARTREE_TO_EV),
+            spectrum.record, screening=subspace_screening(polarizability),
+            roots=len(omega), omega1_eV=float(omega[0] * HARTREE_TO_EV),
             z={int(p): float(z) for p, z in zip(states, weights)})
     if not isinstance(state, list):
         return (energies[0], weights[0]) if return_z else energies[0]

@@ -1,8 +1,13 @@
 """The occupied/virtual split of an orbital spectrum and what follows from it:
 the index sets, the particle-hole energies and their range; the occupied
 counts of a mean field, checked (`closed_shell_nocc`, `unrestricted_nocc`),
-and the frozen-core count of a molecule (`frozen_core`)."""
+the frozen-core count of a molecule (`frozen_core`), and the rotation that
+carries quantities of one run's orbital gauge into another's
+(`gauge_rotation`)."""
 import numpy as np
+
+from src.Base.numerics.constants import (MO_GAUGE_ENERGY_TOL, MO_GAUGE_ORTHO_TOL,
+                                         MO_GAUGE_SNAP_TOL)
 
 
 def get_occ_virt_indices(eps, nocc):
@@ -114,3 +119,42 @@ def unrestricted_nocc(mo_occ):
             raise ValueError(
                 f'the {spin} orbitals of the mean field: {err}') from None
     return tuple(counts)
+
+
+def gauge_rotation(c_old, c_new, overlap, nocc, where, energies=None):
+    """(U_oo, U_vv): the orbitals c_new in the basis of c_old, U = c_old^T S c_new,
+    by block (occupied, virtual), so that a quantity X_old indexed by the
+    orbitals of c_old reads X_old U in those of c_new. Another SCF of the same
+    molecule may flip signs or rotate degenerate orbitals; a block that is a
+    signed permutation to MO_GAUGE_SNAP_TOL is snapped to it exactly (the
+    same gauge, or flipped signs, rotates nothing then: no roundoff enters),
+    and a block that is not orthogonal to MO_GAUGE_ORTHO_TOL (another orbital
+    space: another basis, geometry or mean field) is refused, naming `where`;
+    with `energies` (of c_new), so is a U that mixes orbitals of different
+    energy, max |U^T diag(e) U - diag(e)| above MO_GAUGE_ENERGY_TOL."""
+    c_old, c_new = np.asarray(c_old, float), np.asarray(c_new, float)
+    if c_old.shape != c_new.shape:
+        raise ValueError(f'{where}: orbitals of shape {c_old.shape}, this run has '
+                         f'{c_new.shape}')
+    U = c_old.T @ overlap @ c_new
+    blocks = []
+    for u in (U[:nocc, :nocc], U[nocc:, nocc:]):
+        snapped = np.round(u)
+        if (np.abs(u - snapped).max(initial=0.0) < MO_GAUGE_SNAP_TOL
+                and np.array_equal(np.abs(snapped).sum(0), np.ones(len(u)))
+                and np.array_equal(np.abs(snapped).sum(1), np.ones(len(u)))):
+            u = snapped
+        error = np.abs(u.T @ u - np.eye(len(u))).max(initial=0.0)
+        if error > MO_GAUGE_ORTHO_TOL:
+            raise ValueError(f'{where}: the orbital spaces differ from this run\'s '
+                             f'(|U^T U - 1| = {error:.1e} with U = C_old^T S C)')
+        blocks.append(np.ascontiguousarray(u))
+    if energies is not None:
+        e = np.asarray(energies, float)
+        for u, eb in zip(blocks, (e[:nocc], e[nocc:])):
+            mixed = np.abs(u.T @ np.diag(eb) @ u - np.diag(eb)).max(initial=0.0)
+            if mixed > MO_GAUGE_ENERGY_TOL:
+                raise ValueError(f'{where}: U = C_old^T S C mixes orbitals of different '
+                                 f'energy (|U^T e U - e| = {mixed:.1e} Ha), not only '
+                                 f'signs and degenerate levels')
+    return tuple(blocks)

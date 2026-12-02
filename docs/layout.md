@@ -62,7 +62,8 @@ src/Base/                      the foundation
     utils/grids/               minimax and Gauss-Legendre imaginary-axis
                                grids, the time-frequency grid object,
                                finite-temperature (IR) grids, analytic
-                               continuation
+                               continuation, the exponential sum fitted to
+                               1/x and 1/x^2 on one range (laplace_fit.py)
     utils/finite_difference.py the central-difference stencil and the
                                displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov
@@ -122,7 +123,10 @@ src/SingleReference/
     EpsteinNesbet/             EN denominators and shifts
     GW/                        self-energy, the QP equation, the evGW and
                                qsGW loops, the window problem (f_ov and the
-                               static update), contour deformation and
+                               static update), the grid-subspace route's
+                               self-energy in row form and its linearized
+                               density (space_time_vertex.py), contour
+                               deformation and
                                sum-over-poles, the reaction field's shift,
                                the dense quasi-boson route
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA
