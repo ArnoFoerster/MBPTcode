@@ -156,10 +156,11 @@ print(out['space_time_subspace'])   # vectors kept, roots, screening, Z
 The window problem of `numerics.qp` (`f_ov` and `static_update='dlin'`, the
 one-shot static self-energy) runs on this route too: the amplitudes on the
 window vectors in row form, and the linearized density with every pole
-denominator written as an exponential sum fitted on the run's pole range
-(N⁴, no amplitude array). The fit is deterministic and well conditioned
-(the range rounded to three digits, fixed starts, a bound on the
-cancellation). `static_update='dyson'` is not built there. Two route
+denominator written as an exponential sum on the run's pole range (N⁴, no
+amplitude array): the tabulated minimax time grid of at least
+`laplace_nodes` nodes that represents 1/x and 1/x² to 1e-6, the same nodes
+on every machine, positive weights. `static_update='dyson'` is not built
+there. Two route
 keywords make a long run restartable: `subspace_points` (a file the vectors
 are written to, and read from by a later run, rotated into its orbital
 gauge) and `dlin_checkpoint` (a path prefix: the linearized density saves
@@ -173,7 +174,7 @@ print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
                      mode='space-time', numerics=numerics, out=out,
                      subspace_points='water_points.npz',
                      dlin_checkpoint='water_dlin'))       # HOMO, eV
-print(out['space_time_subspace']['dlin'])   # nodes, fit error, cancellation
+print(out['space_time_subspace']['dlin'])   # nodes, error, cancellation
 ```
 
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes

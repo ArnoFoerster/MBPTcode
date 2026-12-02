@@ -6,7 +6,7 @@ Checked on water cc-pVDZ (cc-pVDZ-RI fit, oxygen at the origin, HF), grid G2,
 every grid point (`numerics.isdf.subspace.ratio=None`, the complete span):
 - ('rotated', 'dlin') for GWGammaInf with BSE and RPA screening and GW@BSE,
   and ('rotated', 'none'), equal the Casida route's window problem to 1e-7 eV
-  (the exponential sums' fit error, 8e-7 relative, is the only difference);
+  (the exponential sum's error, 6e-7 relative, is the only difference);
   the first IP of GWGammaInf/BSE is the independent dense value 12.019311 eV;
 - the row-form amplitudes on a window equal the Casida amplitudes of the
   expanded X, Y projected on it, and the density by exponential sums equals
@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.Base.numerics.constants import LAPLACE_CANCEL_MAX
+from src.Base.numerics.constants import LAPLACE_SUM_TOL
 from src.Base.numerics.numerics import Numerics
 from src.SingleReference.GW.density_matrix import casida_density_blocks
 from src.SingleReference.GW.qp_energy import calc_qp_energy, subspace_spectrum_setup
@@ -69,8 +69,8 @@ def test_complete_span_is_the_casida_route(mf, selfenergy, polarizability):
     record = out['space_time_subspace']
     assert record['dim'] == record['roots'] == NOCC * 19
     dlin = record['dlin']
-    assert dlin['nodes'] == 12 and dlin['fit_error'] < 1e-6
-    assert dlin['cancellation'] <= LAPLACE_CANCEL_MAX and dlin['resumed_at_block'] == 0
+    assert dlin['nodes'] == 12 and dlin['error'] <= LAPLACE_SUM_TOL
+    assert dlin['cancellation'] == 1.0 and dlin['resumed_at_block'] == 0
     assert abs(out['fov_mode']['nelec'] - 2 * NOCC) < 1e-6
     if (selfenergy, polarizability) == ('GWGammaInf', 'BSE'):
         assert abs(-got[1] - DENSE_IP) < 1e-6

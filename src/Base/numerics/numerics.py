@@ -147,10 +147,10 @@ class IsdfSubspaceNumerics:
         (ST_SUBSPACE_METRIC_TOL).
     precision: of the dressed three-index tensor and the exchange rows,
         'double' or 'single' (ST_SUBSPACE_PRECISIONS).
-    laplace_nodes: the exponential-sum nodes of the linearized density's pole
-        denominators (ST_SUBSPACE_LAPLACE_NODES), at least 4; the fit takes
-        fewer where no set of this many is well conditioned
-        (`Base.utils.grids.laplace_fit`).
+    laplace_nodes: the fewest exponential-sum nodes of the linearized
+        density's pole denominators (ST_SUBSPACE_LAPLACE_NODES), at least 4;
+        the sum takes the smallest tabulated minimax grid of at least this
+        many that meets LAPLACE_SUM_TOL (`Base.utils.grids.exponential_sum`).
     """
     ratio: Optional[float] = ST_SUBSPACE_RATIO
     taus: Tuple[float, ...] = ST_SUBSPACE_TAUS

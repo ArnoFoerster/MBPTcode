@@ -642,6 +642,7 @@ pytest test_isdf_radii_search.py
 pytest test_realization_recipe.py
 pytest test_semicanonical_mean_field_jk.py
 pytest test_minimax_inverse_square.py
+pytest test_exponential_sum.py
 pytest test_gw_density_vertex.py
 pytest test_window_qp.py
 pytest test_fov_mode_casida.py

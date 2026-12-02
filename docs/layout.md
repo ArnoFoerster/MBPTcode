@@ -62,8 +62,8 @@ src/Base/                      the foundation
     utils/grids/               minimax and Gauss-Legendre imaginary-axis
                                grids, the time-frequency grid object,
                                finite-temperature (IR) grids, analytic
-                               continuation, the exponential sum fitted to
-                               1/x and 1/x^2 on one range (laplace_fit.py)
+                               continuation, the exponential sum for 1/x
+                               and 1/x^2 on one range (exponential_sum.py)
     utils/finite_difference.py the central-difference stencil and the
                                displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov

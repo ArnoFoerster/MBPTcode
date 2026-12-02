@@ -39,7 +39,9 @@ Licensed under the Apache License, Version 2.0.
   * src/Base/utils/grids/minimax_omega_data.json
   * src/Base/utils/grids/minimax_tau_data.json
     Minimax quadrature grid tables derived from the GreenX library, loaded
-    by src/Base/utils/grids/grids.py.
+    by src/Base/utils/grids/grids.py (the tau table also by
+    src/Base/utils/grids/exponential_sum.py). A copy of this notice is
+    src/Base/utils/grids/NOTICE, next to the tables.
 
   * src/Base/utils/grids/grids.py
     The table lookup follows GreenX's GX-TimeFrequency/src/minimax_utils.F90:

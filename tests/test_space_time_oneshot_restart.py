@@ -15,16 +15,16 @@ them, and a new SCF may flip signs or rotate degenerate orbitals.
   rotation a read was off by 0.1-0.4 eV.
 - A points file of another geometry is refused.
 - Water (complete span, ('none', 'dlin'), many row blocks): a density stopped
-  after two row blocks and resumed in a sign-flipped gauge, with any new fit
+  after two row blocks and resumed in a sign-flipped gauge, with any new choice
   of the exponential-sum nodes made to fail, equals the uninterrupted run in
   that gauge to 1e-9 eV and the electron count to 1e-12, and the run in the
   writer's gauge to 1e-8 eV; it prints its progress line. A resume that mixed
   gauges lost 0.006 electrons and moved IPs by 39 meV on dodecane, one that
   refitted the nodes 12-38 meV. A checkpoint of another run is refused.
-- Over two ranks (simulated) rank 0 alone fits the nodes, every rank writes
+- Over two ranks (simulated) rank 0 alone chooses the nodes, every rank writes
   its own checkpoint at the block rank 0 chooses, a stopped pair resumes to
   the uninterrupted density, a resume where some ranks have none is refused,
-  and a fit that fails on rank 0 is raised on every rank (no rank waits).
+  and a node choice that fails on rank 0 is raised on every rank (no rank waits).
 - A checkpoint written at another geometry is refused.
 - The gauge rotation U = C_old^T S C snaps a signed permutation to exact
   0/+-1 (unsnapped, its 1e-16 noise moved a resumed butane IP by 5e-8 eV
@@ -178,9 +178,9 @@ def test_dlin_resume_equals_the_uninterrupted_run(water, tmp_path, monkeypatch, 
     monkeypatch.setattr(LaplaceDensity, '_accumulate', accumulate)
 
     def refit(*args, **kwargs):
-        raise AssertionError('a resumed density fitted its nodes again')
+        raise AssertionError('a resumed density chose its nodes again')
 
-    monkeypatch.setattr(space_time_vertex, 'exponential_sum_fit', refit)
+    monkeypatch.setattr(space_time_vertex, 'exponential_sum', refit)
     flipped, _ = regauge(water)
     resumed, out = oneshot(flipped, points, ck)
     assert out['space_time_subspace']['dlin']['resumed_at_block'] == 2
@@ -217,14 +217,14 @@ def ranks_density(water, factors, ck, size=2, coords=None):
 
 
 def test_rank_zero_fits_and_every_rank_checkpoints(water, factors, tmp_path, monkeypatch):
-    fit = space_time_vertex.exponential_sum_fit
+    fit = space_time_vertex.exponential_sum
     calls = []
 
     def counted(*args):
         calls.append(args)
         return fit(*args)
 
-    monkeypatch.setattr(space_time_vertex, 'exponential_sum_fit', counted)
+    monkeypatch.setattr(space_time_vertex, 'exponential_sum', counted)
     ck = str(tmp_path / 'dlin')
     (d0, s0, _), (d1, s1, _) = ranks_density(water, factors, ck)
     assert len(calls) == 1
@@ -240,7 +240,7 @@ def test_rank_zero_fits_and_every_rank_checkpoints(water, factors, tmp_path, mon
     def broken(*args):
         raise ValueError('no node set')
 
-    monkeypatch.setattr(space_time_vertex, 'exponential_sum_fit', broken)
+    monkeypatch.setattr(space_time_vertex, 'exponential_sum', broken)
     with pytest.raises(ValueError, match='rank 0: ValueError: no node set'):
         ranks_density(water, factors, str(tmp_path / 'other'))
 

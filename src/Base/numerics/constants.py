@@ -2486,27 +2486,17 @@ ST_SUBSPACE_SKETCH_SEED = 7
 # writes every pole denominator as an exponential sum, 1/x ~ sum_k w_k
 # e^{-x s_k} and 1/x^2 ~ sum_k w_k s_k e^{-x s_k} (the second for the
 # divided differences of the occupied-occupied and virtual-virtual double
-# poles), fitted on the pole range of the run
-# (`Base.utils.grids.laplace_fit`). ST_SUBSPACE_LAPLACE_NODES is the node
-# count asked for: 12 fit octane's range (cc-pVDZ, 1 to 28 Ha) to a relative
-# error of 1e-6 and leave its one-shot energies equal to the explicit pole
-# sum to 1e-6 eV; the fit takes fewer where no set of that many is well
-# conditioned.
+# poles), the tabulated minimax time grid of the run's pole range
+# (`Base.utils.grids.exponential_sum`): the smallest tabulated size of at least
+# ST_SUBSPACE_LAPLACE_NODES nodes that represents both to LAPLACE_SUM_TOL
+# relative. At 12 nodes the tables reach 7e-8 on octane's range (cc-pVDZ, 1 to
+# 28 Ha) and 6e-7 on water's (1 to 49 Ha); a sum of 4e-6 moved water's one-shot
+# energies by less than 1e-6 eV. A range 500 wide takes 18. The table replaces
+# a nonlinear fit whose optimizer stopped at platform-dependent node sets, some
+# of them cancelling by 1e4: its density moved by 2e-5 eV between two runs.
 ST_SUBSPACE_LAPLACE_NODES = 12
 
-# The node fit is a nonlinear least-squares problem with many local minima:
-# unguarded, pole ranges that differ by roundoff (1e-8) gave other node sets
-# whose cancellation, max_x sum_k |w_k e^{-x s_k}| / |sum_k w_k e^{-x s_k}|,
-# ran from 1 to 4e4, and a single-precision density summed node by node
-# carries its roundoff amplified by that factor (a dodecane linearized density
-# moved by 2e-5 eV between two runs on one such set). So the fit runs on the
-# range ratio rounded up to three significant digits (runs whose poles differ
-# by roundoff fit the same input), from LAPLACE_FIT_STARTS fixed starts, and
-# takes the smallest error among the node sets with cancellation at most
-# LAPLACE_CANCEL_MAX, one node fewer where none has it.
-LAPLACE_FIT_STARTS = 12
-
-LAPLACE_CANCEL_MAX = 3.0
+LAPLACE_SUM_TOL = 1e-6
 
 # A restart of the linearized density reads partial sums only from a run with
 # the same pole energies: their sum, smallest and largest must agree to

@@ -1,0 +1,8 @@
+minimax_omega_data.json and minimax_tau_data.json
+
+Minimax quadrature grid tables derived from the GreenX library
+(https://github.com/nomad-coe/greenX; M. Azizi et al., J. Open Source Softw.
+8, 5570 (2023)), licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0). The grids are those of
+M. Kaltak, J. Klimes and G. Kresse, J. Chem. Theory Comput. 10, 2498 (2014).
+See NOTICE at the repository root.

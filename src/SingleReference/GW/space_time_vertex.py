@@ -26,7 +26,7 @@ window vector w); `LaplaceDensity` sums the linearized density
 -(G0 Sigma_c G0)(beta^-) of GW and GWGammaInf, whose residues are
 R_pq = 2 [chi_a chi_a - (chi_b chi_a + chi_a chi_b)/4]_pq summed over roots
 and internal orbitals with the pole denominators, every denominator by the
-exponential sum of `Base.utils.grids.laplace_fit` (the oo and vv double poles
+exponential sum of `Base.utils.grids.exponential_sum` (the oo and vv double poles
 by the divided difference f_p f_q = (f_p - f_q)/(e_p - e_q)). Per node s and
 internal r, with Gam[P, r, p] = sum_K D^K_rp Rp[K, P] (Rp = W^-1/2 R, so
 chi_a = sum_P Gam zeta),
@@ -57,8 +57,8 @@ import numpy as np
 from src.Base.numerics.constants import (CKPT_POLE_RTOL, DLIN_CHECKPOINT_S,
                                          DLIN_PROGRESS_S, SUBSPACE_FILE_GEOMETRY_TOL_BOHR)
 from src.Base.orbital_spaces import gauge_rotation
-from src.Base.utils.grids.laplace_fit import (exponential_sum_cancellation,
-                                              exponential_sum_fit)
+from src.Base.utils.grids.exponential_sum import (exponential_sum,
+                                                  exponential_sum_cancellation)
 from src.Base.utils.linear_algebra.matrix_functions import eigh_sym, invsqrtm_sym
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm
 from src.SingleReference.LinearResponse.space_time import (layout_tile_gb,
@@ -187,18 +187,19 @@ class LaplaceDensity:
     GWGammaInf (vertex True) on the subspace solution in `factors`, at
     orbital energies e (module docstring). `density()` returns the per-spin
     dD (nmo, nmo), occupation one per orbital, symmetric; `record` the nodes'
-    count, range, fit error, cancellation and digest, and the resume.
+    count, range, error, cancellation and digest, and the resume.
 
-    Nodes: fitted on rank 0 and broadcast (a nonlinear fit may land on
-    another solution on another rank), on [xmin, xmax] = [e_LUMO - e_HOMO +
-    Omega_min, e_max - e_min + Omega_max], at most
-    numerics.isdf.subspace.laplace_nodes (`exponential_sum_fit`).
+    Nodes: the tabulated minimax sum on [xmin, xmax] = [e_LUMO - e_HOMO +
+    Omega_min, e_max - e_min + Omega_max] of at least
+    numerics.isdf.subspace.laplace_nodes nodes (`exponential_sum`), taken on
+    rank 0 and broadcast, so every rank sums on the bits of one set.
 
     checkpoint: a path prefix, or None. Every rank writes its partial sums,
     the next row block, the orbitals `mo_coeff` and the nodes to
     `<checkpoint>.r<rank>.npz` at a row-block boundary at most every
     DLIN_CHECKPOINT_S seconds and when it is done. A run that finds its file
-    resumes there: it uses the stored nodes (never a new fit), and rotates the
+    resumes there: it uses the stored nodes (not the ones its own poles, equal
+    only to roundoff, would scale the table to), and rotates the
     sums from the stored orbitals into its own by U = C_old^T S C
     (`orbital_spaces.gauge_rotation`, `overlap` the AO overlap; a rotation
     that mixes orbitals of different energies is refused). A file of another
@@ -206,7 +207,7 @@ class LaplaceDensity:
     vertex, pole set (CKPT_POLE_RTOL) or geometry (`coords`, Bohr,
     SUBSPACE_FILE_GEOMETRY_TOL_BOHR) is refused, and so are ranks that would
     resume at different blocks or with different nodes. A refusal or a failed
-    fit on any rank is raised on every rank (`together`), and rank 0 decides
+    node choice on any rank is raised on every rank (`together`), and rank 0 decides
     when the ranks save, so they save at the same block."""
 
     def __init__(self, factors, e, vertex, checkpoint=None, mo_coeff=None, overlap=None,
@@ -243,9 +244,9 @@ class LaplaceDensity:
         if all(found):
             together(self._resume, comm)
         else:
-            fit = together(lambda: (exponential_sum_fit(self.xmin, self.xmax, nl_req)
+            chosen = together(lambda: (exponential_sum(self.xmin, self.xmax, nl_req)
                                     if self.rank == 0 else None), comm)
-            self.s, self.w, self.fit_error, self.cancel = broadcast(fit, comm)
+            self.s, self.w, self.error, self.cancel = broadcast(chosen, comm)
             nl = len(self.s)
             self.Ko = np.zeros((nl, n, n))          # internal r occupied: every (p, q)
             self.Kv = np.zeros((nl, o, n))          # internal r virtual: rows p occupied
@@ -265,7 +266,7 @@ class LaplaceDensity:
         digest = hashlib.sha1(np.ascontiguousarray(self.s, float).tobytes()
                               + np.ascontiguousarray(self.w, float).tobytes()).hexdigest()
         self.record = {'nodes': nl, 'x_range_ha': [float(self.xmin), float(self.xmax)],
-                       'fit_error': float(self.fit_error), 'cancellation': float(self.cancel),
+                       'error': float(self.error), 'cancellation': float(self.cancel),
                        'nodes_sha1': digest[:16], 'row_blocks': len(self.blocks),
                        'resumed_at_block': int(self.next_block)}
 
@@ -294,7 +295,7 @@ class LaplaceDensity:
         self.Kv = _rotate(u_oo, ck['Kv'], u)
         self.Kvo = _rotate(u_vv, ck['Kvo'], u_oo)
         self.s, self.w = ck['s'], ck['w']
-        self.fit_error = float(ck['fit_error'])
+        self.error = float(ck['error'])
         self.cancel = exponential_sum_cancellation(self.s, self.w, self.xmin, self.xmax)
         self.next_block = int(ck['next_block'])
 
@@ -303,7 +304,7 @@ class LaplaceDensity:
         tmp = self.path + '.tmp.npz'
         np.savez(tmp, fingerprint=self.fingerprint, next_block=k, Ko=self.Ko, Kv=self.Kv,
                  Kvo=self.Kvo, mo_coeff=self.mo_coeff, coords=self.coords, s=self.s, w=self.w,
-                 fit_error=self.fit_error)
+                 error=self.error)
         os.replace(tmp, self.path)
 
     def density(self):
