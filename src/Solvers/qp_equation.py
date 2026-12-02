@@ -102,7 +102,7 @@ def _flag_outside(got, label):
 def qp_start(eps, p, nocc, offset=QP_POLE_OFFSET):
     """The point a state is judged at before its root is known: eps_p pushed
     `offset` toward the chemical potential, the direction the quasiparticle
-    correction takes. Eq. (27) of the pole model and the residue backend's
+    correction takes. The pole condition and the residue backend's
     frequency margin are read here; no root search starts from it."""
     return float(eps[p] + (offset if p < nocc else -offset))
 

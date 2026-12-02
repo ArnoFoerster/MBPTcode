@@ -101,17 +101,17 @@ RECIPES = {r.name: r for r in (WALK, NONE)}
 #: density-fitted factor with chi0 on the separable chain's imaginary-time
 #: grid, which exists to benchmark ISDF against density fitting.
 REALIZATIONS = ('isdf', 'df', 'df_tau')
-#: Realizations a run may not name yet, with the reason: the density-fitted
-#: factor with chi0 summed in frequency walks to an unconverged minimum on
+#: Realizations a run is refused, with the reason: the density-fitted factor
+#: with chi0 summed in frequency walks to an unconverged minimum on
 #: acetaldehyde (a quasiparticle's followed root moves to a satellite branch)
-#: where the same factor on the time grid converges, and is closed until that
-#: is understood. Its surface stays in the surface table, its gates with it.
+#: where the same factor on the time grid converges. Its surface stays in the
+#: surface table, its gates with it.
 CLOSED_REALIZATIONS = {
     'df': ("realization 'df' (the density-fitted factor, chi0 summed in "
-           'frequency) is closed: its walks can follow a quasiparticle onto a '
+           'frequency) is refused: its walks can follow a quasiparticle onto a '
            'satellite branch and fail to converge where the same factor on the '
-           "time grid converges, an open defect. Take realization 'df_tau', "
-           'the density-fitted factor on the time grid, or the default isdf')}
+           "time grid converges. Take realization 'df_tau', the density-fitted "
+           'factor on the time grid, or the default isdf')}
 #: The mean-field route each realization stands on: ISDF-K under the
 #: separable chain, a density-fitted mean field under the density-fitted
 #: factor.

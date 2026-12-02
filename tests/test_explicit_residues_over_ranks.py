@@ -18,8 +18,8 @@ reduced over the ranks, and the route is sized per rank against max_memory
   * on 2 and 4 simulated ranks every rank's roots, eps_bar, X_bar and D_bar
     equal the single rank's within summation order (each rank's verdict
     gathered);
-  * a member Eq. (27) sends to the explicit residues is named with its root,
-    Z and how far it failed, and the solve that decides it warns.
+  * a member the pole condition sends to the explicit residues is named with
+    its root, Z and how far it failed, and the solve that decides it warns.
 
 Water and ethylene/cc-pVDZ, RHF, the explicit set of `test_qp_solve_memory`
 (HOMO-2..LUMO+1 widened by one deeper occupied state so that residues are
@@ -149,9 +149,9 @@ def test_ranks_agree_with_one_rank(system, size):
 
 def test_a_member_on_the_explicit_residues_is_named(system, recwarn):
     """On the pole-model route the lowest valence orbital, added to the set,
-    fails Eq. (27): it takes the explicit residues, is named with its root, Z
-    and how far it failed, and the solve that decides it (no frozen root yet)
-    warns once for it."""
+    fails the pole condition: it takes the explicit residues, is named with its
+    root, Z and how far it failed, and the solve that decides it (no frozen
+    root yet) warns once for it."""
     # the first orbital above the 1s cores
     deep = int((system['eps'] < -5.0).sum())
     s = dict(system, states=np.union1d(system['states'], [deep]))
@@ -172,7 +172,8 @@ def test_a_member_on_the_explicit_residues_is_named(system, recwarn):
     assert len(named) == len(members), [str(w.message) for w in named]
     for w, m in zip(named, members):
         text = str(w.message)
-        assert f"orbital {m['orbital']}" in text and 'Eq. (27)' in text, text
+        assert (f"orbital {m['orbital']}" in text
+                and 'pole condition' in text), text
         assert f"{m['reach']:.2f} times" in text, text
     # a solve on the reference's frozen roots names them again, silently
     w0 = {int(p): float(r) for p, r in zip(s['states'], roots)}

@@ -183,7 +183,7 @@ class FrozenConventions:
     # the record
     qp_lost: tuple = None
     sop_poles: dict = field(default_factory=dict)
-    # inside scissor: frozen shifts of set members Eq. (27) excludes
+    # inside scissor: frozen shifts of set members the pole condition excludes
     scissor_map: dict = field(default_factory=dict)
     # (set key, positions) of the truly degenerate blocks, and the record
     qp_blocks: tuple = None

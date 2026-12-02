@@ -10,7 +10,7 @@ differs between the ranks, which waits for ever. Gated here, water
 aug-cc-pVDZ / aug-cc-pVDZ-RI:
 
   * one process: the build is pyscf's on the factor the spectrum gives (the
-    code path unchanged; bit for bit against the base in the series' probe)
+    code path of pyscf's own build)
   * two and three simulated ranks whose own spectra would disagree at the cut
     (planted): every rank holds rank 0's tensor, row count and bits
   * ranks with different free memory (planted): every rank takes rank 0's
@@ -60,8 +60,8 @@ def _built(comm, mol):
 @pytest.mark.parametrize('size', [None, 1])
 def test_one_process_takes_pyscfs_build(mol, size, monkeypatch):
     """No communicator, or one rank: pyscf's own build on the factor the
-    spectrum gives (the arithmetic as before, bit for bit against the base
-    in the series' probe), never the build on rank 0's factor."""
+    spectrum gives (pyscf's own arithmetic), never the build on rank 0's
+    factor."""
     def refused(*args, **kwargs):
         raise AssertionError('the rank-0 build ran on one process')
     monkeypatch.setattr(distributed_df, '_build_on_rank0_factor', refused)

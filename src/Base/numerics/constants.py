@@ -326,8 +326,8 @@ DOWNFOLDING_POLE_MARGIN = 3.0
 # above this H_eff depends on the choice of srg_s at the level the code
 # treats as significant elsewhere: the threshold of the continuation
 # warning (DOWNFOLDING_SIGMA_CONTINUATION_WARN), which never fires for the
-# same run, and the accuracy the route tests aim for. Until 2026-11-22 it was
-# 1e-6, a level at which the regularization itself is reported.
+# same run, and the accuracy the route tests aim for. At 1e-6 the
+# regularization itself is reported.
 DOWNFOLDING_SRG_DAMPING_WARN = 1e-4
 # The 'sigma_continuation' diagnostic of the imaginary-axis routes warns when
 # two Pade fits of S^E on disjoint halves of the nodes (even- and
@@ -728,7 +728,7 @@ PCM_CROSS_TERM_STEP = 1e-2
 # (src/SingleReference/GW/contour_deformation.py). A pole of G at
 # |omega - eps_q| below RESIDUE_ON_CONTOUR_TOL counts as on the contour.
 # QP_POLE_OFFSET is how far toward the chemical potential from its orbital
-# energy a state's start point lies, where Eq. (27) of the pole model and the
+# energy a state's start point lies, where the pole condition and the
 # residue backend's frequency margin are read before any root is known
 # (`qp_equation.qp_start`). The integral term takes its singular part in
 # closed form (`cd_integral_weights`), so Sigma is continuous through every
@@ -1545,6 +1545,12 @@ START_NUDGE_SEED = 1729
 # (1e-5 Bohr), ten times looser, so a start written to five decimals in
 # Angstrom is still found in its group and then symmetrized onto it exactly.
 HOLD_POINT_GROUP_TOL_BOHR = 1e-4
+# `point_group.transition_characters` evaluates a transition density on CHARACTER_SAMPLES_PER_ATOM points per atom,
+# drawn from a Gaussian cloud of spread CHARACTER_SAMPLE_SPREAD_BOHR around each atom by a generator seeded with
+# CHARACTER_SAMPLE_SEED, so the same molecule is sampled on the same points.
+CHARACTER_SAMPLES_PER_ATOM = 64
+CHARACTER_SAMPLE_SPREAD_BOHR = 1.5
+CHARACTER_SAMPLE_SEED = 1
 # A followed root in a held walk is of one irrep when every character of its
 # transition density under the held operations has |chi| at least
 # HOLD_IRREP_PURITY_MIN: 1 at a symmetric geometry up to rounding, so 0.9
@@ -2885,7 +2891,7 @@ GL_FREQUENCY_SCALE = 1.0
 # occupied average -4.6 eV, where the tiers lend -0.70 and -0.03 eV.
 OUTSIDE_SCISSOR_MODES = ('tiers', 'curve')
 
-# Where a member of the explicit set goes when the pole condition (Eq. (27))
+# Where a member of the explicit set goes when the pole condition
 # does not admit it at a fresh reference: 'explicit' keeps it in the set on
 # the explicit residues (`qp_space_time.fallback_route`); 'outside' moves it
 # out of the set to the frozen scissor beyond the window (`outside_scissor`),

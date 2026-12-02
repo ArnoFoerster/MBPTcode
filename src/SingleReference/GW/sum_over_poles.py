@@ -29,7 +29,7 @@ after `fit_poles`, A = F^+ wc is a fixed LINEAR map of that data, which is what
 makes the adjoint of the whole route that map transposed
 (`gradients.gwbse.sum_over_poles_adjoint`).
 
-THE WALL. Eq. (27) of the pole paper: the denominators stay bounded away from
+THE WALL. The pole condition: the denominators stay bounded away from
 zero only while |eps_q - omega| < Om_1, the lowest true neutral excitation, for
 which the dRPA guarantees the particle-hole gap E_g as a lower bound. Inside
 it the self-energy sees the pole distribution of W through a smooth functional
@@ -289,8 +289,8 @@ def compressible(omega, eps, nocc, pair_energies=None):
 
 
 def pole_condition(omega, eps, nocc, limit):
-    """(ok, reach) of Eq. (27) at omega against Om_1 = limit: reach is the
-    worst pole the contour sweeps in units of limit, ok is reach < 1."""
+    """(ok, reach) of the pole condition at omega against Om_1 = limit: reach
+    is the worst pole the contour sweeps in units of limit, ok is reach < 1."""
     swept = residue_set(eps, nocc, omega)
     reach = max((abs(eps[q] - omega) for q, _ in swept), default=0.0) / limit
     return bool(reach < 1.0), float(reach)
@@ -318,7 +318,7 @@ def sigma_sop(omega, amplitudes, poles, eps, nocc, check=True, out=None):
                 out['compression_excluded'] = reach
             flag('sop_compression_excluded',
                 f'omega = {omega:.4f} sweeps a pole {reach:.2f} gaps '
-                f'away, so Eq. (27) excludes this state from '
+                f'away, so the pole condition excludes this state from '
                 f'the compression: the individual poles of W matter there and '
                 f'no number of them converges. Use the real-axis route.',
                 RuntimeWarning, stacklevel=2)

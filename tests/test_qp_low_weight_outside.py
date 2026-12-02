@@ -1,10 +1,10 @@
 """An explicit orbital the reference finds no quasiparticle for leaves the
 set (`QuasiparticleSet.demote_low_weight`).
 
-The admitted set is named from the mean-field spectrum (Eq. (27)) before
-anything is solved, so it cannot know whether an orbital's weight is split
-over two roots, none above QP_WINDOW_Z_MIN. Followed along a walk, such an
-orbital would switch between them (`find_qp_root`) and step the surface;
+The admitted set is named from the mean-field spectrum (the pole condition)
+before anything is solved, so it cannot know whether an orbital's weight is
+split over two roots, none above QP_WINDOW_Z_MIN. Followed along a walk, such
+an orbital would switch between them (`find_qp_root`) and step the surface;
 decided at the reference instead, it carries the outside treatment from the
 start: its nearest solved orbital's frozen scissor, or the outside curve
 beyond the window.

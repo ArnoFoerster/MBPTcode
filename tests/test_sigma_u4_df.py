@@ -22,7 +22,7 @@ spatial orbitals), but its MIXED-spin t3/t4 blocks are nonzero, so the
 l2vt3/l3vt2/l4* structures contribute -- the nonzero assertions verify that
 this system actually exercises the rank-3/4 DF rewrites.
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_sigma_u4_df.py
+Run:  python -u tests/test_sigma_u4_df.py
 """
 import inspect
 import os

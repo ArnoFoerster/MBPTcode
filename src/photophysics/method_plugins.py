@@ -1,5 +1,5 @@
 """The method plug-ins of the stage driver (`method_stages`): ADC(2) here;
-a further method (CC2) adds its own class beside it, nothing else.
+another method adds its own class beside it, nothing else.
 
 ADC2Plugin: the folded DF-ADC(2) of `gradients.adc` on a density-fitted RHF,
 E_0 = E_HF + E_MP2. The walks run on `MP2State` (S0) and `ADC2State` (S1, T1:

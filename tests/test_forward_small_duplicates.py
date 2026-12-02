@@ -5,7 +5,7 @@
   * the vertex modes: `self_energy.KNOWN_VERTEX_MODES` is METHOD_REGISTRY's;
   * the quasiparticle-weight test (0, 1]: `qp_selection.ac_unjudgeable` and
     `qp_states.is_quasiparticle_root` use the solver's;
-  * the Eq. (27) reach: `sum_over_poles.compressible` and
+  * the pole-condition reach: `sum_over_poles.compressible` and
     `qp_states.admitted_by_pole_condition` share one computation;
   * w0 = 0.5 e_min: `imaginary_axis` uses `grids.gap_scaled_w0` at finite
     temperature.
@@ -56,7 +56,7 @@ def test_one_weight_test(z):
 
 @pytest.mark.parametrize('p', range(len(EPS)))
 @pytest.mark.parametrize('limit', [0.2, 0.6, 1.5])
-def test_one_eq27_reach(p, limit):
+def test_one_pole_condition_reach(p, limit):
     assert (qst.admitted_by_pole_condition(EPS, NOCC, p, limit)
             == sop.pole_condition(float(EPS[p]), EPS, NOCC, limit))
     gap = float(EPS[NOCC] - EPS[NOCC - 1])

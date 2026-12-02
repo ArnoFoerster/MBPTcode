@@ -313,13 +313,14 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
     # The settings the kernels read, each one choice of the chain's
     # `Numerics` (`settings`), written by replacing it and nowhere
     # else (`chain_setting`): `track='overlap'` follows the STATE, None the
-    # index; `scissor='calibrate'` freezes a shift for each set member Eq.
-    # (27) excludes, from its root at the reference geometry (uncalibrated,
-    # up to 7.5 meV and 3e-4 Ha/Bohr); `probe` takes min eig(A - B) after
-    # every matrix-free full-BSE solve; `qp_hamiltonian` solves the set's
-    # frozen groups as one quasiparticle Hamiltonian each; `qp_offdiagonal`
-    # couples every orbital of an energy window (`qp_window`); `qp_switch`
-    # couples the groups and lone orbitals by their gap (`qp_switch`).
+    # index; `scissor='calibrate'` freezes a shift for each set member the pole
+    # condition excludes, from its root at the reference geometry
+    # (uncalibrated, up to 7.5 meV and 3e-4 Ha/Bohr); `probe` takes min eig(A -
+    # B) after every matrix-free full-BSE solve; `qp_hamiltonian` solves the
+    # set's frozen groups as one quasiparticle Hamiltonian each;
+    # `qp_offdiagonal` couples every orbital of an energy window (`qp_window`);
+    # `qp_switch` couples the groups and lone orbitals by their gap
+    # (`qp_switch`).
     ntau_gw = chain_setting('quadrature.ntau_gw')
     e_min_below_gap = chain_setting('quadrature.e_min_below_gap')
     n_poles = chain_setting('qp.n_poles')

@@ -8,7 +8,7 @@ loop surface built at the start, as the T1 walk's far start does.
     orbital groups the vertical absorbed at R0, never R0's chain, and walks
     from the start; the record names the start ('far_start', and the chain
     reference built at the start with no chain record);
-  * slow (MBPT_SLOW_GATES=1): formaldehyde/cc-pVDZ in toluene, the scheme-B
+  * formaldehyde/cc-pVDZ in toluene, the scheme-B
     stage tests' run (DF SCF, TDA, G1 factors, the AO-product fit on 900
     points, the admitted set), both walks held in the point group of their
     start (C2v) on the Cartesian engine. The S1 walk from a planar start with a stretched CO bond and
@@ -50,10 +50,6 @@ GIVEN = [('C', (0.0, 0.0, -0.5296)), ('O', (0.0, 0.0, 0.7504)),
          ('H', (0.0, 1.0029, -1.0723)), ('H', (0.0, -1.0029, -1.0723))]
 WALK_GEOMETRY_TOL = 3 * GEOM_OPT_CONV['step_max']
 WALK_ENERGY_TOL = REFREEZE_TOL_MEV * 1e-3 / HARTREE_TO_EV
-SLOW = pytest.mark.skipif(
-    not os.environ.get('MBPT_SLOW_GATES'),
-    reason='two scheme-B S1 walks of formaldehyde in toluene; '
-           'MBPT_SLOW_GATES=1 runs them')
 
 
 def far_declaration(*extra):
@@ -118,7 +114,6 @@ def placed(x, y):
     return moved, float(np.max(np.linalg.norm(moved - y, axis=1)))
 
 
-@SLOW
 def test_a_far_start_reaches_the_stationary_point_of_the_walk_from_r0(
         tmp_path):
     held = ('--hold-point-group', '--engine', 'cartesian')

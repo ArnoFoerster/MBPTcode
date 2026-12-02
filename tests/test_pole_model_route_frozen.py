@@ -1,4 +1,4 @@
-"""The pole model's Eq. (27) verdict is frozen at the reference geometry.
+"""The pole model's pole-condition verdict is frozen at the reference geometry.
 
 A state takes the pole model ('sop') when every residue its contour sweeps
 lies within one particle-hole gap of the Newton start (`compressible`). The
@@ -14,8 +14,8 @@ the scissor tiers are, so the energy and its force use one route. Checked:
 - the second solve at the reference geometry, starting at the frozen roots,
   repeats them to the Newton tolerance;
 - the rule itself: frozen poles keep the pole model past the limit, a frozen
-  root without poles keeps the quadrature, nothing frozen reads Eq. (27) at
-  the start.
+  root without poles keeps the quadrature, nothing frozen reads the pole
+  condition at the start.
 
 Run: python tests/test_pole_model_route_frozen.py   (or pytest)
 """
@@ -43,7 +43,7 @@ from src.gradients.gwbse.qp_space_time import (  # noqa: E402
 from tests.isdf_test_grid import g1_numerics  # noqa: E402
 
 H2CO = 'C 0 0 -0.5296; O 0 0 0.6763; H 0 0.9339 -1.1088; H 0 -0.9339 -1.1088'
-#: The states whose Eq. (27) verdict differs between eps_p and the root.
+#: The states whose pole-condition verdict differs between eps_p and the root.
 CROSSING = (4, 5, 10)
 #: The displacement of the second geometry, Bohr, on the carbon along z.
 STEP = 1e-3

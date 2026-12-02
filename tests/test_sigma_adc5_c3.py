@@ -24,7 +24,7 @@ Guards baked in (known traps):
     match the same dense reference, so any deviation is codegen/plumbing, not
     fitting error.
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_sigma_adc5_c3.py
+Run:  python -u tests/test_sigma_adc5_c3.py
 """
 import os
 import sys

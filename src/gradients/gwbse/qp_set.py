@@ -698,8 +698,8 @@ class QuasiparticleSet:
         if self.chain.scissor != 'calibrate' or self.chain.residue_route != 'sop':
             return froze
         # Tier the states the route ACTUALLY sent to the real axis. A second
-        # reading of Eq. (27) would test the root where the route tested the
-        # start, and disagree on exactly the marginal states.
+        # reading of the pole condition would test the root where the route
+        # tested the start, and disagree on exactly the marginal states.
         static = {int(p): static_term(xc_correction, si)
                   for si, p in enumerate(np.atleast_1d(states))}
         grew = False
@@ -2046,7 +2046,7 @@ class QuasiparticleSet:
     def demote_beyond_reach(self, eps):
         """Before the reference's first solve of the whole set, with
         qp.beyond_reach 'outside' on the pole model: every member the pole
-        condition (Eq. (27)) does not admit at its start point, which the
+        condition does not admit at its start point, which the
         solve would send to the fallback residue route (`pole_model_route`),
         leaves the set for the outside treatment (the outside curve beyond
         the window, or its nearest solved orbital's frozen scissor), decided

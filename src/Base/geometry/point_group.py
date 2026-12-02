@@ -25,7 +25,10 @@ from dataclasses import dataclass
 import numpy as np
 from pyscf.symm import geom, param
 
-from src.Base.numerics.constants import HOLD_POINT_GROUP_TOL_BOHR
+from src.Base.numerics.constants import (CHARACTER_SAMPLE_SEED,
+                                         CHARACTER_SAMPLE_SPREAD_BOHR,
+                                         CHARACTER_SAMPLES_PER_ATOM,
+                                         HOLD_POINT_GROUP_TOL_BOHR)
 
 
 #: the group the walk being run is held in (`holding`), None outside one
@@ -179,13 +182,6 @@ def held_point_group(mol):
     # image_g(i) = j with R_g x_i = x_j; the average reads field[j] for atom i
     # through R_g^T, so `images` is used as the gather index per operation
     return HeldPointGroup(group, origin, axes, rotations, images)
-
-
-#: transition-density samples per atom for `transition_characters`, and the
-#: spread (Bohr) of the Gaussian cloud they are drawn from around each atom
-CHARACTER_SAMPLES_PER_ATOM = 64
-CHARACTER_SAMPLE_SPREAD_BOHR = 1.5
-CHARACTER_SAMPLE_SEED = 20261125
 
 
 def transition_characters(hold, mol, mo_coeff, nocc, x, y=None):

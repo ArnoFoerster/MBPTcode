@@ -67,7 +67,9 @@ def exchange_offset(mf, dm, reference=None):
     E_x(ISDF-K) - E_x(DF) of the closed-shell density `dm` (Ha), K
     density-fitted on the ISDF handle's own auxiliary set (`reference`: a
     pyscf DF object to use instead), with the hybrid and long-range exchange
-    fractions of `mf`'s functional.
+    fractions of `mf`'s functional (all of it, unscreened, for Hartree-Fock,
+    which has no functional; none for a pure functional, whose record is
+    then all zeros).
 
     Under ranks (a mean field `distributed_mean_field` converged over them)
     the ISDF K is the distributed SCF's own, every rank taking part
@@ -92,7 +94,11 @@ def exchange_offset(mf, dm, reference=None):
     if reference is None and root:
         reference = df.DF(mol, auxbasis=w.auxbasis)
         reference.max_memory = getattr(mf, 'max_memory', reference.max_memory)
-    omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
+    if hasattr(mf, 'xc'):
+        omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc,
+                                                             spin=mol.spin)
+    else:
+        omega, alpha, hyb = 0.0, 1.0, 1.0
     terms = [(None, hyb)] + ([(omega, alpha - hyb)] if omega != 0 else [])
     out = {'trDK_isdf': 0.0, 'trDK_df': 0.0, 'dE_x': 0.0}
     for om, weight in terms:
@@ -141,7 +147,9 @@ def guard_exchange(mf, first_dm=None, reference=None):
     record['null_population_first'] = (None if first_dm is None else
                                        null_population(mf.mol, first_dm))
     de = abs(record['dE_x'])
-    record['overshoot'] = (abs(record['trDK_isdf'] - record['trDK_df'])
+    # no exchange term (a pure functional): nothing to overshoot
+    record['overshoot'] = (0.0 if record['trDK_df'] == 0.0 else
+                           abs(record['trDK_isdf'] - record['trDK_df'])
                            / abs(record['trDK_df']))
     first = record['null_population_first']
     filled = (first is not None

@@ -153,8 +153,8 @@ def test_installed_solve_takes_both_pyscf_call_shapes(monkeypatch):
 
 
 def _eigh_213(self, h, s, overwrite=False, x=None):
-    """pyscf 2.13.1's `SCF._eigh` (hf.py), here so the workstation's pyscf
-    2.12 can stand in for it."""
+    """pyscf 2.13.1's `SCF._eigh` (hf.py), here so that pyscf 2.12 can stand
+    in for it."""
     if x is None:
         e, c = scipy.linalg.eigh(h, s, overwrite_a=overwrite)
     else:

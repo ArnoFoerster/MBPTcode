@@ -112,8 +112,8 @@ from src.Base.factorization.factor_storage import (audit_view, is_sliced,
 # The routes whose Sigma is analytic in omega: the pole model and the frozen
 # scissor integrate nothing on the contour-deformation quadrature.
 ANALYTIC_ROUTES = frozenset({'sop', 'scissor'})
-#: The route a pole-model state Eq. (27) does not admit takes, resolved by
-#: `fallback_route`: one backend for every geometry of a walk.
+#: The route a pole-model state the pole condition does not admit takes,
+#: resolved by `fallback_route`: one backend for every geometry of a walk.
 FALLBACK_ROUTE = 'fallback'
 #: The residue routes the kernels take: a residue backend, the pole model,
 #: 'none' (refuse a residue) or 'auto' (a backend decided per geometry); the
@@ -190,8 +190,8 @@ def frozen_on_pole_model(p, w0, sop_poles):
     """Whether the reference solve put orbital p on the pole model: True with
     its poles frozen, False with its root frozen and no poles, None before.
 
-    Eq. (27) read at each geometry's start point is not one decision: the
-    start is eps_p before the reference solve and the frozen root after it,
+    The pole condition read at each geometry's start point is not one decision:
+    the start is eps_p before the reference solve and the frozen root after it,
     and a state whose correction carries it across the wall (formaldehyde
     PBE0 orbitals 4, 5 and 10: reach 0.96 / 0.76 / 0.76 at eps_p, 1.35 /
     1.16 / 1.15 at the root) leaves the pole model for the quadrature at
@@ -209,9 +209,9 @@ def pole_model_route(residue_route, scissor, p, eps, nocc, w0,
     """(route, shift, start) of orbital p before 'auto' is resolved.
 
     'sop' asks for the pole model; a state with a frozen scissor takes the
-    shift instead, and one Eq. (27) does not admit at its start point falls
-    back to FALLBACK_ROUTE (`fallback_route`: one residue backend for every
-    geometry, where 'auto' would decide it per geometry and step the
+    shift instead, and one the pole condition does not admit at its start point
+    falls back to FALLBACK_ROUTE (`fallback_route`: one residue backend for
+    every geometry, where 'auto' would decide it per geometry and step the
     surface). Once the reference solve has frozen the state's root
     (w0) and its poles (sop_poles), that verdict is frozen with them
     (`frozen_on_pole_model`), as the scissor tiers are. Every other
@@ -232,12 +232,12 @@ def pole_model_route(residue_route, scissor, p, eps, nocc, w0,
 
 
 def fallback_route():
-    """The residue backend of a pole-model state Eq. (27) does not admit:
-    'explicit', the one backend that serves residues above the particle-hole
-    gap, its C_ov held by pair columns over the ranks (`ColumnRealScreening`).
-    Where even a rank's share does not fit it is refused
-    (`require_explicit_fits`), not exchanged for a backend that would refuse
-    such a residue later."""
+    """The residue backend of a pole-model state the pole condition does not
+    admit: 'explicit', the one backend that serves residues above the
+    particle-hole gap, its C_ov held by pair columns over the ranks
+    (`ColumnRealScreening`). Where even a rank's share does not fit it is
+    refused (`require_explicit_fits`), not exchanged for a backend that would
+    refuse such a residue later."""
     return 'explicit'
 
 
@@ -245,7 +245,7 @@ def window_cut(members, eps, nocc, scissor=None, frozen_roots=None,
                sop_poles=None):
     """[(orbital, reach)] of the `members` (indices of eps) that leave an
     admitted set as a window: on each side of the gap, the first member
-    counted from the gap that the pole condition (Eq. (27)) does not admit
+    counted from the gap that the pole condition does not admit
     at the start point a fresh solve reads (`frozen_start`), and every member
     beyond it; reach is each one's at that point (`compressible`), below 1
     for an admitted member cut with its neighbours. scissor, frozen_roots
@@ -525,13 +525,14 @@ def integral_state(zw, w_star, eps, nu_points, nu_weights, wc_bar=None,
     return state
 
 class ExplicitResidueMember(RuntimeWarning):
-    """A member of the explicit set Eq. (27) does not admit to the pole model
-    takes the explicit residue backend (`fallback_route`), named with its root,
-    Z and how far it failed the test (`explicit_member_reason`)."""
+    """A member of the explicit set the pole condition does not admit to the
+    pole model takes the explicit residue backend (`fallback_route`), named
+    with its root, Z and how far it failed the test
+    (`explicit_member_reason`)."""
 
 
 def explicit_member_reason(p, start, eps, nocc):
-    """Why orbital p, judged at `start`, is not admitted by Eq. (27)
+    """Why orbital p, judged at `start`, is not admitted by the pole condition
     (`sum_over_poles.compressible`): the test is that every pole of G the
     contour sweeps lies closer to `start` than the particle-hole gap E_g;
     `reach` is the worst one in units of E_g (admitted below 1), `pole` the
@@ -541,7 +542,7 @@ def explicit_member_reason(p, start, eps, nocc):
     q = (max((int(q) for q, _ in swept), key=lambda q: abs(eps[q] - start))
          if swept else None)
     distance = 0.0 if q is None else abs(float(eps[q]) - start)
-    return {'test': 'Eq. (27): every swept pole within E_g of the root',
+    return {'test': 'pole condition: every swept pole within E_g of the root',
             'start_eV': float(start) * HARTREE_TO_EV,
             'reach': distance / gap, 'pole': q,
             'distance_eV': distance * HARTREE_TO_EV,
@@ -1005,10 +1006,10 @@ class QPSetPass:
                 # after the reference, every geometry follows the branch the last
                 # accepted one kept, whatever its weight
                 follow = followed_branch(follow_of, w0, p)
-                # A state Eq. (27) does not admit cannot be carried by the pole
-                # model at any M, so it takes the residue route instead and the
-                # record says so. On a valence quasiparticle set some states
-                # always will.
+                # A state the pole condition does not admit cannot be carried
+                # by the pole model at any M, so it takes the residue route
+                # instead and the record says so. On a valence quasiparticle
+                # set some states always will.
                 route, shift, start = pole_model_route(residue_route, scissor, p,
                                                        eps, nocc, w0, sop_poles)
                 why = None
@@ -1123,7 +1124,8 @@ class QPSetPass:
             flag('qp_explicit_member',
                  f"orbital {int(p)} (root {member['root_eV']:.3f} eV, Z "
                  f"{member['z']:.3f}) takes the explicit residue route: "
-                 f"Eq. (27) does not admit it at {why['start_eV']:.3f} eV, "
+                 f"the pole condition does not admit it at "
+                 f"{why['start_eV']:.3f} eV, "
                  f"its worst swept pole (orbital {why['pole']}) lies "
                  f"{why['distance_eV']:.3f} eV away, {why['reach']:.2f} times "
                  f"the particle-hole gap {why['gap_eV']:.3f} eV (admitted "
@@ -1486,7 +1488,8 @@ class QPSetPass:
             # fit.
             route_out['sop_poles'] = self.fitted
             route_out['residues'] = self.residues
-            # the members Eq. (27) sent to the explicit residues, and why
+            # the members the pole condition sent to the explicit residues, and
+            # why
             route_out['explicit_members'] = self.explicit_members
         self.lap = _lap(self.timer, 'qp_set.direct_terms', self.lap)
         self.bars = bars

@@ -13,7 +13,7 @@ walked the same surface again to fail the same way. Now:
   the minimum of the pass before is returned with its record, `refreeze`
   'not converged', `refreeze_failed` naming the pass and the exception, and
   the flag 'refreeze_not_converged' warned about (RefreezeNotConverged);
-  anything else (a defect) still leaves the walk;
+  anything else (a defect, or a refused input) still leaves the walk;
 - every minimum is checkpointed before the rebuild that follows it
   (`minimum_state`, `rebuild` True), and a resume from that state starts the
   next pass at the minimum, evaluating nothing of the walk before;
@@ -30,7 +30,10 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.geometry.point_group import PointGroupNotHeld
 from src.Base.step_failed import StepFailed
+from src.SingleReference.GW.qp_states import CurveCrossesGap
+from src.SingleReference.GW.real_screening import ResidueRefused
 from src.photophysics import stages
 from src.properties.excitations import WalkNotRelaxed, relaxation_flags
 from src.properties.optimize import HAVE_GEOMETRIC, RefreezeNotConverged, relax
@@ -112,10 +115,13 @@ def _bond(mol):
 
 
 @ENGINES
-@pytest.mark.parametrize('breaks', [ValueError, LostRoot])
+@pytest.mark.parametrize('breaks', [np.linalg.LinAlgError, LostRoot,
+                                    CurveCrossesGap, ResidueRefused])
 def test_a_rebuild_that_raises_keeps_the_first_minimum(engine, breaks, n2):
     """The first pass's rebuild raises: the first walk's minimum comes back,
-    not converged, the exception named in the record and the flag."""
+    not converged, the exception named in the record and the flag. The two
+    refusals the minimum's geometry alone can bring on (an outside curve
+    across the gap, a residue the backend cannot serve) count among them."""
     with pytest.warns(RefreezeNotConverged, match='pass 1 of the refreeze'):
         mol, info = _relax(engine, HarmonicBond(n2, breaks=breaks), n2)
     assert _bond(mol) == pytest.approx(R_E, abs=1e-3)
@@ -138,7 +144,7 @@ def test_a_later_pass_that_raises_keeps_the_minimum_before(engine, n2,
     stand, the record says pass 2."""
     monkeypatch.setattr('src.properties.optimize.REFREEZE_TOL_MEV', 0.1)
     with pytest.warns(RefreezeNotConverged, match='minimum of pass 1 is kept'):
-        mol, info = _relax(engine, HarmonicBond(n2, breaks=ValueError,
+        mol, info = _relax(engine, HarmonicBond(n2, breaks=LostRoot,
                                                 breaks_from=2), n2)
     assert _bond(mol) == pytest.approx(R_E + MOVE, abs=1e-3)
     assert info['refreeze_failed']['pass'] == 2
@@ -150,6 +156,16 @@ def test_an_error_that_is_no_numerical_failure_leaves_the_walk(n2):
     """Only REBUILD_FAILURES stop the loop; a defect still raises."""
     with pytest.raises(KeyError):
         _relax('cartesian', HarmonicBond(n2, breaks=KeyError), n2)
+
+
+@ENGINES
+@pytest.mark.parametrize('refusal', [ValueError, PointGroupNotHeld])
+def test_a_refusal_in_a_rebuild_leaves_the_walk(engine, refusal, n2):
+    """A refused input (a ValueError, or the start's point group, read once
+    before the walk) raised by a rebuild is no numerical outcome: it leaves
+    the walk instead of a flagged minimum."""
+    with pytest.raises(refusal, match=MESSAGE):
+        _relax(engine, HarmonicBond(n2, breaks=refusal), n2)
 
 
 @ENGINES
@@ -166,7 +182,7 @@ def test_the_minimum_is_stored_before_the_rebuild(engine, n2):
     energy and record, and the pass it starts."""
     states = []
     with pytest.warns(RefreezeNotConverged):
-        mol, info = _relax(engine, HarmonicBond(n2, breaks=ValueError), n2,
+        mol, info = _relax(engine, HarmonicBond(n2, breaks=LostRoot), n2,
                            checkpoint=states.append)
     held = states[-1]
     assert held['rebuild'] and held['pass'] == 1
@@ -198,9 +214,9 @@ def test_a_resume_at_a_stored_minimum_that_fails_again_stops(n2):
     back flagged, nothing walked."""
     states = []
     with pytest.warns(RefreezeNotConverged):
-        _relax('cartesian', HarmonicBond(n2, breaks=ValueError), n2,
+        _relax('cartesian', HarmonicBond(n2, breaks=LostRoot), n2,
                checkpoint=states.append)
-    toy = HarmonicBond(n2, breaks=ValueError)
+    toy = HarmonicBond(n2, breaks=LostRoot)
     with pytest.warns(RefreezeNotConverged, match='pass 1 of the refreeze'):
         mol, info = _relax('cartesian', toy, n2, resume=states[-1])
     assert toy.calls == []

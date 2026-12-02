@@ -610,12 +610,12 @@ RANK_COUNT_FORCE = 1e-12
 
 #: Ha: the energy of S1 on two ranks against three on the same cycle. Bitwise
 #: on scheme D; on A_sw the switch reads the solved roots, whose last bits
-#: follow the pieces summed, and the energies differ by 2.4e-13 (workstation)
+#: follow the pieces summed, and the energies differ by up to 2.4e-13
 RANK_COUNT_ENERGY = 1e-12
 
 #: Ha/Bohr: the same where they stop one cycle apart. At the loop's floor the
 #: charges of two and three ranks differ by about 3e-11 e, and one more cycle
-#: moves the force by 2e-10 (workstation) to 7.4e-10 (cluster); both rank
+#: moves the force by 2e-10 to 7.4e-10, depending on the BLAS; both rank
 #: counts can tip the stop onto different cycles on any QP scheme.
 RANK_COUNT_FORCE_CYCLE = 1e-9
 
@@ -656,8 +656,8 @@ def test_ranks_reproduce_one_rank(mol, scheme):
     assert abs(two[0] - serial.energy) < 1e-10
     # both loops start from the same charges (S0's, bitwise equal) and stop
     # within loop_tol_q = 1e-10 of the fixed point, at charges that differ
-    # by 3e-11 (cluster) between chunked and serial sums; the force follows
-    # the charges: 1e-11 on a workstation, 1.7e-10 on the cluster
+    # by up to 3e-11 between chunked and serial sums; the force follows the
+    # charges, by 1e-11 to 1.7e-10 depending on the BLAS
     assert np.abs(two[4] - f_serial).max() < 5e-10
     # the chunked sums' round-off can tip the last cycle at tol_energy 1e-12
     assert abs(two[3] - len(serial.history)) <= 1

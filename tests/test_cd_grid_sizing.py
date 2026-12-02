@@ -165,9 +165,9 @@ def test_an_asked_grid_is_a_floor_under_the_pole_model_grid(water,
 
 def test_a_set_on_the_quadrature_takes_the_plain_grid_once(water,
                                                            monkeypatch):
-    """The O 1s is outside Eq. (27), so it falls back to a residue route: the
-    set is solved on `CD_NFREQ` points, which it keeps, and solved again
-    there from the roots it froze."""
+    """The O 1s is outside the pole condition, so it falls back to a residue
+    route: the set is solved on `CD_NFREQ` points, which it keeps, and solved
+    again there from the roots it froze."""
     chain, args = chain_on(water, qp_window=[0, 3, 4], residue_route='sop')
     calls = recorded_solves(monkeypatch)
     chain.quasiparticles.qp_set_solve(*args)

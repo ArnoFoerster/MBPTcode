@@ -46,10 +46,8 @@ solve at the first trial step leaves the walk instead of collapsing its
 trust radius.
 
 SLOW: about four minutes per environment for the walks and a few more for
-the finite differences on two threads of this workstation, so it runs only
-with MBPT_SLOW_GATES=1; the negative control runs always (under a minute).
+the finite differences on two threads, so the file is in the slow tier.
 """
-import os
 import warnings
 
 import numpy as np
@@ -65,11 +63,6 @@ from src.properties.optimize import (RefreezeNotConverged, relax,
 from src.gradients.surface import driven_chain
 from tests.photophysics_cases import production
 from tests.pins import assert_same, isdf_gradient_bar
-
-SLOW = pytest.mark.skipif(
-    not os.environ.get('MBPT_SLOW_GATES'),
-    reason='the production walk gate takes several minutes per environment; '
-           'MBPT_SLOW_GATES=1 runs it')
 
 #: (environment, relaxed solvation) of the three walks.
 SETTINGS = {'gas': ('gas', 'nonequilibrium'),
@@ -121,7 +114,6 @@ def internal_directions(mol, n, seed):
     return out
 
 
-@SLOW
 @pytest.mark.parametrize('setting', list(SETTINGS))
 def test_the_production_walk(setting, tmp_path, gate_surface):
     run, surface = gate_surface(tmp_path, *SETTINGS[setting])

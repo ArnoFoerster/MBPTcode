@@ -1,5 +1,5 @@
 """Screened ADC(2)-x == screened multichannel Dyson equation (Romaniello &
-Berger, arXiv:2603.27329, ~/publications/2603.27329v1.pdf).
+Berger, arXiv:2603.27329).
 
 The screened MCDE replaces the bare Coulomb v by the static RPA-screened W in
 the ADC(2)-x first-order 2h1p/2p1h C^(1) block, per the paper's Eq. 12

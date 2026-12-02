@@ -351,7 +351,7 @@ def test_the_closed_form_is_the_old_one(water):
                  _old_compressible(omega, eps, nocc), 'compressible')
     # the core state is refused, with the words the callers match on
     _, _, poles, amp = fitted(eps, nocc, b, c_ov, nu, 0)
-    with pytest.warns(RuntimeWarning, match='Eq. \\(27\\)'):
+    with pytest.warns(RuntimeWarning, match='pole condition'):
         prod.sigma_sop(float(eps[0]), amp, poles, eps, nocc)
 
 

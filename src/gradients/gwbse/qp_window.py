@@ -28,8 +28,8 @@ contractions onto those poles (`subspace_residues`), so the elements are
 smooth in the factors, the eigenvalues and the units' H.
 
 The window couples every orbital it holds. One the pole model does not
-carry (Eq. (27) admits about one gap around the frontier) takes poles fitted
-to its own diagonal contraction for its off-diagonal elements, and one
+carry (the pole condition admits about one gap around the frontier) takes poles
+fitted to its own diagonal contraction for its off-diagonal elements, and one
 outside the explicit set enters at its scissored energy, E_p + i eta
 (`QuasiparticleSet._frozen_offdiagonal`).
 """

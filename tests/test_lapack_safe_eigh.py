@@ -13,13 +13,10 @@ where the workspace fits (`evd_fits`), and takes scipy's RRR driver ('evr',
     metric, and `metric_eigensystem` returns it;
   * the RRR driver, forced on that metric, agrees with it to the metric's
     own round-off (eigenvalues to 1e2 eps of the largest, the reconstructed
-    metric to 1e2 eps of its norm);
-  * with MBPT_SLOW_GATES=1: n = 32768, one past the boundary, on the
-    second-difference matrix 4 - 2 (shifts), whose spectrum is known in closed
-    form (4 - 2 cos(k pi / (n + 1))): every eigenvalue to 1e-12 and three
-    eigenvectors' residuals to 1e-10. ~30 GB; about 11 min on one 128-core
-    cluster node at 32 MKL threads; at 2 threads beside other tests it did
-    not finish in 2 h.
+    metric to 1e2 eps of its norm).
+
+The order one past the boundary is solved in
+`test_lapack_safe_eigh_past_the_boundary` (heavy tier).
 
 Run: python -m pytest tests/test_lapack_safe_eigh.py
 """
@@ -40,12 +37,6 @@ from tests.molecules import WATER_ROUNDED
 EPS = np.finfo(float).eps
 #: the first order whose divide-and-conquer workspace overflows int32
 BEYOND = 32767
-
-SLOW = pytest.mark.skipif(
-    not os.environ.get('MBPT_SLOW_GATES'),
-    reason='an n = 32768 eigensolve takes ~30 GB and 11 min on 32 threads; '
-           'MBPT_SLOW_GATES=1 runs it')
-
 
 @pytest.fixture(scope='module')
 def metric():
@@ -77,20 +68,6 @@ def test_the_rrr_driver_agrees_to_the_metrics_round_off(metric, monkeypatch):
     rebuilt = (v * w) @ v.T
     assert np.abs(rebuilt - metric).max() < 1e2 * EPS * np.abs(metric).max()
     assert np.abs(v.T @ v - np.eye(len(w))).max() < 1e2 * EPS * len(w)
-
-
-@SLOW
-def test_one_past_the_boundary_is_solved():
-    n = BEYOND + 1
-    m = np.zeros((n, n))
-    idx = np.arange(n)
-    m[idx, idx] = 4.0
-    m[idx[:-1], idx[1:]] = m[idx[1:], idx[:-1]] = -1.0
-    w, v = lapack_safe_eigh(m)
-    exact = np.sort(4.0 - 2.0 * np.cos(np.arange(1, n + 1) * np.pi / (n + 1)))
-    assert np.abs(w - exact).max() < 1e-12
-    for k in (0, n // 2, n - 1):
-        assert np.linalg.norm(m @ v[:, k] - w[k] * v[:, k]) < 1e-10
 
 
 if __name__ == '__main__':

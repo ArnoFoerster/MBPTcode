@@ -158,6 +158,8 @@ from src.gradients.surface import (commit, confirm, driven_chain, protocol_membe
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.rpa.factor_chain import PivotsShort
 from src.Solvers.qp_equation import quasiparticle_weight
+from src.SingleReference.GW.qp_states import CurveCrossesGap
+from src.SingleReference.GW.real_screening import ResidueRefused
 
 
 class NonFiniteEvaluation(StepFailed):
@@ -1815,10 +1817,14 @@ class RefreezeNotConverged(RuntimeWarning):
 
 
 #: The numerical failures that end the refreeze loop as not converged when
-#: a pass's rebuild or walk raises one (a root or convention lost at the
-#: minimum, a singular solve); anything else leaves the walk.
-REBUILD_FAILURES = (StepFailed, ValueError, ArithmeticError,
-                    np.linalg.LinAlgError)
+#: a pass's rebuild or walk raises one: a root or convention lost at the
+#: minimum, a singular solve, and the two refusals the geometry alone can
+#: bring on, an outside curve that crosses the gap at the minimum's
+#: eigenvalues (CurveCrossesGap) and a residue the backend cannot serve
+#: there (ResidueRefused). Anything else leaves the walk, a refused input (a
+#: ValueError such as PointGroupNotHeld, read once at the start) among them.
+REBUILD_FAILURES = (StepFailed, ArithmeticError, np.linalg.LinAlgError,
+                    CurveCrossesGap, ResidueRefused)
 
 
 def refreeze_asked(refreeze):

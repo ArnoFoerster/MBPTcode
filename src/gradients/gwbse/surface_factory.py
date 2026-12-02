@@ -765,7 +765,7 @@ def refuse_missing_adjoints(excitation, chi0, factorization=None):
 
 
 def refuse_residues_outside_validity(residues, states, eps, nocc):
-    """A pole model is only defined where Eq. (27) admits the state.
+    """A pole model is only defined where the pole condition admits the state.
 
     `compressible` is the wall both 'sop' and 'laplace' stand behind: a state
     within one particle-hole gap of the frontier has a compressible self-energy

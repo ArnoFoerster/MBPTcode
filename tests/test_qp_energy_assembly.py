@@ -42,7 +42,7 @@ Laplace or explicit residues, the inside scissor (scissor='calibrate'), the
 outside scissor of a window, an adaptive set's holes (a partition handed in
 frozen, since on the Kohn-Sham references the selection often solves the
 whole window) and window edges, and a state whose pole-model verdict was
-frozen at R0 although its own root lies past the Eq. (27) limit.
+frozen at R0 although its own root lies past the pole-condition limit.
 
 Slow (every column builds six chains; the force cells take 16 energies
 each). Run: python tests/test_qp_energy_assembly.py   (or pytest)

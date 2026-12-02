@@ -432,7 +432,7 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
                         and it reads the same keywords as 'cd'.
                     'sop'      W modelled by n_poles auxiliary poles and
                         Sigma_c closed form: no real-frequency screening at all,
-                        and a refusal for the states Eq. (27) of the pole paper
+                        and a refusal for the states the pole condition
                         excludes, named with their reach. mode='space-time'.
                         Its pole count and fit stride are `numerics.qp`, on top of the
                         CD grid, which is the grid the pole model is fitted on.

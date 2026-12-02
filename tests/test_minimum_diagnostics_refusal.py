@@ -15,13 +15,12 @@ stored with no properties at all.
      T2 recorded with no energy, the refusal named and flagged; a loop that
      ends with no energy is recorded the same way; the loops ask for the
      refreeze;
-  2. slow (MBPT_SLOW_GATES=1): the t1 record of formaldehyde/cc-pVDZ in
+  2. the t1 record of formaldehyde/cc-pVDZ in
      toluene (the scheme-B stage tests' run, FORMALDEHYDE_B) at R0 on a real
      T1 loop surface, handed to `finish_minimum` as a walk that relaxed and as
      one that did not, with T2's loop forced to raise ConventionsLost: in both
      the record has its G_eq, its properties and emission, T3, and the flag.
 """
-import os
 import time
 import warnings
 from types import SimpleNamespace
@@ -34,10 +33,6 @@ from src.gradients.gwbse.conventions import ConventionsLost
 from src.photophysics import stages, state_specific
 from tests.photophysics_cases import FORMALDEHYDE_B, declaration, run_at_r0
 
-SLOW = pytest.mark.skipif(
-    not os.environ.get('MBPT_SLOW_GATES'),
-    reason='scheme-B loops of formaldehyde in toluene; MBPT_SLOW_GATES=1 '
-           'runs them')
 FORCED = 'shared [0-77] holds 0.669 (forced in the test)'
 
 
@@ -108,7 +103,6 @@ def test_the_states_above_ask_for_the_refreeze(monkeypatch):
     assert out == 'result' and seen['refreeze'] is True
 
 
-@SLOW
 @pytest.mark.parametrize('relaxed', [True, False], ids=['relaxed',
                                                         'unrelaxed'])
 def test_the_t1_record_survives_a_refusal_in_t2(tmp_path, monkeypatch,

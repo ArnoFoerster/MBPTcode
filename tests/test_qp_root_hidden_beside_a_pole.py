@@ -15,7 +15,7 @@ The model: Sigma = 0.05/(w + 2) + 1e-5/(w - 0.026), a = 0, the window
 (Z 0.594) and 28.56 mHa (Z 0.394) beside the pole at 26 mHa. For lo =
 -0.486, one cell holds both and its bracket refines to the satellite. The
 case it stands for is formaldehyde/cc-pVDZ, PBE0 in toluene, explicit
-orbital 13 (`test_qp_root_hidden_d34`).
+orbital 13 (`test_qp_root_hidden_formaldehyde_toluene`).
 """
 import os
 import sys

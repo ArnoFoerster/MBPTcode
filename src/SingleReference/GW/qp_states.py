@@ -9,16 +9,16 @@ SET. Inside it every orbital is solved; outside it every orbital keeps its
 mean-field eigenvalue plus a frozen scissor. Five declarations of that set are
 in use:
 
-    admitted   the orbitals Eq. (27) admits: |omega_p - eps_q| < Om_1 for every
-               pole q the contour deformation sweeps, Om_1 the lowest neutral
-               dRPA excitation. threshold='gap' tests against the particle-hole
-               gap E_g, which the dRPA guarantees is a lower bound on Om_1 and
-               which needs no screening, no fit and no solve. Since
-               E_g <= Om_1, the reach measured in units of E_g is the larger
-               one, so the gap admits FEWER states than Om_1 would: every
-               orbital it admits, Om_1 admits too. threshold='omega1' tests
-               against a caller-supplied Om_1, which is the condition itself
-               and is looser.
+    admitted   the orbitals the pole condition admits: |omega_p - eps_q| < Om_1
+               for every pole q the contour deformation sweeps, Om_1 the lowest
+               neutral dRPA excitation. threshold='gap' tests against the
+               particle-hole gap E_g, which the dRPA guarantees is a lower
+               bound on Om_1 and which needs no screening, no fit and no solve.
+               Since E_g <= Om_1, the reach measured in units of E_g is the
+               larger one, so the gap admits FEWER states than Om_1 would:
+               every orbital it admits, Om_1 admits too. threshold='omega1'
+               tests against a caller-supplied Om_1, which is the condition
+               itself and is looser.
     frontier   retired and refused: a half-width around the gap solves too
                few orbitals for the lowest excitations' diagonal.
     valence    every valence occupied orbital plus extra_virtuals virtuals,
@@ -229,7 +229,8 @@ class OutsideCurve:
 
 
 def admitted_by_pole_condition(eps, nocc, p, limit):
-    """(ok, reach) of Eq. (27) for orbital p against a caller-supplied Om_1.
+    """(ok, reach) of the pole condition for orbital p against a
+    caller-supplied Om_1.
 
     `compressible` is this test with limit fixed to the particle-hole gap, the
     dRPA lower bound on Om_1 that needs no solve. Passing the lowest dRPA root
@@ -384,7 +385,8 @@ def scissor_route(scissor, p, eps, nocc, start):
 
 
 def calibrate_scissor(eps, nocc, roots, excluded, carried=None):
-    """Frozen shifts for the states Eq. (27) excludes, from explicit roots.
+    """Frozen shifts for the states the pole condition excludes, from explicit
+    roots.
 
     `roots` maps a few probe orbitals to quasiparticle energies solved the
     expensive way at the reference geometry; every excluded orbital takes the

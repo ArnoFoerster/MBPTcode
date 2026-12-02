@@ -605,8 +605,8 @@ def cd_frequency_grid(eps, nocc, ntau=CD_NTAU, nfreq_cd=CD_NFREQ, w0_cd=None,
 
 def qp_starts(eps, nocc, states):
     """The start point (`qp_start`) of each state of a fresh solve: eps_p
-    pushed QP_POLE_OFFSET toward the chemical potential, where Eq. (27) of
-    the pole model is read before any root is known. `gradients.gwbse.qp_space_time`
+    pushed QP_POLE_OFFSET toward the chemical potential, where the pole
+    condition is read before any root is known. `gradients.gwbse.qp_space_time`
     reads the same point for a state it has frozen nothing for."""
     return np.array([qp_start(eps, int(p), nocc)
                      for p in np.atleast_1d(states)])
@@ -724,7 +724,7 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
                 refused by name rather than served from the other backend.
       'sop'     W modelled by `n_poles` auxiliary poles, Sigma_c closed form,
                 no real-frequency screening at all; refuses the states
-                Eq. (27) excludes (`sum_over_poles.compressible`).
+                the pole condition excludes (`sum_over_poles.compressible`).
 
     Every root comes from the one bracket-and-refine finder of
     `Solvers.qp_equation`, the largest Z kept, and Z = 1/(1 - dSigma/domega)
@@ -795,9 +795,9 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
     states = np.atleast_1d(states).astype(int)
     mu = particle_hole_window(eps, nocc)[2]
 
-    # The start points, and the compression test taken on them. Eq. (27)
-    # needs the spectrum alone, so a state the pole model cannot carry is
-    # refused HERE -- discovering it after the tau sweep is the
+    # The start points, and the compression test taken on them. The pole
+    # condition needs the spectrum alone, so a state the pole model cannot
+    # carry is refused HERE -- discovering it after the tau sweep is the
     # whole route spent on a refusal.
     starts = qp_starts(eps, nocc, states)
     admission = [compressible(float(w), eps, nocc, pair_energies=pairs)
@@ -808,8 +808,8 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
                 raise ValueError(
                     f"continuation='sop' cannot serve orbital {int(p)}: its "
                     f'start point {start:.4f} Ha sweeps a pole '
-                    f'{reach:.3f} particle-hole gaps away, and Eq. (27) of the '
-                    f'pole paper admits only reach < 1. Beyond it one '
+                    f'{reach:.3f} particle-hole gaps away, and the pole '
+                    f'condition admits only reach < 1. Beyond it one '
                     f'excitation of W is resonant, the individual poles matter '
                     f'rather than their envelope and no number of them '
                     f"converges; use continuation='cd'.")

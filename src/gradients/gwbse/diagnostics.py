@@ -152,12 +152,12 @@ def scissor_tiers(shifts, probes):
 def explicit_routes(chain):
     """{orbital: route} of every explicitly solved state.
 
-    'sop' is the pole model; 'scissor' a state inside the set that Eq. (27)
-    does not admit, solved once at the reference geometry by the fallback and
-    frozen as a shift; anything else is the chain's own residue route, which
-    is what a state carries when no pole model or calibration claimed it. The
-    chain's own record of the routes its last solve took wins where it keeps
-    one.
+    'sop' is the pole model; 'scissor' a state inside the set that the pole
+    condition does not admit, solved once at the reference geometry by the
+    fallback and frozen as a shift; anything else is the chain's own residue
+    route, which is what a state carries when no pole model or calibration
+    claimed it. The chain's own record of the routes its last solve took wins
+    where it keeps one.
     """
     taken = {int(p): r for p, r in
              ((getattr(chain, 'qp_diagnostics', None) or {})

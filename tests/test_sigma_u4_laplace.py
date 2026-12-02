@@ -24,7 +24,7 @@ H4/sto-3g is the arbiter: smallest system with t3_2 AND t4_2 genuinely nonzero
 (asserted), so a mis-routed block (wrong module/amps) gives a real mismatch, not
 a zero-vs-zero pass.
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_sigma_u4_laplace.py
+Run:  python -u tests/test_sigma_u4_laplace.py
 """
 import os
 import sys

@@ -274,7 +274,7 @@ def test_cd_residue_count_matches_the_record(name):
     for rec, got in zip(records, diagnostics['states']):
         row = rec['routes']['cd']['params']
         assert got['residues'] == row['residues'], rec['orbital_label']
-        assert got['sop_admits'] == row['sop_eq27_admits']
+        assert got['sop_admits'] == row['sop_pole_condition_admits']
 
 
 @pytest.mark.parametrize('name', MOLECULES)
@@ -384,8 +384,9 @@ def test_sop_reproduces_the_baseline(name):
                       z_slack=SOP_FACTORIZATION_MOVE_Z + SOP_POLE_MERGE_MOVE_Z)
 
 
-def test_sop_refuses_a_state_eq27_excludes():
-    """Eq. (27) excludes the oxygen 1s of water, and the refusal names it.
+def test_sop_refuses_a_state_the_pole_condition_excludes():
+    """The pole condition excludes the oxygen 1s of water, and the refusal
+    names it.
 
     A core state sweeps poles many particle-hole gaps away, where the
     individual poles of W matter rather than their envelope and no number of
@@ -397,7 +398,7 @@ def test_sop_refuses_a_state_eq27_excludes():
                        factors=factors, numerics=cd_numerics(records))
     message = str(refusal.value)
     assert 'orbital 0' in message
-    assert 'gaps away' in message and 'Eq. (27)' in message
+    assert 'gaps away' in message and 'pole condition' in message
     reach = float(message.split('sweeps a pole')[1].split()[0])
     assert reach > 1.0
     # and the state the pole model refuses is one the contour answers

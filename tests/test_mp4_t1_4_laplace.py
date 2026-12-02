@@ -18,7 +18,7 @@ collision), not just smallness.
 
 NH3/sto-3g (5 occ / 3 vir): smallest system with t3 genuinely nonzero.
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_mp4_t1_4_laplace.py
+Run:  python -u tests/test_mp4_t1_4_laplace.py
 """
 import os
 import sys

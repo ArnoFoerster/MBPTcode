@@ -205,8 +205,8 @@ def test_valence_needs_the_molecule(spectra):
 # ------------------------------------------------------------------- admitted
 
 def test_admitted_is_exactly_what_compressible_admits(spectra):
-    """The admitted set is Eq. (27) read off the mean-field spectrum, with
-    omega_p = eps_p because the root is not known before the solve."""
+    """The admitted set is the pole condition read off the mean-field spectrum,
+    with omega_p = eps_p because the root is not known before the solve."""
     _, eps, nocc = spectra['water']
     resolved = prod.resolve_qp_states(QPStates(kind='admitted'), eps, nocc,
                                       degeneracy_tol=DEGENERACY_TOL)

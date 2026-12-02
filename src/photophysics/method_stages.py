@@ -1,5 +1,5 @@
 """The stages of a TADF run for a correlated wavefunction method given as a
-plug-in (ADC(2) now, `method_plugins.ADC2Plugin`; CC2 to come), with the
+plug-in (ADC(2), `method_plugins.ADC2Plugin`), with the
 records, the store and the relaunch of the GW-BSE stages (`stages`).
 
     s0    the ground-state minimum R0 of the method's own ground state (E_MP2

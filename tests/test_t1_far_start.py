@@ -10,7 +10,7 @@ there, its own reference as the S1 walk's far start is, with no S1 walk.
   * the t1 stage builds the chain at the start ('t1_start_chain'), never
     R0's, walks from the start with no prior Hessian and no s1 record, and
     the record names the start ('t1_start': its geometry and sha256);
-  * slow (MBPT_SLOW_GATES=1): formaldehyde/cc-pVDZ in the gas phase, the tests' production
+  * formaldehyde/cc-pVDZ in the gas phase, the tests' production
     surface (G3, the admitted set, the Cartesian engine, one refreeze), with
     the saddle check: the T1 walk from a pyramidalized start with a
     stretched CO bond reaches the minimum of the T1 walk from R0. (Without
@@ -47,9 +47,6 @@ from tests.photophysics_cases import (Stop, declaration, refusing, run_at_r0)
 GIVEN = [('C', (0.0, 0.0, -0.5296)), ('O', (0.0, 0.0, 0.7804)),
          ('H', (0.35, 0.9429, -1.0623)), ('H', (0.35, -0.9429, -1.0623))]
 WALK_GEOMETRY_TOL = 3 * GEOM_OPT_CONV['step_max']
-SLOW = pytest.mark.skipif(
-    not os.environ.get('MBPT_SLOW_GATES'),
-    reason='two T1 walks of formaldehyde; MBPT_SLOW_GATES=1 runs them')
 WALK_ENERGY_TOL = REFREEZE_TOL_MEV * 1e-3 / HARTREE_TO_EV
 
 
@@ -141,7 +138,6 @@ def placed(x, y):
     return moved, float(np.max(np.linalg.norm(moved - y, axis=1)))
 
 
-@SLOW
 def test_a_supplied_start_reaches_the_minimum_of_the_walk_from_r0(tmp_path):
     out = {}
     for name, extra in (('r0', ('--saddle-check', '1', '--t1-start', 'r0')),

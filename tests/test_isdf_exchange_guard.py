@@ -18,6 +18,9 @@ On the tests' formaldehyde run (PBE0, cc-pVDZ, ISDF-K on GH):
     `ISDFExchangeCollapse`, a `StepFailed`, at x = 6%;
   - a density that filled a near-null overlap direction is measured as such
     and refused.
+Hartree-Fock and a pure functional on ISDF-K (water, cc-pVDZ): the guard
+reads Hartree-Fock as all exchange, unscreened, and records a pure
+functional's exchange as none, with no overshoot.
 Over 2 simulated ranks (water, cc-pVDZ, PBE0, ISDF-K converged by
 `converged_factory` through `distributed_mean_field`): the guard runs on the
 ranks' SCF with the density-fitted K on rank 0, every rank holds rank 0's
@@ -68,6 +71,18 @@ def water_isdf(mol):
                             counts=counts, n_start=n_start)
     mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-10, 1e-7, 100
     SCFHistory().attach(mf)
+    return mf
+
+
+def serial_isdf(mol, mf):
+    """`mf` on an ISDF-K handle (water's G1 grid), converged serially."""
+    counts, n_start = resolve_isdf_grid('G1', 'cc-pvdz', ['H', 'O'],
+                                        auxbasis='cc-pvdz-ri')
+    mf = isdf_jk_with_force(mf, auxbasis='cc-pvdz-ri', counts=counts,
+                            n_start=n_start)
+    mf.conv_tol = 1e-10
+    mf.kernel()
+    assert mf.converged
     return mf
 
 
@@ -163,6 +178,26 @@ def test_a_filled_near_null_direction_is_measured_and_flagged(tmp_path,
     with pytest.raises(guard.ISDFExchangeCollapse,
                        match='near-null overlap population 2.00e\\+00'):
         guard.guard_exchange(Stub, first_dm=np.zeros_like(Stub.make_rdm1()))
+
+
+def test_the_guard_reads_hartree_fock_as_all_exchange():
+    from pyscf import scf
+    mol = gto.M(atom=WATER_DISTORTED, basis='cc-pvdz', verbose=0)
+    mf = serial_isdf(mol, scf.RHF(mol))
+    record = guard.guard_exchange(mf)
+    assert record['trDK_df'] > 0.0 and record['trDK_isdf'] > 0.0
+    assert record['overshoot'] < ISDF_EXCHANGE_OVERSHOOT_REFUSE
+    assert record['dE_x'] == pytest.approx(
+        -0.25 * (record['trDK_isdf'] - record['trDK_df']), abs=0.0)
+
+
+def test_a_pure_functional_has_no_exchange_to_guard():
+    from pyscf import dft
+    mol = gto.M(atom=WATER_DISTORTED, basis='cc-pvdz', verbose=0)
+    mf = serial_isdf(mol, dft.RKS(mol, xc='pbe'))
+    record = guard.guard_exchange(mf)
+    assert (record['trDK_isdf'], record['trDK_df'], record['dE_x'],
+            record['overshoot']) == (0.0, 0.0, 0.0, 0.0)
 
 
 def test_the_guard_runs_on_the_ranks_scf():
