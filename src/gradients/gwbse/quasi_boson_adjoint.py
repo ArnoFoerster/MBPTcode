@@ -80,6 +80,63 @@ class RPAAdjoint(RPA):
         """t-gradient of Tr[e^t K^T] = sum_IJ [e^t]_IJ K_IJ."""
         return self._L_exp(0.5 * (K + K.T), +1)
 
+    # -- tangent of the boson density matrices (the Hessian's kernel) ------
+    def plasmon_frame(self):
+        """(L, L^-1, Omega, U) with L = (A-B)^{1/2} and L(A+B)L = U Omega^2 U^T.
+
+        In this frame (A+B)(A-B) = V Omega^2 V^-1 with V = L^-1 U and
+        V^-1 = U^T L, so E_c = (Tr[((A+B)(A-B))^{1/2}] - Tr A)/2 and every
+        derivative of it is a divided difference of sqrt on Omega^2, which
+        has a closed form without a degenerate-pair fallback."""
+        if getattr(self, '_frame', None) is None:
+            wM, VM = eigh_sym(0.5 * ((self.A - self.B) + (self.A - self.B).T))
+            L = (VM * np.sqrt(wM)[None, :]) @ VM.T
+            Linv = (VM * (1.0 / np.sqrt(wM))[None, :]) @ VM.T
+            S = L @ (self.A + self.B) @ L
+            lam, U = eigh_sym(0.5 * (S + S.T))
+            self._frame = (L, Linv, np.sqrt(lam), U)
+        return self._frame
+
+    def boson_densities_plasmon(self):
+        """(dE_c/dA, dE_c/dB) from the plasmon frame: the same matrices as
+        (`gamma_A`, `gamma_B`) by another route, which is what makes them the
+        base point of `boson_density_tangent`.
+
+        With f(x) = sqrt(x) on X = (A+B)(A-B): G_P = (A-B) f'(X) and
+        G_M = f'(X)(A+B), dE_c/dA = (G_P + G_M)/2 - 1/2, dE_c/dB = (G_P - G_M)/2.
+        """
+        L, Linv, om, U = self.plasmon_frame()
+        g_p = (L @ U) @ np.diag(0.5 / om) @ (L @ U).T
+        g_m = (Linv @ U) @ np.diag(0.5 * om) @ (Linv @ U).T
+        eye = np.eye(len(om))
+        return 0.5 * (g_p + g_m) - 0.5 * eye, 0.5 * (g_p - g_m)
+
+    def boson_density_tangent(self, dA, dB):
+        """(d gamma_A, d gamma_B) along (dA, dB): the second derivative of
+        E_c with respect to (A, B) applied to one direction, exact.
+
+        d f'(X)[dX] = V (Phi o V^-1 dX V) V^-1 with
+        Phi_ij = (f'(w_i) - f'(w_j)) / (w_i - w_j) = -1 / (2 W_i W_j (W_i + W_j))
+        on w = Omega^2, W = Omega (the diagonal is f''(w) = -1/(4 Omega^3)).
+        In the frame V^-1 dX V = U^T L dP L U + Omega^2 U^T L^-1 dM L^-1 U
+        for dX = dP (A-B) + (A+B) dM, dP = dA + dB, dM = dA - dB.
+        """
+        L, Linv, om, U = self.plasmon_frame()
+        dP = 0.5 * ((dA + dB) + (dA + dB).T)
+        dM = 0.5 * ((dA - dB) + (dA - dB).T)
+        LU, LinvU = L @ U, Linv @ U
+        k = LU.T @ dP @ LU + (om ** 2)[:, None] * (LinvU.T @ dM @ LinvU)
+        phi = -1.0 / (2.0 * om[:, None] * om[None, :]
+                      * (om[:, None] + om[None, :]))
+        pk = phi * k
+        # dG_P = dM f'(X) + (A-B) df',  dG_M = df' (A+B) + f'(X) dP
+        dg_p = (dM @ LinvU) @ np.diag(0.5 / om) @ LU.T + LU @ pk @ LU.T
+        dg_m = (LinvU @ (pk * (om ** 2)[None, :]) @ LinvU.T
+                + LinvU @ np.diag(0.5 / om) @ (LU.T @ dP))
+        dg_p = 0.5 * (dg_p + dg_p.T)
+        dg_m = 0.5 * (dg_m + dg_m.T)
+        return 0.5 * (dg_p + dg_m), 0.5 * (dg_p - dg_m)
+
 
 class QPqbAdjoint(QPqb):
     """The diagonal quasi-boson EOM solve carrying differentiable bosons."""

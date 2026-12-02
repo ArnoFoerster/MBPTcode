@@ -53,7 +53,7 @@ from src.Base.numerical_flags import collecting
 from src.Base.numerics.numerics import Numerics
 from src.Base.pyscf.cphf import CphfNotConverged
 from src.SingleReference.LinearResponse.quasi_boson_rpa import build_rpa_AB
-from src.gradients.grad_engine import (_y_fold_lambda, fold_fock, orbital_Y,
+from src.gradients.grad_engine import (y_fold_lambda, fold_fock, orbital_Y,
                                        solve_multipliers)
 from src.gradients.mean_field_response import fock_partial_Y, solve_lambda
 from src.gradients.multipliers import close_lagrangian, solve_orbital_multipliers
@@ -104,7 +104,7 @@ def _reference_solve_multipliers(Y_E, F_mo, eri_mo, nocc, eps,
     def matvec(v):
         v = np.where(deg, 0.0, v)
         Lam = _vec_to_sym(v, norb, iu)
-        out = _antisym_to_vec(_y_fold_lambda(Lam, F_mo, eri_mo, nocc), iu)
+        out = _antisym_to_vec(y_fold_lambda(Lam, F_mo, eri_mo, nocc), iu)
         return np.where(deg, v, out)
 
     def precond(v):

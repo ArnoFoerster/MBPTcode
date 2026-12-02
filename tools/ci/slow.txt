@@ -228,3 +228,5 @@ pytest test_space_time_subspace_alkane.py   # octane, minutes
 pytest test_space_time_oneshot.py   # water, every grid point: 160 s on the workstation (2 threads), slow by the 60 s rule
 pytest test_space_time_oneshot_restart.py   # benzene and water points files, restarts: 120 s on the workstation (2 threads)
 pytest test_space_time_oneshot_alkane.py   # octane, minutes
+pytest test_drpa_hessian.py  # finite-difference gate of the dense dRPA Hessian, HF and Kohn-Sham, exact and fitted (minutes)
+pytest test_xc_grid_jets.py  # moving-grid XC derivatives against finite differences (minutes)

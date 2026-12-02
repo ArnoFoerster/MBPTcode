@@ -57,8 +57,15 @@ from src.gradients.gwbse.static_correction import (qp_xc_correction_Y,
 from src.SingleReference.GW.qp_solve import static_exchange_diagonal
 from src.gradients.gwbse.quasi_boson_adjoint import (BSEqbAdjoint as BSEqb,
                                                      QPqbAdjoint as QPqb)
-from src.gradients.gwbse.targets import (add_z_contribution, rpa_partials,
+from src.gradients.gwbse.targets import (add_z_contribution, rpa_ab,
+                                         rpa_partials, rpa_partials_tangent,
                                          qp_partials_with_shift, solve_Z)
+from src.gradients.hessian_engine import (correlation_hessian,
+                                          kohn_sham_correlation_hessian,
+                                          mean_field_hessian)
+from src.gradients.orbital_tangents import (MOTangents, refuse_oversized,
+                                            refuse_unsupported_mean_field)
+from src.gradients.df_second_derivative import FittedIntegrals
 
 #: How many virtual orbitals above the Fermi level are searched for the
 #: quasiparticle LUMO; see `constants.QP_ORDER_SEARCH`.
@@ -423,6 +430,52 @@ class DenseRPASurface(PotentialEnergySurface):
             'e_corr': float(qp.qb.e_corr()),
             'e0_terms': e0.terms,
             'stationarity': float(diag['stationarity'])}))
+
+    @flags_in_diagnostics
+    def hessian(self, mol=None, mf=None):
+        """(d2E_0/dR dR as (natm, natm, 3, 3), E_0, diagnostics), fully
+        analytic: the mean field's own Hessian plus the correlation's
+        (`hessian_engine.correlation_hessian`), whose target tangent is the
+        boson densities' (`RPAAdjoint.boson_density_tangent`).
+
+        Exact integrals or integrals fitted in this surface's auxiliary
+        basis (`df_second_derivative`). A Kohn-Sham reference (LDA, GGA,
+        global hybrids) takes `kohn_sham_correlation_hessian`, which carries
+        the exact-exchange double counting E_HF[rho] - E_KS[rho] and the
+        moving grid; a range-separated or meta-GGA one is refused."""
+        numerics = required_numerics(self.response_numerics,
+                                     'DenseRPASurface.hessian')
+        mol = self.mol0 if mol is None else mol
+        mf = self._scf(mol) if mf is None else mf
+        self.force_integrals(mol, mf)
+        refuse_unsupported_mean_field(mf, 'DenseRPASurface.hessian')
+        refuse_oversized(mol, 'DenseRPASurface.hessian')
+        mf, eri, nocc, qp = self._build(mol, mf)
+        qb, norb = qp.qb, mol.nao
+        e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf, mol,
+                                 e_corr=qb.e_corr())
+        gammaF, Gamma4 = rpa_partials(qb, nocc, norb)
+
+        def tangent(dF, deri):
+            dA, dB = rpa_ab(dF, deri, nocc)
+            return rpa_partials_tangent(qb, dA, dB, nocc, norb)
+
+        auxmol = auxiliary_molecule(mol, self.auxbasis)
+        fit = None if auxmol is None else FittedIntegrals(mol, auxmol)
+        tangents = MOTangents(mf, eri, numerics, fit=fit)
+        if xc_hybrid_coeff(mf)[0]:
+            y_extra, _ = kohn_sham_gradient_correction(mol, mf, nocc)
+            h_corr = kohn_sham_correlation_hessian(
+                mol, mf, gammaF, Gamma4, tangent, eri, y_extra,
+                numerics=numerics, tangents=tangents, fit=fit)
+        else:
+            h_corr = correlation_hessian(mol, mf, gammaF, Gamma4, tangent,
+                                         eri, numerics=numerics,
+                                         tangents=tangents, fit=fit)
+        h_mf = mean_field_hessian(mf, tangents)
+        return lockstep((h_mf + h_corr, e0.total,
+                         {'e_corr': float(qb.e_corr()),
+                          'e0_terms': e0.terms}))
 
     def refreeze(self, mol, mf=None):
         """Nothing is frozen on this surface; the copy is for the protocol.

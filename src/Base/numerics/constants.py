@@ -1059,6 +1059,17 @@ SKELETON_EXCHANGE_OCC_BLOCK = 4
 # order, 10 * nao * XC_SKELETON_TILE doubles.
 XC_SKELETON_TILE = 1008
 
+# Points per tile of the moving-grid exchange-correlation jets
+# (`gradients.xc_grid_jets`): each tile holds (points, nao, D, D) doubles,
+# D = 3 natm, so the tile shrinks below this to stay inside
+# DENSE_HESSIAN_MAX_GB.
+XC_JET_POINT_TILE = 2000
+
+# Memory a dense analytic Hessian (`DenseRPASurface.hessian`) may take before
+# it is refused: it holds the four-index first-derivative integrals of every
+# atom (3 natm nao^4 doubles) beside a few four-index temporaries.
+DENSE_HESSIAN_MAX_GB = 16.0
+
 # Geometries whose rebuilt environment a gradient chain retains. The reuse is
 # within one geometry (an energy and a gradient ask for the reaction field
 # several times at the point they are evaluated at); there is none across
