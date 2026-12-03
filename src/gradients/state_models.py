@@ -65,7 +65,11 @@ above takes one decision on all ranks. The SCF in the field is divided over
 the ranks (`distributed_df.distributed_mean_field`: each rank's rows of the
 fitted tensor, or its tiles of an ISDF-K grid, and its block of the
 quadrature), so no rank holds a whole three-centre tensor; serially that is
-the mean field's own `kernel(dm0)`, bit for bit. The slices depend on the
+the mean field's own `kernel(dm0)`. On every rank count HFState's SCF
+extrapolates on the scaled DIIS matrix (`scaled_diis.ScaledCDIIS`), as every
+SCF of the code does: started from the previous call's density, its errors are
+small from the first cycle, where pyscf's own extrapolation averages the
+stored Fock matrices and LAPACK's dsyevr can refuse its graded matrix. The slices depend on the
 nuclei alone, not on the field: every HFState of one SCF factory at one
 geometry converges on the same ones (built by the first, handed to the
 others), and they are released when an HFState of the calculation converges
@@ -88,6 +92,7 @@ from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout,
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (EE_FORCE_DENSE_MAX_NAO, EE_RI_TILE_GB,
                                          STATE_MODEL_SCF_GRAD_TOL)
+from src.Base.pyscf.scaled_diis import install_scaled_diis
 from src.Base.pyscf.scf_convergence import (GradientFloorStop, NewtonFinished,
                                            SCFHistory)
 from src.Base.utils.record_io import record_hash
@@ -206,6 +211,8 @@ class HFState:
         self.make_scf = make_scf
         self.frames = frames
         self.mf = make_scf(mol)
+        # the mean field is this model's own: its SCF keeps the scaled DIIS
+        install_scaled_diis(self.mf)
         if frames is not None:
             frames.place(self.mf)
         grad = getattr(self.mf, 'conv_tol_grad', None)

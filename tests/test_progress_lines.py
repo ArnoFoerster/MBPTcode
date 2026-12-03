@@ -8,8 +8,9 @@
   * with no sink installed, nothing is printed and nothing runs;
   * the heartbeat thread runs inside `reporting` and stops after it;
   * an SCF (H2/cc-pVDZ, RHF) inside the 'scf' stage reports its cycle
-    through `SCFHistory`, and its energy and orbitals are bitwise those of
-    the same SCF with no progress lines at all.
+    through `SCFHistory`, in as many cycles as the same SCF with no progress
+    lines at all, and with its energy, orbital energies and density to
+    SAME_SCF_BAR (rounding; conv_tol is 1e-12).
 
 Run: python -m pytest -q tests/test_progress_lines.py
 """
@@ -87,6 +88,11 @@ def test_the_heartbeat_runs_inside_reporting_alone():
     assert not thread.is_alive() and progress._STATE['sink'] is None
 
 
+#: Two solves of one SCF agree to rounding: far below what any change of the
+#: iterations (conv_tol 1e-12 on the energy) would leave.
+SAME_SCF_BAR = 1e-13
+
+
 def _rhf(history=None):
     mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='cc-pvdz', verbose=0)
     mf = scf.RHF(mol)
@@ -106,8 +112,14 @@ def test_an_scf_reports_its_cycle_and_its_numbers_do_not_move(at_once):
             progress.beat()
     assert s.cycle is not None and s.cycle >= 1 and '|g|' in s.text
     assert lines[0].startswith(f'progress: scf cycle {s.cycle},')
-    assert logged.e_tot == plain.e_tot
-    assert np.array_equal(logged.mo_coeff, plain.mo_coeff)
+    # two solves agree to rounding, not bitwise (a reduction in another order
+    # moves the last bits, and the degenerate pi orbitals turn freely within
+    # their pair): the energy, the orbital energies and the density, which no
+    # such turn changes, to SAME_SCF_BAR
+    assert logged.cycles == plain.cycles
+    assert abs(logged.e_tot - plain.e_tot) < SAME_SCF_BAR
+    assert np.abs(logged.mo_energy - plain.mo_energy).max() < SAME_SCF_BAR
+    assert np.abs(logged.make_rdm1() - plain.make_rdm1()).max() < SAME_SCF_BAR
 
 
 if __name__ == '__main__':

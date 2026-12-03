@@ -292,17 +292,26 @@ def test_the_numerics_refuse_what_no_route_realizes():
     Numerics(isdf={'level': 'G3', 'pivot_points': 100})   # the AO-product fit
 
 
+#: The identity of the Duchemin-Blase fit of G3 on quasiparticle scheme D, as
+#: records written before the fit's fields existed hold it. A field added to
+#: Numerics since, left out of the identity at its default, leaves it here;
+#: `old_identity` drops every such field by name.
+DUCHEMIN_BLASE_G3_IDENTITY = ('2e21e170ecbf1fc5962f080d6eb3c804'
+                              '7d9d093f17c61f4b0958a02a0f9c1c0d')
+
+
 def old_identity(numerics):
     """The identity written before test_set and pivot_points existed."""
     values = numerics.values()
-    for name in ('test_set', 'pivot_points', 'runtime_radii'):
+    for name in ('test_set', 'pivot_points', 'runtime_radii', 'subspace'):
         values['isdf'].pop(name)
     for name in ('loop_force_fraction', 'loop_multi_start', 'loop_start_spread'):
         values['solvent'].pop(name)                # left out at their default
     for name in ('test_set', 'pivot_points'):      # left out at their default
         values['scf'].pop(name)
     for name in ('offdiagonal', 'offdiagonal_eta', 'switch', 'beyond_reach',
-                 'curve_core', 'sop_refit_z_min'):
+                 'curve_core', 'sop_refit_z_min', 'f_ov', 'static_update',
+                 'matrix_levels', 'matrix_valence'):
         values['qp'].pop(name)                     # left out at their default
     for section, name, held in NUMERICS_RETIRED:   # written then, at the value held
         values[section][name] = held
@@ -320,6 +329,7 @@ def test_a_named_grid_is_the_ao_product_fit_in_the_identity():
     duchemin_blase = Numerics(isdf={'level': 'G3', 'test_set': 'duchemin_blase'},
                               qp=QP_SCHEME_D)
     assert duchemin_blase.identity() == old_identity(duchemin_blase)
+    assert duchemin_blase.identity() == DUCHEMIN_BLASE_G3_IDENTITY
     plain = Numerics(isdf={'level': 'G3'}, qp=QP_SCHEME_D)
     assert plain.isdf.test_set_named() == 'ao_products'
     assert plain.identity() != old_identity(plain)

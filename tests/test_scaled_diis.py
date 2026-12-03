@@ -7,6 +7,10 @@
   the tight SCF     water/cc-pVDZ RHF converged to the gradient a force asks
                     for (`distributed_mean_field`, no ranks) takes no averaging
                     tail: well under half of pyscf's cycles, at pyscf's energy.
+  the state model   a solvation loop's mean field (`state_models.HFState`),
+                    restarted from its previous call's density in a field
+                    moved by 1e-4 au, extrapolates on the scaled matrix too:
+                    no averaging tail, at a fresh SCF's energy in that field.
   the displaced geometry
                     the solvated chain's SCF at water O z - 1.25e-3 Bohr
                     (cc-pVDZ, PCM water), where pyscf's extrapolation stalled
@@ -91,7 +95,10 @@ def test_pyscfs_cut_averages_small_errors():
 
 
 def tight_water():
-    mol = gto.M(atom=WATER_ROUNDED_LOW, basis='cc-pvdz', verbose=0)
+    return tight_rhf(gto.M(atom=WATER_ROUNDED_LOW, basis='cc-pvdz', verbose=0))
+
+
+def tight_rhf(mol):
     mf = scf.RHF(mol)
     mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = CONV_TOL, CONV_TOL_GRAD, 200
     return mf
@@ -142,3 +149,23 @@ def test_displaced_solvated_chain_converges():
 
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q', '-p', 'no:cacheprovider']))
+
+
+def test_a_restarted_state_model_takes_no_averaging_tail():
+    from src.gradients.state_models import HFState
+    with threadpool_limits(limits=1):
+        mol = gto.M(atom=WATER_ROUNDED_LOW, basis='cc-pvdz', verbose=0)
+        state = HFState(mol, tight_rhf)
+        assert state.mf.DIIS is ScaledCDIIS
+        field = 1e-4 * mol.intor('int1e_r')[2]
+        state(np.zeros_like(field), 0.0)
+        moved = state(field, 0.0)
+        cycles = state.mf.cycles
+        fresh = tight_rhf(mol)
+        h1 = fresh.get_hcore() + field
+        fresh.get_hcore = lambda *a, **k: h1
+        fresh.kernel()
+    assert state.mf.converged and fresh.converged
+    # measured: 12 cycles from the previous density, 45 on pyscf's extrapolation
+    assert cycles <= 20, cycles
+    assert abs(moved.energy - fresh.e_tot) <= 1e-11

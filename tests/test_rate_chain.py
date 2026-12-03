@@ -69,13 +69,23 @@ def mol():
 
 
 def vibrations(mol):
-    """(masses in m_e, orthonormal mass-weighted vibrational basis)."""
+    """(masses in m_e, orthonormal mass-weighted vibrational basis).
+
+    The basis is the same on every LAPACK: the eigenvectors of the fixed
+    diagonal matrix diag(3N, ..., 1) compressed onto the vibrational space
+    (its eigenvalues there are distinct), each column's largest component
+    positive. A decomposition of the projector alone would return any basis
+    of its degenerate space, so which motion a case displaces, and whether
+    its Duschinsky model passes the guards, would depend on the library."""
     masses = np.asarray(mol.atom_mass_list(isotope_avg=True)) * AMU_TO_ME
     w = np.repeat(masses, 3) ** -0.5
     tr = translation_rotation_basis(mol.atom_coords(), masses) / w[None, :]
     q, _ = np.linalg.qr(tr.T)
-    u, _, _ = np.linalg.svd(np.eye(3 * mol.natm) - q @ q.T)
-    return masses, u[:, :3 * mol.natm - q.shape[1]]
+    p = np.eye(3 * mol.natm) - q @ q.T
+    _, u = np.linalg.eigh(p @ np.diag(np.arange(3.0 * mol.natm, 0.0, -1.0)) @ p)
+    u = u[:, q.shape[1]:]
+    big = np.argmax(np.abs(u), axis=0)
+    return masses, u * np.sign(u[big, np.arange(u.shape[1])])
 
 
 def rotation(n, seed, near=None):

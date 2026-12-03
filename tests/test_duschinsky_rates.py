@@ -13,7 +13,12 @@ Pinned here:
     beyond HESSIAN_SOFT_IMAGINARY_MAX_CM, refuse the file;
   - a file changed after it was declared is refused;
   - an undefined spin-orbit derivative makes its crossing Condon only here
-    too, named.
+    too, named;
+  - the case itself: every pair of its Hessians has a curvilinear J whose
+    singular values stand a tenth of the bar inside the guard's
+    [DUSCHINSKY_CURVILINEAR_SV_MIN, 1 / DUSCHINSKY_CURVILINEAR_SV_MIN], on the
+    mode basis `tests.test_rate_chain.vibrations` builds the same on every
+    LAPACK, so the block computes everywhere.
 """
 import warnings
 from dataclasses import replace
@@ -23,12 +28,14 @@ import pytest
 from pyscf import gto
 
 from src.Base.geometry.geometry import molecule_at
-from src.Base.numerics.constants import (HARTREE_TO_CM, HARTREE_TO_EV,
+from src.Base.numerics.constants import (DUSCHINSKY_CURVILINEAR_SV_MIN,
+                                         HARTREE_TO_CM, HARTREE_TO_EV,
                                          HESSIAN_SOFT_IMAGINARY_MAX_CM)
 from src.photophysics import duschinsky_rates, rate_models
 from src.photophysics.minimum import GroundModes, StateMinimum
 from src.photophysics.rate_models import RateRefused
-from src.properties.duschinsky import CartesianHessian, mode_sets
+from src.properties.duschinsky import (CartesianHessian, duschinsky_model,
+                                       mode_sets)
 from src.properties.vibronic import normal_modes
 from tests.test_rate_chain import GEO, hessian, vibrations
 
@@ -133,6 +140,18 @@ def case(tmp_path, mol, same_s0_s1=False):
     return (duschinsky_rates.ExcitedHessians.of(
                 *files, grids=('DEFGRID2', 'grid7', 'grid7')), vert, s1, t1,
             GroundModes(omega, modes, masses, 'df'))
+
+
+def test_the_case_stands_inside_the_curvilinear_guard(tmp_path, mol):
+    hessians, *_ = case(tmp_path, mol)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        held = hessians.read(mol, [])
+    bar = 1.1 * DUSCHINSKY_CURVILINEAR_SV_MIN
+    for a, b in (('S0', 'S1'), ('S0', 'T1'), ('S1', 'T1')):
+        model = duschinsky_model(held[a], held[b], 'curvilinear')
+        s = np.linalg.svd(model.J, compute_uv=False)
+        assert bar < s.min() and s.max() < 1.0 / bar, (a, b, s)
 
 
 def test_one_hessian_for_s0_and_s1_gives_the_tables_k_ic(tmp_path, mol):

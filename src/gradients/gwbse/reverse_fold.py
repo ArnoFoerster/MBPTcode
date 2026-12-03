@@ -10,7 +10,6 @@ import numpy as np
 
 from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
 from src.Base.utils.parallel.mpi_grid import current_comm
-from src.Base.factorization.sliced_factors import GridTileRows
 from src.environments.environment import dresses_interaction
 from src.gradients.mean_field_response import SummedMultiplier
 from src.gradients.gwbse.bse_isdf import screening_backward
@@ -21,7 +20,7 @@ from src.gradients.gwbse.reaction_field_adjoint import (
     reaction_field_backward)
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint
 from src.gradients.rpa.space_time_adjoint import chi0_backward, chi0_backward_rows
-from src.Base.factorization.factor_storage import as_tiles
+from src.Base.factorization.factor_storage import as_tiles, is_tiled
 
 
 @dataclass(eq=False)
@@ -460,10 +459,10 @@ def summed_adjoint(a, b):
         return a
     if a is None:
         return b
-    if isinstance(a, GridTileRows):
+    if is_tiled(a):
         a += b
         return a
-    if isinstance(b, GridTileRows):
+    if is_tiled(b):
         b += a
         return b
     return np.asarray(a) + np.asarray(b)
@@ -474,7 +473,7 @@ def negated_adjoint(a):
     in place); None stays None."""
     if a is None:
         return None
-    if isinstance(a, GridTileRows):
+    if is_tiled(a):
         a.rows *= -1.0
         return a
     return -np.asarray(a)

@@ -17,7 +17,6 @@ from src.Base.environment_seam import resolve_environment
 from src.Base.numerics.numerics import required_numerics
 from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout,
                                             interpolated_exchange, reference_frames)
-from src.Base.factorization.separable_ri import atomic_frames
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
 from src.Base.utils.parallel.mpi_grid import lockstep, lockstep_mean_field
 from src.SingleReference.LinearResponse.rpa_energy import declared_ground_state
@@ -26,26 +25,21 @@ from src.gradients.reference_mean_field import converged_factory
 from src.gradients.surface import PotentialEnergySurface
 
 
-def pivoted_frames(mf):
-    """`reference_frames` of `mf` where its ISDF-K fit is on pivoted
-    AO-product points, the selection riding on them; None otherwise."""
-    if not interpolated_exchange(mf) or mf.with_df.test_set != 'ao_products':
+def surface_frames(mf):
+    """The frames a surface through `mf` freezes: `reference_frames` on any
+    ISDF-K fit (its pivoted points riding on them on the AO-product test
+    set), None for a mean field without one.
+
+    Every geometry of the surface places its clouds on these frames turned
+    with the whole molecule (`isdf_jk.FrozenFrames`), as an excited chain's
+    reference mean field does. Each geometry's own covariant frames turn at
+    the inverse gap of an atom's neighbour tensor where two of its
+    eigenvalues are close (formaldehyde's carbon: about 19 rad/Bohr), and
+    the ISDF-K energy depends on a cloud's orientation, so on those frames
+    the surface wiggles on the scale of a walk's last steps."""
+    if not interpolated_exchange(mf):
         return None
     return reference_frames(mf)
-
-
-def surface_frames(mf):
-    """The frames a surface through `mf` freezes: `pivoted_frames`, or, on
-    any other ISDF-K fit, `reference_frames` where an atom's covariant frame
-    is degenerate (a linear molecule, a symmetric top), which has no
-    derivative there; None otherwise (its clouds follow each geometry's own
-    frames)."""
-    held = pivoted_frames(mf)
-    if held is not None or not interpolated_exchange(mf):
-        return held
-    if atomic_frames(mf.mol)[1].any():
-        return reference_frames(mf)
-    return None
 
 
 def mean_field_force(mf, numerics=None):
@@ -67,9 +61,11 @@ def mean_field_force(mf, numerics=None):
 class MeanFieldSurface(PotentialEnergySurface):
     """The mean field's own energy as a `PotentialEnergySurface`.
 
-    The ground state needs no excited-state machinery and no frozen
-    conventions, so `refreeze` is the identity. It lets `optimize` relax a
-    ground state with neither geomeTRIC nor pyberny installed.
+    The ground state needs no excited-state machinery. What it freezes is
+    the ISDF-K fit's placement at mol0, its pair layout and its frames
+    (`surface_frames`), which every geometry fits on; `refreeze` takes them
+    again at the new reference. It lets `optimize` relax a ground state with
+    neither geomeTRIC nor pyberny installed.
 
     The SCF is the only stage, and it is what the ranks divide: a factory that
     hands back a mean field built but not run leaves the convergence to
@@ -117,10 +113,10 @@ class MeanFieldSurface(PotentialEnergySurface):
         # the mean field at every geometry of this surface fits on: [] until
         # read, then [layout], None for a mean field without an ISDF-K fit.
         self._layout = []
-        # The frames and pivoted points of mol0's ISDF-K fit where it is on
-        # the AO-product test set (`pivoted_frames`), which every geometry of
-        # this surface places its points on: [] until read, then [frames],
-        # None for any other mean field.
+        # The frames of mol0's ISDF-K fit (and its pivoted points on the
+        # AO-product test set), which every geometry of this surface places
+        # its points on (`surface_frames`): [] until read, then [frames],
+        # None for a mean field without an ISDF-K fit.
         self._frames = []
         # one SCF per geometry: the mean fields of the last ones evaluated
         self._mean_fields = GeometryCache()
@@ -168,11 +164,10 @@ class MeanFieldSurface(PotentialEnergySurface):
         return self._layout[0]
 
     def frozen_frames(self):
-        """The frames and pivoted points of mol0's ISDF-K fit on the
-        AO-product test set (`pivoted_frames`), which every geometry of this
-        surface places its points on, so the walk stands on one selection as
-        an excited chain does; None for any other mean field (a tabulated
-        fit's points follow each geometry's own frames, as before)."""
+        """The frames of mol0's ISDF-K fit, with its pivoted points on the
+        AO-product test set (`surface_frames`), which every geometry of this
+        surface places its points on, so the walk stands on one placement as
+        an excited chain does; None for a mean field without an ISDF-K fit."""
         if not self._frames:
             mf = (self._mf0 if self._own else
                   self._mean_field(self.mol0))
@@ -224,7 +219,7 @@ class MeanFieldSurface(PotentialEnergySurface):
                 float(mf.e_tot), {})
 
     def refreeze(self, mol, mf=None):
-        """The surface at `mol`; nothing is frozen on it.
+        """The surface at `mol`, which freezes the fit's placement there.
 
         mf: not read; the surface converges its own mean field at `mol`."""
         return MeanFieldSurface(mol, self._scf, environment=self.environment,
