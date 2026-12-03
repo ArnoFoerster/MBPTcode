@@ -112,7 +112,7 @@ from pyscf import gto
 
 from src.Base.numerical_flags import collecting, flag
 from src.Base.numerics.constants import (EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR, HARTREE_TO_CM,
-                                         HARTREE_TO_EV, START_NUDGE_BOHR,
+                                         HARTREE_TO_EV, SOC_REDO_ROOT_TOL, START_NUDGE_BOHR,
                                          VIB_DQ_RICHARDSON_MAX, VIB_SOC_ELEMENT_NOISE,
                                          VIB_SOC_NOISE_FACTOR)
 from src.Base.geometry.geometry import molecule_at
@@ -127,7 +127,9 @@ from src.photophysics.rate_models import aligned_minima
 from src.properties.curvilinear import huang_rhys_curvilinear
 from src.properties.spin_orbit import slope_from_squares
 from src.properties.vibronic import displace_along_mode
-from src.photophysics.minimum import GroundModes, StateMinimum, withheld_at_r0
+from src.photophysics.minimum import (SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY, GroundModes,
+                                      StateMinimum, withheld_at_r0)
+from src.photophysics.store import commit as store_commit
 from src.Base.utils.record_compat import stamp_unless
 from src.Base.utils.record_io import record_hash
 from src.photophysics.records import StageRefused, log
@@ -190,6 +192,11 @@ class MethodPlugin:
                            derivative the method has (d_ground included);
                            the vert stage asks for none unless the run
                            declares vert_derivatives
+    soc_derivatives(mol, n_states, emitter='S1', reservoir='T1')
+                           (redo_soc_derivatives only) ({field: value} of
+                           `minimum.SOC_DERIVATIVE_FIELDS`, provenance,
+                           {label: omega}): those fields of `minimum` at mol
+                           in the gas phase, and the roots they stand on
     numerics               the run's `Numerics` (its walk section every walk's)
     """
     name = None
@@ -205,6 +212,9 @@ class MethodPlugin:
 
     def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas',
                 derivatives=True):
+        raise NotImplementedError
+
+    def soc_derivatives(self, mol, n_states, emitter='S1', reservoir='T1'):
         raise NotImplementedError
 
 
@@ -227,13 +237,19 @@ class MethodRun:
     TADF table) or a `declaration.UiscModel` (the vib stage and the UISC
     table); vert_derivatives: the vert stage also computes R0's derivatives
     (spin-orbit derivatives, d_ground), which no rate reads; off by default,
-    their fields then None and refused by name (`StateMinimum.derivative`)."""
+    their fields then None and refused by name (`StateMinimum.derivative`);
+    redo_soc_derivatives: before the stages run, each held s1 and t1 among
+    them whose spin-orbit derivatives took the single step of the whole
+    operator (no SOC_OPERATOR_KEY in the minimum's provenance) has them
+    recomputed in full at its minimum, every other field kept
+    (`redo_soc_derivatives`). Not part of any stamp: it changes no
+    declaration, only brings a held record to the current derivative."""
 
     def __init__(self, plugin, mol, store, *, saddle_check, temperature, lambda_env_ev,
                  hessian='numerical', external_hessian=None, n_states=3,
                  manifold_gaps='stacked', environment='gas', hessians=None,
                  excited_hessians=False, rate_model=None, cavity=None,
-                 solvent_scheme='eq', vert_derivatives=False):
+                 solvent_scheme='eq', vert_derivatives=False, redo_soc_derivatives=False):
         self.environment = str(environment)
         self.medium = (None if self.environment == 'gas'
                        else parse_medium(self.environment, cavity))
@@ -281,6 +297,12 @@ class MethodRun:
                                'excited Hessians under the TADF model')
         self.rate_model = rate_model
         self.vert_derivatives = bool(vert_derivatives)
+        if redo_soc_derivatives and self.medium is not None:
+            raise StageRefused('redo_soc_derivatives in a continuum: the minimum\'s '
+                               'evaluation stands in its loop\'s frozen field, which '
+                               'the redo does not rebuild; set the stage aside and run '
+                               'it again')
+        self.redo_soc_derivatives = bool(redo_soc_derivatives)
 
     # ------------------------------------------------------------ stamps
     def stamp(self, stage):
@@ -802,6 +824,56 @@ def vib(run):
     return out
 
 
+def single_step_soc(record):
+    """Whether a held s1/t1 record's minimum has spin-orbit derivatives
+    that took the single step of the whole operator (`minimum.
+    SOC_OPERATOR_KEY` absent)."""
+    m = record['minimum']
+    return (m.get('soc_dv_cart') is not None
+            and SOC_OPERATOR_KEY not in (m.get('provenance') or {}))
+
+
+def redo_soc_derivatives(run, stages):
+    """The held s1 and t1 among `stages` whose spin-orbit derivatives took
+    the single step (`single_step_soc`): the spectrum rebuilt at the
+    record's minimum, its roots checked against the record's to
+    SOC_REDO_ROOT_TOL, `minimum.SOC_DERIVATIVE_FIELDS` and their provenance
+    replaced, every other field kept, the redo and its commit in the
+    provenance ('soc_dv_redone'). The old records and a held rate table go
+    under one soc_redone/<time>/ first (nothing is deleted). Returns the stages
+    redone."""
+    redone = []
+    under = f'soc_redone/{time.strftime("%Y%m%dT%H%M%S")}'
+    for stage in ('s1', 't1'):
+        if stage not in stages or not run.reusable(stage):
+            continue
+        record = run.read(stage)
+        if not single_step_soc(record):
+            log(f'{stage}: spin-orbit derivatives already Richardson, nothing to redo')
+            continue
+        held = record['minimum']
+        m = StateMinimum(**held)
+        fields, provenance, omega = run.plugin.soc_derivatives(
+            run.molecule(m.coords_bohr), run.n_states, m.emitter, m.reservoir)
+        off = {k: abs(omega[k] - m.omega[k]) for k in m.omega}
+        worst = max(off, key=off.get)
+        if off[worst] > SOC_REDO_ROOT_TOL:
+            raise StageRefused(
+                f'{stage}: the spectrum rebuilt at the held minimum puts {worst} '
+                f'{off[worst]:.2e} Ha from the record (bar {SOC_REDO_ROOT_TOL:.0e}): '
+                f'another spectrum; set {stage} aside and run it again')
+        run.store.set_aside([n for n in run.store.names()
+                             if n.split('.')[0] in (stage, 'rate')], under)
+        prov = dict(m.provenance, **provenance)
+        prov['soc_dv_redone'] = {'commit': store_commit(), 'from': f'{under}/{stage}',
+                                 'max_root_change_Ha': off[worst]}
+        record = dict(record, minimum=replace(m, provenance=prov, **fields).to_record())
+        run.write(stage, record)
+        log(f'{stage}: spin-orbit derivatives redone (Richardson), the old record in {under}')
+        redone.append(stage)
+    return redone
+
+
 def rates(run):
     """rate: the TADF table off the records; every stage's numerical flags
     under the table's `numerical_flags`."""
@@ -812,6 +884,12 @@ def rates(run):
     if missing:
         raise StageRefused(f'rate: needs {", ".join(missing)}')
     records = {n: run.read(n) for n in need + ('s0',)}
+    old = [n for n in ('s1', 't1') if single_step_soc(records[n])]
+    if old:
+        raise StageRefused(
+            f'rate: {", ".join(old)} hold spin-orbit derivatives of one 1e-3 Bohr step of '
+            f'the whole operator, inside the X2C noise; redo them at the held minima '
+            f'(redo_soc_derivatives, --redo-soc-derivatives --stages {" ".join(old)} rate)')
     hessians = run.hessians
     if run.excited_hessians:
         held = {'S0': records['hess'], 'S1': records['hess_s1'], 'T1': records['hess_t1']}
@@ -868,6 +946,8 @@ def run_stages(run, stages=None):
     if unknown:
         raise StageRefused(f'stages {unknown}: the stages are {STAGE_ORDER}')
     run.walk_again(stages)
+    if run.redo_soc_derivatives:
+        redo_soc_derivatives(run, stages)
     out = {}
     for stage in STAGE_ORDER:
         if stage not in stages:

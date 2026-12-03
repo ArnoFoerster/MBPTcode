@@ -72,6 +72,7 @@ from scipy.interpolate import CubicSpline
 
 from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_BIN_EV,
                                          OUTSIDE_CURVE_OVERSHOOT_EV,
+                                         OUTSIDE_CURVE_TAIL_EV,
                                          QP_WINDOW_Z_MIN)
 from src.Base.declaration import QPStates
 from src.Base.numerical_flags import flag
@@ -118,8 +119,15 @@ class OutsideCurve:
     A natural cubic spline (C2: the second derivative is continuous at every
     knot and zero at the outermost ones) through the window edge's own
     correction and the median analytic-continuation correction of each energy
-    bin of probes, continued linearly with the end slope beyond the knots,
-    which keeps it C2 there too. C2 matters because a knot sits on a member's
+    bin of probes. Beyond the outermost knot the curve has no data, so it
+    holds the end value instead of continuing a slope: Delta = y_end + s_end *
+    L * tanh(u / L), u the distance past the knot and L =
+    OUTSIDE_CURVE_TAIL_EV. Value, slope and curvature (tanh'' = 0 at u = 0,
+    the natural end's own) meet at the knot, so the curve stays C2 there; the
+    tail leaves y_end by at most |s_end| * L and its slope decays to zero. A
+    linear continuation carried one noisy end pair over hundreds of eV
+    (benzene-TCNE/cc-pVTZ: end slope -2.9 over 300 eV of virtuals, Delta -981
+    eV and 16 members across the window edge). C2 matters because a knot sits on a member's
     eigenvalue at the geometry the curve is built at: a C1 interpolant puts a
     curvature jump into the surface exactly there. The knots are frozen; the
     orbital's CURRENT eigenvalue is what is read, so the force carries
@@ -153,20 +161,22 @@ class OutsideCurve:
             return np.full_like(e, self.knots[0][1]), np.zeros_like(e)
         x, y, fit = self._spline()
         slope = fit.derivative()
-        lo, hi = e < x[0], e > x[-1]
         inner = np.clip(e, x[0], x[-1])
         delta, d = fit(inner), slope(inner)
-        # beyond the outermost knots: the tangent there, zero curvature like
-        # the natural end itself
-        delta = np.where(lo, y[0] + slope(x[0]) * (e - x[0]), delta)
-        delta = np.where(hi, y[-1] + slope(x[-1]) * (e - x[-1]), delta)
-        d = np.where(lo, slope(x[0]), np.where(hi, slope(x[-1]), d))
+        # beyond the outermost knots: the bounded tail, u the distance past
+        # the knot outward
+        length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+        for end, outward, past in ((0, -1.0, e < x[0]), (-1, 1.0, e > x[-1])):
+            s = float(slope(x[end]))
+            t = np.tanh(outward * (e - x[end]) / length)
+            delta = np.where(past, y[end] + outward * s * length * t, delta)
+            d = np.where(past, s * (1.0 - t * t), d)
         return delta, d
 
     def excursions(self, e):
         """Hartree by which Delta at each eigenvalue in `e` leaves [min, max]
         of the two knots bracketing it: the spline's excursion where members
-        read it; 0 beyond the knots, where the curve is the end tangent."""
+        read it; 0 beyond the knots, where the curve is the bounded tail."""
         e = np.asarray(e, float)
         out = np.zeros(e.shape)
         if len(self.knots) < 2:
@@ -530,7 +540,7 @@ def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
     core: an orbital energy (Ha), or None: a probe below it is a core level
     and no knot, since a core level from a continuation route is not reliable
     data; the core members still carry the curve, read past its outermost
-    knot on the tangent there.
+    knot on its bounded tail (`OutsideCurve`).
 
     A C2 spline gives up the no-overshoot of a shape-preserving cubic: where
     it reads furthest past its bracketing knots at a member is recorded on

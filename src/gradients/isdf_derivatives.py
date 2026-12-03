@@ -76,7 +76,7 @@ from src.gradients.skeleton_tiles import isdf_exchange_seeds
 from src.Base.factorization.ao_product_fit import three_centre_block
 from src.Base.factorization.shell_runs import functions_to_atoms, shell_runs
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
-from src.Base.pyscf.pyscf_interface import auxmol_of, exchange_channels
+from src.Base.pyscf.pyscf_interface import exchange_channels
 from src.Base.factorization.factor_storage import is_sliced, is_tiled, copied
 
 #: The row-fit adjoint pending on this thread (`one_fit_adjoint`): each
@@ -792,7 +792,7 @@ def isdf_exchange_skeleton(mf, dm=None, dm_other=None, prefactor=1.0,
         return _exchange_skeleton_rows(mf, dm, dm_other, prefactor, channels)
     with_df = mf.with_df
     require_placed_grid(with_df, 'the ISDF exchange skeleton')
-    mol, auxmol, crd = with_df.mol, with_df.auxmol, with_df.coords
+    mol, auxmol, crd = with_df.mol, with_df.fit_mole(), with_df.coords
     nao, naux = mol.nao_nr(), auxmol.nao_nr()
 
     # The fit is rebuilt, not taken from the mean field, so that the function
@@ -951,7 +951,9 @@ def _exchange_rows_fit(mf):
         raise RuntimeError(
             "the distributed SCF's interpolation points are not this mean "
             "field's grid, so its fit is not the one the energy used")
-    auxmol = handle.auxmol if handle is not None else auxmol_of(mf)
+    # the exchange fit's set (`ISDFJK.fit_auxbasis`), not J's
+    auxmol = (handle.fit_auxmol if handle is not None
+              else with_df.fit_mole())
     block = handle.tile if handle is not None else FIT_CHOLESKY_BLOCK
     layout = (with_df.pair_layout if with_df.pair_layout is not None else
               screened_layout(mol, coords, numerics=with_df.numerics,
@@ -1002,7 +1004,9 @@ def _ao_exchange_rows_fit(mf):
         raise RuntimeError(
             f'the mean field\'s fit holds {len(coords)} points and its point '
             f'chain {len(owner)}: the chain would differentiate another fit')
-    auxmol = handle.auxmol if handle is not None else auxmol_of(mf)
+    # the exchange fit's set (`ISDFJK.fit_auxbasis`), not J's
+    auxmol = (handle.fit_auxmol if handle is not None
+              else with_df.fit_mole())
     block = handle.tile if handle is not None else FIT_CHOLESKY_BLOCK
     key = FitKey(mol, auxmol, coords, None, block, numerics=with_df.numerics,
                  test_set='ao_products')

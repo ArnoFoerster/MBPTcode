@@ -62,6 +62,16 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      the store without vert and rate, vert_derivatives=True computes them at
      R0 (soc_dv_cart, d_ground) and the rate table is the default's, bit for
      bit (`record_hash`): no rate reads R0's derivatives.
+  11. A held store whose s1 and t1 took the single step of the whole operator
+     (their minima's provenance without SOC_OPERATOR_KEY, their derivatives
+     off by 1e-3): the rate stage refuses them naming --redo-soc-derivatives;
+     redo_soc_derivatives with --stages s1 t1 rate recomputes them at the
+     held minima without a state model (no walk, no other evaluation), the
+     spin-orbit derivative fields the fresh run's bit for bit, every other
+     field the held record's, the redo and its commit in the provenance, the
+     old records set aside under soc_redone/; the rate table is the fresh
+     run's bit for bit (`record_hash`); a second redo does nothing; a
+     continuum refuses the policy.
 
 Run: python -m pytest tests/test_method_stages.py
 """
@@ -367,3 +377,64 @@ def test_r0_derivatives_are_withheld_unless_declared(done, tmp_path):
     # the policy is in vert's stamp alone: the default store refuses it there
     with pytest.raises(StoreRefused):
         ms.run_stages(new_run(d, vert_derivatives=True), ('vert',))
+
+
+class NoStates(ADC2Plugin):
+    """Redoes spin-orbit derivatives; builds no state model and evaluates no
+    minimum."""
+    def make_state(self, kind, n_states, root=0):
+        raise AssertionError('the redo built a state model')
+
+    def minimum(self, *args, **kwargs):
+        raise AssertionError('the redo evaluated a whole minimum')
+
+
+def test_single_step_soc_is_redone(done, tmp_path):
+    import shutil
+    from src.Base.utils.record_io import record_hash
+    from src.photophysics.minimum import SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY
+    d, _, out = done
+    copy = tmp_path / 'single_step'
+    shutil.copytree(d, copy)
+    run = new_run(copy)
+    for stage in ('s1', 't1'):
+        record = run.read(stage)
+        m = dict(record['minimum'])
+        m['provenance'] = {k: v for k, v in m['provenance'].items() if k != SOC_OPERATOR_KEY}
+        for f in ('soc_dv_cart', 'soc_dv_up_cart'):
+            m[f] = (np.asarray(m[f]) * (1.0 + 1e-3)).tolist()
+        run.write(stage, dict(record, minimum=m))
+    for f in list(copy.iterdir()):
+        if f.is_file() and f.name.split('.')[0] == 'rate':
+            f.unlink()
+    with pytest.raises(StageRefused, match='redo-soc-derivatives'):
+        ms.run_stages(new_run(copy), ('rate',))
+    p = NoStates(basis='6-31g', auxbasis='cc-pvdz-ri', jk_auxbasis='cc-pvdz-jkfit',
+                 frozen=2, numerics=NUMERICS)
+    again = ms.run_stages(new_run(copy, p, redo_soc_derivatives=True), ('s1', 't1', 'rate'))
+    for stage in ('s1', 't1'):
+        fresh, redone = out[stage]['minimum'], again[stage]['minimum']
+        for f in SOC_DERIVATIVE_FIELDS:
+            a, b = fresh[f], redone[f]
+            if isinstance(a, dict):
+                assert a.keys() == b.keys(), (stage, f)
+                for k in a:
+                    assert np.array_equal(np.asarray(a[k]), np.asarray(b[k])), (stage, f, k)
+            else:
+                assert np.array_equal(np.asarray(a), np.asarray(b)), (stage, f)
+        for f in ('e0', 'energy', 'omega', 'socme', 'd_ground', 'dipole', 'coords_bohr'):
+            assert np.array_equal(np.asarray(fresh[f] if not isinstance(fresh[f], dict)
+                                             else sorted(fresh[f].items())),
+                                  np.asarray(redone[f] if not isinstance(redone[f], dict)
+                                             else sorted(redone[f].items()))), (stage, f)
+        prov = redone['provenance']
+        assert SOC_OPERATOR_KEY in prov
+        assert prov['soc_dv_redone']['commit'] and prov['soc_dv_redone']['max_root_change_Ha'] < 1e-7
+        assert record_hash(again[stage]['walk']) == record_hash(out[stage]['walk'])
+    assert record_hash(again['rate']) == record_hash(out['rate'])
+    under = list((copy / 'soc_redone').iterdir())
+    assert len(under) == 1 and {f.name.split('.')[0] for f in under[0].iterdir()} >= {'s1', 't1'}
+    # held Richardson derivatives: nothing to redo
+    assert ms.redo_soc_derivatives(new_run(copy, p, redo_soc_derivatives=True), ('s1', 't1')) == []
+    with pytest.raises(StageRefused, match='continuum'):
+        new_run(tmp_path / 'medium', environment='eps=1.0,n2=1.0', redo_soc_derivatives=True)

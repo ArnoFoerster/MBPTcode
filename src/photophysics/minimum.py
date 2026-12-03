@@ -17,7 +17,8 @@ import numpy as np
 
 from src.photophysics.records import key_of
 from src.gradients.adc.ground_coupling import adc2_ground_coupling
-from src.properties.adc2_spin_vibronic import adc2_spin_vibronic
+from src.properties.adc2_spin_vibronic import (adc2_spin_vibronic,
+                                             shared_operator_derivatives)
 from src.properties.transition_moments import spectrum_properties
 
 #: The method label of a GW-BSE minimum (a record without one is GW-BSE).
@@ -259,6 +260,52 @@ def from_adc2(where, coords_bohr, e0, omega_singlet, omega_triplet,
                           else np.asarray(d_ground_reverse, float)))
 
 
+#: Where an ADC(2) minimum's provenance records how D's operator part was
+#: differenced (the Richardson record of `shared_operator_derivatives`). A
+#: minimum with spin-orbit derivatives but without it took one 1e-3 Bohr step
+#: of the whole operator, inside the X2C noise: the rate stage refuses it and
+#: `method_stages` redoes it under redo_soc_derivatives.
+SOC_OPERATOR_KEY = 'soc_operator_derivative'
+#: The fields `adc2_soc_derivatives` computes.
+SOC_DERIVATIVE_FIELDS = ('soc_dv_cart', 'soc_dv_paths', 'soc_dv_up_cart', 'soc_dv_up_paths')
+
+
+def adc2_soc_derivatives(spectrum, n_states, emitter='S1', reservoir='T1', *, numerics):
+    """({field: value} of SOC_DERIVATIVE_FIELDS, provenance): the derivative
+    of <emitter|H_SO|reservoir> of an ADC(2) spectrum as GW-BSE records it
+    (the paths through the root above each state plus D) and that of
+    <emitter|H_SO|T+1>, the T2 channel's, as `from_adc2_spectrum` records
+    them; D's operator part once for both pairs, by the Richardson
+    derivative (SOC_OPERATOR_KEY)."""
+    s_key, t_key = key_of(emitter), key_of(reservoir)
+    s_up, t_up = (s_key[0], s_key[1] + 1), (t_key[0], t_key[1] + 1)
+    if max(s_up[1], t_up[1]) >= n_states:
+        raise ValueError(f'the second-order paths run through {s_up!r} and {t_up!r}: '
+                         f'n_states={n_states} does not hold them')
+    # the operator's own derivative of both elements off one set of
+    # displaced builds
+    ops, op_record = shared_operator_derivatives(
+        spectrum, ((s_key, t_key), (s_key, t_up)), numerics=numerics)
+    # one property of the minimum's record: a pair below COUPLING_GAP_MIN
+    # is NaN and flagged, and a rate on it refuses there
+    sv = adc2_spin_vibronic(spectrum, s_key, t_key, (s_up,), (t_up,), numerics=numerics,
+                            below_gap='undefined', operator=ops[s_key, t_key])
+    # the T2 channel, <emitter|H_SO|T+1>, through S+1 and the reservoir,
+    # as the GW-BSE stages take it (stages.geometry_properties)
+    up = adc2_spin_vibronic(spectrum, s_key, t_up, (s_up,), (t_key,), numerics=numerics,
+                            below_gap='undefined', operator=ops[s_key, t_up])
+    fields = {'soc_dv_cart': sv['dv_cart'], 'soc_dv_paths': sv['paths'],
+              'soc_dv_up_cart': up['dv_cart'], 'soc_dv_up_paths': up['paths']}
+    provenance = {'soc_dv': 'analytic ADC(2) derivative couplings (symmetric gauge), '
+                            'paths through the next root of each spin, plus D',
+                  'soc_dv_flags': sv['flags'],
+                  'soc_dv_up': 'the same for <emitter|H_SO|T+1>, paths through '
+                               'S+1 and the reservoir, plus D',
+                  'soc_dv_up_flags': up['flags'],
+                  SOC_OPERATOR_KEY: op_record}
+    return fields, provenance
+
+
 def from_adc2_spectrum(spectrum, where, n_states, solvation='gas', emitter='S1',
                        reservoir='T1', derivatives=True, *, numerics):
     """The `StateMinimum` of an ADC(2) spectrum at one geometry
@@ -291,27 +338,12 @@ def from_adc2_spectrum(spectrum, where, n_states, solvation='gas', emitter='S1',
                   'd_ground': 'not provided (derivatives=False)'}
     dv = paths = d_ground = dv_up = paths_up = None
     if derivatives:
-        s_key, t_key = key_of(emitter), key_of(reservoir)
-        s_up, t_up = (s_key[0], s_key[1] + 1), (t_key[0], t_key[1] + 1)
-        if max(s_up[1], t_up[1]) >= n_states:
-            raise ValueError(f'the second-order paths run through {s_up!r} and {t_up!r}: '
-                             f'n_states={n_states} does not hold them')
-        # one property of the minimum's record: a pair below COUPLING_GAP_MIN
-        # is NaN and flagged, and a rate on it refuses there
-        sv = adc2_spin_vibronic(spectrum, s_key, t_key, (s_up,), (t_up,), numerics=numerics,
-                                below_gap='undefined')
-        dv, paths = sv['dv_cart'], sv['paths']
-        # the T2 channel, <emitter|H_SO|T+1>, through S+1 and the reservoir,
-        # as the GW-BSE stages take it (stages.geometry_properties)
-        up = adc2_spin_vibronic(spectrum, s_key, t_up, (s_up,), (t_key,), numerics=numerics,
-                                below_gap='undefined')
-        dv_up, paths_up = up['dv_cart'], up['paths']
-        provenance.update(soc_dv='analytic ADC(2) derivative couplings (symmetric gauge), '
-                                 'paths through the next root of each spin, plus D',
-                          soc_dv_flags=sv['flags'],
-                          soc_dv_up='the same for <emitter|H_SO|T+1>, paths through '
-                                    'S+1 and the reservoir, plus D',
-                          soc_dv_up_flags=up['flags'])
+        s_key = key_of(emitter)
+        soc, soc_provenance = adc2_soc_derivatives(spectrum, n_states, emitter, reservoir,
+                                                   numerics=numerics)
+        dv, paths = soc['soc_dv_cart'], soc['soc_dv_paths']
+        dv_up, paths_up = soc['soc_dv_up_cart'], soc['soc_dv_up_paths']
+        provenance.update(soc_provenance)
         if s_key[0] == 'singlet':
             d_ground, gi = adc2_ground_coupling(spectrum, s_key)
             provenance.update(d_ground='analytic ADC(2) <S0|d/dR|emitter>: ISR ground row '

@@ -116,6 +116,12 @@ EIGH_DEGENERATE_RTOL = 1e-10
 # this while leaving OMP free to use the whole node.
 OPENBLAS_MAX_THREADS = 128
 
+# OpenMP's wait policy for a launch that sets none. An active (spinning) wait
+# keeps every idle OpenMP thread on its core between parallel regions, where it
+# competes with the BLAS pool and the Python thread; a passive wait sleeps.
+# Only waiting changes: no sum is reordered, so no number moves.
+OMP_WAIT_POLICY_DEFAULT = 'passive'
+
 # Validated ISDF interpolation grids: {basis: {level: (A1, A2, A3, B1)}}, the
 # Lebedev sub-shell replica counts measured to reach an accuracy; the only
 # place a validated count is written down.
@@ -921,22 +927,25 @@ ISDF_ROW_FORCE_ENERGY_TOL = 4e-8
 # layer: the finite-difference gradient of a surface and the derivative
 # couplings by eigenvector overlap.
 NUCLEAR_FD_STEP = 1e-3
-# Central-difference step (Bohr) of the spin-orbit operator's own nuclear derivative
-# at a fixed density (properties.spin_orbit.operator_derivative). The X2C
-# one-electron operator carries ~1e-12 Ha of decoupling noise per element: on
-# twisted formaldehyde/cc-pVDZ its contracted derivative scatters by 5e-4 relative
-# at every step from 2e-3 to 1e-4 Bohr and by 1e-2 at 2e-5, while the O(h^2) error
-# at 1e-3 is below 1e-6 (Breit-Pauli, which has no such noise).
-SOC_OPERATOR_FD_STEP = 1e-3
-# The same operator derivative inside the complete derivative of a GW-BSE spin-orbit
-# element (properties.spin_vibronic, direct='complete'): Richardson over (h, 2h), each
-# term on its own step. The two-electron mean-field term and the Breit-Pauli and Koseki
+# Steps (Bohr) of the spin-orbit operator's own nuclear derivative at a fixed density
+# (properties.spin_orbit.richardson_operator_derivative), inside the complete derivative
+# of a GW-BSE element (properties.spin_vibronic, direct='complete') and the remainder D
+# of an ADC(2) one (properties.adc2_spin_vibronic): Richardson over (h, 2h), each term
+# on its own step. (One central step of 1e-3 Bohr of the whole operator, which ADC(2)
+# took before, sits in the X2C noise: 3e-3 relative on twisted formaldehyde, and up to
+# 3e-2 of the Herzberg-Teller dV/dQ on TPA-Ph2CN.) The two-electron mean-field term and the Breit-Pauli and Koseki
 # one-electron terms are integrals: on twisted formaldehyde/cc-pVDZ their Richardson
 # derivative scatters by 2e-9 relative at h = 5e-3 to 1e-2 Bohr, with an O(h^4) error
 # of 3e-8 at 2e-2. The X2C one-electron term carries its decoupling's ~1e-12 Ha per
 # element, which a difference divides by h: 1.4e-6 / h relative there (3.5e-5 at
 # 4e-2), so it takes the longer step, where the O(h^4) error is 5e-7.
 SOC_OPERATOR_RICHARDSON_STEP = 1e-2
+# How far (Hartree) a rebuilt spectrum's roots may lie from those a held minimum
+# records before its spin-orbit derivatives are redone on it
+# (photophysics.method_stages, redo_soc_derivatives): the same geometry and
+# settings reconverge to the roots' tolerance, far inside this; a larger
+# difference is another spectrum and refuses.
+SOC_REDO_ROOT_TOL = 1e-7
 SOC_OPERATOR_RICHARDSON_STEP_X2C = 4e-2
 # The relative scatter of each term's Richardson difference at those steps, measured
 # there and recorded with every derivative that used them.
@@ -2625,6 +2634,15 @@ OUTSIDE_CURVE_BIN_EV = 1.0
 # ISDF-K/cc-pVDZ: formaldehyde 0.046 (gas) and 0.005 eV (toluene), DMABN 0.15
 # (gas) and 0.20 eV (toluene), all on the virtual side.
 OUTSIDE_CURVE_OVERSHOOT_EV = 0.5
+
+# Length, eV, over which the outside curve's tail past its outermost knot
+# saturates: Delta = y_end + s_end * L * tanh(u / L), u the distance past the
+# knot. Past the knots the curve has no data, so it holds the end value, as the
+# tiers hold the nearest explicit correction, and leaves it by at most
+# |s_end| * L; one bin (OUTSIDE_CURVE_BIN_EV), the knots' own resolution. The
+# linear tail it replaces carried benzene-TCNE/cc-pVTZ's end slope -2.9 over
+# 300 eV of virtuals (Delta -981 eV, 16 members across the window edge).
+OUTSIDE_CURVE_TAIL_EV = 1.0
 
 # Orbital energy, Ha, below which an orbital is a core level and no knot of
 # the outside curve (qp.curve_core): a core level from a continuation route is

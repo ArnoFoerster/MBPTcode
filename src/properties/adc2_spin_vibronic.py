@@ -27,12 +27,14 @@ both through one correlation force per spin-orbit component (its Z-vector
 the orbital response, `df_correlation_force_tiled.correlation_force`), and
   - the operator's own nuclear derivative at fixed orbitals and density,
     sum P dh_AO/dR (P = C gamma C^T), by central differences of the AO
-    operator (`spin_orbit.operator_derivative`, step SOC_OPERATOR_FD_STEP;
-    each build shared over the ranks as `spin_orbit.soc_operator` shares
-    it): neither the X2C one-electron
-    term nor the two-electron term has analytic derivative integrals here. The X2C
-    decoupling leaves ~1e-12 Ha of noise per operator element, so this part
-    is good to about 1e-3 of itself under X2C (Breit-Pauli: 1e-6).
+    operator, the Richardson derivative GW-BSE takes
+    (`spin_orbit.richardson_operator_derivative`: each term differenced
+    apart over (h, 2h) on the step the run's numerics names, X2C on its
+    longer one, since its decoupling leaves ~1e-12 Ha of noise per operator
+    element; the displaced builds spread over the ranks, and one set of them
+    serves every pair of a minimum, `shared_operator_derivatives`): neither
+    the X2C one-electron term nor the two-electron term has analytic
+    derivative integrals here.
 
 IN A CONTINUUM the spectrum's field is held fixed and its own derivative left
 out (gradients.adc.ee_coupling, the GW-BSE convention at a scheme-B
@@ -55,7 +57,7 @@ from src.gradients.adc.ee_coupling import derivative_coupling
 from src.gradients.adc.ee_spectrum import require_solving_comm
 from src.gradients.df_factors import DFFactors
 from src.properties.spin_orbit import (SOC_PREFACTOR, declared_operator, density_vector,
-                                       operator_derivative, soc_operator)
+                                       richardson_operator_derivative, soc_operator)
 from src.properties.spin_vibronic import mode_derivatives, second_order_derivative
 
 
@@ -63,12 +65,39 @@ def _label(key):
     return f'{key[0]}{key[1] + 1}'
 
 
-def direct_term(spectrum, singlet, triplet, *, numerics):
+def operator_weight(spectrum, singlet, triplet):
+    """(nao, nao) P = C gamma C^T, the AO weight of the operator's own
+    derivative in D for <singlet|H_SO|triplet> (the spin transition
+    density's)."""
+    C = np.asarray(spectrum.mf.mo_coeff)
+    return C @ spectrum.transition_density(singlet, triplet)[1] @ C.T
+
+
+def shared_operator_derivatives(spectrum, pairs, *, numerics):
+    """({pair: (natm, 3, 3)}, record): the operator's own derivative of D
+    (`direct_term`) for every (singlet, triplet) of `pairs`, both terms of
+    the operator `numerics` declares summed, by the Richardson derivative
+    of `spin_orbit.richardson_operator_derivative` on their stacked weights:
+    ONE displaced build of each term per displacement and step serves every
+    pair. record: that call's numerics record (per term the steps and the
+    measured floor)."""
+    pairs = [tuple(p) for p in pairs]
+    mol, mf = spectrum.mol, spectrum.mf
+    P = np.array([operator_weight(spectrum, s, t) for s, t in pairs])
+    parts, record = richardson_operator_derivative(
+        mol, mf.make_rdm1(), P, declared_operator(numerics), numerics)
+    out = sum(d for d in parts.values() if d is not None)
+    return dict(zip(pairs, out)), record
+
+
+def direct_term(spectrum, singlet, triplet, *, numerics, operator=None):
     """(D (natm, 3, 3), info): the remainder of Eq. (1) for <singlet|H_SO|
     triplet> of `spectrum` (module docstring), Hartree/Bohr, last axis the
     spin-orbit component; the operator `numerics` declares. info: the
     correlation forces' flags, the three parts (natm, 3, 3) 'response' (the
-    amplitudes, orbitals and density through the Z-vector) and 'operator'."""
+    amplitudes, orbitals and density through the Z-vector) and 'operator'.
+    operator: that part already built for this pair, shared with other
+    pairs (`shared_operator_derivatives`); None builds it here."""
     if singlet[0] != 'singlet' or triplet[0] != 'triplet':
         raise ValueError(f'D takes a singlet and a triplet, not {singlet!r}, {triplet!r}')
     require_solving_comm(spectrum, 'the ADC(2) spin-vibronic remainder D')
@@ -105,15 +134,18 @@ def direct_term(spectrum, singlet, triplet, *, numerics):
         F, _, _ = tcf.correlation_force(mol, mf, factors, auxmol, d, nf, Bc, Y,
                                         numerics=spectrum.numerics, flags=flags)
         response[..., e] = F
-    operator = operator_derivative(mol, dm, P, term)
-    response, operator = lockstep((response, operator))
+    if operator is None:
+        ops, _ = shared_operator_derivatives(spectrum, [(singlet, triplet)],
+                                             numerics=numerics)
+        operator = ops[singlet, triplet]
+    response, operator = lockstep((response, np.asarray(operator, float)))
     return response + operator, {'flags': flags, 'response': response,
                                  'operator': operator}
 
 
 def adc2_spin_vibronic(spectrum, singlet, triplet, singlet_paths=(), triplet_paths=(),
                        modes=None, masses=None, omega=None, rotation=None, direct=True,
-                       *, numerics, below_gap='refuse'):
+                       *, numerics, below_gap='refuse', operator=None):
     """The Condon element <singlet|H_SO|triplet> of an ADC(2) spectrum and its
     derivative by Eq. (1) (module docstring), the dict of
     `spin_vibronic.spin_vibronic_coupling`: 'v0' |V| and 'v0_vector' (3,),
@@ -127,7 +159,9 @@ def adc2_spin_vibronic(spectrum, singlet, triplet, singlet_paths=(), triplet_pat
     a path state closer to its state than COUPLING_GAP_MIN is refused
     ('refuse') or its coupling is NaN and flagged ('undefined',
     `coupling_gap.gap_rule`), and so are the path and the total built on it;
-    'undefined' {label: True} names those paths."""
+    'undefined' {label: True} names those paths. operator: D's operator
+    part for this pair already built with other pairs'
+    (`shared_operator_derivatives`), None to build it in D."""
     if spectrum.method != 'adc2':
         raise ValueError(f'spin-vibronic coupling of a {spectrum.method!r} spectrum: only '
                          'plain ADC(2) has spin-orbit couplings')
@@ -158,7 +192,8 @@ def adc2_spin_vibronic(spectrum, singlet, triplet, singlet_paths=(), triplet_pat
                   for m in v_s})
     D = None
     if direct:
-        D, info = direct_term(spectrum, singlet, triplet, numerics=numerics)
+        D, info = direct_term(spectrum, singlet, triplet, numerics=numerics,
+                              operator=operator)
         flags += info['flags']
     if not paths and D is None:
         raise ValueError('no path and no direct term: nothing to differentiate')

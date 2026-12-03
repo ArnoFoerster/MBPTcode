@@ -27,15 +27,17 @@ by the model in each set of charges (`mean_field_factory(converge=False)`),
 and each model's chain is this chain (`DeclaredChain`), built on the mean
 field of its first call, its linear response the medium's optical answer.
 """
+import re
 from dataclasses import asdict, replace
 
 import numpy as np
-from pyscf import dft
+from pyscf import dft, gto
 from pyscf import df as pyscf_df
 from pyscf import __version__ as pyscf_version
 
 from src.Base import progress
-from src.Base.basis.ri_fallback import paired_auxbasis, paired_jk_auxbasis
+from src.Base.basis.ri_fallback import (element_basis_name, paired_auxbasis,
+                                        paired_jk_auxbasis)
 from src.Base.numerical_flags import flag
 from src.Base.factorization.isdf_exchange_guard import guard_exchange
 from src.Base.numerics.constants import (CONVENTION_SPAN_MIN, ISDF_TEST_SETS,
@@ -78,10 +80,74 @@ def scf_auxbasis(mol):
     """The auxiliary set of the mean field's J and K on either route:
     <basis>-jkfit (`paired_jk_auxbasis`), since -ri fits only the
     occupied-virtual products of MP2 and misses a heavy atom's core Coulomb
-    density (Se/def2-TZVPP: J 9.0 Ha low on -ri). ISDF-K fits in its metric
-    on the factors' -ri grid rows. Element by element for a per-element
-    basis."""
+    density (Se/def2-TZVPP: J 9.0 Ha low on -ri). ISDF-K takes J on it and
+    fits its exchange on `exchange_fit_auxbasis`. Element by element for a
+    per-element basis."""
     return paired_jk_auxbasis(mol.basis)
+
+
+#: The basis families whose ISDF-K exchange fit is ruled (`exchange_fit_auxbasis`).
+DUNNING = re.compile(r'(aug-?)?cc-?p(w?c)?v[dtq56]z')
+
+
+class ExchangeFitRefused(ValueError):
+    """An ISDF-K mean field on a basis whose exchange-fit set has no rule."""
+
+
+def basis_family(name):
+    """'dunning' for cc-pVXZ and aug-cc-pVXZ (and their core-valence
+    forms), 'def2' for the def2 sets, None otherwise."""
+    name = str(name).lower()
+    if DUNNING.fullmatch(name):
+        return 'dunning'
+    if name.startswith('def2-'):
+        return 'def2'
+    return None
+
+
+def exchange_fit_auxbasis(mol):
+    """The set an ISDF-K mean field fits its exchange on, over the factors'
+    -ri grid rows, by basis family. Measured on CH2O, LRC-wPBEh, ISDF-K G3,
+    the C_y curvature on frozen frames (Ha/Bohr^2) against density fitting:
+
+      Dunning: the factors' -ri set (`factor_auxbasis`). Fitted in the
+        -jkfit metric on the -ri rows the exchange is far off and rough
+        (cc-pVDZ 0.22-0.27 against 0.647; aug-cc-pVDZ -2.0 against 0.631,
+        an O 1s energy rippling by 4 meV over 1e-3 Bohr); on -ri, 0.6465
+        and 0.6278.
+      def2: J's -jkfit set (`scf_auxbasis`), so the fit is J's. On -ri the
+        exchange misses a heavy core (selenoformaldehyde/def2-TZVPP: 1.76
+        Ha from density fitting, against 2e-4 on -jkfit), and at the
+        40,25,15,5 rows the curvature is 0.47-0.49 against 0.615 (-jkfit:
+        0.606).
+
+    A Dunning basis carrying an atom beyond argon is refused: the -ri set
+    does not fit its core's exchange, and -jkfit on the -ri rows is the
+    fit that is rough there. So are a basis outside the two families, and
+    a per-element basis that mixes them: no fit set is measured for them.
+    """
+    elements = sorted(set(elements_of(mol)))
+    families = {el: basis_family(element_basis_name(mol.basis, el))
+                for el in elements}
+    found = set(families.values())
+    if len(found) != 1 or None in found:
+        raise ExchangeFitRefused(
+            f'the ISDF-K mean field fits its exchange by basis family '
+            f'(Dunning cc-pVXZ / aug-cc-pVXZ: on the -ri set; def2: on '
+            f'-jkfit), and this basis is '
+            f'{dict(sorted((el, element_basis_name(mol.basis, el)) for el in elements))} '
+            f'({"mixed families" if len(found) > 1 else "no family"}): '
+            f'use a basis of one family, or --scf df')
+    if found == {'dunning'}:
+        heavy = [el for el in elements if gto.charge(el) > 18]
+        if heavy:
+            raise ExchangeFitRefused(
+                f'{", ".join(heavy)} on a Dunning basis: the ISDF-K mean field '
+                f'fits its exchange there on the -ri set, which does not fit '
+                f'a core beyond argon (selenium/def2-tzvpp-ri: 1.76 Ha off '
+                f'density fitting). Use a def2 basis or --scf df')
+        return factor_auxbasis(mol)
+    return scf_auxbasis(mol)
 
 
 def grid_content(level, mol):
@@ -592,7 +658,8 @@ def mean_field_factory(reference, numerics, max_memory, histories, finish,
     """An SCF factory mol -> mf: `reference` Kohn-Sham on the XC grid
     `numerics.scf.xc_grid`, its exchange ISDF-K
     on `numerics.scf.grid_level` (route 'isdf') or J and K density-fitted
-    (route 'df'), both on `scf_auxbasis`, converged to `numerics.scf` (conv_tol, conv_tol_grad,
+    (route 'df'), J on `scf_auxbasis`, the ISDF-K exchange fitted on
+    `exchange_fit_auxbasis`, converged to `numerics.scf` (conv_tol, conv_tol_grad,
     max_cycle); built and NOT run under ranks, where the surface converges it
     over them.
 
@@ -631,6 +698,7 @@ def mean_field_factory(reference, numerics, max_memory, histories, finish,
                                                 auxbasis=factor_auxbasis(mol))
             mf = isdf_jk_with_force(mf, auxbasis=scf_auxbasis(mol),
                                     grid_auxbasis=factor_auxbasis(mol),
+                                    fit_auxbasis=exchange_fit_auxbasis(mol),
                                     counts=counts, n_start=n_start,
                                     **fit_keyword)
             require_declared_fit(mf.with_df, numerics)

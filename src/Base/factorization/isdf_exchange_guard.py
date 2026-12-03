@@ -65,7 +65,8 @@ def isdf_exchange(mf):
 def exchange_offset(mf, dm, reference=None):
     """{'dE_x', 'trDK_isdf', 'trDK_df', 'seconds', 'ranks', 'df_on'}:
     E_x(ISDF-K) - E_x(DF) of the closed-shell density `dm` (Ha), K
-    density-fitted on the ISDF handle's own auxiliary set (`reference`: a
+    density-fitted on the set the ISDF handle fits its exchange on
+    (`ISDFJK.fit_auxbasis`; `reference`: a
     pyscf DF object to use instead), with the hybrid and long-range exchange
     fractions of `mf`'s functional (all of it, unscreened, for Hartree-Fock,
     which has no functional; none for a pure functional, whose record is
@@ -92,7 +93,7 @@ def exchange_offset(mf, dm, reference=None):
         def isdf_k(dm, om):
             return w.get_jk(dm, hermi=1, with_j=False, omega=om)[1]
     if reference is None and root:
-        reference = df.DF(mol, auxbasis=w.auxbasis)
+        reference = df.DF(mol, auxbasis=w.fit_auxbasis)
         reference.max_memory = getattr(mf, 'max_memory', reference.max_memory)
     if hasattr(mf, 'xc'):
         omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc,

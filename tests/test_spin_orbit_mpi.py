@@ -28,7 +28,16 @@ SCFs differ in their last bits, here far beyond them):
     on at least its own CPUs meanwhile, with its memory interleaved over
     every memory node it may use under real ranks where the kernel has
     policies and there is more than one, and every rank has its own CPU mask
-    and memory policy back after it.
+    and memory policy back after it;
+  * the operator's nuclear derivative at a fixed density, Richardson over
+    both terms ('x2c' with 'ri-somf', `richardson_operator_derivative`, the
+    one GW-BSE and ADC(2) take), with every rank but 0 handed its own
+    density and weights as above: every rank holds the serial derivative of rank 0's,
+    bit for bit, and the X2C builds are divided over the ranks (every rank
+    builds some, each displacement once); and at every displaced geometry
+    of the Richardson difference, the 'ri-somf' term one rank builds alone
+    holds the bits of the one all ranks build together, cut into several
+    tiles a rank, and so does the X2C term.
 """
 import os
 import sys
@@ -44,10 +53,14 @@ from src.Base.numerics.numerics import Numerics
 from src.Base.utils.parallel.mpi_grid import (distributed, grid_comm,
                                              lockstep_mean_field,
                                              on_root_with_node_cpus)
-from src.Base.pyscf import spin_orbit_mean_field
+from src.Base.pyscf import spin_orbit_mean_field, x2c_spin_orbit
 from src.Base.pyscf.spin_orbit_mean_field import _soc_jk_ri
 from src.Base.utils.parallel import mpi_grid, threads
-from src.properties.spin_orbit import soc_operator, soc_operator_mo
+from src.Base.geometry.geometry import molecule_at
+from src.properties.spin_orbit import (declared_operator,
+                                       richardson_operator_derivative,
+                                       soc_operator, soc_operator_mo,
+                                       x2c_one_electron)
 from tests.test_distributed_fit_mpi import Gate, bitwise, serial
 
 CH2O = ('C 0 0 -0.5296; O 0 0 0.6771; H 0 0.9343 -1.1163; '
@@ -73,10 +86,32 @@ def formaldehyde():
     return mol, mf
 
 
-#: The integral pass and this rank's count of its calls (thread-local, so
-#: that thread-ranks count their own).
+#: The operator derivative's run: the 'ri-somf' fit in RI_AUXBASIS.
+DERIVATIVE_NUMERICS = Numerics().derive(
+    'the spin-orbit operator derivative of the rank check',
+    properties={'soc_auxbasis': RI_AUXBASIS})
+
+#: The integral pass and the X2C build, and this rank's count of their calls
+#: (thread-local, so that thread-ranks count their own).
 _REAL_JK = spin_orbit_mean_field._soc_jk
+_REAL_X2C = x2c_spin_orbit._x2c_build
 _BUILDS = threading.local()
+_X2C = threading.local()
+
+
+def _counted_x2c(mol):
+    if getattr(_X2C, 'on', False):
+        _X2C.n += 1
+    return _REAL_X2C(mol)
+
+
+def x2c_builds_of(fn, *args, **kwargs):
+    """(fn(*args, **kwargs), the X2C builds it ran on this rank)."""
+    _X2C.on, _X2C.n = True, 0
+    try:
+        return fn(*args, **kwargs), _X2C.n
+    finally:
+        _X2C.on = False
 
 
 def _counted_jk(mol, dm):
@@ -101,6 +136,7 @@ def main(comm):
     # installed by every rank, the same function each time: no rank undoes
     # another's
     spin_orbit_mean_field._soc_jk = _counted_jk
+    x2c_spin_orbit._x2c_build = _counted_x2c
     with distributed(comm):
         mol, mf = formaldehyde()
         # rank 0's mean field on every rank, as the kernels of a chain make it
@@ -152,7 +188,55 @@ def main(comm):
         gate.check(_mask() == own, 'every rank has its own CPU mask back')
         gate.check(threads.memory_policy() == policy,
                    'every rank has its own memory policy back')
+        derivatives(gate, mol, dm, mine)
     return gate.finish()
+
+
+def derivatives(gate, mol, dm, mine):
+    """The operator derivative checks of `main` (module docstring)."""
+    weights = np.random.default_rng(7).standard_normal((2,) + dm.shape)
+    skewed = weights + DENSITY_SKEW * gate.rank
+    natm3 = 3 * mol.natm
+    gate.section('the Richardson operator derivative over the ranks')
+    term = declared_operator(DERIVATIVE_NUMERICS)
+    (reference, _), _ = x2c_builds_of(
+        serial, richardson_operator_derivative, mol, dm, weights, term,
+        DERIVATIVE_NUMERICS)
+    (out, record), builds = x2c_builds_of(
+        richardson_operator_derivative, mol, mine, skewed, term,
+        DERIVATIVE_NUMERICS)
+    for part in ('one_electron', 'two_electron'):
+        gate.check(bitwise((out[part],), (reference[part],)),
+                   f"the serial {part} derivative of rank 0's density",
+                   f'{abs(out[part] - reference[part]).max():.1e}')
+    per_rank = gate.everyone(builds)
+    # the X2C term at two steps, two signs: 4 builds a coordinate
+    gate.check(sum(per_rank) == 4 * natm3 and min(per_rank) > 0,
+               'each X2C build once, on every rank',
+               f'builds per rank {per_rank}')
+    gate.section('a displaced build by one rank alone and by all ranks')
+    h = DERIVATIVE_NUMERICS.properties.soc_operator_step
+    h_x2c = DERIVATIVE_NUMERICS.properties.soc_operator_step_x2c
+    coords = mol.atom_coords()
+    ri_same, x2c_same, worst = True, True, 0.0
+    for k in range(natm3):
+        for step in (h, -h, 2 * h, -2 * h):
+            c = coords.copy()
+            c[divmod(k, 3)] += step
+            at = molecule_at(mol, c)
+            together = _soc_jk_ri(at, mine, RI_AUXBASIS, gate.comm, RI_TILES)
+            alone = serial(_soc_jk_ri, at, dm, RI_AUXBASIS, None, RI_TILES)
+            ri_same &= bitwise((together,), (alone,))
+            worst = max(worst, abs(together - alone).max())
+        for step in (h_x2c, -2 * h_x2c):
+            c = coords.copy()
+            c[divmod(k, 3)] += step
+            at = molecule_at(mol, c)
+            x2c_same &= bitwise((x2c_one_electron(at),),
+                                (serial(x2c_one_electron, at),))
+    gate.check(ri_same, "'ri-somf' alone = together at every displacement",
+               f'{worst:.1e}')
+    gate.check(x2c_same, 'X2C alone = together at every coordinate')
 
 
 def _mask():

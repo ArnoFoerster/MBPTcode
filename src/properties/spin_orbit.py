@@ -67,12 +67,11 @@ from pyscf.data import nist
 
 from src.Base.numerics.constants import (HEAVY_ATOM_Z, QDPT_HERMITICITY_TOL,
                                          SOC_MANIFOLD_CONV_TOL,
-                                         SOC_OPERATOR_FD_STEP,
                                          SOC_OPERATOR_RICHARDSON_FLOOR,
                                          SOC_OPERATOR_RICHARDSON_FLOOR_X2C,
                                          SOC_OPERATOR_RICHARDSON_STEP,
                                          SOC_OPERATOR_RICHARDSON_STEP_X2C)
-from src.Base.utils.finite_difference import central_differences
+from src.Base.utils.finite_difference import central_differences, over_ranks
 from src.Base.geometry.geometry import molecule_at
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.Base.numerics.numerics import (Numerics, Stamped, numerics_identity,
@@ -95,6 +94,10 @@ from src.Base.numerics.constants import EXCITED_SPIN_FACTOR, GROUND_SPIN_FACTOR
 # below carry the 2 -- gated element-wise against pySCF's two-component
 # operator, where reading it as the coefficient of s halves every element.
 SOC_PREFACTOR = nist.ALPHA ** 2 / 4
+
+#: The progress stage of an operator derivative's displaced builds
+#: (`over_ranks`), as the run's log names it.
+OPERATOR_DISPLACEMENTS = 'soc operator displacements'
 
 
 def koseki_charge(z):
@@ -378,24 +381,6 @@ def element_rhs(h_mo, nocc, xs, xt):
             EXCITED_SPIN_FACTOR * b_t.reshape(3, -1))
 
 
-def operator_derivative(mol, dm, P, term, step=SOC_OPERATOR_FD_STEP):
-    """(natm, 3, 3) sum_mn P_mn dh^eta_mn/dR_{A,x} of the AO spin-orbit
-    operator `term` (`declared_operator`) at the fixed AO density dm:
-    central differences, each build shared over the current ranks as
-    `soc_operator` shares it; a collective."""
-    coords = mol.atom_coords()
-
-    def contracted(job):
-        k, sign = job
-        c = coords.copy()
-        c[divmod(k, 3)] += sign * step
-        return np.einsum('xmn,mn->x', soc_operator(molecule_at(mol, c), dm, **term), P)
-
-    slopes, _ = central_differences(contracted, range(3 * mol.natm), step,
-                                    signs=(1.0, -1.0))
-    return lockstep(np.array(slopes).reshape(mol.natm, 3, 3))
-
-
 def operator_steps(term, numerics):
     """{'one_electron': (step, floor), 'two_electron': (step, floor) or
     None} of `richardson_operator_derivative` for the operator `term`, the
@@ -426,18 +411,21 @@ def richardson_operator_derivative(mol, dm, weights, term, numerics):
 
     Each term is differenced apart, Richardson over (h, 2h) on the step the
     run's `numerics` names for it (`operator_steps`): (4 D(h) - D(2h)) / 3,
-    D the central difference, an error O(h^4). This is the one piece of the
-    element's derivative that is not analytic: neither the X2C one-electron
+    D the central difference, an error O(h^4). GW-BSE and ADC(2) take it
+    alike (`adc2_spin_vibronic.shared_operator_derivatives`). This is the one
+    piece of the element's derivative that is not analytic: neither the X2C one-electron
     operator nor the two-electron spin-orbit integrals have nuclear
-    derivative integrals here. Each build is shared over the current ranks
-    as `soc_operator` shares it; a collective.
+    derivative integrals here. The displaced builds of both terms and both
+    steps are one set of jobs spread over the current ranks (`over_ranks`,
+    rank 0's geometry, density and weights), each built on one rank, whose
+    progress the run's log shows; a collective, the serial bits.
 
     The record: per term {'term', 'step_bohr', 'richardson_steps_bohr'
     (h, 2h), 'floor_relative' (the measured scatter at that step, None at a
     step not measured)}, None for an operator without that term."""
     steps = operator_steps(term, numerics)
-    w = np.asarray(weights, float)
-    coords = mol.atom_coords()
+    coords, dm, w = lockstep((mol.atom_coords(), np.asarray(dm, float),
+                              np.asarray(weights, float)))
     natm = mol.natm
 
     def build(part, m):
@@ -446,24 +434,29 @@ def richardson_operator_derivative(mol, dm, weights, term, numerics):
         return mean_field_term(m, dm, term['two_electron'],
                                auxbasis=term['auxbasis']) * SOC_PREFACTOR
 
+    # every displacement of every term at both steps: (term, scale, coordinate)
+    axes = [(part, scale, k) for part, held in steps.items() if held is not None
+            for scale in (1.0, 2.0) for k in range(3 * natm)]
+
+    def contracted(job):
+        (part, scale, k), sign = job
+        c = coords.copy()
+        c[divmod(k, 3)] += sign * scale * steps[part][0]
+        return np.einsum('xmn,wmn->wx', build(part, molecule_at(mol, c)), w,
+                         optimize=True)
+
+    slopes, _ = central_differences(
+        contracted, axes, [scale * steps[part][0] for part, scale, _ in axes],
+        signs=(1.0, -1.0), runner=over_ranks(OPERATOR_DISPLACEMENTS))
+    slope = dict(zip(axes, slopes))
     out, record = {}, {}
     for part, held in steps.items():
         if held is None:
             out[part] = record[part] = None
             continue
         h, floor = held
-        d = {}
-        for scale in (1.0, 2.0):
-            def contracted(job, part=part, delta=scale * h):
-                k, sign = job
-                c = coords.copy()
-                c[divmod(k, 3)] += sign * delta
-                return np.einsum('xmn,wmn->wx', build(part, molecule_at(mol, c)), w,
-                                 optimize=True)
-
-            slopes, _ = central_differences(contracted, range(3 * natm),
-                                            scale * h, signs=(1.0, -1.0))
-            d[scale] = np.array(slopes)           # (3 natm, nw, 3)
+        d = {scale: np.array([slope[(part, scale, k)] for k in range(3 * natm)])
+             for scale in (1.0, 2.0)}             # (3 natm, nw, 3)
         rich = (4.0 * d[1.0] - d[2.0]) / 3.0
         out[part] = lockstep(np.moveaxis(rich.reshape(natm, 3, w.shape[0], 3), 2, 0))
         record[part] = {'term': term[part], 'step_bohr': h,

@@ -26,7 +26,8 @@ import pytest
 
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_CORE_HA,
-                                         OUTSIDE_CURVE_OVERSHOOT_EV)
+                                         OUTSIDE_CURVE_OVERSHOOT_EV,
+                                         OUTSIDE_CURVE_TAIL_EV)
 from src.Base.numerical_flags import collecting
 from src.SingleReference.GW import qp_states
 from src.SingleReference.GW.qp_states import (CurveCrossesGap, CurveOvershoots,
@@ -66,9 +67,12 @@ def curved(water):
 
 
 # ------------------------------------------------------------- the curve alone
-def test_the_curve_starts_on_the_anchor_and_continues_its_tangent():
+def test_the_curve_starts_on_the_anchor_and_holds_past_its_knots():
     """Delta(eps_edge) is the edge's own correction; beyond the knots the
-    curve is the end tangent, so value and slope are continuous there."""
+    curve is the bounded tail y_end + s_end L tanh(u / L): value and slope
+    continuous at the outermost knots (the curvature in
+    test_the_curve_is_c2_at_every_knot), the slope decaying to zero and the
+    value within |s_end| L of the end knot's."""
     eps = np.array([-20.0, -10.0, -5.0, -1.0, 0.5, 2.0, 4.0, 8.0])
     ac = {5: 0.1, 6: 0.3, 7: 0.2}
     z = {5: 0.9, 6: 0.8, 7: 0.95}
@@ -77,24 +81,92 @@ def test_the_curve_starts_on_the_anchor_and_continues_its_tangent():
     assert [k[0] for k in curve.knots] == sorted(k[0] for k in curve.knots)
     delta, slope = curve(np.array([0.5, 8.0]))
     assert delta[0] == -0.05 and delta[1] == pytest.approx(0.2)
+    f = lambda e: curve(np.array([e]))[0][0]
     h = 1e-7
     for e in (0.5, 8.0):
-        lo, _ = curve(np.array([e - h]))
-        hi, _ = curve(np.array([e + h]))
-        assert (hi - lo)[0] / (2 * h) == pytest.approx(curve(np.array([e]))[1][0],
-                                                       rel=1e-5, abs=1e-9)
+        d = curve(np.array([e]))[1][0]
+        assert (f(e + h) - f(e - h)) / (2 * h) == pytest.approx(
+            d, rel=1e-5, abs=1e-9)
+    length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+    for end, out in ((0.5, -1.0), (8.0, 1.0)):
+        y_end, s_end = f(end), curve(np.array([end]))[1][0]
+        far = end + out * np.array([1.0, 10.0, 1000.0])
+        delta, slope = curve(far)
+        assert np.all(np.abs(delta - y_end) <= abs(s_end) * length * (1 + 1e-12))
+        assert delta[-1] == pytest.approx(y_end + out * s_end * length,
+                                          rel=1e-12, abs=1e-15)
+        assert abs(slope[-1]) < 1e-12 * max(abs(s_end), 1.0)
+
+
+#: Knots (eps, Delta) eV of the virtual curve that crossed the gap with the
+#: linear tail: benzene-TCNE gas, cc-pVTZ, PBE0, DF mean field, G0W0 D,
+#: admitted set, SOP, as the run logged them; window edge orbital 53 at quasiparticle
+#: energy -3.102 eV. The last pair, one probe each, ends on slope -2.9.
+BENZENE_TCNE_KNOTS_EV = (
+    (-4.818, 1.716), (-1.108, 1.83), (-0.322, 1.874), (1.396, 1.448),
+    (2.839, 1.391), (4.087, 1.166), (5.896, 1.604), (7.046, 1.603),
+    (8.744, 1.566), (9.413, 1.515), (10.743, 1.559), (11.993, 1.649),
+    (13.279, 1.637), (14.566, 1.646), (15.62, 1.757), (16.581, 1.634),
+    (17.984, 1.941), (19.406, 1.896), (20.494, 1.967), (21.598, 1.937),
+    (22.771, 1.955), (24.048, 2.08), (25.814, 2.073), (26.935, 2.031),
+    (28.107, 1.984), (29.48, 2.082), (30.659, 2.322), (31.902, 2.212),
+    (33.143, 2.589), (34.281, 2.233), (35.181, 2.4), (36.902, 2.732),
+    (38.206, 2.547), (41.165, 2.527), (42.117, 2.638), (44.777, 2.82),
+    (50.424, 2.899), (54.379, 3.663), (56.231, 3.842), (57.839, 3.916),
+    (60.021, 3.417), (62.451, 4.226), (64.636, 3.919), (65.501, 4.79),
+    (67.91, 4.082), (71.135, 4.967), (73.34, 4.972), (75.004, 4.961),
+    (76.68, 4.98), (77.917, 5.274), (79.224, 5.262), (80.283, 5.206),
+    (81.493, 4.925), (83.491, 5.266), (85.559, 5.051), (86.953, 4.977),
+    (89.924, 5.154), (92.474, 5.191), (97.474, 5.366), (104.098, 5.453),
+    (106.708, 5.265), (107.874, 6.175), (111.364, 5.161), (113.721, 5.232),
+    (121.033, 5.493), (122.925, 4.035), (123.54, 2.229))
+
+
+def test_one_noisy_end_pair_does_not_carry_past_the_knots():
+    """The benzene-TCNE curve: its members past 123.54 eV read the bounded
+    tail, within |s_end| L of the end knot's 2.229 eV (-0.97 eV at 430.583
+    eV), and the curve is not refused.
+
+    FAILS on the linear tail it replaces: the end slope -3.2 carried to
+    orbital 563 (eps 430.583 eV) read Delta -981.026 eV, quasiparticle
+    -550.443 eV, and CurveCrossesGap refused the run."""
+    knots = tuple((e / HARTREE_TO_EV, d / HARTREE_TO_EV)
+                  for e, d in BENZENE_TCNE_KNOTS_EV)
+    past = np.array([124.0, 150.0, 250.0, 350.0, 430.583]) / HARTREE_TO_EV
+    eps = np.concatenate([[knots[0][0]], past])
+    members = tuple(range(1, len(eps)))
+    curve = OutsideCurve('virtual', members, 0, knots)
+    x, y, fit = curve._spline()
+    s_end = float(fit.derivative()(x[-1]))
+    # the end pair's secant is -2.94, the natural spline's end slope -3.20
+    assert (y[-1] - y[-2]) / (x[-1] - x[-2]) == pytest.approx(-2.94, abs=0.01)
+    assert s_end == pytest.approx(-3.20, abs=0.01)
+    # the knots are the run's, rounded to meV as logged: its linear tail
+    # reads -981.4 eV here against the logged -981.026 eV
+    linear = y[-1] + s_end * (past[-1] - x[-1])
+    assert linear * HARTREE_TO_EV == pytest.approx(-981.026, abs=0.5)
+    edge_qp = -3.102 / HARTREE_TO_EV
+    qp_states.refuse_gap_crossing(curve, eps, edge_qp)
+    delta, slope = curve(past)
+    length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+    assert np.all(np.abs(delta - y[-1]) <= abs(s_end) * length * (1 + 1e-12))
+    assert delta[-1] * HARTREE_TO_EV == pytest.approx(
+        (y[-1] + s_end * length) * HARTREE_TO_EV, abs=1e-9)
+    assert abs(slope[-1]) < 1e-12
 
 
 def test_the_curve_is_c2_at_every_knot():
     """The one-sided second differences meet at every knot and at both ends,
-    where the curve continues as its tangent.
+    where the curve continues as its bounded tail, whose curvature rises from
+    zero as -2 s_end u / L^2: h = 1e-6 Ha resolves it (1e-4 reads a jump of
+    O(h / L^2)).
 
     FAILS on the PCHIP interpolant the curve had: its curvature jumps at the
     inner knots by about its own size (-1.87 vs -0.85, 0.90 vs 4.16 here).
     """
     curve = OutsideCurve('virtual', (1, 2, 3), 0,
                          ((0.0, 0.0), (0.1, 0.01), (0.2, 0.012), (0.3, 0.03)))
-    h = 1e-4
+    h = 1e-6
     f = lambda e: curve(np.array([e]))[0][0]
     scale = 0.0
     jumps = []
@@ -421,7 +493,8 @@ def test_an_unused_curve_class_is_a_constant():
 
 def test_a_core_level_is_no_knot():
     """A probe below curve_core is dropped as a core level; the core member
-    still carries the curve, read on the valence knots' tangent."""
+    still carries the curve, read on the bounded tail past the valence
+    knots."""
     eps = np.array([-10.0, -1.0, -0.8, -0.6, -0.4])
     ac = {0: -0.9, 1: -0.05, 2: -0.04, 3: -0.03}
     z = {p: 0.9 for p in ac}

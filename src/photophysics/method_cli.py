@@ -10,7 +10,10 @@ phase:
 from the repository root. The store is --out itself; a second launch with
 the same options reads what is there and runs what is not (a walk resumes
 from its last accepted step). --stages names some of s0 hess vert s1 t1
-rate (default: all of them). Every option without a default is required:
+rate (default: all of them). --redo-soc-derivatives with --stages s1 t1
+rate recomputes the spin-orbit derivatives of held minima that took the
+single step of the whole operator, without walking, and the rate table on
+them. Every option without a default is required:
 the run states what it computes. The threads are the environment's.
 
 The plug-ins are `PLUGINS` by name; a method is added there and in
@@ -54,6 +57,9 @@ def parser():
     p.add_argument('--vert-derivatives', action='store_true',
                    help="the vert stage also computes R0's derivatives (spin-orbit "
                         'derivatives, d_ground), which no rate reads; for diagnostics')
+    p.add_argument('--redo-soc-derivatives', action='store_true',
+                   help='recompute the spin-orbit derivatives of the held s1/t1 minima '
+                        'that took the single step of the whole operator, without walking')
     p.add_argument('--excited-hessians', required=True, type=int, choices=(0, 1),
                    help='1: the S1 and T1 Hessians by central differences of the '
                         'method\'s forces (stages hess_s1, hess_t1), and the '
@@ -116,6 +122,7 @@ def main(argv=None):
                     lambda_env_ev=args.lambda_env, manifold_gaps=args.manifold_gaps,
                     excited_hessians=bool(args.excited_hessians),
                     vert_derivatives=args.vert_derivatives,
+                    redo_soc_derivatives=args.redo_soc_derivatives,
                     rate_model=(None if args.rate_model == 'tadf' else rate_model_of(args)))
     run_stages(run, args.stages)
     return 0

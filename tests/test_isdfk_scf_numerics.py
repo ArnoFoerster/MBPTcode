@@ -103,7 +103,8 @@ def test_no_declared_fit_is_the_undeclared_build(monkeypatch, extra):
     monkeypatch.setattr(chain, 'isdf_jk_with_force', spy)
     run = run_in(tempfile.mkdtemp(), d)
     run.factory(run.mol_in)
-    assert seen == [['auxbasis', 'counts', 'grid_auxbasis', 'n_start']]
+    assert seen == [['auxbasis', 'counts', 'fit_auxbasis', 'grid_auxbasis',
+                     'n_start']]
 
 
 def test_another_fit_is_refused(monkeypatch):

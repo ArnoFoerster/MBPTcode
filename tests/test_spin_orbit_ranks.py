@@ -14,7 +14,8 @@ Gated:
   * at 2, 3 and 8 ranks the X2C one-electron operator is built on rank 0
     and on no other rank, and every rank holds the serial operator, bit for
     bit;
-  * the real-MPI script's checks pass over 2 and 3 thread-ranks.
+  * the real-MPI script's checks pass over 2 and 3 thread-ranks, the
+    operator derivative divided over them among them.
 """
 import os
 import sys
@@ -117,4 +118,6 @@ def test_the_mpi_script_passes_over_thread_ranks(monkeypatch, size):
     # the script installs its counting pass; put the real one back afterwards
     monkeypatch.setattr(spin_orbit_mean_field, '_soc_jk',
                         spin_orbit_mean_field._soc_jk)
+    monkeypatch.setattr(x2c_spin_orbit, '_x2c_build',
+                        x2c_spin_orbit._x2c_build)
     assert run_simulated(main, size) == [0] * size

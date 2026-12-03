@@ -99,6 +99,7 @@ from src.Base.utils.record_io import record_hash
 from src.Base.utils.timing import stage
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed, lockstep,
                                               lockstep_mean_field)
+from src.Base.utils.parallel.threads import blas_single_threaded
 from src.gradients import df_correlation_force as dcf
 from src.gradients import df_correlation_force_tiled as tcf
 from src.gradients.df_factors import mp2_factors
@@ -239,7 +240,10 @@ class HFState:
         comm = current_comm()
         with stage(None, 'loop_scf'):
             if comm is None or comm.Get_size() == 1:
-                self.mf.kernel(dm0=self._dm)
+                # BLAS at one thread under pyscf's OpenMP Fock build, as the
+                # distributed branch holds it
+                with blas_single_threaded():
+                    self.mf.kernel(dm0=self._dm)
             else:
                 _geometry_slices(self.mf, _slices_key(self, comm))
                 distributed_mean_field(self.mf, comm, dm0=self._dm)

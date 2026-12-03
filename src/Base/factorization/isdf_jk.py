@@ -96,6 +96,7 @@ from src.Base.factorization.separable_ri import (aux_metric_sqrt,
 from src.Base.geometry.body_frame import BodyFrame
 from src.Base.factorization.separable_ri import atomic_frames
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
+from src.Base.utils.parallel.threads import blas_single_threaded
 from src.Base.factorization.separable_ri import points_on_frames
 from src.Base.factorization.ao_product_fit import placed, pivoted_points
 
@@ -392,7 +393,7 @@ class ISDFJK(df.df.DF):
                  z_mode=None, block=None, j_route=None,
                  check_tol=ISDF_JK_CHECK_TOL,
                  numerics=None, progress=None, n_start=None,
-                 grid_auxbasis=None):
+                 grid_auxbasis=None, fit_auxbasis=None):
         # The grid level, the J route, the Z mode and the row block are
         # `numerics`' (scf.grid_level, scf.j_route, layout.z_mode,
         # layout.block) where the keyword is None; a keyword naming another
@@ -401,12 +402,18 @@ class ISDFJK(df.df.DF):
                         auxbasis=auxbasis, grid_accuracy=None, j_route=j_route,
                         z_mode=z_mode, block=block)
         auxbasis = req['auxbasis'] or paired_auxbasis(mol.basis)
-        # The set the radii table's rows are looked up under: the fit's own
-        # where None. A mean field fits and takes J on its -jkfit set while
-        # its grid is the factors' -ri row (`chain.mean_field_factory`): an
-        # RI-C set does not fit a heavy atom's core Coulomb density (Se:
-        # J 9.0 Ha low), and the grid's points serve either metric.
+        # The set the radii table's rows are looked up under (grid_auxbasis)
+        # and the set the exchange is fitted in (fit_auxbasis): J's own
+        # (`auxbasis`) where None. A mean field takes J on its -jkfit set and
+        # fits its exchange on the factors' -ri set, over the -ri grid rows
+        # (`chain.mean_field_factory`): an RI-C set does not fit a heavy
+        # atom's core Coulomb density (Se: J 9.0 Ha low), and the -ri rows
+        # are sized for the -ri metric. Fitted in the -jkfit metric on those
+        # rows, the exchange of CH2O/aug-cc-pVDZ ripples along a bond
+        # (second differences of E_KS of several hundred Ha/Bohr^2 on a
+        # 2.5e-4 Bohr scan, against 0.89 fitted on -ri or density-fitted).
         grid_auxbasis = grid_auxbasis or auxbasis
+        fit_auxbasis = fit_auxbasis or auxbasis
         if req['grid_accuracy'] is not None:
             level_counts, level_n_start = resolve_isdf_grid(
                 req['grid_accuracy'], mol.basis, elements_of(mol),
@@ -424,6 +431,10 @@ class ISDFJK(df.df.DF):
         z_mode, block = req['z_mode'] or 'auto', req['block']
         super().__init__(mol, auxbasis=auxbasis)
         self.grid_auxbasis = grid_auxbasis
+        self.fit_auxbasis = fit_auxbasis
+        # the auxiliary Mole of the exchange fit (`fit_auxbasis`); `auxmol`
+        # itself where the two sets are one, else built beside it
+        self.fit_auxmol = None
         # The fit's choices (`IsdfNumerics`: the test set's l_max_second, the
         # Tikhonov shift) and the working set of its blocked loops
         # (`LayoutNumerics.fit_gb`). The working set reaches here because the
@@ -572,16 +583,15 @@ class ISDFJK(df.df.DF):
         log = logger.new_logger(self)
         t0 = (logger.process_clock(), logger.perf_counter())
         mol = self.mol
-        if self.auxmol is None:
-            self.auxmol = df.addons.make_auxmol(mol, auxbasis=self.auxbasis)
+        fit_auxmol = self.fit_mole()
         if self.coords is None:
             self.coords, self.grid_radii, self.grid_origins = self.place_grid()
-        self.X, self.M = replicated_fit(self.test_set, mol, self.auxmol,
+        self.X, self.M = replicated_fit(self.test_set, mol, fit_auxmol,
                                         self.coords, self.numerics,
                                         progress=self.progress,
                                         layout=self.fit_layout)
         log.timer('ISDF factorization (M = %d points, nao = %d, naux = %d)'
-                  % (self.nk, mol.nao_nr(), self.auxmol.nao_nr()), *t0)
+                  % (self.nk, mol.nao_nr(), fit_auxmol.nao_nr()), *t0)
         if self.j_route == 'isdf':
             # Not a tolerance question: on benzene/cc-pVDZ a basin-hopping grid
             # takes the probe error from 8.5e-3 to 3.3e-4 and the SCF still
@@ -595,6 +605,21 @@ class ISDFJK(df.df.DF):
                      "method; use j_route='df-direct' to compute with.")
         self._built = True
         return self
+
+    def fit_mole(self):
+        """The exchange fit's auxiliary Mole (`fit_auxbasis`), made on first
+        request: `auxmol` (J's) itself where the two sets are one, so a
+        handle on a single set fits exactly as before the two were told
+        apart."""
+        if self.auxmol is None:
+            self.auxmol = df.addons.make_auxmol(self.mol,
+                                                auxbasis=self.auxbasis)
+        if self.fit_auxmol is None:
+            self.fit_auxmol = (
+                self.auxmol if self.fit_auxbasis == self.auxbasis
+                else df.addons.make_auxmol(self.mol,
+                                           auxbasis=self.fit_auxbasis))
+        return self.fit_auxmol
 
     def fit_layout(self):
         """The pair layout the fit keeps: this handle's frozen one, else the
@@ -636,8 +661,9 @@ class ISDFJK(df.df.DF):
         om = 0.0 if omega is None else omega
 
         M = self.M
-        with self.mol.with_range_coulomb(om), self.auxmol.with_range_coulomb(om):
-            V = self.auxmol.intor('int2c2e', aosym='s1')
+        aux = self.fit_mole()
+        with self.mol.with_range_coulomb(om), aux.with_range_coulomb(om):
+            V = aux.intor('int2c2e', aosym='s1')
 
         mode = self._resolve_z_mode()
         if mode == 'dense':
@@ -794,6 +820,7 @@ class ISDFJK(df.df.DF):
         # choice of the walk, like the counts and radii, and a scanner's next
         # geometry fits on them too
         if mol is not None:
+            self.fit_auxmol = None
             self.coords = None
             self.X = self.M = None
             self.grid_radii = self.grid_origins = None
@@ -862,12 +889,13 @@ def separable_factors_from_jk(mf):
             'one needs its factors built by build_separable_ri.')
     if not with_df.built:
         with_df.build()
-    V = with_df.auxmol.intor('int2c2e', aosym='s1')
+    aux = with_df.fit_mole()
+    V = aux.intor('int2c2e', aosym='s1')
     root = aux_metric_sqrt(V=V)
     out = (with_df.X @ mf.mo_coeff, with_df.M.T @ root, with_df.X,
            with_df.coords)
     refuse_unrepresented_factors(
-        mf.mol, with_df.auxmol, np.asarray(mf.mo_coeff, float), out[0],
+        mf.mol, aux, np.asarray(mf.mo_coeff, float), out[0],
         out[1], root=root, nocc=occupied_count(mf))
     return out
 
@@ -1074,14 +1102,18 @@ def held_in_span(mf, frozen, reference):
     mf.span_basis = frozen
     mf.span = span_record(w, frozen.shape[1], reference.get('cut'),
                           reference.get('by', 'declared'), True)
-    mf.kernel(dm0=dm)
+    # BLAS at one thread under pyscf's OpenMP Fock build; the ISDF handle's
+    # GEMM stages take the pool back inside (`blas_full_pool`)
+    with blas_single_threaded():
+        mf.kernel(dm0=dm)
     return mf
 
 
 def isdf_jk(mf, auxbasis=None, counts=None, radii=None, z_mode=None,
             block=None,
             j_route=None, check_tol=ISDF_JK_CHECK_TOL, numerics=None,
-            progress=None, n_start=None, grid_auxbasis=None):
+            progress=None, n_start=None, grid_auxbasis=None,
+            fit_auxbasis=None):
     """Give `mf` an ISDF `with_df`. Returns the modified SCF object.
 
     Routes through pyscf's own `density_fit` so the `_DFHF` mixin (which is
@@ -1104,7 +1136,8 @@ def isdf_jk(mf, auxbasis=None, counts=None, radii=None, z_mode=None,
                          z_mode=z_mode, block=block, j_route=j_route,
                          check_tol=check_tol, numerics=numerics,
                          progress=progress,
-                         n_start=n_start, grid_auxbasis=grid_auxbasis)
+                         n_start=n_start, grid_auxbasis=grid_auxbasis,
+                         fit_auxbasis=fit_auxbasis)
     out.with_df.max_memory = mf.max_memory
     return without_force(out)
 

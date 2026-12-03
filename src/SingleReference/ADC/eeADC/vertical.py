@@ -78,7 +78,8 @@ from src.environments.solvent_vocabulary import SS_DENSITIES, SS_DENSITY_DEFAULT
 from src.environments.medium import CAVITY_CONVENTIONS, describe, parse as parse_medium
 from src.Base.utils.parallel.mpi_grid import (broadcast, distributed, grid_comm,
                                               lockstep_mean_field)
-from src.Base.utils.parallel.threads import blas_threads, openmp_threads
+from src.Base.utils.parallel.threads import (blas_single_threaded, blas_threads,
+                                             openmp_threads)
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 
 # the record's words for the state-specific term's density and its mode
@@ -148,7 +149,9 @@ def build_reference(mol, args, env, out_dir, root, numerics):
         mf.conv_tol_grad = args.scf_conv_tol_grad
         mf.max_cycle = SCF_MAX_CYCLE
         mf.max_memory = args.max_memory
-        mf.kernel(dm0=dm0)
+        # BLAS at one thread under pyscf's OpenMP Fock build
+        with blas_single_threaded():
+            mf.kernel(dm0=dm0)
         return mf
 
     mf = (factory(mol) if env is None

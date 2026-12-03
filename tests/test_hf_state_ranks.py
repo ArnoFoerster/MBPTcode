@@ -8,7 +8,7 @@
      on a density-fitted mean field (DF-RHF) and on ISDF-K (PBE0, the
      AO-product fit on 250 pivoted points from the G1 parent); serially the
      call is the mean field's own kernel on the scaled DIIS the model
-     installs (`install_scaled_diis`), bit for bit.
+     installs (`install_scaled_diis`), to SERIAL_TOL.
   2. The slices are built once per geometry: a second HFState of the same
      factory at the same nuclei converges on the first one's, and an HFState
      at other nuclei releases them before it builds its own.
@@ -45,6 +45,12 @@ MOVED = np.array([[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.0, 0.0]])
 NUMERICS = Numerics(isdf={'test_set': 'ao_products', 'pivot_points': 250},
                     scf={'grid_level': 'G1'})
 ENERGY_TOL = 1e-9   # Ha: distributed against serial
+#: Ha: the serial call against the mean field's own kernel. Not bit for bit
+#: on Linux: pyscf sizes its density-fitted J/K blocks from max_memory less
+#: the memory the process holds at that moment (`lib.current_memory`, read
+#: from /proc on Linux, 0 elsewhere), so two solves in one process sum in
+#: other blocks; measured 3e-14 and 6e-14 Ha apart (Linux, AMD Genoa).
+SERIAL_TOL = 1e-11
 DENSITY_TOL = 1e-6
 
 
@@ -96,7 +102,7 @@ def test_the_scf_over_ranks_is_the_serial_one(route):
     plain.get_hcore = lambda *a, **k: h1
     install_scaled_diis(plain)
     plain.kernel()
-    assert serial.energy == plain.e_tot
+    assert abs(serial.energy - plain.e_tot) < SERIAL_TOL
 
     def one(comm):
         m = molecule()

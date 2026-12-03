@@ -1716,7 +1716,10 @@ def _converged_mean_field(mf, comm, dm0, split_grid, numerics=None):
         fit_by_spectrum(mf)
         saved = install_scaled_diis(mf)
         try:
-            with progress.stage('scf'):
+            # pyscf's OpenMP runs the Fock build here as on the ranks below,
+            # so BLAS is held at one thread here too: a world of one
+            # left the two pools spinning against each other
+            with blas_single_threaded(), progress.stage('scf'):
                 mf.kernel(dm0=dm0)
         finally:
             _restore_methods(mf, saved)

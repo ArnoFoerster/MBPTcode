@@ -19,7 +19,8 @@ from src.gradients.adc.ee_spectrum import adc2_spectrum
 from src.gradients.adc.ee_state_model import ADC2State
 from src.gradients.state_models import HFState, MP2State
 from src.photophysics.method_stages import MethodPlugin
-from src.photophysics.minimum import SCS_SOC_REFUSAL, from_adc2_spectrum
+from src.photophysics.minimum import (SCS_SOC_REFUSAL, adc2_soc_derivatives,
+                                      from_adc2_spectrum)
 from src.properties.transition_moments import spectrum_properties
 
 #: How an ADC(2) walk follows its root (`ADC2State` follow).
@@ -115,3 +116,16 @@ class ADC2Plugin(MethodPlugin):
                                  lr_environment=self.lr('singlet', field))
         return from_adc2_spectrum(spec, where, n_states, solvation=solvation,
                                   derivatives=derivatives, numerics=self.numerics)
+
+    def soc_derivatives(self, mol, n_states, emitter='S1', reservoir='T1'):
+        """({field: value} of `minimum.SOC_DERIVATIVE_FIELDS`, provenance,
+        {label: omega} of the rebuilt spectrum's roots, Hartree) at mol in
+        the gas phase: the spin-orbit derivatives `minimum` records, alone
+        (`minimum.adc2_soc_derivatives`)."""
+        spec = adc2_spectrum(self.mp2(mol), n_states)
+        fields, provenance = adc2_soc_derivatives(spec, n_states, emitter, reservoir,
+                                                  numerics=self.numerics)
+        omega = {f'{s[0].upper()}{i + 1}': float(w)
+                 for s in ('singlet', 'triplet')
+                 for i, w in enumerate(spec.omega[s][:n_states])}
+        return fields, provenance, omega

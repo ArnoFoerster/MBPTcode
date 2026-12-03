@@ -19,7 +19,7 @@ cc-pvdz-ri, the two 1s cores frozen, roots to 1e-12 Ha. Checks:
      (tests/adc2_transport.py), Richardson over 2e-3, 1e-3 Bohr: with the
      Breit-Pauli operator and the exact SOMF to 1e-5 relative (measured
      1e-6), with the production X2C and RI-SOMF to 3e-3 (measured 6.7e-4,
-     the X2C decoupling's noise; SOC_OPERATOR_FD_STEP);
+     the X2C decoupling's noise in the element's own difference);
   4. `from_adc2_spectrum` fills soc_dv_cart (natm, 3, 3) and soc_dv_paths
      {'triplet2', 'singlet2'} (their sum plus D), the rate layer no longer
      refuses the Herzberg-Teller term, and derivatives=False leaves both None;
@@ -32,6 +32,20 @@ cc-pvdz-ri, the two 1s cores frozen, roots to 1e-12 Ha. Checks:
      folded on two simulated ranks; solved on two ranks and folded
      serially): the transition densities, the couplings and D raise, and
      none of them hangs (each call is given REFUSAL_SECONDS).
+  7. two pairs of one minimum (S1-T1, S1-T2) share one displaced build of the
+     operator per displacement and step (`shared_operator_derivatives`):
+     X2C 4N builds and RI-SOMF 4N in place of 8N each, the pairs' operator
+     derivatives the bits of `richardson_operator_derivative` on the stacked
+     weights (both terms summed, its record passed on), each pair's own call
+     within 1e-8 of its norm (measured 2.8e-10: the stacked contraction's
+     rounding over the step), and D building that part itself the bits of D
+     handed its own call's;
+  8. the operator part of D is the Richardson derivative, not one step:
+     against an independent Richardson at half the steps it agrees to 1e-4
+     of the larger pair's norm (measured 3.5e-5), where the single central
+     step of 1e-3 Bohr of the whole operator ADC(2) took before (here
+     inline, `_old_single_step`) is off by 4.6e-4 (S1-T1 alone: 3.2e-3 of
+     its own norm, against 1.9e-4).
 
 Run: python -m pytest tests/test_adc2_spin_vibronic.py
 """
@@ -50,7 +64,8 @@ from src.Base.pyscf.spin_orbit_mean_field import mean_field_adjoint, mean_field_
 from src.photophysics.minimum import from_adc2_spectrum
 from src.photophysics.rate_models import refused_channels
 from src.properties import spin_orbit as so
-from src.properties.adc2_spin_vibronic import direct_term
+from src.properties.adc2_spin_vibronic import (direct_term, operator_weight,
+                                                shared_operator_derivatives)
 from src.SingleReference.ADC.eeADC import ee_transition_density as etd
 from src.SingleReference.ADC.eeADC.ee_transition_adjoint import amplitude_adjoint
 from tests import adc2_transport as tr
@@ -260,3 +275,93 @@ def test_ranked_spectrum_refused_serially(case):
         exc = _raised_within(fold)
         assert isinstance(exc, ValueError), exc
         assert 'size 1' in str(exc) and 'solved on size 2' in str(exc)
+
+
+#: A pair's operator part alone against its row of the shared call, of its norm:
+#: Richardson contracts the stacked weights in one product, whose rounding the
+#: difference divides by its step (measured 2.8e-10, S1-T1).
+ALONE_VS_SHARED = 1e-8
+
+
+def test_pairs_share_the_operator_builds(case, monkeypatch):
+    mol, sp = case
+    numerics = Numerics()
+    term = so.declared_operator(numerics)
+    pairs = [(S1, T1), (S1, ('triplet', 1))]
+    builds = {'x2c': 0, 'ri-somf': 0}
+    real_x2c, real_two = so.one_electron_operator, so.mean_field_term
+
+    def x2c(*args, **kwargs):
+        builds['x2c'] += 1
+        return real_x2c(*args, **kwargs)
+
+    def two(*args, **kwargs):
+        builds['ri-somf'] += 1
+        return real_two(*args, **kwargs)
+    monkeypatch.setattr(so, 'one_electron_operator', x2c)
+    monkeypatch.setattr(so, 'mean_field_term', two)
+    shared, record = shared_operator_derivatives(sp, pairs, numerics=numerics)
+    assert builds == {'x2c': 4 * 3 * mol.natm, 'ri-somf': 4 * 3 * mol.natm}
+    monkeypatch.setattr(so, 'one_electron_operator', real_x2c)
+    monkeypatch.setattr(so, 'mean_field_term', real_two)
+    dm = sp.mf.make_rdm1()
+    P = np.array([operator_weight(sp, *pair) for pair in pairs])
+    parts, rich = so.richardson_operator_derivative(mol, dm, P, term, numerics)
+    assert record == rich
+    both = parts['one_electron'] + parts['two_electron']
+    for i, pair in enumerate(pairs):
+        assert np.array_equal(shared[pair], both[i]), pair
+        own, _ = shared_operator_derivatives(sp, [pair], numerics=numerics)
+        assert np.linalg.norm(own[pair] - shared[pair]) <= ALONE_VS_SHARED * np.linalg.norm(shared[pair])
+    own, _ = shared_operator_derivatives(sp, [(S1, T1)], numerics=numerics)
+    alone, _ = direct_term(sp, S1, T1, numerics=numerics)
+    handed, info = direct_term(sp, S1, T1, numerics=numerics, operator=own[S1, T1])
+    assert np.array_equal(alone, handed)
+    assert np.array_equal(info['operator'], own[S1, T1])
+
+
+#: The old ADC(2) operator part: one central step of the whole operator.
+OLD_STEP = 1e-3
+#: The operator part against an independent Richardson, of the larger pair's norm.
+RICHARDSON_AGREEMENT = 1e-4
+
+
+def _old_single_step(mol, dm, P, term):
+    """(nw, natm, 3, 3): the operator part as ADC(2) took it before, one
+    central difference of the whole operator at OLD_STEP."""
+    coords = mol.atom_coords()
+    out = np.zeros((len(P), mol.natm, 3, 3))
+    for a in range(mol.natm):
+        for x in range(3):
+            h = []
+            for sign in (1.0, -1.0):
+                c = coords.copy()
+                c[a, x] += sign * OLD_STEP
+                h.append(so.soc_operator(so.molecule_at(mol, c), dm, **term))
+            d = (h[0] - h[1]) / (2.0 * OLD_STEP)
+            out[:, a, x] = np.einsum('xmn,wmn->wx', d, P)
+    return out
+
+
+def test_operator_part_is_the_richardson_derivative(case):
+    mol, sp = case
+    numerics = Numerics()
+    p = numerics.properties
+    half = numerics.derive('half the Richardson steps, an independent reference',
+                           properties={'soc_operator_step': p.soc_operator_step / 2,
+                                       'soc_operator_step_x2c': p.soc_operator_step_x2c / 2})
+    pairs = [(S1, T1), (S1, ('triplet', 1))]
+    got, record = shared_operator_derivatives(sp, pairs, numerics=numerics)
+    assert record['one_electron']['richardson_steps_bohr'] == [
+        p.soc_operator_step_x2c, 2 * p.soc_operator_step_x2c]
+    ref, _ = shared_operator_derivatives(sp, pairs, numerics=half)
+    scale = max(np.linalg.norm(ref[pair]) for pair in pairs)
+    for pair in pairs:
+        err = np.linalg.norm(got[pair] - ref[pair])
+        assert err <= RICHARDSON_AGREEMENT * scale, (pair, err / scale)
+    # the old single step fails the same bar
+    term = so.declared_operator(numerics)
+    P = np.array([operator_weight(sp, *pair) for pair in pairs])
+    old = _old_single_step(mol, sp.mf.make_rdm1(), P, term)
+    worst = max(np.linalg.norm(old[i] - ref[pair]) for i, pair in enumerate(pairs))
+    assert worst > RICHARDSON_AGREEMENT * scale, worst / scale
