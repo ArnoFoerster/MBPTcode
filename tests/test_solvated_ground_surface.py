@@ -12,12 +12,18 @@ ISDF-K on the G3 grid, toluene:
   * its energy at R0 is the excited chain's reference mean field's, bit for
     bit; at a displaced geometry its mean field carries the PCM;
   * its force is the central difference of its energy to 1e-6 Ha/Bohr;
-  * in the gas phase it is the bare factory's surface.
+  * in the gas phase it is the bare factory's surface: the reference's own
+    mean field at R0, and off it the factory's mean field fitted on the
+    reference's pair layout and frames (`MeanFieldSurface.pair_layout`,
+    `frozen_frames`), bit for bit. The factory on its own covariant frames
+    differs there (1.5e-7 Ha at the displaced point below), which is the
+    walk's smoothness the frozen frames buy.
 """
 from pyscf import dft, gto
 
 from tests.pins import assert_same
 from src.Base.declaration import Excitation, GroundState, QPStates
+from src.Base.factorization.isdf_jk import frozen_frames, frozen_pair_layout
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.Base.numerics.numerics import numerics_of
 from src.Base.factorization.separable_ri import resolve_isdf_grid
@@ -95,5 +101,10 @@ def test_the_gas_phase_ground_surface_is_the_factory_one():
     x = mol0.atom_coords().copy()
     x[1, 1] += 0.05
     moved = molecule(x)
-    assert_same(ground.total_energy(moved), isdf_pbe0(moved).e_tot)
+    frames = ground.frozen_frames()
+    assert frames is not None
+    with frozen_pair_layout(ground.pair_layout()), frozen_frames(frames):
+        factory = isdf_pbe0(moved)
+    assert factory.with_df.frozen_frames is frames
+    assert_same(ground.total_energy(moved), factory.e_tot)
     assert not hasattr(ground.mean_field(moved)[1], 'with_solvent')

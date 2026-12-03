@@ -8,7 +8,8 @@ in fixed row blocks over the ranks.
                    replayed on one recorded SCF trajectory, the extrapolated
                    Fock matrices are the same bits at 1, 2, 3 and 5 simulated
                    ranks (the blocks do not depend on the rank count) and
-                   the serial scaled DIIS's to round-off.
+                   the serial scaled DIIS's to round-off, which the DIIS
+                   matrix's condition amplifies (`extrapolation_bar`).
   the SCF          a distributed SCF runs on it, converges to the same
                    tolerance in the same number of cycles as the serial SCF
                    (`distributed_mean_field` without ranks), and keeps every
@@ -35,11 +36,24 @@ from tests.molecules import WATER
 #: matrix with pyscf's: products of other shapes, so round-off apart.
 ROUND_OFF = 1e-12
 
-#: Relative agreement of the extrapolated Fock matrix with pyscf's. The DIIS
-#: coefficients solve a system whose matrix is the error vectors' overlaps,
-#: ill conditioned near convergence, so round-off in the error vector reaches
-#: them amplified: measured at most 1.3e-15 over these eight cycles.
+#: Relative agreement of the extrapolated Fock matrix with the serial scaled
+#: DIIS's. The DIIS coefficients solve a system whose matrix is the error
+#: vectors' overlaps, ill conditioned near convergence, so round-off in the
+#: error vector reaches them amplified. Up to a condition number of
+#: WELL_CONDITIONED of the scaled DIIS matrix the two agree to 2.3e-15 over
+#: these cycles on every machine measured.
 EXTRAPOLATION_BAR = 1e-13
+#: Above it, the round-off is the machine's: at the last of these cycles the
+#: scaled matrix has condition 5.3e13, and the serial DIIS itself, given
+#: one-ulp random noise in its own error vector, moves by 2.2e-15 (Linux,
+#: AMD Genoa), 4.8e-14 to 6.8e-14 (macOS) relative; the distributed one
+#: differs from it by 4.1e-15, 6.5e-14 and, on a GitHub Linux runner,
+#: 1.18e-13. Ten times the bar holds that with room and still fails a real
+#: difference (a planted 1e-11, `test_a_real_difference_fails_the_bar`).
+ILL_CONDITIONED_BAR = 1e-12
+#: Condition number of the scaled DIIS matrix up to which EXTRAPOLATION_BAR
+#: holds.
+WELL_CONDITIONED = 1e12
 
 #: The SCF thresholds of the converged comparisons.
 CONV_TOL, CONV_TOL_GRAD = 1e-10, 1e-7
@@ -110,6 +124,31 @@ def replay(trajectory, size):
     return out[0]
 
 
+def extrapolation_bar(diis):
+    """The bar of the step `diis` (a serial scaled DIIS) just took:
+    EXTRAPOLATION_BAR while its scaled DIIS matrix is conditioned up to
+    WELL_CONDITIONED, ILL_CONDITIONED_BAR beyond."""
+    nd = diis.get_num_vec()
+    if diis._H is None or nd < 2:
+        return EXTRAPOLATION_BAR
+    h = np.array(diis._H[1:nd + 1, 1:nd + 1])
+    cond = np.linalg.cond(h / np.max(np.diag(h)))
+    return EXTRAPOLATION_BAR if cond <= WELL_CONDITIONED else ILL_CONDITIONED_BAR
+
+
+def worst_miss(steps, s, corth, runs):
+    """max over steps of |distributed - serial| / (max|serial| x the step's
+    bar): above 1 the extrapolation is not the serial one."""
+    reference = ScaledCDIIS()
+    reference.Corth = corth
+    worst = 0.0
+    for (dm, f), got in zip(steps, runs):
+        want = reference.update(s, dm, f)
+        bar = extrapolation_bar(reference)
+        worst = max(worst, np.abs(got - want).max() / (bar * np.abs(want).max()))
+    return worst
+
+
 def test_extrapolation_is_the_same_bits_at_every_rank_count(trajectory,
                                                             monkeypatch):
     # blocks of 3 rows: more blocks than ranks, and uneven deals
@@ -118,11 +157,18 @@ def test_extrapolation_is_the_same_bits_at_every_rank_count(trajectory,
     for size in (2, 3, 5):
         assert all(np.array_equal(a, b) for a, b in zip(runs[1], runs[size])), size
     s, corth, steps = trajectory
-    reference = ScaledCDIIS()
-    reference.Corth = corth
-    for (dm, f), got in zip(steps, runs[1]):
-        want = reference.update(s, dm, f)
-        assert np.abs(got - want).max() <= EXTRAPOLATION_BAR * np.abs(want).max()
+    assert worst_miss(steps, s, corth, runs[1]) <= 1.0
+
+
+def test_a_real_difference_fails_the_bar(trajectory, monkeypatch):
+    """A distributed extrapolation 1e-11 off the serial one (relative, at
+    every step) is refused, the ill-conditioned step's bar included."""
+    monkeypatch.setattr(distributed_diis, 'DIIS_ROW_BLOCK', 3)
+    s, corth, steps = trajectory
+    runs = replay(trajectory, 1)
+    planted = [x + 1e-11 * np.abs(x).max() for x in runs]
+    assert worst_miss(steps, s, corth, runs) <= 1.0
+    assert worst_miss(steps, s, corth, planted) > 1.0
 
 
 def test_distributed_scf_converges_in_the_same_cycles():

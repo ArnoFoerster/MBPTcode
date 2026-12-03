@@ -81,10 +81,18 @@ def write_hess(path, hess):
     return path
 
 
-def moved(mol, hess, dq):
-    sg = mode_sets(hess, hess, 'rectilinear')[0]
-    dx = (sg.modes @ dq) * np.repeat(sg.masses, 3) ** -0.5
-    return molecule_at(mol, mol.atom_coords() + dx.reshape(-1, 3)), sg
+def moved(mol, dq):
+    """`mol` moved by the mass-weighted displacement dq on the S0 modes.
+
+    The S0 Hessian's modes are the columns of `vibrations(mol)` in the order
+    of W_S0 (ascending), so the displacement is taken on that basis, whose
+    signs are fixed, and not on the modes an eigensolver returns for the
+    Hessian: their signs are the library's, and with them which side of R0
+    each minimum lands on (OpenBLAS on Linux put S1 and T1 where the
+    curvilinear J of the pair leaves the guard)."""
+    masses, v = vibrations(mol)
+    dx = (v @ dq) * np.repeat(masses, 3) ** -0.5
+    return molecule_at(mol, mol.atom_coords() + dx.reshape(-1, 3))
 
 
 def minimum(where, coords, e0, energy, socme, dv, d_ground):
@@ -108,12 +116,15 @@ def case(tmp_path, mol, same_s0_s1=False):
     displacements (the guards pass). `same_s0_s1`: the S1 Hessian is the
     S0 one, at R0 (no rotation, no frequency change)."""
     h0 = hessian(mol, W_S0, None, 'S0')
-    dq_s = np.array([4.0, -3.0, 2.0, 1.0, 0.5, -0.3]) * 3.0
+    # on the fixed basis of `vibrations` (`moved`): the displacement the
+    # pinned stack's eigensolver applied, where every pair stands inside the
+    # curvilinear guard (`test_the_case_stands_inside_the_curvilinear_guard`)
+    dq_s = np.array([-4.0, -3.0, 2.0, 1.0, 0.5, 0.3]) * 3.0
     # T1 on the other side of R0: S1 and T1 well apart, so the S1 <-> T1
     # reorganization stands above the frequency change's band moment
     dq_t = -0.5 * dq_s
-    mol_s, sg = moved(mol, h0, dq_s)
-    mol_t, _ = moved(mol, h0, dq_t)
+    mol_s = moved(mol, dq_s)
+    mol_t = moved(mol, dq_t)
     h1 = (hessian(mol, W_S0, None, 'S1') if same_s0_s1 else
           hessian(mol_s, W_S1, None, 'S1', like=mol))
     h3 = hessian(mol_t, W_T1, None, 'T1', like=mol)

@@ -7,7 +7,8 @@
      distributed SCF's own re-association (energy 1e-9 Ha, density 1e-6),
      on a density-fitted mean field (DF-RHF) and on ISDF-K (PBE0, the
      AO-product fit on 250 pivoted points from the G1 parent); serially the
-     call is the mean field's own kernel, bit for bit.
+     call is the mean field's own kernel on the scaled DIIS the model
+     installs (`install_scaled_diis`), bit for bit.
   2. The slices are built once per geometry: a second HFState of the same
      factory at the same nuclei converges on the first one's, and an HFState
      at other nuclei releases them before it builds its own.
@@ -32,6 +33,7 @@ from pyscf import dft, gto, scf
 
 from src.Base.factorization.distributed_isdf_jk import DistributedISDFJK
 from src.Base.numerics.numerics import Numerics
+from src.Base.pyscf.scaled_diis import install_scaled_diis
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients import state_models
 from src.gradients.isdf_mean_field import isdf_jk_with_force
@@ -92,6 +94,7 @@ def test_the_scf_over_ranks_is_the_serial_one(route):
     plain = make(mol)
     h1 = plain.get_hcore() + field(mol)
     plain.get_hcore = lambda *a, **k: h1
+    install_scaled_diis(plain)
     plain.kernel()
     assert serial.energy == plain.e_tot
 
