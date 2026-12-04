@@ -67,6 +67,7 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          ISDF_FIT_PAIR_TOL, ISDF_FIT_REGULARIZATION,
                                          ISDF_DEFAULT_TEST_SET, ISDF_TEST_SETS,
                                          NUCLEAR_FD_STEP,
+                                         OUTSIDE_CURVE_CORE_HA,
                                          OUTSIDE_SCISSOR_MODES,
                                          QP_BEYOND_REACH_MODES,
                                          QP_DEGENERACY_TOL, QP_OFFDIAGONAL_CUT,
@@ -362,6 +363,11 @@ def qp_scheme_name(qp):
     return 'D (diagonal)'
 
 
+#: QPNumerics.curve_core omitted: decided from outside_scissor at construction
+#: (OUTSIDE_CURVE_CORE_HA with the curve, None with the tiers).
+CURVE_CORE_UNSET = 'unset'
+
+
 @dataclass(frozen=True)
 class QPNumerics:
     """Which quasiparticle energies are solved explicitly and how the rest
@@ -401,8 +407,12 @@ class QPNumerics:
     curve_core: an orbital energy (Ha), or None: with outside_scissor
         'curve', an orbital below it is a core level and no knot of the
         outside curve (a core level from a continuation route is not
-        reliable data); it still carries the curve. None (the default)
-        keeps every probe; the walk recipe sets OUTSIDE_CURVE_CORE_HA.
+        reliable data); it still carries the curve. Omitted, it is
+        OUTSIDE_CURVE_CORE_HA with the curve and None with the tiers, decided
+        here once from outside_scissor. None (or 'none') keeps every probe a
+        knot; a record that names none reads None (`record_compat`). Pass it
+        with outside_scissor when replacing that: a replace keeps the value
+        decided for the old scissor.
     hamiltonian: solve the set's near-degenerate groups as one
         quasiparticle Hamiltonian each.
     offdiagonal: None, True (the window QP_OFFDIAGONAL_CUT, 20 eV), or an
@@ -458,7 +468,7 @@ class QPNumerics:
     scissor: Optional[str] = None
     outside_scissor: str = 'tiers'
     beyond_reach: str = 'explicit'
-    curve_core: Optional[float] = None
+    curve_core: Optional[float] = CURVE_CORE_UNSET
     hamiltonian: bool = True
     offdiagonal: Optional[float] = None
     offdiagonal_eta: float = QP_OFFDIAGONAL_ETA
@@ -532,6 +542,17 @@ class QPNumerics:
                                  f'None; got '
                                  f'{self.offdiagonal!r}')
             object.__setattr__(self, 'offdiagonal', float(self.offdiagonal))
+        if isinstance(self.curve_core, str):
+            if self.curve_core == CURVE_CORE_UNSET:
+                core = (OUTSIDE_CURVE_CORE_HA if self.outside_scissor == 'curve'
+                        else None)
+            elif self.curve_core.lower() == 'none':
+                core = None
+            else:
+                raise ValueError(f"qp curve_core is an orbital energy (Ha) "
+                                 f"below zero, or None ('none'); got "
+                                 f"{self.curve_core!r}")
+            object.__setattr__(self, 'curve_core', core)
         if self.curve_core is not None:
             if not float(self.curve_core) < 0.0:
                 raise ValueError(f'qp curve_core is an orbital energy (Ha) '

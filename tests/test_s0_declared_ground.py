@@ -55,6 +55,10 @@ from tests.test_photophysics_scheme_b import spring_hessian
 #: bar of 7.0e-9; 4e-4 is out of the floor on both.
 FD_STEP = 4e-4
 FD_TOL = 1e-6
+#: ulp of E_0 within which two solves of it agree: a BLAS reduction summed in
+#: another order reproduces only to a few ulp (one ulp at -114 Ha is 1.4e-14
+#: Ha; a run with 24 processes on one node missed exact equality by one)
+E0_ROUNDING_ULP = 4
 #: (atom, axis): C in plane and an H across it
 COORDINATES = ((0, 1), (2, 1))
 #: E_HF + E_c^dRPA has no analytic Hessian: its runs take the numerical one
@@ -86,6 +90,11 @@ def surface_walked(run, monkeypatch):
     return caught.value.args[0]
 
 
+def same_to_rounding(a, b):
+    """Whether two energies (Ha) agree within E0_ROUNDING_ULP ulp."""
+    return abs(a - b) <= E0_ROUNDING_ULP * np.spacing(max(abs(a), abs(b)))
+
+
 def test_rpa_s0_is_e_hf_plus_e_c_drpa_and_its_force(tmp_path, monkeypatch):
     warnings.simplefilter('ignore')
     run = run_of(tmp_path, *RPA)
@@ -98,7 +107,12 @@ def test_rpa_s0_is_e_hf_plus_e_c_drpa_and_its_force(tmp_path, monkeypatch):
     mf0 = reference_mean_field(mol, run.factory, run.spec.environment,
                                run.declaration.numerics)
     excited = run.excited_at(run.spec, mol, mf0)
-    assert excited.ground.energy(mol, mf0)[0] == surface.energy(mol, mf0)[0]
+    # two solves of one E_0, not a copy of it: they agree to rounding
+    e_excited = excited.ground.energy(mol, mf0)[0]
+    e_surface = surface.energy(mol, mf0)[0]
+    assert same_to_rounding(e_excited, e_surface), (e_excited, e_surface)
+    # and the bar still sees a real difference
+    assert not same_to_rounding(e_excited, e_surface + 1e-12)
     assert abs(e0 - mf0.e_tot) > 1e-2
     grad, e, _ = surface.total_gradient(mol)
     assert e == pytest.approx(e0, abs=1e-12)

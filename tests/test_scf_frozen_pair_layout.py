@@ -12,9 +12,13 @@ The shift was found by scanning the displacement of that hydrogen along y in
 steps of 4e-3 Bohr and bisecting the first change of the screen to 1e-13
 Bohr; the next change, which adds the pair back, is at 0.0315804 Bohr.
 
-Measured (diff = analytic - central difference, Ha/Bohr, h = 5e-4, 2.5e-4,
-1.25e-4): re-screened, the difference grows as h shrinks; on the frozen
-layout 5.9e-6, 1.5e-6, 3.7e-7 (G1).
+Measured (diff = analytic - central difference, Ha/Bohr): re-screened, the
+difference grows as h shrinks; on the frozen layout it falls as h^2, 1.46e-6,
+3.66e-7, 9.09e-8, 2.30e-8 at h = 4e-3, 2e-3, 1e-3, 5e-4 (G1), and a
+Richardson extrapolation of the two largest steps leaves 1.3e-11. Below
+h = 2.5e-4 the difference floors at 3e-9, the SCF's energy noise (conv_tol
+1e-12) over 2h, so the stencil stays above it. Every step still straddles the
+crossing, which lies 3.7e-5 Bohr away, far inside the next one (0.021 Bohr).
 """
 import os
 import sys
@@ -41,7 +45,7 @@ AUXBASIS = 'cc-pvdz-ri'
 #: Bohr, hydrogen 2 along y: 3.7e-5 short of the pair crossing at 0.0106110.
 SHIFT = 0.010574
 MOVED = (2, 1)
-STEPS = (5e-4, 2.5e-4, 1.25e-4)
+STEPS = (2e-3, 1e-3, 5e-4)
 
 
 def _at(mol, d):
@@ -103,7 +107,7 @@ def test_the_ground_state_force_follows_its_energy_across_the_crossing():
     # h^2: a factor of 4 per halving, where a step the force cannot see
     # would grow as 1/h
     assert diffs[1] < diffs[0] / 3 and diffs[2] < diffs[1] / 3, diffs
-    assert diffs[2] < 7e-7, diffs
+    assert diffs[2] < 1e-7, diffs
 
 
 def test_a_displaced_mean_field_fits_on_the_reference_layout():
