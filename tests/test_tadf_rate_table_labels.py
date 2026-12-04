@@ -66,7 +66,7 @@ def test_each_minimum_is_read_at_its_own_labels(monkeypatch):
             'marcus_rate': lambda *a, **k: 0.0,
             'marcus_levich_jortner_rate': lambda *a, **k: 0.0,
             'radiative_rate': lambda w, d: dipoles.append(list(d)) or 0.0,
-            'internal_conversion_rate': lambda *a: (0.0, zeros),
+            'internal_conversion_rate': lambda *a, **k: (0.0, zeros),
             'photoluminescence': lambda *a, **k: {},
             # the stub displacement's zero sum rule would refuse every
             # Franck-Condon row, and the T2 channels with them; the

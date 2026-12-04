@@ -23,6 +23,14 @@ the cycles it saves are the measurement. Under ranks every rank takes the
 guess its own copy holds; the first Fock build locksteps the density to rank
 0's, as for any guess.
 
+FLOOR STOP. The orbital gradient of a large mean field on a fitted exchange
+and a quadrature grid can stall a few times above a tight conv_tol_grad,
+flat, for the rest of the cycle cap. `GradientFloorStop`, a pyscf
+`check_convergence` hook, keeps pyscf's own test and in addition accepts a
+loop whose |g| and |dE| have stayed within SCF_GRAD_FLOOR_FACTOR of their
+tolerances for SCF_GRAD_FLOOR_CYCLES cycles without |g| dropping
+(SCF_GRAD_FLOOR_DROP); its caller names the event ('scf_grad_floor').
+
 SECOND-ORDER FINISH. DIIS converges linearly, and the last decades of |g|
 a force asks for (1e-7 to 1e-11) cost it as many cycles as the first seven.
 `newton_finished` stops the DIIS loop at SCF_NEWTON_FINISH_FROM and takes
@@ -32,21 +40,28 @@ same J/K and quadrature the loop used -- under ranks the distributed
 handles, with every decision taken on lockstepped numbers. Newton converges
 quadratically, so the finish lands where DIIS would have, to the tolerance.
 """
+import os
 import time
+
+from src.Base import progress
 
 import numpy as np
 import scipy.linalg
 from pyscf import lib
+from pyscf.lib import logger
 from pyscf.scf import hf
 from pyscf.soscf import newton_ah
 
-from src.Base.numerics.constants import (SCF_HISTORY_GRAD_MARKS,
+from src.Base.numerics.constants import (SCF_GRAD_FLOOR_CYCLES,
+                                         SCF_GRAD_FLOOR_DROP,
+                                         SCF_GRAD_FLOOR_FACTOR,
+                                         SCF_HISTORY_GRAD_MARKS,
                                          SCF_ENERGY_CONV_TOL,
                                          SCF_NEWTON_FINISH_FROM, SCF_NEWTON_MAX_HOPS,
                                          SCF_NEWTON_MAX_STEPS, SCF_NEWTON_PRECOND_FLOOR,
                                          SCF_NEWTON_RESIDUAL_FRACTION,
                                          SCF_WARM_START_MAX_SHIFT)
-from src.Base.utils.parallel.mpi_grid import lockstep
+from src.Base.utils.parallel.mpi_grid import is_root, lockstep
 from src.Base.factorization.distributed_df import distributed_timings
 
 
@@ -60,12 +75,17 @@ class SCFHistory:
     same mean field (a second SCF, a finish) opens a new run.
 
     chained: a callback already on the mean field, still called after this.
+    first_dm: the density the first kernel call started from.
+    isdf_exchange: the exchange guard's record of the converged density of an
+    ISDF-K mean field (`isdf_exchange_guard.guard_exchange`), {} otherwise.
     """
 
     def __init__(self, chained=None):
         self.chained = chained
         self.runs = []
         self._kernel_start = None
+        self.first_dm = None
+        self.isdf_exchange = {}
 
     def attach(self, mf):
         """Install on `mf` as its callback, keeping any it had; returns `mf`."""
@@ -81,6 +101,10 @@ class SCFHistory:
             # a new kernel call: its start is pyscf's own clock at entry
             self._kernel_start = start
             self.runs.append({'phase': 'diis', 'cycles': []})
+            if self.first_dm is None and envs.get('dm_last') is not None:
+                # the density the first kernel started from (guess or warm
+                # start), for the exchange guard's null-direction growth
+                self.first_dm = np.array(envs['dm_last'], copy=True)
         run = self.runs[-1]
         last = run['cycles'][-1][-1] if run['cycles'] else None
         seconds = now - (start if last is None else last)
@@ -90,6 +114,8 @@ class SCFHistory:
                               float(envs['norm_gorb']),
                               float(envs['norm_ddm']), seconds, now])
         run['converged'] = bool(envs.get('scf_conv', False))
+        progress.tick('scf', int(envs['cycle']) + 1,
+                      f'|g| {float(envs["norm_gorb"]):.1e}')
         if self.chained is not None:
             self.chained(envs)
 
@@ -123,8 +149,79 @@ class SCFHistory:
                 'final_grad_norm': grads[-1] if grads else None,
                 'min_grad_norm': float(min(grads)) if grads else None,
                 'final_delta_e': cycles[-1][2] if cycles else None,
+                # |g| where the run was accepted at its floor
+                # (`GradientFloorStop`), None otherwise
+                'grad_floor': run.get('grad_floor'),
                 'history': [[c[0], c[2], c[3], c[4], c[5]] for c in cycles]})
         return out
+
+
+class GradientFloorStop:
+    """pyscf's `check_convergence` hook: pyscf's own test, plus a stop at the
+    floor of the orbital gradient.
+
+    pyscf's kernel calls the hook with its locals every cycle in place of
+    its test |dE| < conv_tol AND |g| < conv_tol_grad, and once more in the
+    extra cycle after convergence (`conv_check`) with the tolerances x10
+    and x3, where its own test is |dE| OR |g|. The hook answers pyscf's
+    test unchanged, and in addition True once the loop sits at a floor: its
+    last `cycles` cycles all have |g| < factor x conv_tol_grad and
+    |dE| < factor x conv_tol, and the smallest |g| among them is not below
+    `drop` x the smallest |g| before them. Every decision is rank 0's
+    (`lockstep`): over ranks every rank runs this loop and must leave it in
+    the same cycle.
+
+    `fired` is None, or (cycle, |g|, |dE|) of the cycle the floor stop
+    accepted; `seen` the (cycle, dE, |g|) of every cycle of the current
+    kernel call. Each cycle is logged at pyscf's debug level on the mean
+    field's logger, so a stalled loop shows which of the two tests binds.
+    """
+
+    def __init__(self, factor=SCF_GRAD_FLOOR_FACTOR,
+                 cycles=SCF_GRAD_FLOOR_CYCLES, drop=SCF_GRAD_FLOOR_DROP):
+        self.factor, self.cycles, self.drop = float(factor), int(cycles), float(drop)
+        self.reset()
+
+    def reset(self):
+        """Forget the cycles seen: the next call starts a new loop."""
+        self.seen, self.fired = [], None
+        self._start = self._last = None
+
+    def __call__(self, envs):
+        start = envs['cput0'][1]
+        if start != self._start:
+            # a new kernel call: its start is pyscf's own clock at entry
+            self.reset()
+            self._start = start
+        cycle = int(envs['cycle'])
+        d_e = float(envs['e_tot']) - float(envs['last_hf_e'])
+        g = float(envs['norm_gorb'])
+        conv_tol, grad_tol = float(envs['conv_tol']), float(envs['conv_tol_grad'])
+        if cycle == self._last:
+            # pyscf's extra cycle after convergence: its own test there
+            return bool(lockstep(bool(abs(d_e) < conv_tol or g < grad_tol
+                                      or self.fired is not None)))
+        self._last = cycle
+        logger.debug(envs['mf'], 'scf cycle %d  dE %.3e  |g| %.3e',
+                     cycle + 1, d_e, g)
+        self.seen.append((cycle + 1, d_e, g))
+        own = abs(d_e) < conv_tol and g < grad_tol
+        own, floor = lockstep((bool(own),
+                               bool(not own and self._stalled(
+                                   self.factor * conv_tol, self.factor * grad_tol))))
+        if floor:
+            self.fired = (cycle + 1, g, d_e)
+        return bool(own or floor)
+
+    def _stalled(self, e_bound, g_bound):
+        """Whether the window sits at a floor below |dE| < e_bound and
+        |g| < g_bound (class docstring)."""
+        if len(self.seen) <= self.cycles:
+            return False
+        window, before = self.seen[-self.cycles:], self.seen[:-self.cycles]
+        if any(g >= g_bound or abs(d_e) >= e_bound for _, d_e, g in window):
+            return False
+        return min(g for _, _, g in window) >= self.drop * min(g for _, _, g in before)
 
 
 class WarmStart:
@@ -169,6 +266,75 @@ class WarmStart:
         # tagged with the orbitals it is C n C^T of, which J/K builds read
         return lib.tag_array(self.dm.copy(), mo_coeff=self.mo_coeff,
                              mo_occ=self.mo_occ)
+
+
+def warm_start_record(holder):
+    """What a walk checkpoint keeps of the run's `WarmStart`: the density
+    and orbitals the next SCF starts from and the atoms they belong to;
+    None for no holder or one that holds nothing."""
+    if holder is None or holder.dm is None:
+        return None
+    return {'dm': np.array(holder.dm), 'mo_coeff': np.array(holder.mo_coeff),
+            'mo_occ': np.array(holder.mo_occ),
+            'charges': np.array(holder.charges), 'coords': np.array(holder.coords)}
+
+
+def restore_warm_start(holder, record):
+    """Put a `warm_start_record` back into `holder`, so a resumed walk's
+    next SCF starts where the walk's own next one would have."""
+    if holder is None or record is None:
+        return
+    holder.dm, holder.mo_coeff, holder.mo_occ = (
+        np.array(record['dm']), np.array(record['mo_coeff']),
+        np.array(record['mo_occ']))
+    holder.charges, holder.coords = (np.array(record['charges']),
+                                     np.array(record['coords']))
+
+
+class StoredWarmStart(WarmStart):
+    """A `WarmStart` kept on disk, so a relaunched run starts its SCF from the
+    density its last run converged instead of from pyscf's guess: the SCF of a
+    large cluster (26 h for 676 atoms) is then a few cycles that confirm it.
+
+    path: the .npz the converged density and orbitals are written to (rank 0,
+    through a temporary file and a rename, so a killed job leaves the last
+    whole one); key: the run's declaration (the caller's hash of what decides
+    the mean field), stored with it. A file whose key is another one is
+    refused (`StoredWarmStartMismatch`): the caller names the file by the
+    key, so a mismatch is a file put there by hand. `restored` says whether a
+    stored density was read. The geometry check of `WarmStart.guess` still
+    applies.
+    """
+
+    def __init__(self, path, key, max_shift=SCF_WARM_START_MAX_SHIFT):
+        super().__init__(max_shift)
+        self.path, self.key = os.fspath(path), str(key)
+        self.restored = False
+        if os.path.exists(self.path):
+            with np.load(self.path) as held:
+                if str(held['key']) != self.key:
+                    raise StoredWarmStartMismatch(
+                        f'{self.path} holds the mean field of key '
+                        f'{str(held["key"])!r}, not {self.key!r}')
+                self.dm, self.mo_coeff, self.mo_occ = (
+                    held['dm'], held['mo_coeff'], held['mo_occ'])
+                self.charges, self.coords = held['charges'], held['coords']
+            self.restored = True
+
+    def keep(self, mf):
+        """Hold `mf`'s converged density, and write it (rank 0)."""
+        super().keep(mf)
+        if not mf.converged or not is_root():
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        tmp = self.path + '.tmp.npz'
+        np.savez(tmp, key=self.key, dm=self.dm, mo_coeff=self.mo_coeff,
+                 mo_occ=self.mo_occ, charges=self.charges, coords=self.coords)
+        os.replace(tmp, self.path)
+
+
+class StoredWarmStartMismatch(ValueError):
+    """A stored mean field written for another declaration."""
 
 
 class WarmStarted:

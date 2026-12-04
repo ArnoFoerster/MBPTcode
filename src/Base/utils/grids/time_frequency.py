@@ -448,6 +448,25 @@ def sigma_transforms(eps, nocc, tau_points, omega_in, omega_out, mu=None,
     return Ctw, C, S
 
 
+#: `TimeFrequencyGrid.method` of a grid whose "time" axis IS its frequency
+#: axis, with the identity as the transform: chi0 summed directly at the
+#: frequencies. It carries no imaginary-time quadrature, so nothing that
+#: integrates over tau (a Laplace transform onto the real axis) reads it.
+DIRECT_FREQUENCY_METHOD = 'direct'
+
+
+def refuse_frequency_axis(grid, what):
+    """Refuse `grid` for `what` when its time axis is the frequency axis
+    (`DIRECT_FREQUENCY_METHOD`): its points are frequencies and its
+    weights a frequency quadrature, and an imaginary-time integral over them
+    is a different number with no warning of its own."""
+    if getattr(grid, 'method', None) == DIRECT_FREQUENCY_METHOD:
+        raise ValueError(
+            f'{what} integrates over imaginary time, and this grid has none: '
+            f'its time axis is the frequency axis (chi0 summed directly in '
+            f'frequency). Take the explicit residues on such a grid.')
+
+
 class TimeFrequencyGrid:
     """Imaginary-time and imaginary-frequency axes plus the maps between them.
 
@@ -462,7 +481,7 @@ class TimeFrequencyGrid:
     cosft_tw : (ntau, nfreq)  even-in-omega -> tau
     sinft_wt : (nfreq, ntau)  odd-in-tau   -> omega
     sinft_tw : (ntau, nfreq)  odd-in-omega -> tau
-    method   : 'minimax' | 'IR' | 'gauss_legendre'
+    method   : 'minimax' | 'IR' | 'gauss_legendre' | DIRECT_FREQUENCY_METHOD
     fit_errors : dict of the per-transform construction error, or None for IR
     """
 

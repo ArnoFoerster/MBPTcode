@@ -92,7 +92,7 @@ def dense_phi(inp, y, omega, spin, level='adc2', rf=None, scaling=None):
     Ky = np.einsum('iakc,kc->ia', K, y)
     Ty = np.einsum('iakc,kc->ia', T, y)
     phi += float(np.sum(y * (xo @ y + y @ xv)) - np.sum(Ky * Ty))
-    R, H, _ = rd._dense_doubles(L, Boo, Bvv, eo, ev, y, omega, singlet, scaling)
+    R, H, _ = rd.dense_doubles(L, Boo, Bvv, eo, ev, y, omega, singlet, scaling)
     return phi + float(np.sum(R * H))
 
 
@@ -262,7 +262,7 @@ def _toluene(mol, h1=None, dm0=None, conv_tol_grad=1e-9):
         mf.kernel(dm0=dm0)
         return mf
 
-    return env, env.mean_field(mol, factory)
+    return env, env.mean_field(mol, factory, Numerics())
 
 
 def check_continuum_field():

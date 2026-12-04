@@ -99,8 +99,8 @@ def df_mean_field(run, mol, numerics, span):
     env = chain.continuum(d, mol)
     factory = chain.mean_field_factory(d.reference, numerics, run.max_memory,
                                        [], finish='diis', warm_start=None,
-                                       span=span, surface_route='df')
-    mf = reference_mean_field(mol, factory, env)
+                                       span=span)
+    mf = reference_mean_field(mol, factory, env, numerics)
     if env is not None:
         attach_environment(mf, env)
     return mf

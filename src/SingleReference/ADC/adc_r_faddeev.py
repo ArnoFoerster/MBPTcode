@@ -36,6 +36,31 @@ corrections are block diagonal in this basis (singlet channel on I'+III',
 triplet on II'); the particle-hole ones recouple the spins and act on Q (R).
 Both follow from the spin-orbital formulas of adc_u_faddeev evaluated on
 these components, and are checked against it through the CSF isometry.
+
+Two couplings (argument `coupling`):
+
+- 'dressed' (default): U from the same channel amplitudes as dH and dN, the
+  Faddeev-ADC(3) above.
+- 'bare': the coupling of Barbieri, Van Neck and Dickhoff (FTDA/FRPA). The
+  self-energy is Sigma(omega) = M^T R(omega) M with M the ADC(3) coupling
+  (U^(1) + U^(2), first-order amplitudes in every channel) and R the
+  Faddeev-resummed satellite propagator of the channels,
+
+      R(omega) = (omega N - H)^{-1} = Z (omega - E)^{-1} Z^T,
+      H Z = N Z E,   Z^T N Z = 1,
+
+  the forward solutions of the Faddeev equations in the satellite space
+  (a Hermitian-definite pencil). build_pencil returns this form literally:
+  H z = E S z with S = diag(1, N) and M untouched. build_supermatrix and
+  build_operator use the symmetric frame of the same pencil; there N^{-1/2}
+  is the square root of R (R = N^{-1/2} (omega - N^{-1/2} H N^{-1/2})^{-1}
+  N^{-1/2}), not a change of M, and the eigenvalues are identical. With
+  TDA phonons (first_order_channels, dH = dN = 0) it is ADC(3) with the
+  same static self-energy (whatever static correction enters F: none is
+  Hartree-Fock, production uses the MP2-relaxed one); with RPA phonons it
+  agrees with ADC(3) through third order and departs at fourth. The bare
+  coupling is built by first_order_channels, which forms the dense pp/hh
+  pair matrices (O(nv^4) per spin) on every pair route.
 """
 
 import numpy as np
@@ -64,6 +89,8 @@ from src.SingleReference.LinearResponse.riccati import (
 EH_TRIPLET = ('rpa', 'first_order', 'off')
 EH_KERNELS = ('tdhf', 'drpa')
 PAIR_ROUTES = ('phonon', 'riccati', 'ccd')
+COUPLINGS = ('dressed', 'bare')
+PHONONS = ('rpa', 'tda')
 SPINS = ('singlet', 'triplet')
 _S16, _S12, _S32 = np.sqrt(1.0 / 6.0), np.sqrt(0.5), np.sqrt(1.5)
 
@@ -323,7 +350,13 @@ def _ladder_channels_from(eps, nocc, lad):
 
 
 def first_order_channels(eps, nocc, B_aa=None, eri_chemist=None):
-    """First-order amplitudes and dH = dN = 0: the ADC(3) limit."""
+    """First-order amplitudes and dH = dN = 0: the ADC(3) limit.
+
+    Memory: per spin it builds the full ppRPA App, Bpp, Cpp and two zero
+    pair matrices, O(nv^4) for the virtual pairs, although only Tpp is
+    needed; Pieces then applies the zero pp/hh corrections on every
+    matvec. This is the cost of the bare coupling and of 'tda' on every
+    pair_route, riccati included."""
     eps = np.asarray(eps)
     nv = len(eps) - nocc
     eo, ev = eps[:nocc], eps[nocc:]
@@ -685,7 +718,10 @@ class Pieces:
     dH/dN on satellite vectors, U forward/adjoint, and the ADC(3) operator
     whose satellite block is K + C."""
 
-    def __init__(self, s, nocc, static_correction, route, channels):
+    def __init__(self, s, nocc, static_correction, route, channels,
+                 coupling='dressed'):
+        if coupling not in COUPLINGS:
+            raise ValueError(f"coupling={coupling!r}; expected one of {COUPLINGS}")
         if (getattr(s, 'u2_denom_dress', None)
                 or getattr(s, 'W_chemist', None) is not None
                 or getattr(s, 'W_aux', None) is not None
@@ -704,7 +740,10 @@ class Pieces:
         self.d = d = s.dimensions(nocc)
         self.F = (np.diag(s.eps) if static_correction is None
                   else np.diag(s.eps) + static_correction)
-        self.coupling = _Coupling(B_aa, eri, O, channels)
+        # 'bare': the ADC(3) coupling M, first-order amplitudes in every channel
+        cpl = (channels if coupling == 'dressed'
+               else first_order_channels(s.eps, O, B_aa, eri))
+        self.coupling = _Coupling(B_aa, eri, O, cpl)
         self.nPo, self.nPv = d['nII'] // V, d['nIIp'] // O
         self.nsat = d['n2h1p'] + d['n2p1h']
 
@@ -763,12 +802,14 @@ class Pieces:
 
 
 def build_operator(s, nocc, static_correction=None, route='phonon',
-                   channels=None):
+                   channels=None, coupling='dressed'):
     """(aop, diag, dims) of the restricted Faddeev-ADC(3), same segments and
     CSF layout as the restricted ADC(3) operator, whose satellite block K + C
     it reuses (couplings=False: no ADC(3) U built or applied). `channels`
-    overrides the pair channels (first_order_channels gives back ADC(3))."""
-    P = Pieces(s, nocc, static_correction, route, channels)
+    overrides the pair channels (first_order_channels gives back ADC(3));
+    coupling='bare' is Barbieri's Sigma = M^T (omega N - H)^{-1} M (module
+    docstring)."""
+    P = Pieces(s, nocc, static_correction, route, channels, coupling)
     mod = adc_r_sigma_df if s.B_aa is not None else adc_r_sigma_full
     aop3, diag3, d = mod.build_operator(s, nocc, static_correction,
                                         couplings=False)
@@ -790,12 +831,14 @@ def build_operator(s, nocc, static_correction=None, route='phonon',
     return aop, diag3.copy(), d
 
 
-def build_supermatrix(s, nocc, static_correction=None, route='phonon',
-                      channels=None):
-    """(nH, nH) dense restricted Faddeev-ADC(3) supermatrix, for
-    benchmarking: K + C from the dense ADC(3) supermatrix, dH/dN/U by
-    columns, N^{-1/2} by eigh."""
-    P = Pieces(s, nocc, static_correction, route, channels)
+def build_pencil(s, nocc, static_correction=None, route='phonon',
+                 channels=None, coupling='dressed'):
+    """(H, S) of the restricted Faddeev-ADC(3) Dyson pencil, H z = E S z with
+    S = diag(1, N), dense, for benchmarking: K + C from the dense ADC(3)
+    supermatrix, dH/dN/U by columns. The self-energy is
+    U^T (omega N - (K + C + dH))^{-1} U; with coupling='bare' U is the ADC(3)
+    coupling M (Barbieri's FTDA/FRPA), with 'dressed' the channel coupling."""
+    P = Pieces(s, nocc, static_correction, route, channels, coupling)
     norb, nsat = P.norb, P.nsat
     mod = adc_r_dense_df if s.B_aa is not None else adc_r_dense_full
     H3 = mod.build_supermatrix(s, nocc, static_correction)
@@ -803,11 +846,25 @@ def build_supermatrix(s, nocc, static_correction=None, route='phonon',
     dH = np.column_stack([P.correction(c, 'H') for c in eye])
     N = eye + np.column_stack([P.correction(c, 'N') for c in eye])
     U = np.column_stack([P.U_forward(c) for c in np.eye(norb)])
-    Nm = inverse_sqrt_psd(N, "Faddeev-ADC(3): the metric N")
     Hs = H3[norb:, norb:] + dH
     H = np.empty_like(H3)
     H[:norb, :norb] = P.F
-    H[norb:, :norb] = Nm @ U
+    H[norb:, :norb] = U
+    H[:norb, norb:] = U.T
+    H[norb:, norb:] = 0.5 * (Hs + Hs.T)
+    S = np.eye(len(H))
+    S[norb:, norb:] = 0.5 * (N + N.T)
+    return H, S
+
+
+def build_supermatrix(s, nocc, static_correction=None, route='phonon',
+                      channels=None, coupling='dressed'):
+    """(nH, nH) dense restricted Faddeev-ADC(3) supermatrix: the pencil of
+    build_pencil in the symmetric frame, N^{-1/2} by eigh."""
+    H, S = build_pencil(s, nocc, static_correction, route, channels, coupling)
+    norb = s.norb
+    Nm = inverse_sqrt_psd(S[norb:, norb:], "Faddeev-ADC(3): the metric N")
+    H[norb:, :norb] = Nm @ H[norb:, :norb]
     H[:norb, norb:] = H[norb:, :norb].T
-    H[norb:, norb:] = Nm @ (0.5 * (Hs + Hs.T)) @ Nm
+    H[norb:, norb:] = Nm @ H[norb:, norb:] @ Nm
     return H

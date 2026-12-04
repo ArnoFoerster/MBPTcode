@@ -19,7 +19,7 @@ path really skips them -- a `0.0` on LiH/H2O would be two-zeros-compared.
 The dense (n_k1)^2 Delta S MATRIX itself is NOT addressed here (that is the
 matrix-free-ISR follow-on); this gate is only the amplitude-materialization side.
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_sigma_class_overlap_laplace.py
+Run:  python -u tests/test_sigma_class_overlap_laplace.py
 """
 import os
 import sys

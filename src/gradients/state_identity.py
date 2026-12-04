@@ -20,12 +20,11 @@ and 4 at a cosine of 0.73, where the transported overlap keeps 0.999).
 This module sits below the property layer: the chain follows its state here,
 and `src.properties` reads the same primitives.
 """
-import warnings
-
 import numpy as np
 from pyscf import gto, lo, scf as pyscf_scf
 from pyscf.gto.mole import ao_rotation_matrix
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (CHARACTER_WINDOW, EXCITED_SPIN_FACTOR,
                                          GROUND_SPIN_FACTOR, ROOT_FOLLOW_MARGIN_MIN,
                                          ROOT_FOLLOW_WEIGHT_MIN)
@@ -64,16 +63,29 @@ def state_overlap(t, nocc, x_a, y_a, x_b, y_b):
     spin cross term of the determinant overlap and the T^vo (T^oo)^-1 T^ov
     screening of T^vv, both quadratic in the occupied-virtual block of T, which
     is itself O(h). That is the order of the central difference taken of it.
+
+    t is (n_A, n_B), the orbitals of A by those of B: the two geometries may
+    hold different numbers of virtual orbitals (a basis cut to another count
+    of overlap eigenvectors there), and the states are then compared in what
+    the two orbital spaces share, through the rectangular T^vv; a virtual
+    direction one side lacks carries no overlap. X and Y of each side are
+    (nocc * nvir, n) in its own count.
     """
     t = np.asarray(t, float)
-    nvir = t.shape[0] - nocc
+    nvir_a, nvir_b = t.shape[0] - nocc, t.shape[1] - nocc
     x_a, y_a = check_normalization(x_a, y_a)
     x_b, y_b = check_normalization(x_b, y_b)
+    for side, x, nvir in (('A', x_a, nvir_a), ('B', x_b, nvir_b)):
+        if x.shape[0] != nocc * nvir:
+            raise ValueError(
+                f'the Casida vectors of {side} have {x.shape[0]} pair rows '
+                f'and its orbitals {nocc} x {nvir} pairs: the vectors belong '
+                f'to other orbitals than the overlap was taken with')
     n_a, n_b = x_a.shape[1], x_b.shape[1]
-    xa = x_a.reshape(nocc, nvir, n_a)
-    ya = y_a.reshape(nocc, nvir, n_a)
-    xb = x_b.reshape(nocc, nvir, n_b)
-    yb = y_b.reshape(nocc, nvir, n_b)
+    xa = x_a.reshape(nocc, nvir_a, n_a)
+    ya = y_a.reshape(nocc, nvir_a, n_a)
+    xb = x_b.reshape(nocc, nvir_b, n_b)
+    yb = y_b.reshape(nocc, nvir_b, n_b)
     t_oo, t_ov = t[:nocc, :nocc], t[:nocc, nocc:]
     t_vo, t_vv = t[nocc:, :nocc], t[nocc:, nocc:]
     # (T^oo)^-1 runs ket-occupied by bra-occupied; the closed-shell reference
@@ -275,7 +287,7 @@ def track_orbital(fingerprint, mf, spin=None, mo_coeff=None, candidates=None,
     if best < ROOT_FOLLOW_WEIGHT_MIN:
         if out is not None:
             out['lost'] = {'candidate': ranked[0], 'similarity': best}
-        warnings.warn(
+        flag('orbital_tracking_lost',
             f'orbital tracking lost the orbital: the best candidate, '
             f'{ranked[0]}, matches the reference character to {best:.3f}, '
             f'below {ROOT_FOLLOW_WEIGHT_MIN}', RuntimeWarning, stacklevel=2)
@@ -284,7 +296,7 @@ def track_orbital(fingerprint, mf, spin=None, mo_coeff=None, candidates=None,
             out['ambiguous'] = {
                 'candidates': [ranked[0], ranked[1]],
                 'margin': best - score[ranked[1]]}
-        warnings.warn(
+        flag('orbital_tracking_ambiguous',
             f'orbital tracking is ambiguous: candidates {ranked[0]} and '
             f'{ranked[1]} match the reference character to '
             f'{best:.3f} and {score[ranked[1]]:.3f}, closer than '

@@ -8,7 +8,37 @@ a statement about the distance from the last accepted geometry, so the walk
 rejects the step and retries it shorter. Every other exception -- a
 NotImplementedError, a MemoryError, a ValueError of a setting, a bug -- is
 not about the step and leaves the walk.
+
+A convention event (`gradients.gwbse.conventions.ConventionsLost` naming
+orbitals to absorb) is answered only where a caller rebuilds the surface on
+it: a walk's trial step and a solvation loop that refreezes declare that with
+`convention_events_handled()`; elsewhere (a finite-difference Hessian, a bare
+evaluation) a code that could raise one for a choice it may also just warn
+about warns instead (`convention_events_answered`).
 """
+import contextlib
+import contextvars
+
+_HANDLED = contextvars.ContextVar('convention_events_handled', default=False)
+
+
+@contextlib.contextmanager
+def convention_events_handled(on=True):
+    """Inside the block a convention event is answered by a rebuilt surface
+    (the caller absorbs it); on False leaves an enclosing declaration as it
+    is."""
+    token = _HANDLED.set(True) if on else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _HANDLED.reset(token)
+
+
+def convention_events_answered():
+    """Whether an enclosing caller answers a convention event
+    (`convention_events_handled`)."""
+    return _HANDLED.get()
 
 
 class StepFailed(RuntimeError):

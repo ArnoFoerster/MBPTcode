@@ -18,6 +18,14 @@ level, which puts the two screening variants on different ground states.
     surface = RPABSESurface(mol, scf_factory, state=0, spin='singlet')
     g, e, diags = surface.total_gradient(mol)     # analytic, cubic
 
+The force is ONE Lagrangian (`single_lagrangian_force`): E_c's adjoints ride
+the excitation's nuclear assembly, one multiplier solve and one fit adjoint
+for both, and E_HF's coefficient-fixed derivative is one Hartree-Fock skeleton
+on the reference's orbitals. Where that is not defined (a dressed
+interaction, the fold, a mean field the collapse does not cover) the two
+halves' forces are added (`composed_force`), as `single_lagrangian_refusal`
+names.
+
 E_0^HF is the Hartree-Fock energy, which a Kohn-Sham mean field does not
 supply, so the ground-state chain also carries E_x^exact - E_xc -- exact
 exchange restored, the density-functional double counting removed -- with its
@@ -31,16 +39,18 @@ cut from the replicated fit or built by the row fit (`fit='rows'`).
 """
 import numpy as np
 
-from src.Base.numerics.numerics import (Numerics, numerics_or_default,
-                                        require_same_numerics)
+from src.Base.numerics.numerics import (Numerics, require_same_numerics,
+                                        required_numerics)
 from src.Base.declaration import ChargedExcitation, SurfacePhysics
-from src.environments.environment import environment_label
+from src.environments.environment import dresses_interaction, environment_label
 from src.gradients.gwbse.excited_state import (ExcitedStateChain, HandedOverPoint,
                                                replayed_first_point)
 from src.gradients.rpa.factor_chain import FrozenFactorization
+from src.gradients.rpa.exchange_double_counting import reference_skeleton_refusal
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.state_identity import orbital_fingerprint, track_orbital
-from src.gradients.surface import PotentialEnergySurface
+from src.gradients.surface import (PotentialEnergySurface, composed_force,
+                                   driven_chain, protocol_member)
 from src.gradients.surface_identity import composed_identity
 
 
@@ -56,8 +66,14 @@ def _halves(mol, scf_factory, mf, environment, numerics, ground,
     so a surface reassembled from existing chains does not manufacture a
     second factorization behind them. Two SCFs at one geometry would be two
     solutions, and every energy of the surface is a difference of them.
+    The numerics are the run's: given, or held by an already-built half; a
+    surface with neither is refused.
     """
-    numerics = numerics_or_default(numerics)
+    if numerics is None:
+        held = [h.__dict__.get('settings') for h in (ground, excited)
+                if h is not None]
+        numerics = next((n for n in held if isinstance(n, Numerics)), None)
+    numerics = required_numerics(numerics, 'a composed surface')
     if factorization is None:
         held = [h.factorization for h in (ground, excited)
                 if h is not None and getattr(h, 'factorization', None)
@@ -122,6 +138,100 @@ class _FollowsOrbital:
             g_qp = np.asarray(g_qp) + np.asarray(g_eq)
         return np.asarray(g_qp), diagnostics
 
+    def _solved_level(self, mol, mf):
+        """The level's half of `surface.composed_force` at `mol`, as its
+        keywords: (d level / dR, its diagnostics), and the sign and value the
+        level enters E with. The solve the gradient took carries the energy:
+        one Newton per force."""
+        offset = self.offset_at(mol, mf)
+        level = self._level_gradient(mol, mf, offset)
+        qp = float(level[1]['qp_energy'])
+        if self.equilibrium:
+            qp += self.excited.equilibrium_shift(offset, mol, mf)
+        return dict(level=level, sign=self.sign, name='qp', qp=qp,
+                    charge_change=self.charge_change)
+
+
+def single_lagrangian_refusal(ground, excited, mol, mf):
+    """Why the dRPA E_0 + Omega force at (mol, mf) cannot be ONE Lagrangian
+    (`single_lagrangian_force`), or None where it can: the halves on two
+    factorizations, a ground state that screens a dressed interaction (its
+    D adjoint is then on a gauge of its own) or folds the continuum (bars on
+    a dressed metric), or a mean field whose reference skeleton does not
+    collapse (`reference_skeleton_refusal`).
+
+    An excited half that alone dresses the interaction (scheme B's
+    transition environment, a split equilibrium continuum among them) is
+    covered: it carries the bare gauge beside its dressed ones, and the
+    ground's D adjoint, on the bare factor, joins that gauge
+    (`reverse_fold.riding_sums`)."""
+    if getattr(excited, 'factorization', None) is not ground.factorization:
+        return 'the halves hold two factorizations'
+    if ground.fold:
+        return 'the ground state folds the continuum into E_c'
+    auxmol = ground.auxmol(mol)
+    if dresses_interaction(ground.environment_at(mol), auxmol):
+        return 'the ground state screens a dressed interaction'
+    return reference_skeleton_refusal(mf)
+
+
+def single_lagrangian_force(ground, excited, mol, mf):
+    """(d(E_0 + Omega)/dR, E_0 + Omega, diagnostics) as one Lagrangian.
+
+    E_c^dRPA's adjoints (`RPAGroundStateChain.correlation_adjoints`) ride
+    the excitation's nuclear assembly (`ExcitedStateChain.
+    excitation_gradient(riding=)`): one multiplier solve on the summed
+    right-hand side, one Fock and held skeleton, one fit adjoint. The rest
+    of dE_0/dR is E_HF's derivative at fixed coefficients, one Hartree-Fock
+    skeleton on the reference's orbitals (`RPAGroundStateChain.
+    reference_force`), with no xc grid term. Both are exact: the assembly is
+    linear in its adjoints, and the Kohn-Sham skeletons of the composed
+    force cancel. Diagnostics as `composed_force`'s but the per-half force
+    maxima, which a single assembly does not form."""
+    adjoints = ground.correlation_adjoints(mol, mf)
+    g, diags = excited.excitation_gradient(mol, mf, riding=adjoints)
+    with ground.phase('ground_reference_force'):
+        g_0 = ground.reference_force(mf)
+    e_0, record = ground.ground_record(mol, mf, adjoints.e_c)
+    omega = float(diags['omega'])
+    return (np.asarray(g) + np.asarray(g_0), e_0 + omega,
+            dict(diags, e_0=e_0, e_c=record['e_c'],
+                 e0_terms=record['e0_terms'], single_lagrangian=True))
+
+
+def single_lagrangian_qp_force(surface, mol, mf):
+    """(d(E_0 -/+ eps^QP)/dR, E_0 -/+ eps^QP, diagnostics) of an
+    `RPAQPSurface` as one Lagrangian, as `single_lagrangian_force` for an
+    excitation: E_c's adjoints ride the quasiparticle's assembly
+    (`ExcitedStateChain.quasiparticle_gradient(riding=, sign=)`), which
+    returns d(eps^QP + E_c / sign)/dR, and E_HF's derivative is the one
+    Hartree-Fock skeleton."""
+    ground, sign = surface.ground, surface.sign
+    adjoints = ground.correlation_adjoints(mol, mf)
+    g, diags = surface.excited.quasiparticle_gradient(
+        surface.offset_at(mol, mf), mol, mf, riding=adjoints, sign=sign)
+    with ground.phase('ground_reference_force'):
+        g_0 = ground.reference_force(mf)
+    e_0, record = ground.ground_record(mol, mf, adjoints.e_c)
+    qp = float(diags['qp_energy'])
+    return (sign * np.asarray(g) + np.asarray(g_0), e_0 + sign * qp,
+            dict(diags, e_0=e_0, e_c=record['e_c'],
+                 e0_terms=record['e0_terms'], qp=qp,
+                 single_lagrangian=True))
+
+
+def drpa_state_force(ground, excited, mol, mf):
+    """d(E_0 + Omega)/dR on the dRPA ground state at (mol, mf): ONE
+    Lagrangian where `single_lagrangian_refusal` names nothing, else the
+    two halves' forces added (`composed_force`), with the reason recorded
+    (`single_lagrangian`)."""
+    why = single_lagrangian_refusal(ground, excited, mol, mf)
+    if why is None:
+        return single_lagrangian_force(ground, excited, mol, mf)
+    g, e, diags = composed_force(ground.total_gradient(mol, mf),
+                                 excited.excitation_gradient(mol, mf))
+    return g, e, dict(diags, single_lagrangian=why)
+
 
 def require_one_numerics(ground, excited):
     """Refuse halves that hold different `Numerics`: E_0 and the excitation
@@ -143,8 +253,34 @@ class ComposedSurface:
     #: ground-state half (`surface.ground_half`).
     DRIVEN_HALF = 'excited'
     GROUND_HALF = 'ground'
-    #: The outer root index the composition keeps beside its half's.
+    #: The outer root index (`select_root` sets it beside its half's).
     ROOT_ATTR = 'state'
+
+    # What a walk asks of a surface (`surface.WALK_MEMBERS`) about the state
+    # it follows is the driven half's: the quasiparticle branches it switched
+    # or lost at a trial (`properties.optimize`, QPRootSwitched and
+    # QPBranchLost), the flags at its converged geometry and at a non-finite
+    # one. Without these the surface answered the base class's [] and a walk
+    # on E_0^dRPA kept a trial on a demoted quasiparticle group;
+    # `commit` reaches the half through `surface.commit`.
+    def pin_qp_switches(self, mol):
+        return protocol_member(driven_chain(self), 'pin_qp_switches')(mol)
+
+    def lose_qp_branches(self, mol):
+        return protocol_member(driven_chain(self), 'lose_qp_branches')(mol)
+
+    # The switches the driven half made at `mol`, read only: where a walk
+    # lets a switch stand at the geometry the surface was rebuilt at
+    # (`optimize.walk_evaluate`, stood). Without it the composed surface
+    # answered the base class's [] and such a switch ended the walk.
+    def qp_switches_at(self, mol):
+        return protocol_member(driven_chain(self), 'qp_switches_at')(mol)
+
+    def confirm(self, mol):
+        return protocol_member(driven_chain(self), 'confirm')(mol)
+
+    def flags_at(self, mol):
+        return protocol_member(driven_chain(self), 'flags_at')(mol)
 
     def to_record(self):
         """Both halves' records and what the surface carries besides them,
@@ -333,19 +469,19 @@ class RPAQPSurface(ComposedSurface, _FollowsOrbital, PotentialEnergySurface):
         return self.energy(mol, mf)[0]
 
     def total_gradient(self, mol=None, mf=None):
+        """(dE^(N-/+1)/dR, E^(N-/+1), diagnostics): ONE Lagrangian where
+        `single_lagrangian_refusal` names nothing and the ion is not in
+        equilibrium with its solvent (`single_lagrangian_qp_force`), else
+        the two halves' forces added (`composed_force`)."""
         mol, mf = self.ground.mean_field(mol, mf)
-        g_0, e_0, d0 = self.ground.total_gradient(mol, mf)
-        # the solve the gradient took carries the energy: one Newton per force
-        offset = self.offset_at(mol, mf)
-        g_qp, d1 = self._level_gradient(mol, mf, offset)
-        qp = float(d1['qp_energy'])
-        if self.equilibrium:
-            qp += self.excited.equilibrium_shift(offset, mol, mf)
-        sign = self.sign
-        return (np.asarray(g_0) + sign * np.asarray(g_qp), e_0 + sign * qp,
-                dict(d1, e_0=e_0, e_c=d0.get('e_c'), qp=qp,
-                     e0_terms=d0.get('e0_terms'),
-                     charge_change=self.charge_change))
+        why = ('the equilibrium shift takes an assembly of its own'
+               if self.equilibrium else
+               single_lagrangian_refusal(self.ground, self.excited, mol, mf))
+        if why is None:
+            return single_lagrangian_qp_force(self, mol, mf)
+        g, e, diags = composed_force(self.ground.total_gradient(mol, mf),
+                                     **self._solved_level(mol, mf))
+        return g, e, dict(diags, single_lagrangian=why)
 
     def carried(self):
         """What the refrozen surface is built with besides its halves."""
@@ -458,13 +594,8 @@ class MeanFieldQPSurface(_FollowsOrbital, PotentialEnergySurface):
         carries its own PCM term, and the quasiparticle's with the sign the
         electron count gives it."""
         mol, mf = self.mean_field(mol, mf)
-        g_0 = self.excited.mean_field_gradient(mf)
-        offset = self.offset_at(mol, mf)
-        g_qp, d1 = self._level_gradient(mol, mf, offset)
-        qp = self._level(mol, mf, offset)
-        return (np.asarray(g_0) + self.sign * np.asarray(g_qp),
-                mf.e_tot + self.sign * qp,
-                dict(d1, e_0=mf.e_tot, qp=qp, charge_change=self.charge_change))
+        ground = (self.excited.mean_field_gradient(mf), mf.e_tot, {})
+        return composed_force(ground, **self._solved_level(mol, mf))
 
     def refreeze(self, mol, mf=None):
         """The same surface with the chain's frozen conventions rebuilt at
@@ -530,21 +661,63 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
     INGREDIENTS = frozenset({'composed', 'energy', 'excitation', 'mean_field',
                              'physics', 'spin', 'to_record'})
 
+    #: The total is E_0 + Omega of the two halves (`surface.composed_force`).
+    composed = True
+
     first_point = HandedOverPoint()
 
-    def __init__(self, mol, scf_factory, state=0, spin='singlet',
+    # The root-following record (`surface.followed_root`) is the excited
+    # half's: the root the walk followed at each geometry.
+    @property
+    def follow_log(self):
+        return protocol_member(self.excited, 'follow_log')
+
+    @property
+    def follow_coords(self):
+        return protocol_member(self.excited, 'follow_coords')
+
+    def __init__(self, mol, scf_factory, state=None, spin=None,
                  bse_tda=False, mf=None, environment=None, ground=None,
                  excited=None, factorization=None, numerics=None):
+        """state, spin: the root and spin of the excited half built here
+        (0 and 'singlet' where not given); a given `excited` carries its own,
+        and another one asked beside it is refused."""
         self.mol0, self._scf = mol, scf_factory
         numerics, factorization, self.ground = _halves(
             mol, scf_factory, mf, environment, numerics, ground, excited,
             factorization)
+        if excited is not None:
+            for name, asked in (('state', state), ('spin', spin)):
+                if asked is not None and asked != getattr(excited, name):
+                    raise ValueError(
+                        f'{name}={asked!r} beside an excited half on '
+                        f'{getattr(excited, name)!r}: the surface\'s {name} '
+                        f'is its excited half\'s')
         self.excited = excited or ExcitedStateChain(
-            mol, scf_factory, state=state, spin=spin, bse_tda=bse_tda,
+            mol, scf_factory, state=0 if state is None else state,
+            spin='singlet' if spin is None else spin, bse_tda=bse_tda,
             mf=self.ground.mf0, environment=environment, numerics=numerics,
             factorization=factorization)
         require_one_numerics(self.ground, self.excited)
-        self.state, self.spin = state, spin
+
+    # The root and the spin are the excited half's, read and set there: the
+    # surface keeps no copy that could name another state than the one its
+    # energies are of.
+    @property
+    def state(self):
+        return self.excited.state
+
+    @state.setter
+    def state(self, n):
+        self.excited.state = n
+
+    @property
+    def spin(self):
+        return self.excited.spin
+
+    @spin.setter
+    def spin(self, spin):
+        self.excited.spin = spin
 
     # ---------------------------------------------------- the surface protocol
     def scf_factory(self, mol):
@@ -608,27 +781,21 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
         if replay is not None:
             return replay
         mol, mf = self.ground.mean_field(mol, mf)
-        ground = self.ground.total_gradient(mol, mf)
-        return self.composed(ground, self.excited.excitation_gradient(mol, mf))
-
-    @staticmethod
-    def composed(ground, excitation):
-        """(dE_nu/dR, E_nu, diagnostics) from the ground half's
-        (dE_0/dR, E_0, diagnostics) and the excited half's (dOmega/dR,
-        diagnostics): one assembly for this surface and for a manifold that
-        reuses one ground-state force under several states."""
-        g_0, e_0, d0 = ground
-        g_om, d1 = excitation
-        omega = float(d1['omega'])
-        return (np.asarray(g_0) + np.asarray(g_om), e_0 + omega,
-                dict(d1, e_0=e_0, e_c=d0.get('e_c'), omega=omega,
-                     e0_terms=d0.get('e0_terms'),
-                     grad_ground_max=float(np.abs(g_0).max()),
-                     grad_omega_max=float(np.abs(g_om).max())))
+        return drpa_state_force(self.ground, self.excited, mol, mf)
 
     def carried(self):
-        """What the refrozen surface is built with besides its halves."""
+        """What the surface's record holds besides its halves (`to_record`):
+        the excited half's state and spin, which `from_record` checks the
+        half read back against."""
         return {'state': self.state, 'spin': self.spin}
+
+    def carried_at(self, mol):
+        """Nothing besides the halves: the refrozen excited half takes the
+        root it followed at `mol` (`surface.followed_root`, whose index there
+        can differ from the one the walk started on) and its spin, and the
+        surface's state and spin are that half's. Passing this surface's
+        state beside it would name the old index and be refused."""
+        return {}
 
     def label(self):
         return f'{self.excited.label()} on E_HF + E_c^dRPA'

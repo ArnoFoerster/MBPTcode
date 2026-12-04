@@ -63,6 +63,9 @@ Checks (path; standard):
     SCF runs are compared), mo_coeff across ranks (bitwise), the cderi slices
     tile naux (exact), PBE0 split_grid True against False (anchored, the same
     energy bar)
+  * the dRPA ground state's E_0^HF on a PBE0 ISDF-K mean field converged
+    over the ranks, `reference_energy` (context): against serial on rank 0's
+    orbitals (reduced, 1e-10 Ha); every rank holds rank 0's (bitwise)
   * the fixture's factors, `separable_factors` in the region (context):
     identical on every rank (bitwise)
   * the space-time GW window's low-memory path: `freq_block` (context),
@@ -222,6 +225,8 @@ from src.Base.declaration import QPStates
 from src.Base.factorization.distributed_df import distributed_df_storage, distributed_mean_field
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.gradients.isdf_mean_field import isdf_jk_with_force
+from src.gradients.reference_mean_field import converged_factory
+from src.SingleReference.LinearResponse.rpa_energy import reference_energy
 from src.Base.utils.grids.grids import gauss_legendre_grid, minimax_time_grid
 from src.Base.utils.parallel.mpi_grid import (
     broadcast, contiguous_block, distributed, grid_comm, lockstep_stats,
@@ -305,10 +310,11 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 #: One hydrogen 0.03 A along y, where a surface fits and differentiates anew.
 WATER_DISPLACED = 'O 0 0 0.1173; H 0 0.7872 -0.4692; H 0 -0.7572 -0.4692'
 #: The whole-array gathers of one composed force on sliced factors: the dRPA
-#: sweep and assembly, then the quasiparticle solve, the Davidson, the BSE
-#: cache and adjoint, the quasiparticle and chi0 adjoints and the excited
-#: assembly, one each; the static W reads the grid tiles and gathers none.
-SLICED_CHAIN_GATHERS = {'X_mo': 7, 'D': 7, 'X_o': 2, 'X_v': 1}
+#: sweep, the Davidson, the BSE cache and adjoint and the ONE nuclear
+#: assembly, which E_c's adjoints ride, one each; the static W, its chi0
+#: adjoint, the quasiparticle solve and its adjoint read the grid tiles and
+#: gather none.
+SLICED_CHAIN_GATHERS = {'X_mo': 4, 'D': 4, 'X_o': 1}
 #: The row fit's tile edge here: water's 444 points in 7 tiles, so every rank
 #: count owns a different set of them and the tiled Cholesky crosses ranks.
 ROW_FIT_BLOCK = 64
@@ -752,6 +758,39 @@ def scf_routes(gate, mol):
             gate.check(d_split < bar_e,
                        f'{label} split_grid True and False agree',
                        f'|dE| = {d_split:.2e} of {bar_e:.2e} Ha')
+
+
+def rpa_reference_routes(gate, mol):
+    """E_0^HF of the dRPA ground state on a Kohn-Sham ISDF-K mean field
+    converged over the ranks: the Hartree-Fock mirror's J and K from the
+    distributed SCF's slices, against the whole fit serially."""
+    gate.section('the dRPA reference energy on a distributed ISDF-K SCF')
+    counts, n_start = separable_ri.resolve_isdf_grid(
+        'G1', 'cc-pvdz', ['H', 'O'], auxbasis='cc-pvdz-ri')
+
+    def build(m):
+        out = isdf_jk_with_force(dft.RKS(m, xc='pbe0'), auxbasis='cc-pvdz-ri',
+                                 counts=counts, n_start=n_start)
+        out.conv_tol, out.conv_tol_grad, out.max_cycle = 1e-11, 1e-8, 100
+        return out
+
+    mf = converged_factory(build, Numerics())(mol)
+    e_ranks = reference_energy(mf)
+    n = gate.distinct(np.atleast_1d(e_ranks))
+    gate.check(n == 1, 'E_0^HF [context]: every rank holds rank 0\'s, bitwise',
+               f'{n} distinct of {gate.size}')
+    with distributed(None):
+        ref = build(mol)
+        ref.mo_coeff = np.array(mf.mo_coeff, copy=True)
+        ref.mo_occ = np.array(mf.mo_occ, copy=True)
+        ref.mo_energy = np.array(mf.mo_energy, copy=True)
+        ref.e_tot, ref.converged = mf.e_tot, True
+        e_serial = reference_energy(ref)
+    gap = abs(e_ranks - e_serial)
+    gate.check(gap < 1e-10, f'E_0^HF [context] over {gate.size} ranks == '
+               'serial on the same orbitals',
+               f'|dE| {gap:.2e} of 1e-10 Ha; E_0^HF - E_KS '
+               f'{e_serial - mf.e_tot:.4e} Ha')
 
 
 def gw_low_memory(gate, mf, mol, F):
@@ -1552,7 +1591,7 @@ def sliced_chain_routes(gate, mol):
         g, e, diags = surface.total_gradient(here, mf_here)           # context
         # the reference's rows, which live as long as its mean field
         ex = surface.excited
-        ex.forward(ex.mol0, ex.mf0)
+        ex.follower.forward(ex.mol0, ex.mf0)
         out[tag] = (np.asarray(g), e, diags, ex)
     pyscf_threads_back(gate, threads)
     g_w, e_w, d_w, _ = out['whole']
@@ -1827,11 +1866,11 @@ def row_fit_chain_routes(gate, mol):
                'row-fit state-pair surface holds no whole factor or fit '
                "array, only this rank's rows of the row fit",
                f'whole {whole}, {nrows} rows objects, faults {faults}')
-    adjoint_faults = [f for held, chain in zip(
-        ledgers, (surface.ground, surface.excited))
-        for f in ledger_faults(held, chain, gate.rank, gate.size,
-                               ROW_FIT_BLOCK)]
-    gate.check(not found and len(ledgers) == 2 and not adjoint_faults,
+    # one assembly: the excited half's, which E_c's adjoints ride
+    adjoint_faults = [f for held, chain in zip(ledgers, (surface.excited,))
+                      for f in ledger_faults(held, chain, gate.rank,
+                                             gate.size, ROW_FIT_BLOCK)]
+    gate.check(not found and len(ledgers) == 1 and not adjoint_faults,
                'row-fit nuclear assemblies form no array of the grid by a '
                'factor\'s, the fit\'s or the test set\'s width, their '
                "ledgers at this rank's tiles",
@@ -2257,6 +2296,7 @@ def main(comm):
         F = region_factors(gate, mf, mol)
 
         scf_routes(gate, mol)
+        rpa_reference_routes(gate, mol)
         gw_low_memory(gate, mf, mol, F)
         static_w(gate, mf, mol, F)
         bse_routes(gate, mf, mol, F)

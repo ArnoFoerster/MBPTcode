@@ -82,6 +82,101 @@ the SCF's PCM potential stays in the Fock matrix every cycle and the solute's
 response to its own added charge enters as a static operator from the
 screened reaction field ΔW, whose diagonal is Duchemin et al.'s Eq. (18).
 
+**The window problem (f_ov and the static update)** — two `Numerics(qp=...)`
+choices, both `'none'` by default (the route as above), turn the diagonal
+equation into the Dyson equation of F[D] + Σc(ω) on a window of F[D]'s
+eigenvectors (`matrix_levels` levels on either side of the gap, occupied ones
+within `matrix_valence` Ha of mid-gap), F the mean field's h + J − K/2.
+`f_ov='rotated'` builds G0, W0, the BSE kernel and the vertex on the orbitals
+that diagonalize F of the mean field's density in the occupied and the
+virtual block (the renormalized-singles reference of Li and Yang,
+[J. Phys. Chem. Lett. 13, 9372 (2022)](https://doi.org/10.1021/acs.jpclett.2c02383)):
+what a Kohn-Sham start leaves is the occupied–virtual block f_ov, which
+replaces Σx − v_xc, and the density gains the singles term
+f_ia/(e_i − e_a). `static_update='dlin'` adds the linearized density of the
+self-energy to D, the one-shot static self-energy; `static_update='dyson'`
+takes D1 = −G1(β⁻) instead, G1 = [(iω + μ) − F_ref − Σc(iω)]⁻¹ solved once on
+the fermionic IR grid (its electron count, which a one-shot G does not
+conserve, is recorded in `out['fov_mode']`). On `mode='casida'` the
+poles are summed at η = 0 (GW, GWGammaInf, PSD; `'dlin'` for GW and
+GWGammaInf); on `'imagfrequency'` and `'space-time'` (GW@RPA) the full
+Σc(μ + iω) matrix is continued element by element by the route's Padé, and
+the three routes agree within their quadrature:
+
+```python
+from pyscf import dft, gto
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW.qp_energy import calc_qp_energy
+
+mol = gto.M(atom='O 0 0 0; H 0 .757 .587; H 0 -.757 .587', basis='cc-pvdz')
+mf = dft.RKS(mol, xc='pbe').density_fit(auxbasis='cc-pvdz-ri').run()
+numerics = Numerics(qp={'f_ov': 'rotated', 'static_update': 'dlin'})
+print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
+                     numerics=numerics))      # HOMO, eV
+```
+
+**The grid subspace (space-time BSE)** — on `mode='space-time'`, GWGammaInf
+with RPA or BSE screening and the BSE-screened GW, `'GW@BSE'`, solve the Casida
+problem in the span of space-time vectors u_P(ia) = φ_i(r) e^{ε_i τ}
+φ_a(r) e^{−ε_a τ} on points of the ISDF grid instead of building χ0(iτ): the
+Riccati equation of the response with tensor-hypercontracted amplitudes
+projected on that span (Pimpel, Morales, Grüneis and Pierce,
+[arXiv:2611.26871](https://arxiv.org/abs/2611.26871)) is the Casida problem
+of the projected blocks. The build costs N⁴ and the solve M³ in the number M
+of vectors kept. The self-energy is the Casida route's on that spectrum, its
+poles summed exactly (no broadening, no continuation); its amplitudes are
+formed in row form on the coefficients of X and Y in the vectors, never
+expanded to the particle-hole space. The grid is
+`numerics.isdf`'s; `numerics.isdf.subspace` sets the vectors per orbital
+(`ratio`, 20 by default: the HOMO and LUMO of octane within 0.05 meV of the
+full problem), the imaginary times (`taus`), the two cuts that drop
+dependent vectors and the precision of the dressed three-index tensor
+(`'double'` or `'single'`) and the exponential-sum nodes of the
+linearized density (`laplace_nodes`); `ratio=None` takes every grid point,
+which on a small molecule spans the particle-hole space and gives the Casida
+route's energies. GW with RPA screening stays on the χ0(iτ) route, and plain `'GW'`
+with `polarizability='BSE'` is refused there (its GW keeps RPA screening on
+every route);
+`out['space_time_route']` names the route taken:
+
+```python
+from pyscf import gto, scf
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW.qp_energy import calc_qp_energy
+
+mol = gto.M(atom='O 0 0 0; H 0 .757 .587; H 0 -.757 .587', basis='cc-pvdz')
+mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-ri').run()
+numerics = Numerics(isdf={'level': 'G2'})
+out = {}
+print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
+                     mode='space-time', numerics=numerics, out=out))  # HOMO, eV
+print(out['space_time_subspace'])   # vectors kept, roots, screening, Z
+```
+
+The window problem of `numerics.qp` (`f_ov` and `static_update='dlin'`, the
+one-shot static self-energy) runs on this route too: the amplitudes on the
+window vectors in row form, and the linearized density with every pole
+denominator written as an exponential sum on the run's pole range (N⁴, no
+amplitude array): the tabulated minimax time grid of at least
+`laplace_nodes` nodes that represents 1/x and 1/x² to 1e-6, the same nodes
+on every machine, positive weights. `static_update='dyson'` is not built
+there. Two route
+keywords make a long run restartable: `subspace_points` (a file the vectors
+are written to, and read from by a later run, rotated into its orbital
+gauge) and `dlin_checkpoint` (a path prefix: the linearized density saves
+its partial sums and resumes from them, with the same nodes):
+
+```python
+numerics = Numerics(isdf={'level': 'G2'},
+                    qp={'f_ov': 'rotated', 'static_update': 'dlin'})
+out = {}
+print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
+                     mode='space-time', numerics=numerics, out=out,
+                     subspace_points='water_points.npz',
+                     dlin_checkpoint='water_dlin'))       # HOMO, eV
+print(out['space_time_subspace']['dlin'])   # nodes, error, cancellation
+```
+
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see

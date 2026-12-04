@@ -194,6 +194,11 @@ def lagrangian_skeleton(mol, mf, closed):
     """(len(closed), natm, 3): each closed Lagrangian's one-electron skeleton,
     Tr[gamma dh] + Tr[M dS] in the AO basis of mf's orbitals
     (`one_electron.one_electron_skeleton`)."""
+    return one_electron_skeleton(mol, mf, *lagrangian_ao_densities(mf, closed))
+
+
+def lagrangian_ao_densities(mf, closed):
+    """([gamma_ao], [M_ao]) of the closed Lagrangians in the AO basis of mf's
+    orbitals, the densities `lagrangian_skeleton` contracts."""
     C = np.asarray(mf.mo_coeff)
-    return one_electron_skeleton(mol, mf, [C @ c.gamma @ C.T for c in closed],
-                                 [C @ c.M @ C.T for c in closed])
+    return [C @ c.gamma @ C.T for c in closed], [C @ c.M @ C.T for c in closed]

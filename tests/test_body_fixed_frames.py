@@ -36,7 +36,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from src.Base.geometry import body_frame
 from src.Base.geometry.body_frame import BodyFrame, aligned_displacement, kabsch_rotation
-from src.Base.numerics.constants import (SCF_DIFFERENTIABLE_GRAD_TOL,
+from src.Base.numerical_flags import collecting
+from src.Base.numerics.constants import (BODY_FRAME_LINEAR_BEND,
+                                         SCF_DIFFERENTIABLE_GRAD_TOL,
                                          SCF_TIGHT_CONV_TOL)
 from src.Base.declaration import Excitation, GroundState, QPStates
 from src.gradients.isdf_mean_field import isdf_jk_with_force
@@ -172,12 +174,116 @@ def test_the_rotation_adjoint_is_its_derivative(planar, where):
     assert np.abs(g - fd).max() < 1e-8
 
 
-def test_a_linear_reference_keeps_the_lab_frame():
+def test_a_linear_reference_turns_with_its_axis():
+    """A linear reference turns its conventions by the smallest rotation of
+    its axis onto the geometry's: the identity at the reference, the rigid
+    rotation itself on the axis, smooth off the line, and its adjoint is its
+    derivative there (a bent geometry, where the twist is determined)."""
     ref = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4], [0.0, 0.0, 2.9]])
     frame = BodyFrame(ref)
+    assert frame.linear and not frame.fixed
+    assert frame.rotation(ref) is None
+    turned = ref @ rotation().T + SHIFT
+    q = frame.rotation(turned)
+    assert np.abs(q @ q.T - np.eye(3)).max() < 1e-14
+    assert abs(np.linalg.det(q) - 1.0) < 1e-14
+    assert np.abs(frame.axis @ q - frame.axis @ rotation().T).max() < 1e-14
+    rng = np.random.default_rng(3)
+    x = turned + 0.05 * rng.normal(size=ref.shape)
+    q_bar = rng.normal(size=(3, 3))
+    g = frame.rotation_adjoint(x, q_bar)
+    h, fd = 1e-5, np.zeros_like(x)
+    for i in range(len(x)):
+        for a in range(3):
+            d = np.zeros_like(x)
+            d[i, a] = h
+            fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
+                        - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+    assert np.abs(g - fd).max() < 1e-8
+    assert np.abs(g.sum(axis=0)).max() < 1e-12
+
+
+#: Four atoms on the z axis, Bohr.
+CHAIN = np.array([[0.0, 0.0, -2.6], [0.0, 0.0, -1.3],
+                  [0.0, 0.0, 1.3], [0.0, 0.0, 2.6]])
+
+
+def bent_chain(ratio, plane=0.0):
+    """CHAIN with its end atoms moved off the line so that its second
+    principal spread is `ratio` of its first, bent in the plane turned by
+    `plane` degrees about z from xz."""
+    x = CHAIN.copy()
+    a = np.radians(plane)
+    x[[0, 3], :2] = 1e-3 * np.array([np.cos(a), np.sin(a)])
+    s = body_frame.principal_spreads(x)
+    x[[0, 3], :2] *= ratio * s[0] / s[1]
+    return x
+
+
+@pytest.mark.parametrize('ratio', [0.0, 1e-5, 2e-3, 5e-3, 3e-2])
+def test_a_nearly_linear_reference_takes_the_axis_frame(ratio):
+    """A walk's minimum on a linear molecule is linear only to its
+    convergence: a reference bent by at most BODY_FRAME_LINEAR_BEND of its
+    length is turned by its axis, and a bent one among them is flagged; a
+    clearly bent one keeps the Kabsch rotation."""
+    ref = bent_chain(ratio)
+    s = body_frame.principal_spreads(ref)
+    assert s[1] == pytest.approx(ratio * s[0], rel=1e-2, abs=1e-14)
+    flags = []
+    with collecting(flags), warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        frame = BodyFrame(ref)
+    assert frame.linear == (ratio <= BODY_FRAME_LINEAR_BEND)
+    assert [f['flag'] for f in flags] == (
+        ['bent_reference_on_axis_frame']
+        if 1e-3 < ratio <= BODY_FRAME_LINEAR_BEND else [])
+    q_bar = np.random.default_rng(5).normal(size=(3, 3))
+    g = frame.rotation_adjoint(ref, q_bar)
+    assert np.all(np.isfinite(g))
+    assert np.abs(g.sum(axis=0)).max() < 1e-12
+
+
+@pytest.mark.parametrize('bend', [1e-3, 1e-4])
+def test_a_nearly_linear_reference_differentiates_where_its_bend_turned(bend):
+    """A reference bent 2e-3, a geometry bent `bend` with the bend plane
+    turned by 90 degrees about the line (a walk's next steps toward a linear
+    minimum): the Kabsch denominator there is about s_1 s_1', 2e-6 and 2e-7 of
+    s_0^2, and refuses below BODY_FRAME_MIN_SPREAD; the axis frame's adjoint
+    is its derivative at both."""
+    ref, x = bent_chain(2e-3), bent_chain(bend, plane=90.0)
+    if bend < 1e-3:
+        with pytest.raises(ValueError, match='nearly. linear'):
+            kabsch_frame(ref).rotation_adjoint(x, np.eye(3))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        frame = BodyFrame(ref)
+    assert frame.linear
+    q_bar = np.random.default_rng(5).normal(size=(3, 3))
+    g = frame.rotation_adjoint(x, q_bar)
+    h, fd = 1e-5, np.zeros_like(x)
+    for i in range(len(x)):
+        for a in range(3):
+            d = np.zeros_like(x)
+            d[i, a] = h
+            fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
+                        - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+    assert np.abs(g - fd).max() < 1e-8
+    assert np.abs(g.sum(axis=0)).max() < 1e-12
+
+
+def kabsch_frame(ref):
+    """A BodyFrame on `ref` held to the Kabsch rotation whatever its bend."""
+    frame = BodyFrame.__new__(BodyFrame)
+    frame.reference = np.array(ref, float)
+    frame.fixed, frame.linear, frame.axis = False, False, None
+    return frame
+
+
+def test_a_single_atom_keeps_the_lab_frame():
+    frame = BodyFrame(np.zeros((1, 3)))
     assert frame.fixed
-    assert frame.rotation(ref @ rotation().T) is None
-    assert not np.any(frame.rotation_adjoint(ref, np.ones((3, 3))))
+    assert frame.rotation(np.ones((1, 3))) is None
+    assert not np.any(frame.rotation_adjoint(np.ones((1, 3)), np.ones((3, 3))))
 
 
 # ------------------------------------------------------------ the surfaces

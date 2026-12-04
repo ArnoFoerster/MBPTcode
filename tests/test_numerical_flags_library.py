@@ -325,8 +325,9 @@ def test_a_followed_root_hands_its_branch_to_the_caller():
     out = {}
     w, z = bracketed_root(np.array([0.1, 0.1]), np.array([-1.0, 1.0]), 0.0,
                           0.0, out=out)
-    assert set(out) == {'labels', 'largest', 'followed', 'flipped', 'no_root',
-                        'z_outside'}
+    assert set(out) == {'labels', 'largest', 'followed', 'flipped', 'switched',
+                        'no_root', 'z_outside'}
+    assert out['switched'] is None
     assert out['no_root'] is False and out['z_outside'] is False
     assert out['flipped'] is False and 0.0 < z <= 1.0
 

@@ -14,7 +14,11 @@ of them on every rank is a cost no rank count divides.
     ranks: each rank holds at most its `contiguous_block` of the slices
     (the tape's and pass 1's) and of the slice adjoints B_p_bar (pass 3),
     and between them the ranks hold every one once; the roots, Z, wc,
-    eps_bar and the adjoints' grid tiles are the serial bits on every rank.
+    eps_bar and the adjoints' grid tiles are the serial bits on every rank;
+    where a set member takes the explicit residues (reduced over the ranks
+    by pair columns), its root and Z and the adjoints are within
+    EXPLICIT_REDUCED_RTOL, every other state's root bitwise, and one rank
+    bitwise throughout.
 """
 import os
 import sys
@@ -48,6 +52,11 @@ WTB_HELD_MAX = 4
 NTAU, NFREQ = 8, 16
 ROWS_BLOCK = 16
 SIZES = [1, 2, 3]
+#: Where a set member takes the explicit residues, its chi0 and the adjoints
+#: it reaches are reduced over the ranks in another order than the serial
+#: sum: 1-2 ulp measured on this water set at 2 and 3 ranks, compared within
+#: 4 ulp. Everything else, and one rank, stays bitwise.
+EXPLICIT_REDUCED_RTOL = 1e-15
 
 
 def synthetic_screening():
@@ -123,10 +132,41 @@ def census(w, seen, comm=None):
     seen['tape'] = held_count(ro['tape'].Bps)
     named = {'w': out[0], 'z': ro['z'], 'eps_bar': out[1],
              'wc': np.stack(ro['tape'].wcs)}
+    # the states on the explicit residues, which reduce chi0 over the ranks
+    seen['explicit'] = [i for i, p in enumerate(w['states'])
+                        if ro['routes'][int(p)] == 'explicit']
     for name, tiles in (('X_bar', out[2]), ('D_bar', out[3])):
         named.update({f'{name}[{t}]': tiles.tile(t).copy()
                       for t in tiles.mine})
     return named
+
+
+def moved_bits(out, serial, rank, size, seen):
+    """The names whose arrays left the serial ones on this rank: bitwise on
+    one rank and for everything the explicit residues do not reach; within
+    EXPLICIT_REDUCED_ULP where a set member takes them, whose chi0 and
+    adjoints are reduced over the ranks (`ColumnRealScreening`)."""
+    explicit = seen.get('explicit') or []
+    moved = []
+    for name, a in out.items():
+        b = serial[name]
+        if a.tobytes() == b.tobytes():
+            continue
+        if size > 1 and explicit:
+            if name in ('w', 'z'):
+                keep = [i for i in range(len(a)) if i not in explicit]
+                if (a[keep].tobytes() == b[keep].tobytes()
+                        and np.allclose(a, b, rtol=EXPLICIT_REDUCED_RTOL,
+                                        atol=0.0)):
+                    continue
+            elif name != 'wc' and np.allclose(
+                    a, b, rtol=EXPLICIT_REDUCED_RTOL,
+                    atol=EXPLICIT_REDUCED_RTOL * float(np.abs(b).max())):
+                continue
+        moved.append(name)
+    if moved:
+        print(size, rank, moved[:6])
+    return moved
 
 
 @pytest.mark.parametrize('size', SIZES)
@@ -148,12 +188,10 @@ def test_no_rank_holds_the_set(water, size, monkeypatch):
                                               comm), size)
     for rank, out in enumerate(ranks):
         start, stop = contiguous_block(n, rank, size)
-        assert seen[rank] == dict.fromkeys(('B_p_bar', 'B_p', 'tape'),
-                                           stop - start), (size, rank,
-                                                           seen[rank])
-        moved = [name for name, a in out.items()
-                 if a.tobytes() != serial[name].tobytes()]
-        assert not moved, (size, rank, moved[:6])
+        held = {k: seen[rank].get(k) for k in ('B_p_bar', 'B_p', 'tape')}
+        assert held == dict.fromkeys(('B_p_bar', 'B_p', 'tape'),
+                                     stop - start), (size, rank, seen[rank])
+        assert not any(moved_bits(out, serial, rank, size, seen[rank]))
     print(f'[info] {size} rank(s): slices held per rank '
           f'{[seen[r]["tape"] for r in range(size)]} of {n}')
 

@@ -43,11 +43,12 @@ not contain the reference roots -- a step too large, or too few roots solved
 
 Atomic units: dipoles in e Bohr, q in Bohr sqrt(m_e).
 """
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
+from src.Base.utils.finite_difference import central_difference
 from src.Base.numerics.constants import (HT_DEGENERACY_WINDOW, HT_FD_STEP, HT_PHASE_FLOOR,
                                          ROOT_FOLLOW_WEIGHT_MIN)
 from src.gradients.state_identity import transported_overlap
@@ -170,7 +171,7 @@ def dipole_derivative(dipole_at, state, reference, step=HT_FD_STEP,
                     for m in runner(dipole_at, mols)])
     mu0, plus, minus = mus[0], mus[1::2], mus[2::2]
     dq = step / np.sqrt(np.asarray(state.omega, float))
-    slope = (plus - minus) / (2.0 * dq[:, None])
+    slope = central_difference(plus, minus, dq[:, None])
     odd = np.linalg.norm(plus - minus, axis=1)
     even = np.linalg.norm(plus + minus - 2.0 * mu0, axis=1)
     floor = HT_PHASE_FLOOR * float(np.abs(mus).max())
@@ -183,13 +184,14 @@ def dipole_derivative(dipole_at, state, reference, step=HT_FD_STEP,
     if getattr(dipole_at, 'phase_tracked', False):
         bad = np.array([], int)
     if bad.size:
-        warnings.warn(f'dipole_derivative: along modes {bad.tolist()} the '
-                      f'dipole changes mostly evenly in the step (|even| '
-                      f'{np.round(even[bad], 8).tolist()} > |odd| '
-                      f'{np.round(odd[bad], 8).tolist()} e Bohr), or a '
-                      f'displaced dipole points against mu0: a phase flip '
-                      f'between the displaced solves, or a dipole far from '
-                      f'linear over the step', TransitionDipolePhase)
+        flag('transition_dipole_phase',
+             f'dipole_derivative: along modes {bad.tolist()} the '
+             f'dipole changes mostly evenly in the step (|even| '
+             f'{np.round(even[bad], 8).tolist()} > |odd| '
+             f'{np.round(odd[bad], 8).tolist()} e Bohr), or a '
+             f'displaced dipole points against mu0: a phase flip '
+             f'between the displaced solves, or a dipole far from '
+             f'linear over the step', TransitionDipolePhase, stacklevel=1)
     return TransitionDipole(mu0, slope, reference,
                             tuple(int(k) for k in bad))
 

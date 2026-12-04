@@ -110,8 +110,8 @@ def test_mean_field_addend_is_the_same_bits_at_every_rank_count(monkeypatch):
     seen = {}
     own = tcf.mean_field_skeleton_force
 
-    def recorded(m):
-        out = own(m)
+    def recorded(m, numerics=None):
+        out = own(m, numerics)
         comm = current_comm()
         seen.setdefault(1 if comm is None else comm.Get_size(), []).append(out.copy())
         return out

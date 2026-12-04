@@ -172,9 +172,12 @@ class SlicedFactors:
         if D is None or D is self:
             return self.D
         if isinstance(D, SlicedFactors):
-            raise ValueError('a Coulomb factor beside sliced factors is their '
-                             'own or a whole array on their grid, not other '
-                             'sliced factors')
+            if (D.npts != self.npts or D.rows != self.rows
+                    or D.comm.Get_size() != self.comm.Get_size()):
+                raise ValueError('a Coulomb factor beside sliced factors is '
+                                 'their own, another gauge on the same rows, '
+                                 'or a whole array on their grid')
+            return D.D
         D = np.asarray(D)
         if D.ndim != 2 or D.shape[0] != self.npts:
             raise ValueError(f'a whole D beside sliced factors has '
@@ -197,6 +200,27 @@ class SlicedFactors:
     def gather(self, name):
         """The whole 'X_mo', 'D' or 'X_ao', (M, ncol): one collective."""
         return self._gathered(name, getattr(self, name))
+
+    def rows_of(self, name, r0, r1):
+        """Rows [r0, r1) of the whole 'X_mo', 'D' or 'X_ao' on every rank,
+        (r1 - r0, ncol): each owner's rows moved verbatim, so the result is
+        the whole array's rows bit for bit and nothing else crosses. A
+        collective: every rank asks for the same range."""
+        size = self.comm.Get_size()
+        r0, r1 = int(r0), int(r1)
+        mine = getattr(self, name)
+        out = np.empty((r1 - r0, mine.shape[1]))
+        ranges = []
+        for r in range(size):
+            b0, b1 = contiguous_block(self.npts, r, size)
+            lo, hi = max(b0, r0), min(b1, r1)
+            ranges.append([(lo - r0, hi - r0)] if hi > lo else [])
+        a0, a1 = self.rows
+        lo, hi = max(a0, r0), min(a1, r1)
+        if hi > lo:
+            out[lo - r0:hi - r0] = mine[lo - a0:hi - a0]
+        allgather_ranges(out, ranges, self.comm)
+        return out
 
     def gather_columns(self, name, columns, label):
         """`columns` of the whole `name`, C-contiguous, counted as `label`:
@@ -499,7 +523,7 @@ class GridTileRows:
             if t in self.offsets:
                 view[...] = self.tile(t)
             if self.comm is not None:
-                broadcast_rows(view, t % self.size, self.comm)
+                broadcast_rows(view, t % self.size, self.comm, reused=True)
             yield t, view
 
     def sweep(self, items, start, step, finish, item_bytes):

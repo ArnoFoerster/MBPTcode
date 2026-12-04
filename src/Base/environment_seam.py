@@ -70,9 +70,11 @@ class Environment(Protocol):
         This environment around the atoms of `mol` (a cavity moves with them).
         """
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         """
-        The converged mean field of `mol` in this environment, built with `scf_factory`.
+        The converged mean field of `mol` in this environment, built with
+        `scf_factory`, on the run's `numerics` (the settings that act on the
+        SCF: its prelude thresholds, the layout's shared eigensolves).
         """
 
     def aux_kernel(self, auxmol):
@@ -139,7 +141,7 @@ class NoEnvironment:
     def for_geometry(self, mol):
         return self
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         return scf_factory(mol)
 
     def aux_kernel(self, auxmol):

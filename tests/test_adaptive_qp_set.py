@@ -170,7 +170,7 @@ def test_an_unstable_window_bse_selects_on_tamm_dancoff_weights(system):
         man = StateManifold(ch, states=TARGETS)
         out.append((man, man.evaluate(mol, mf)))
     (_, ev0), (man, ev) = out
-    record = man.driven.selection_record()
+    record = man.driven.selection.selection_record()
     triplet = record['window_bse']['triplet']
     assert triplet['tda_fallback'] and triplet['weights'] == 'tda'
     assert triplet['not_positive_definite'] == 'A - B'
@@ -188,7 +188,7 @@ def test_the_selection_leaves_holes(selected, system):
     part = man.driven.resolved.qp_partition
     assert part is not None and part.candidates == tuple(system['window'])
     assert 0 < len(part.holes) < len(part.candidates)
-    record = man.driven.selection_record()
+    record = man.driven.selection.selection_record()
     assert record['verified'] and record['fell_back'] is None
     # Hartree-Fock's window BSE is stable: the full weights
     assert not any(v['tda_fallback'] for v in record['window_bse'].values())
@@ -196,7 +196,7 @@ def test_the_selection_leaves_holes(selected, system):
 
 def test_adaptive_is_within_its_budget_of_admitted(selected, admitted):
     (man, ev), (_, ev0) = selected, admitted
-    record = man.driven.selection_record()
+    record = man.driven.selection.selection_record()
     for row in record['targets']:
         key = (row['spin'], row['root'])
         actual = abs(ev.omega[key] - ev0.omega[key]) * HARTREE_TO_EV * 1e3
@@ -317,7 +317,7 @@ def test_partition_is_frozen_over_the_walk_and_selected_again_by_refreeze(
     assert calls, 'refreeze carried the partition instead of selecting'
     again = fresh.resolved.qp_partition
     assert again is not part and again.candidates == part.candidates
-    record = fresh.selection_record()
+    record = fresh.selection.selection_record()
     assert record['verified']
     for p, d in record['holes_detail'].items():
         assert abs(d['delta_eV']) + d['u_eV'] <= ADAPTIVE_HOLE_MAX_EV, (p, d)
@@ -363,7 +363,7 @@ def test_refreeze_is_grow_only(system, selected):
     assert growth == {'carried': list(floor.explicit),
                       'added': sorted(set(explicit1) - set(floor.explicit)),
                       'not_explicit': []}
-    record = first.selection_record()
+    record = first.selection.selection_record()
     assert record['refreeze_growth'] == growth
     assert record['why'][x] == 'carried'
     assert record['verified']
@@ -482,7 +482,7 @@ def test_the_entry_point_selects_and_refuses_the_reference(system):
         potential_energy_surface(
             mol, rhf_df_jkfit, ground_state=GroundState('rpa', 'hf'),
             excitation=Excitation('singlet'), chi0='dense-qb',
-            factorization='df', qp_states=adaptive(), mf=mf)
+            factorization='df', qp_states=adaptive(), mf=mf, numerics=Numerics())
 
 
 def test_the_hole_cap_solves_a_hole_no_target_reaches():
@@ -510,7 +510,7 @@ def test_the_hole_cap_solves_a_hole_no_target_reaches():
     man = StateManifold(ch, states=TARGETS)
     man.evaluate(mol, mf)
     part = man.driven.resolved.qp_partition
-    record = man.driven.selection_record()
+    record = man.driven.selection.selection_record()
     assert THIO_PI in part.explicit and THIO_PI not in part.holes
     assert THIO_PI in record['hole_cap']['kept_explicit']
     assert record['why'][THIO_PI]['reason'] == 'hole_cap'

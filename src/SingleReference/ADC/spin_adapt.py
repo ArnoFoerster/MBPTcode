@@ -40,6 +40,7 @@ from scipy import sparse
 
 from src.SingleReference.ADC import base  # module import: base.py imports this file
 from src.SingleReference.ADC.adc_utils import NoccCache
+from src.Base.numerics.constants import SPIN_ADAPT_S2_TOL
 
 
 # =====================================================================
@@ -111,7 +112,6 @@ def apply_S2(det, norb_spatial):
 # =====================================================================
 
 _S2_DOUBLET = 0.75
-_S2_TOL = 1e-8
 
 # per class: (target Fock Sz of the kept sector, ops builder)
 def _class_ops(cls, cfg):
@@ -275,7 +275,7 @@ def build_class_T(solver, nocc, cls, memoize=True):
                         S2[r, s_col] += signs[sub[r]] * coef * signs[sub[s_col]]
             assert np.max(np.abs(S2 - S2.T)) < 1e-10, "S^2 not symmetric"
             w, v = np.linalg.eigh(S2)
-            keep = np.where(np.abs(w - _S2_DOUBLET) < _S2_TOL)[0]
+            keep = np.where(np.abs(w - _S2_DOUBLET) < SPIN_ADAPT_S2_TOL)[0]
             # every eigenvalue must be a valid S(S+1)
             valid = [0.75, 3.75, 8.75, 15.75]
             assert all(min(abs(x - t) for t in valid) < 1e-8 for x in w), \
@@ -477,15 +477,15 @@ class ADCSolverCSF(NoccCache):
         H[off2:nH, off2:nH] += self._C1st_csf(nocc, '2p1h')
         return H
 
-    def solve(self, nocc, static_correction=None, threshold=5000):
+    def solve(self, nocc, static_correction=None):
         """Dense-diagonalization solve in the CSF basis; same return
         convention as ADCSolver.solve (each physical pole ONCE, not twice).
 
-        `threshold` distributes the dense solve as on the Dyson route: the CSF
-        supermatrix is the same object, so it goes to the same backend
+        The dense solve distributes as on the Dyson route: the CSF supermatrix
+        is the same object, so it goes to the same backend
         (`eigh_symmetric`)."""
         H = self.build_supermatrix(nocc, static_correction=static_correction)
-        eGF, Reigv, _ = eigh_symmetric(H, threshold=threshold)
+        eGF, Reigv, _ = eigh_symmetric(H)
         if Reigv is None:
             return eGF, None, None      # not this rank's eigenvectors
         Z = np.sum(Reigv[:self.norb, :] ** 2, axis=0)

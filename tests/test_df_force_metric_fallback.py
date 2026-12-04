@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 import numpy as np
 from pyscf import gto, scf
 
-from src.Base.factorization.distributed_df import correlation_metric_mode
+from src.Base.factorization.distributed_df import auxmol_metric_mode
 from src.Base.numerics.numerics import Numerics
 from src.gradients import df_correlation_force as dcf
 from src.gradients import df_correlation_force_tiled as dcft
@@ -54,10 +54,10 @@ def test_the_planted_set_takes_the_eigen_replacement_and_a_regular_one_does_not(
     from pyscf import df
     mol = _mol(np.array([a[1] for a in ATOM]) * 1.8897261246)
     planted = df.addons.make_auxmol(mol, AUX)
-    assert correlation_metric_mode(planted) == 'eig'
+    assert auxmol_metric_mode(planted) == 'eig'
     V, X = dcf.whitening(planted)
     assert X.shape[0] < V.shape[0]
-    assert correlation_metric_mode(df.addons.make_auxmol(mol, 'cc-pvdz-ri')) == 'cd'
+    assert auxmol_metric_mode(df.addons.make_auxmol(mol, 'cc-pvdz-ri')) == 'cd'
 
 
 def test_the_force_on_a_dependent_auxiliary_set_is_finite_and_the_energys_slope():

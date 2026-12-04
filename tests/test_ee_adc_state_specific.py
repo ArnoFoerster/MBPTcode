@@ -63,6 +63,7 @@ from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.ADC.eeADC import (ee_density, ee_fold, ee_ri_density,
                                            ee_ri_fold, ee_state_specific)
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
+from src.Base.numerics.numerics import Numerics
 from tests.adc_common import H2CO, WATER_C2V, check, df_rhf_converged, ee_numerics
 from tests.pins import RECORDING_BLAS, matches
 
@@ -202,7 +203,7 @@ def toluene(atom, basis):
     mol = gto.M(atom=atom, basis=basis, verbose=0)
     env = SolventScreening(mol, solvent='toluene')
 
-    return mol, env, env.mean_field(mol, df_rhf_converged)
+    return mol, env, env.mean_field(mol, df_rhf_converged, Numerics())
 
 
 def check_energy_formula():

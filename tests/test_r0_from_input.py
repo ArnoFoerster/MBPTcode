@@ -23,7 +23,7 @@ from src.photophysics.stages import ground_minimum, run_tadf
 from tests.photophysics_cases import declaration, run_in
 
 INPUT = ('--r0', 'input')
-PADE = ('--residues', 'pade', '--qp-states', 'admitted')
+PADE = ('--residues', 'pade', '--qp-states', 'admitted', '--no-qp-hamiltonian')
 
 
 def test_the_input_r0_is_recorded_with_no_scf(tmp_path):

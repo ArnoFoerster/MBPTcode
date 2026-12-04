@@ -66,7 +66,7 @@ class CompositeEnvironment:
         """The same environment: neither fixed charges nor fixed sites ride the atoms."""
         return self
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         """The converged mean field of `mol` in the permanent field of the charges.
 
         Chained rather than picked: the sites see a factory that already
@@ -75,7 +75,8 @@ class CompositeEnvironment:
         of replacing them.
         """
         return self.sites.mean_field(
-            mol, lambda m: self.charges.mean_field(m, scf_factory))
+            mol, lambda m: self.charges.mean_field(m, scf_factory, numerics),
+            numerics)
 
     def aux_kernel(self, auxmol):
         """The members' vtilde_PQ summed, or None when nothing responds.
@@ -245,10 +246,10 @@ class ContinuumWithSites:
             return self
         return ContinuumWithSites(continuum, self.sites)
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         """The continuum's ground state on the enclosing cavity; the sites are
         post-SCF."""
-        return self.continuum.mean_field(mol, scf_factory)
+        return self.continuum.mean_field(mol, scf_factory, numerics)
 
     def coupling(self):
         """(G, M): the dipole potentials on the surface and the sites' response

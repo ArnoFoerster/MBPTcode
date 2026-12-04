@@ -143,8 +143,8 @@ def check_a_continuum_reaches_the_diagonal_and_the_kernel(mol, mf_gas, nocc):
     eps_static opens the roots (the frozen-polarization half), the response at
     eps_inf then moves them by the same amount through the two factorizations."""
     env = SolventScreening(mol, solvent='water')
-    frozen = env.mean_field(mol, factory)
-    solvated = env.mean_field(mol, factory)
+    frozen = env.mean_field(mol, factory, Numerics())
+    solvated = env.mean_field(mol, factory, Numerics())
     attach_environment(solvated, env)
     om_gas = np.sort(solve_bse_df(mf_gas, mol, nocc, numerics=Numerics(bse={'nroots': NROOTS}), probe=False)[0])
     om_0, _, _, info_0 = solve_bse_df(frozen, mol, nocc, numerics=Numerics(bse={'nroots': NROOTS}),

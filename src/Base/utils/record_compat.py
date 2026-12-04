@@ -18,7 +18,7 @@ would have written the same run.
       NUMERICS_RETIRED          fields that are no declaration of their own,
                                 at the one value every object held
                                 (`without_retired`; another value refuses)
-      IDENTITY_AT_DEFAULT_OMITTED, IDENTITY_OMITTED_AT
+      IDENTITY_AT_DEFAULT_OMITTED, IDENTITY_OMITTED_AT, IDENTITY_DROPPED_AT
                                 fields an identity leaves out at their
                                 default, or at one named value
     photophysics stamps (`store.stamp_as_read`, `stages.Stamps`)
@@ -33,14 +33,15 @@ would have written the same run.
     the code stamp
       same_code                 a full commit of the old form
 """
-from src.Base.numerics.constants import ISDF_DUCHEMIN_BLASE, XC_GRID_LEVEL_UNRECORDED
+from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, QP_OFFDIAGONAL_ETA,
+                                         XC_GRID_LEVEL_UNRECORDED)
 
 # ------------------------------------------------------------------ Numerics
 #: Sections added after records and identities were first written: a record
 #: without one reads its defaults, and one at its defaults leaves the identity
 #: what it was before the section existed.
 NUMERICS_LATER_SECTIONS = ('evgw', 'qsgw', 'imagfreq', 'gwdensity', 'adc', 'properties',
-                           'downfolding')
+                           'downfolding', 'ucc')
 
 #: Later sections whose default is not what a record written without them was
 #: computed with: such a record reads these values, the rest at the defaults.
@@ -49,8 +50,28 @@ NUMERICS_UNRECORDED_SECTIONS = {'properties': {'soc_two_electron': 'somf'}}
 
 #: (section, field) -> the value of a record that names none: the scf
 #: section's xc_grid is pyscf's default, which every mean field was built on
-#: until the field existed.
-NUMERICS_ABSENT = {('scf', 'xc_grid'): XC_GRID_LEVEL_UNRECORDED}
+#: until the field existed; its prelude_tol is None, the gas SCF before a
+#: continuum's converged to the mean field's own thresholds; the qp section's
+#: off-diagonal window is off, at the default broadening; its curve_core is
+#: None, every probe a knot of the outside curve; and its quasiparticle
+#: scheme is the diagonal one D on the explicit residues, the defaults before
+#: A_sw was: a record without the switched pairs, the quasiparticle
+#: Hamiltonian or a residue route was written with none of them.
+NUMERICS_ABSENT = {('scf', 'xc_grid'): XC_GRID_LEVEL_UNRECORDED,
+                   ('scf', 'prelude_tol'): None,
+                   ('qp', 'offdiagonal'): None,
+                   ('qp', 'offdiagonal_eta'): QP_OFFDIAGONAL_ETA,
+                   ('qp', 'beyond_reach'): 'explicit',
+                   ('qp', 'curve_core'): None,
+                   ('qp', 'switch'): None,
+                   ('qp', 'hamiltonian'): False,
+                   ('qp', 'residue_route'): 'explicit'}
+
+#: A Numerics section decoded from a record whole (`record_io`), by its class
+#: name: the fields its record lacks read as `NUMERICS_ABSENT` says, the qp
+#: section's quasiparticle scheme among them, not at today's defaults.
+DATACLASS_ABSENT = {'QPNumerics': {name: value for (section, name), value
+                                   in NUMERICS_ABSENT.items() if section == 'qp'}}
 
 #: Fields that are no declaration of their own, with the one value every
 #: object holds and the identity is hashed at; a record naming one at that
@@ -62,13 +83,30 @@ NUMERICS_RETIRED = (('scf', 'cphf_tol', 1e-9), ('scf', 'cphf_max_cycle', 100),
 #: Fields left out of the identity at their default: an identity without one
 #: is the identity at that default.
 IDENTITY_AT_DEFAULT_OMITTED = (('isdf', 'test_set'), ('isdf', 'pivot_points'),
+                               ('isdf', 'subspace'),
                                ('solvent', 'loop_force_fraction'),
-                               ('scf', 'test_set'), ('scf', 'pivot_points'))
+                               ('solvent', 'loop_multi_start'),
+                               ('solvent', 'loop_start_spread'),
+                               ('scf', 'test_set'), ('scf', 'pivot_points'),
+                               ('qp', 'offdiagonal'), ('qp', 'offdiagonal_eta'),
+                               ('qp', 'beyond_reach'),
+                               ('qp', 'sop_refit_z_min'),
+                               ('qp', 'f_ov'), ('qp', 'static_update'),
+                               ('qp', 'matrix_levels'), ('qp', 'matrix_valence'))
 
 #: (section, field, value): left out of the identity at that value, as the
 #: field's absence was before it existed (the Duchemin-Blase fit of a named
 #: grid).
 IDENTITY_OMITTED_AT = (('isdf', 'test_set', ISDF_DUCHEMIN_BLASE),)
+
+#: (section, field, value): dropped from the identity at that value, the
+#: value every run had before the field existed, so its identity is the one
+#: written then (a gas SCF before a continuum's converged in full).
+#: The qp section's switched pairs off (None) are dropped as they were while
+#: that was the default, so an identity written then is the same now that the
+#: default is QP_SWITCH, and one with the pairs on keeps naming them.
+IDENTITY_DROPPED_AT = (('scf', 'prelude_tol', None), ('qp', 'switch', None),
+                       ('qp', 'curve_core', None))
 
 
 def without_retired(values):
@@ -107,9 +145,14 @@ def numerics_sections_as_read(record, sections):
 #: A stage stamp's field -> the value its absence means: it is written only
 #: away from that value. r0: R0 walked; properties: every property;
 #: solvent_scheme: not scheme B (the environment tells gas and scheme A
-#: apart); an scf section's own fit (test_set, pivot_points): undeclared.
+#: apart); an scf section's own fit (test_set, pivot_points): undeclared;
+#: vert_derivatives: the vertical stage withholds R0's derivatives (a vert
+#: record from before the policy holds them, which no rate reads).
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
-                      'test_set': None, 'pivot_points': None}
+                      'test_set': None, 'pivot_points': None,
+                      'ground_state': None, 't1_start': 's1',
+                      'realization': 'isdf', 'hold_point_group': False,
+                      't1_far_start': None, 'vert_derivatives': False}
 
 
 def stamp_unless(stamp, name, value):
@@ -138,17 +181,21 @@ def retired_dropped(tree):
 
 # --------------------------------------------------- the frozen factorization
 #: What a factorization record written before a field existed reads it as:
-#: the Duchemin-Blase fit on the grid's own points.
-FACTORIZATION_ABSENT = {'test_set': ISDF_DUCHEMIN_BLASE, 'pivot_points': None}
+#: the Duchemin-Blase fit on the grid's own points, on a count that did not
+#: grow.
+FACTORIZATION_ABSENT = {'test_set': ISDF_DUCHEMIN_BLASE, 'pivot_points': None,
+                        'pivots_grown': None, 'runtime_radii': False}
 
 
 # ------------------------------------------------ the solvated driver's record
 #: The settings a solvated record may lack, and the value a record that lacks
 #: one was made with: the cavity every run used before it was a setting is
-#: Bondi radii scaled by 1.2.
+#: Bondi radii scaled by 1.2; one without walk_start walked S1 and T1 from
+#: the S0 minimum; one without ground stood on the reference's own energy.
 SOLVATED_ABSENT = dict(outside_scissor=None, residues=None, xc_grid=None,
                        isdf_test_set=None, pivot_points=None, cavity='bondi-1.2',
-                       spin_scaling=None, solvent_arm=None, loop_tolerance='fixed')
+                       spin_scaling=None, solvent_arm=None, loop_tolerance='fixed',
+                       loop_starts='single', walk_start=None, ground=None)
 
 
 def solvated_absent(rec, key):

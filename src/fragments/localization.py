@@ -45,7 +45,10 @@ from scipy.optimize import linear_sum_assignment
 from scipy.sparse.linalg import LinearOperator, minres
 
 from src.Base.numerics.constants import (FRAGMENT_PM_CONV_TOL, FRAGMENT_PM_CONV_TOL_GRAD,
-                                         FRAGMENT_PM_POLISH_MAX,
+                                         FRAGMENT_PM_MAX_CYCLE, FRAGMENT_PM_POLISH_MAX,
+                                         FRAGMENT_PM_POLISH_MINRES_MAX_ITER,
+                                         FRAGMENT_PM_POLISH_MINRES_RTOL,
+                                         FRAGMENT_PM_POLISH_RCOND, FRAGMENT_PM_POLISH_STEPS,
                                          LOCALIZED_ASSIGNMENT_FLOOR)
 from src.Base.numerical_flags import flag
 from src.Base.pyscf.pyscf_interface import fock_mo
@@ -140,7 +143,7 @@ def _localize(mol, orbitals, pops, start=None, conv_tol=FRAGMENT_PM_CONV_TOL):
     pm.exponent = 2
     pm.conv_tol = conv_tol
     pm.conv_tol_grad = FRAGMENT_PM_CONV_TOL_GRAD
-    pm.max_cycle = 500
+    pm.max_cycle = FRAGMENT_PM_MAX_CYCLE
     pm.verbose = 0
     if start is None:
         pm.init_guess = 'atomic'
@@ -159,7 +162,7 @@ class LocalizationStepNotConverged(RuntimeWarning):
     iterate taken as the step)."""
 
 
-def _newton_polish(pm, c_loc, tol=FRAGMENT_PM_CONV_TOL_GRAD, maxiter=8):
+def _newton_polish(pm, c_loc, tol=FRAGMENT_PM_CONV_TOL_GRAD, maxiter=FRAGMENT_PM_POLISH_STEPS):
     """Newton steps on the PM functional from a converged `c_loc`.
 
     pyscf's second-order solver stops on a joint criterion and leaves a
@@ -180,10 +183,11 @@ def _newton_polish(pm, c_loc, tol=FRAGMENT_PM_CONV_TOL_GRAD, maxiter=8):
             break
         if npar <= FRAGMENT_PM_POLISH_MAX:
             h = np.array([h_op(e) for e in np.eye(npar)]).T
-            x = np.linalg.lstsq(0.5 * (h + h.T), -g, rcond=1e-12)[0]
+            x = np.linalg.lstsq(0.5 * (h + h.T), -g, rcond=FRAGMENT_PM_POLISH_RCOND)[0]
         else:
             op = LinearOperator((npar, npar), matvec=h_op, dtype=float)
-            x, info = minres(op, -g, rtol=1e-6, maxiter=500)
+            x, info = minres(op, -g, rtol=FRAGMENT_PM_POLISH_MINRES_RTOL,
+                             maxiter=FRAGMENT_PM_POLISH_MINRES_MAX_ITER)
             if info != 0:
                 # the step is MINRES's last iterate; the Newton goes on, and
                 # the stationarity it ends at is reported (`pm_gradient`)

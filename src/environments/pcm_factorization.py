@@ -32,11 +32,14 @@ the tiles (`owned_blocks`, as the force does), so it holds one tile at a time
 and the integrals cost about 1 / n of a cycle. The tiles depend on the cavity
 and the basis alone (PCM_CAVITY_BLOCK_GB, libcint's index bound; a cavity past
 one tile is cut into at least PCM_CAVITY_MIN_TILES), and the reaction-field
-matrix is added tile by tile in tile order (`ordered_sum`; over ranks on element
-slices, `ordered_sliced_sum`), so the result is the
-same bits at every rank count. Every rank enters both calls
-at the same point of the loop there, which is what the reduction needs;
-outside that block the tiles run replicated.
+matrix is added tile by tile in tile order onto a running sum (over ranks on
+element slices, a window of tiles at a time, `ordered_sliced_fold`), so the
+result is the same bits at every rank count and no rank holds more than a
+window's (nao, nao) terms. Every rank enters both calls
+at the same point of the loop there, which is what the reduction needs; the
+solvation loop's medium (`reaction_field.ContinuumField`) attaches the
+region's communicator around its own calls for the same reason. Elsewhere the
+tiles run replicated.
 
 A rank keeps the tiles it evaluates, up to PCM_CAVITY_CACHE_GB, for as long as
 the cavity and the basis are the ones they were evaluated at: every SCF cycle
@@ -50,7 +53,8 @@ import scipy.linalg
 from src.Base.environment_seam import cavity_comm
 from src.Base.numerics.constants import (BYTES_PER_GB, PCM_CAVITY_BLOCK_GB, PCM_CAVITY_CACHE_GB,
                                          PCM_CAVITY_MIN_TILES)
-from src.Base.utils.parallel.mpi_grid import ordered_sliced_sum, ordered_sum, reduce_sum
+from src.Base.utils.parallel.memory import fits
+from src.Base.utils.parallel.mpi_grid import ordered_sliced_fold, reduce_sum
 from src.environments.pcm_derivatives import (cavity_blocks, cavity_cintopt, cavity_integrals,
                                               owned_blocks)
 
@@ -192,24 +196,45 @@ def _get_v(self, dms):
 def _get_vmat(self, q):
     """pyscf's `PCM._get_vmat` (the charges' potential on the basis,
     (nset, nao, nao)): each tile's term, added onto zero in tile order over
-    all ranks' tiles (`ordered_sum`, `ordered_sliced_sum`), which with one
-    tile is pyscf's bits."""
+    all ranks' tiles, which with one tile is pyscf's bits.
+
+    The terms are folded into the sum as they are made, a window of tiles at
+    a time (`ordered_sliced_fold`; serially a running sum), never held
+    together: a term is (nset, nao, nao) whatever the tile's width, and a
+    large basis cuts the cavity into thousands of tiles (`cavity_tiles`)."""
     nao = self.mol.nao
     ngrids = self.surface['grid_coords'].shape[0]
     q = q.reshape(-1, ngrids)
     tiles, comm = _cavity_share(self, nao)
-    terms = []
-    for index, (p0, p1), v_nj in _cavity_integrals(self, tiles):
-        terms.append((index, np.stack([-np.einsum('ijL,L->ij', v_nj, q[i, p0:p1])
-                                       for i in range(q.shape[0])])))
     shape = (q.shape[0], nao, nao)
+
+    def term(p0, p1, v_nj):
+        return np.stack([-np.einsum('ijL,L->ij', v_nj, q[i, p0:p1])
+                         for i in range(q.shape[0])])
+    made = _cavity_integrals(self, tiles)
     if comm is None:
-        return ordered_sum(terms, comm, shape=shape, onto=np.zeros(shape))
-    # over ranks each rank receives a slice of every tile's term, not every
-    # term whole: the same additions in tile order onto zero
+        total = np.zeros(shape)
+        for _, (p0, p1), v_nj in made:
+            total += term(p0, p1, v_nj)
+        return total
+    size = comm.Get_size()
     ntiles = len(cavity_tiles(nao, ngrids))
-    owners = [k % comm.Get_size() for k in range(ntiles)]       # `owned_blocks`
-    return ordered_sliced_sum(dict(terms), owners, comm, np.zeros(shape))
+    owners = [k % size for k in range(ntiles)]                  # `owned_blocks`
+    # a window of `per` tiles a rank: what a rank holds at once is that many
+    # terms, its slices of the window's and its share of the running sum
+    per = fits(PCM_CAVITY_BLOCK_GB, 3.0 * 8 * np.prod(shape, dtype=float))
+    step = per * size
+
+    def windows():
+        for k0 in range(0, ntiles, step):
+            k1 = min(k0 + step, ntiles)
+            terms = {}
+            for _ in range(sum(1 for k in range(k0, k1)
+                               if owners[k] == comm.Get_rank())):
+                index, (p0, p1), v_nj = next(made)
+                terms[index - k0] = term(p0, p1, v_nj)
+            yield terms, owners[k0:k1]
+    return ordered_sliced_fold(windows(), comm, np.zeros(shape))
 
 
 def tile_cavity(with_solvent):

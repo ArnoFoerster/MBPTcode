@@ -9,7 +9,7 @@ layout, its row fit's pins, its gather counts) names that one (`duchemin_blase`,
 DUCHEMIN_BLASE_FIT).
 """
 from src.gradients.rpa.chain_settings import with_setting
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.factorization.separable_ri import resolve_isdf_grid
 
 #: The validated level tests run on.
@@ -47,6 +47,18 @@ def g1_numerics(obj, numerics=None):
 
 #: Keywords that already name the grid or hand in a built factorization.
 GRID_KEYWORDS = ('counts', 'grid_accuracy', 'radii', 'factors', 'factorization')
+
+
+
+def g1_numerics_d(obj, numerics=None, residue_route='explicit'):
+    """`g1_numerics` on the diagonal quasiparticle scheme D (QP_SCHEME_D) and
+    the residue route `residue_route`: what a test whose numbers stand on D
+    names, the default scheme being A_sw."""
+    numerics = g1_numerics(obj, numerics)
+    for field, value in (('qp.residue_route', residue_route),
+                         *((f'qp.{k}', v) for k, v in QP_SCHEME_D.items())):
+        numerics = with_setting(numerics, field, value)
+    return numerics
 
 
 def g1_kw(obj, kw):

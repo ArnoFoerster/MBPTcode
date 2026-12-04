@@ -340,9 +340,16 @@ def test_charged_excitation_charge_change_rejects_other_values():
 
 
 def test_qp_states_kind_rejects_unknown_value():
-    QPStates(kind='frontier')
+    QPStates(kind='valence')
     with pytest.raises(ValueError, match='kind'):
         QPStates(kind='core')
+
+
+def test_the_frontier_set_is_retired():
+    with pytest.raises(ValueError, match='retired'):
+        QPStates(kind='frontier')
+    with pytest.raises(ValueError, match='retired'):
+        QPStates(kind='frontier', half_width=3)
 
 
 def test_qp_states_threshold_rejects_unknown_value():
@@ -352,9 +359,9 @@ def test_qp_states_threshold_rejects_unknown_value():
 
 
 def test_qp_states_half_width_rejects_below_one():
-    QPStates(kind='frontier', half_width=1)
+    QPStates(kind='admitted', half_width=1)
     with pytest.raises(ValueError, match='half_width'):
-        QPStates(kind='frontier', half_width=0)
+        QPStates(kind='admitted', half_width=0)
 
 
 def test_qp_states_extra_virtuals_rejects_negative():

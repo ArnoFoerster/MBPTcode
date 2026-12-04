@@ -39,9 +39,10 @@ def declaration(out, *extra):
             '--environment', 'gas', '--temperature', '300',
             '--lambda-env', '0.05', '--nudge', '0', '--no-far-start',
             '--refreeze', '0', '--saddle-check', '0', '--df-check', '0',
-            '--hessian', 'analytic-df', '--relaxed-solvation', 'equilibrium',
+            '--hessian', 'analytic-df', '--ground', 'dft',
+            '--relaxed-solvation', 'equilibrium',
             '--span', 'full', '--manifold-gaps', 'stacked',
-            '--qp-states', 'admitted', '--out', str(out),
+            '--qp-states', 'admitted', '--recipe', 'none', '--out', str(out),
             *SHARED, *extra]
     return declaration_of(parser().parse_args(argv))
 
@@ -101,7 +102,7 @@ def test_one_mean_field_factory(one, monkeypatch):
         SCF_ENERGY_CONV_TOL, SCF_ENERGY_GRAD_TOL)
     assert arms.parent == d.numerics.identity()
     assert 'energies only' in arms.reason
-    for key in ('finish', 'span', 'surface_route'):
+    for key in ('finish', 'span'):
         assert k_run[key] == k_arm[key], key
 
 

@@ -73,10 +73,11 @@ def test_the_surfaces_that_move_nuclei_now_dispatch_instead():
     interpolation, not from the FITTED skeletons of pyscf's gradient, so the
     correct force exists and the choice is a dispatch.
 
-    `factor_chain.FactorChain.mean_field_gradient` is where the dispatch
-    itself lives, on `with_df`'s type: `mean_field_skeleton_force` for an
-    ISDF one, pyscf's own fitted gradient otherwise. `excited_state`'s chain
-    does not override that method, so its own source calls
+    `factor_chain.FactorChain.mean_field_gradient` takes the mean field's
+    force from `mean_field_surface.mean_field_force`, the one wrapper of the
+    dispatch on `with_df`'s type: `mean_field_skeleton_force` for an ISDF
+    one, pyscf's own fitted gradient otherwise. `excited_state`'s chain does
+    not override that method, so its own source calls
     `mean_field_gradient(` and never spells `mean_field_skeleton_force(` --
     the dispatch is reached through inheritance, not repeated.
 
@@ -86,12 +87,15 @@ def test_the_surfaces_that_move_nuclei_now_dispatch_instead():
     """
     import inspect
 
+    from src.gradients import mean_field_surface
     from src.gradients.gwbse import excited_state
     from src.gradients.rpa import factor_chain
     for module in (excited_state, factor_chain):
         assert 'refuse_isdf_jk_gradient(' not in inspect.getsource(module), \
             module.__name__
-    assert 'mean_field_skeleton_force(' in inspect.getsource(factor_chain)
+    assert 'mean_field_force(' in inspect.getsource(factor_chain)
+    assert 'mean_field_skeleton_force(' in inspect.getsource(
+        mean_field_surface.mean_field_force)
     assert 'mean_field_gradient(' in inspect.getsource(excited_state)
 
 

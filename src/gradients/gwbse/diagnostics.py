@@ -102,7 +102,9 @@ def held_grid(surface):
     Read off the frozen factorization rather than the request: the counts and
     recipe that fitted the radii, and the Coulomb-metric fit error each
     element's grid reached, which is what says whether the grid resolves the
-    basis for that element.
+    basis for that element; on the AO-product fit the points pivoted
+    ('pivot_points') and, where the default count grew, its grown count
+    ('pivots_grown').
     """
     factorization = getattr(driven_chain(surface), 'factorization', None)
     if factorization is None:
@@ -112,6 +114,13 @@ def held_grid(surface):
            'n_start': factorization.n_start,
            'fit_errors': {el: float(err) for el, err
                           in factorization.fit_errors.items()}}
+    if getattr(factorization, 'test_set', None) == 'ao_products':
+        # the points the AO-product fit stands on, and the count a default
+        # grew to where it grew (`FrozenFactorization`)
+        out['pivot_points'] = int(factorization.M)
+        grown = getattr(factorization, 'pivots_grown', None)
+        if grown is not None:
+            out['pivots_grown'] = int(grown)
     failed = getattr(factorization, 'fit_failed', None)
     if failed:
         # the warned-about failed fits, as a named flag
@@ -143,12 +152,12 @@ def scissor_tiers(shifts, probes):
 def explicit_routes(chain):
     """{orbital: route} of every explicitly solved state.
 
-    'sop' is the pole model; 'scissor' a state inside the set that Eq. (27)
-    does not admit, solved once at the reference geometry by the fallback and
-    frozen as a shift; anything else is the chain's own residue route, which
-    is what a state carries when no pole model or calibration claimed it. The
-    chain's own record of the routes its last solve took wins where it keeps
-    one.
+    'sop' is the pole model; 'scissor' a state inside the set that the pole
+    condition does not admit, solved once at the reference geometry by the
+    fallback and frozen as a shift; anything else is the chain's own residue
+    route, which is what a state carries when no pole model or calibration
+    claimed it. The chain's own record of the routes its last solve took wins
+    where it keeps one.
     """
     taken = {int(p): r for p, r in
              ((getattr(chain, 'qp_diagnostics', None) or {})
@@ -206,7 +215,12 @@ def qp_bookkeeping(surface, mol):
     each member that took no pole model at this geometry, with the subspace
     it left, its route and whether it was carried, and `groups`, each group's
     Hamiltonian at the last forward (poles, pole strengths, Newton steps);
-    None otherwise. `conventions` (cubic only): `FrozenConventions.record`,
+    None otherwise. `switched` (qp.switch only): the units the switched
+    pairs coupled at the last forward and s of each; `switch_blends`, the
+    inside-scissor pairs that shared their shifts. `offdiagonal`
+    (qp.offdiagonal only): the window frozen at the reference
+    (`qp_offdiagonal_record`: window, cut, members, the orbitals left out).
+    `conventions` (cubic only): `FrozenConventions.record`,
     the groups, the holes promoted into them, and the keys' moves.
     """
     chain = driven_chain(surface)
@@ -227,6 +241,16 @@ def qp_bookkeeping(surface, mol):
               'qp_root_eV': {p: w * HARTREE_TO_EV for p, w in roots.items()},
               'blocks': getattr(frozen, 'qp_block_record', None),
               'subspaces': subspaces_at(chain, frozen, mol)}
+    links = getattr(chain, 'qp_switch_links', None)
+    if links is not None:
+        # the switched pairs of the last forward: each two units and s
+        record['switched'] = links
+        # the inside-scissor pairs whose frozen shifts were blended, and s
+        record['switch_blends'] = getattr(chain, 'qp_switch_blends', [])
+    window = getattr(frozen, 'qp_offdiagonal_record', None)
+    if window is not None:
+        # the off-diagonal window the energies were taken on
+        record['offdiagonal'] = window
     if not cubic:
         record.update(outside_treatment='mean-field', n_scissor=0,
                       scissor_tiers=[], route=None, inside_scissor_eV={},
@@ -277,12 +301,20 @@ def qp_bookkeeping(surface, mol):
                             'route': d['route'],
                             'root_eV': d['root'] * HARTREE_TO_EV}
                    for p, d in sorted(view.qp_z_outside.items())},
+        # explicit orbitals the reference found no quasiparticle for, moved
+        # outside the set (`QuasiparticleSet.demote_low_weight`); None where
+        # the reference did not decide it
+        qp_low_weight=(None if view.qp_low_weight is None else
+                       {int(p): {'reason': d['reason'], 'z': d['z'],
+                                 'route': d['route'],
+                                 'root_eV': d['root'] * HARTREE_TO_EV}
+                        for p, d in sorted(view.qp_low_weight.items())}),
         # the contour-deformation quadrature the first forward settled on,
         # doubled from the asked count where a root sat near an eps_q
         nfreq_cd=int(frozen.nfreq_cd),
         # kind='adaptive': how the explicit set was selected out of the
         # admitted candidates, and what that costs each target state
-        adaptive=(chain.selection_record()
+        adaptive=(chain.selection.selection_record()
                   if view.qp_partition is not None else None),
         # the frozen conventions keyed by orbital identity: the groups, the
         # holes promoted into them and how the keys moved along the walk
@@ -295,7 +327,7 @@ def adaptive_check(surface, mol, mf=None):
     another set.
 
     One forward at `mol` on the surface that walked, then one analytic-
-    continuation GW there (`ExcitedStateChain.posteriori_check`): the
+    continuation GW there (`QuasiparticleSelection.posteriori_check`): the
     first-order budget of the followed state with the partition frozen at
     the reference geometry, its probes' shifts at `mol` and the exact weights
     there. It warns when the budget is exceeded and records it; it neither
@@ -306,9 +338,9 @@ def adaptive_check(surface, mol, mf=None):
             or chain.resolved.qp_partition is None):
         return None
     mol, mf = chain.mean_field(mol, mf)
-    solution = chain.forward(mol, mf)[1]
+    solution = chain.follower.forward(mol, mf)[1]
     root = (followed_root(chain, mol) if chain.track is not None
             else int(chain.state))
-    return chain.posteriori_check(
+    return chain.selection.posteriori_check(
         mol, mf, {chain.spin: (solution.omega, solution.x, solution.y)},
         ((chain.spin, root),))

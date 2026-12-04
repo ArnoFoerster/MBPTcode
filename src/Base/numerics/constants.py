@@ -92,11 +92,35 @@ AUX_METRIC_INDEFINITE_TOL = 1e-10
 # kept; the row fit's `metric_root` never is.
 METRIC_ROOT_CACHE_BYTES = 512 * 2**20
 
+# The smallest dimension of a symmetric eigenproblem that every rank of a
+# genuine MPI communicator solves together through ELPA (`elpa_eigh`) instead
+# of rank 0 or every rank solving it alone: the auxiliary metric's factor,
+# the ISDF metric root's decomposition and the SCF's generalized
+# eigenproblem. ELPA and LAPACK agree to rounding,
+# not to the bit, and ELPA's bits depend on the rank count. Below it, on one
+# rank, or without pyelpa, the solve is the serial one, bit for bit. The
+# default of `LayoutNumerics.shared_eigensolve_min`: None, off, so every such
+# solve stays serial unless a run sets a dimension. With ELPA on, the DF
+# metric's eigen-replacement moved the CzBN1 aug-cc-pVDZ ground state by 1e-5
+# Ha for 27 s at 4 nodes and 2 s at 8.
+SHARED_EIGENSOLVE_MIN_DIM = None
+
+# Eigenvalues within this fraction of the largest |eigenvalue| of each other
+# span one degenerate subspace for `eigenvector_gauge`, which takes the
+# subspace's basis from its projector rather than from the solver.
+EIGH_DEGENERATE_RTOL = 1e-10
+
 # The largest OPENBLAS_NUM_THREADS a stock OpenBLAS build accepts. Its thread
 # pool is sized at compile time (NUM_THREADS); asking for more can segfault
 # mid-SCF. Every launcher that sets the thread environment clamps OpenBLAS to
 # this while leaving OMP free to use the whole node.
 OPENBLAS_MAX_THREADS = 128
+
+# OpenMP's wait policy for a launch that sets none. An active (spinning) wait
+# keeps every idle OpenMP thread on its core between parallel regions, where it
+# competes with the BLAS pool and the Python thread; a passive wait sleeps.
+# Only waiting changes: no sum is reordered, so no number moves.
+OMP_WAIT_POLICY_DEFAULT = 'passive'
 
 # Validated ISDF interpolation grids: {basis: {level: (A1, A2, A3, B1)}}, the
 # Lebedev sub-shell replica counts measured to reach an accuracy; the only
@@ -149,13 +173,11 @@ VERTICAL_WORST_LISTED = 8
 # The production TADF run's command-line defaults (`photophysics.cli`), each
 # named in --help. The functional of the chain (the factors' grid level has
 # no default: --grid-accuracy is required); the BSE roots solved (above every
-# reported one) and the roots reported per spin; the frontier half-width of a
-# declared frontier set; the shape of the frozen quasiparticle shift beyond
-# the explicit set.
+# reported one) and the roots reported per spin; the shape of the frozen
+# quasiparticle shift beyond the explicit set.
 TADF_REFERENCE = 'lrc-wpbeh'
 TADF_NROOTS = 6
 TADF_N_STATES = 3
-TADF_QP_HALF_WIDTH = 2
 TADF_OUTSIDE_SCISSOR = 'curve'
 # Threads per rank, and the memory (MB) of a launch whose scheduler names no
 # allocation.
@@ -181,6 +203,26 @@ ISDF_GRID_ACCURACY = {
                     'G3': (24, 15, 9, 3)},
     'aug-cc-pvtz': {'G1': (24, 15, 9, 3), 'G2': (24, 15, 9, 3),
                     'G3': (32, 20, 12, 4), 'GH': (40, 25, 15, 5)},
+    'def2-tzvpp':  {'G1': (40, 25, 15, 5), 'G2': (40, 25, 15, 5),
+                    'G3': (40, 25, 15, 5)},
+}
+
+# The pivots per atom a named level carries at a basis: the floor of its
+# default pivot count (`ao_product_fit.level_pivot_floor`), which still grows
+# where the factors miss an orbital density. Only a named level carries it;
+# explicit shell counts keep the default count (`pivot_count`). At def2-TZVPP
+# the default (200 a atom at these molecules) leaves the kernel error to the
+# count, not the grid: SiCl2 15.3 meV at (40, 25, 15, 5) on 711 points, 1.0 at
+# (32, 20, 12, 4) on 1200. Measured, PBE0/def2-TZVPP with def2-TZVPP-RI, DF
+# mean field and DF G0W0 diagonal on both sides, three lowest singlets and
+# triplets of BSE-TDA, worst |ISDF - DF| over twelve molecules holding H C N O
+# F Si P S Cl Se Br: (40, 25, 15, 5) 0.68 meV at 400 a atom, 0.42 at 600;
+# (24, 15, 9, 3) 1.1 meV at 400 and 2.0 at 600 where it builds, but its Se and
+# Br factors are refused at 400 and Se's at 600. No def2-TZVPP level resolves
+# the most diffuse virtual of a benzenoid ring: refused there, as every
+# missed density is.
+ISDF_GRID_PIVOTS_PER_ATOM = {
+    'def2-tzvpp': {'G1': 400, 'G2': 400, 'G3': 400},
 }
 
 # Multi-start descents behind every grid tabulated above. A shipped radii row is
@@ -290,8 +332,8 @@ DOWNFOLDING_POLE_MARGIN = 3.0
 # above this H_eff depends on the choice of srg_s at the level the code
 # treats as significant elsewhere: the threshold of the continuation
 # warning (DOWNFOLDING_SIGMA_CONTINUATION_WARN), which never fires for the
-# same run, and the accuracy the route tests aim for. Until 2026-11-22 it was
-# 1e-6, a level at which the regularization itself is reported.
+# same run, and the accuracy the route tests aim for. At 1e-6 the
+# regularization itself is reported.
 DOWNFOLDING_SRG_DAMPING_WARN = 1e-4
 # The 'sigma_continuation' diagnostic of the imaginary-axis routes warns when
 # two Pade fits of S^E on disjoint halves of the nodes (even- and
@@ -461,8 +503,10 @@ ISDF_SQUARE_TILE_ROWS = 2048
 # owned block-cyclically. Fixed, never derived from the rank count: a GEMM's
 # bits depend on its call shape, so the same tile sequence whoever owns it is
 # what makes the factor, the solve and D bitwise identical at every rank
-# count. 512 keeps the trailing update's inner dimension at two BLAS panels.
-FIT_CHOLESKY_BLOCK = 512
+# count. 256 cuts the 14200 points of a 70-atom emitter's fit into 56 tiles, so
+# that 64 ranks still share the tile work (512 left 36 of them idle); the
+# trailing update's inner dimension is one BLAS panel.
+FIT_CHOLESKY_BLOCK = 256
 
 # Share of the fit's working set (`fit_settings` 'block_memory_gb') one shell
 # run's block of three-centre integrals may take in the AO-product fit's
@@ -523,6 +567,15 @@ ISDF_PIVOT_PARENT_FACTOR = 2
 # 12000 and 4200, each between two measured counts within 1 meV.
 ISDF_PIVOT_FRACTION = 0.16
 ISDF_PIVOT_POINTS_PER_ATOM = 200
+
+# The factor a default pivot count grows by where the factors miss an orbital
+# density (`ao_product_fit.grown_pivot_count`): the points are pivoted again
+# with this many times as many, at most the parent, and checked again; only
+# the whole parent is refused. Measured on cc-pVTZ high virtuals (LRC-wPBEh,
+# G0W0/BSE-TDA, S1 and T1): ketene moves 1.0 / 0.8 meV from the default to
+# 3000 points and 0.1 / 0.0 meV from 3000 to 6000; propynal, refused at the
+# default, moves 0.1 meV from 3000 to 6000.
+ISDF_PIVOT_GROWTH = 2
 
 # GB of the pivot's factor columns one rank may hold (`ao_product_fit.pivot_gb`):
 # count x (the parent rows it owns) float64; the parent's Gram matrix is never
@@ -681,7 +734,7 @@ PCM_CROSS_TERM_STEP = 1e-2
 # (src/SingleReference/GW/contour_deformation.py). A pole of G at
 # |omega - eps_q| below RESIDUE_ON_CONTOUR_TOL counts as on the contour.
 # QP_POLE_OFFSET is how far toward the chemical potential from its orbital
-# energy a state's start point lies, where Eq. (27) of the pole model and the
+# energy a state's start point lies, where the pole condition and the
 # residue backend's frequency margin are read before any root is known
 # (`qp_equation.qp_start`). The integral term takes its singular part in
 # closed form (`cd_integral_weights`), so Sigma is continuous through every
@@ -751,8 +804,13 @@ SOP_FIT_RCOND = 1e-12
 # one position and the pole basis F gets duplicate columns (cond ~1e16 on
 # water/cc-pVDZ at CD_NFREQ_SOP points): the least squares is rank-deficient,
 # the next relocation is decided by rounding, and a one-ulp change of W_c can
-# move a pole by 43%. Merged, F has cond <= 1.4e6 and the same change moves a
-# pole by at most 1.3e-8 (100 draws on each of four states).
+# move a pole by 43%. Merged, F has cond <= 1.4e6, but the relocation itself
+# stays sensitive: its first pass solves a weight least squares of cond 1e11
+# to 6e12 on the log-spaced start, so W_c 1e-12 apart (relative) gives poles
+# 1e-5 to 1e-2 apart after the five passes and quasiparticle energies 2.5e-10
+# Ha apart (water/cc-pVDZ, PBE0, the row fit against the whole fit). Frozen
+# poles make the surface one function of W_c; two realizations of it agree to
+# that floor, and to ~1e-12 on shared poles.
 # Two poles a relative delta apart have kernel columns a relative delta apart,
 # so the data cannot tell them apart below ~delta; one pole at their mean
 # u = Om^2 changes the model by O(delta^2) of their amplitude, 1e-6 at 1e-3,
@@ -763,10 +821,30 @@ SOP_FIT_RCOND = 1e-12
 # to M: thioformaldehyde's HOMO-1 quasiparticle sits 0.038 meV from the
 # contour at 64 points.
 SOP_POLE_MERGE_TOL = 1e-3
+# Factor by which a group's common-pole fit loosens the merge tolerance while
+# its pole basis is worse conditioned than its log-spaced start's
+# (`group_poles`). Poles a few percent apart are not resolved on the
+# imaginary-frequency grid: the union of acetaldehyde's pair's own fits has a
+# condition number of 4.6e17, where the fit's pseudoinverse truncates by
+# round-off and the force misses its finite difference by 1e-7.
+SOP_GROUP_MERGE_STEP = 1.25
 
 # Auxiliary poles by default, set by the gradient rather than the energy: the
 # energy is converged at 8 and the derivative needs 12.
 SOP_N_POLES = 12
+# Largest pole strength below which an orbital's freshly fitted pole model is
+# taken to have lost its quasiparticle, and the orbital's poles are frozen on
+# the log-spaced start instead (no relocation; `QuasiparticleSet.
+# freeze_qp_branch`, flagged 'sop_qp_root_refit'). The vector fit places its
+# poles where W_c's data cannot pin them, and a set that misses the region of
+# a valence orbital's quasiparticle leaves only satellites of the pole comb
+# (acetaldehyde/cc-pVDZ, PBE0: largest Z 0.008 at -0.852 Ha, the root of Z
+# 0.87 at -0.489 Ha on the log-spaced poles). Far below QP_WINDOW_Z_MIN, which
+# demotes an orbital whose quasiparticle is weak: a weak one is physics, a
+# model with none at all is the fit. The same bound tells a satellite from a
+# weak quasiparticle on a branch a walk pinned (`qp_equation.find_qp_root`):
+# a pinned root at or below it is left for a quasiparticle beside it.
+SOP_QP_REFIT_Z_MIN = 0.1
 # Fit the auxiliary poles on every n-th orbital column. They are common to all
 # orbitals, so a subset places them, and the least squares is dense and cubic
 # in the columns kept.
@@ -849,6 +927,40 @@ ISDF_ROW_FORCE_ENERGY_TOL = 4e-8
 # layer: the finite-difference gradient of a surface and the derivative
 # couplings by eigenvector overlap.
 NUCLEAR_FD_STEP = 1e-3
+# Steps (Bohr) of the spin-orbit operator's own nuclear derivative at a fixed density
+# (properties.spin_orbit.richardson_operator_derivative), inside the complete derivative
+# of a GW-BSE element (properties.spin_vibronic, direct='complete') and the remainder D
+# of an ADC(2) one (properties.adc2_spin_vibronic): Richardson over (h, 2h), each term
+# on its own step. (One central step of 1e-3 Bohr of the whole operator, which ADC(2)
+# took before, sits in the X2C noise: 3e-3 relative on twisted formaldehyde, and up to
+# 3e-2 of the Herzberg-Teller dV/dQ on TPA-Ph2CN.) The two-electron mean-field term and the Breit-Pauli and Koseki
+# one-electron terms are integrals: on twisted formaldehyde/cc-pVDZ their Richardson
+# derivative scatters by 2e-9 relative at h = 5e-3 to 1e-2 Bohr, with an O(h^4) error
+# of 3e-8 at 2e-2. The X2C one-electron term carries its decoupling's ~1e-12 Ha per
+# element, which a difference divides by h: 1.4e-6 / h relative there (3.5e-5 at
+# 4e-2), so it takes the longer step, where the O(h^4) error is 5e-7.
+SOC_OPERATOR_RICHARDSON_STEP = 1e-2
+# How far (Hartree) a rebuilt spectrum's roots may lie from those a held minimum
+# records before its spin-orbit derivatives are redone on it
+# (photophysics.method_stages, redo_soc_derivatives): the same geometry and
+# settings reconverge to the roots' tolerance, far inside this; a larger
+# difference is another spectrum and refuses.
+SOC_REDO_ROOT_TOL = 1e-7
+SOC_OPERATOR_RICHARDSON_STEP_X2C = 4e-2
+# The relative scatter of each term's Richardson difference at those steps, measured
+# there and recorded with every derivative that used them.
+SOC_OPERATOR_RICHARDSON_FLOOR = 2e-9
+SOC_OPERATOR_RICHARDSON_FLOOR_X2C = 3e-5
+#: The noise of one spin-orbit matrix element (Hartree) of each one-electron
+#: operator: X2C's decoupling leaves ~1e-12 per element (properties.
+#: adc2_spin_vibronic), Breit-Pauli is analytic. A finite-difference slope of a
+#: Condon element within VIB_SOC_NOISE_FACTOR of its operator's floor is noise
+#: (photophysics.method_stages, the vib stage's 'vib_derivative_noise').
+VIB_SOC_ELEMENT_NOISE = {'x2c': 1e-12, 'breit-pauli': 1e-15}
+VIB_SOC_NOISE_FACTOR = 100.0
+#: The Richardson error estimate of the vib stage's dominant |dV/dq| (from dq
+#: and dq/2) above which that slope is flagged, relative.
+VIB_DQ_RICHARDSON_MAX = 1e-2
 
 # Convergence of the orbital-response (Z-vector) equation of every relaxed
 # density and every force (src/Base/pyscf/cphf.py; the multipliers'
@@ -865,6 +977,16 @@ ORBITAL_MULTIPLIER_MAX_ITER = 3000
 # the equation cannot determine. The pair is projected out of the solve; its
 # right-hand side must vanish by symmetry and is asserted to.
 ORBITAL_MULTIPLIER_DEGENERACY_TOL = 1e-8
+
+# Two orbital energies closer than this are one degenerate pair to a derivative
+# coupling between excited states (`orbital_coupling.coupling_degenerate_pairs`):
+# both of its terms hold the pair's rotation at zero, the interstate element's
+# multiplier solve and the configuration term alike, since a canonical rotation
+# there divides numerical noise by numerical noise. Above the splitting the XC
+# grid gives a symmetry-degenerate pair (up to about 2e-6 Ha on s-triazine and
+# benzene, PBE0, cc-pVDZ and aug-cc-pVDZ, grid level 4) and below the closest
+# gap between orbitals of different energy measured there (about 1e-5 Ha).
+COUPLING_DEGENERACY_TOL = 1e-5
 
 # Acceptance threshold on the converged residual, relative to max(1, |rhs|).
 # It guards against a silently wrong Lagrangian: an lgmres that stagnates
@@ -946,6 +1068,17 @@ SKELETON_EXCHANGE_OCC_BLOCK = 4
 # order, 10 * nao * XC_SKELETON_TILE doubles.
 XC_SKELETON_TILE = 1008
 
+# Points per tile of the moving-grid exchange-correlation jets
+# (`gradients.xc_grid_jets`): each tile holds (points, nao, D, D) doubles,
+# D = 3 natm, so the tile shrinks below this to stay inside
+# DENSE_HESSIAN_MAX_GB.
+XC_JET_POINT_TILE = 2000
+
+# Memory a dense analytic Hessian (`DenseRPASurface.hessian`) may take before
+# it is refused: it holds the four-index first-derivative integrals of every
+# atom (3 natm nao^4 doubles) beside a few four-index temporaries.
+DENSE_HESSIAN_MAX_GB = 16.0
+
 # Geometries whose rebuilt environment a gradient chain retains. The reuse is
 # within one geometry (an energy and a gradient ask for the reaction field
 # several times at the point they are evaluated at); there is none across
@@ -960,6 +1093,22 @@ ENVIRONMENT_CACHE_SIZE = 2
 # symmetric molecule looks converged and is wrong in the fourth digit of the
 # force.
 SCF_GRAD_TOL = 1e-9
+
+# The floor stop of the solvation loop's SCF (`scf_convergence.
+# GradientFloorStop`, installed by `state_models.HFState`). The orbital
+# gradient of a large mean field built on a fitted exchange and a quadrature
+# grid can stall at a floor of a few SCF_GRAD_TOL, where the loop would spend
+# the rest of its cycle cap without lowering it. The SCF is accepted there
+# (and flagged 'scf_grad_floor') when its last SCF_GRAD_FLOOR_CYCLES cycles
+# all have |g| below SCF_GRAD_FLOOR_FACTOR x conv_tol_grad and |dE| below
+# SCF_GRAD_FLOOR_FACTOR x conv_tol, and the smallest |g| among them is not
+# below SCF_GRAD_FLOOR_DROP x the smallest |g| before them: a converging loop
+# lowers |g| by far more than that in a few cycles. The residual gradient
+# enters a force and its orbital response linearly, so a factor of ten on
+# SCF_GRAD_TOL stays below what a walk resolves.
+SCF_GRAD_FLOOR_FACTOR = 10.0
+SCF_GRAD_FLOOR_CYCLES = 5
+SCF_GRAD_FLOOR_DROP = 0.8
 
 # What a mean field is converged to when only an energy is taken from it. An
 # energy test at 1e-14 is at or below the noise floor of an
@@ -1027,6 +1176,9 @@ SCF_TIGHT_CONV_TOL = 1e-14
 # both overlaps are moderate.
 ROOT_FOLLOW_WEIGHT_MIN = 0.5
 ROOT_FOLLOW_MARGIN_MIN = 0.2
+# The same gap where the anchor decides (`track='anchor'`): the best overlap
+# with the state the walk started on minus the runner-up's.
+ROOT_ANCHOR_MARGIN_MIN = 0.2
 
 # What an orbital with no explicitly solved quasiparticle energy carries on the
 # BSE diagonal: its mean-field eigenvalue, or that eigenvalue plus the frozen
@@ -1191,6 +1343,14 @@ ISDF_HESSIAN_MIN_GRID = 'GH'
 # meaningful.
 PURITY_FLOOR = 0.99
 
+# Orbitals of one mean field closer than this (Ha) form one block that
+# `characters.symmetry_labels` rotates into irrep-pure orbitals before it labels
+# the roots: an SCF run without symmetry returns any rotation within a
+# degenerate pair (the B2u/B3u halves of a linear molecule's pi), and the
+# amplitudes are rotated with it. Rotating a block of orbitals that are already
+# pure changes nothing, so the window may hold accidental near-degeneracies.
+SYMMETRY_BLOCK_TOL = 1e-4
+
 # Quasiparticle-orbital character (`properties.characters`). The window of
 # canonical orbitals Pipek-Mezey localizes, on the orbital's own side of the
 # gap and starting at the frontier; a localized orbital whose largest fragment
@@ -1205,6 +1365,16 @@ LOCALIZED_ASSIGNMENT_FLOOR = 0.8
 FRAGMENT_PM_CONV_TOL = 1e-12
 FRAGMENT_PM_CONV_TOL_GRAD = 1e-9
 FRAGMENT_PM_POLISH_MAX = 2000
+# pyscf's Pipek-Mezey solve takes at most FRAGMENT_PM_MAX_CYCLE cycles; the
+# Newton polish after it at most FRAGMENT_PM_POLISH_STEPS steps, each a dense
+# least squares (singular values below FRAGMENT_PM_POLISH_RCOND of the largest
+# cut) up to FRAGMENT_PM_POLISH_MAX rotation parameters, else a MINRES solve
+# to FRAGMENT_PM_POLISH_MINRES_RTOL in FRAGMENT_PM_POLISH_MINRES_MAX_ITER steps.
+FRAGMENT_PM_MAX_CYCLE = 500
+FRAGMENT_PM_POLISH_STEPS = 8
+FRAGMENT_PM_POLISH_RCOND = 1e-12
+FRAGMENT_PM_POLISH_MINRES_RTOL = 1e-6
+FRAGMENT_PM_POLISH_MINRES_MAX_ITER = 500
 
 # The fragment partition (`src.fragments.partition`). Up to
 # FRAGMENT_DENSE_MAX rows every block is diagonalized and every resolvent
@@ -1339,10 +1509,20 @@ GEOMETRIC_START_TOL = 1e-8
 # The body frame (`body_frame.BodyFrame`): a frozen convention that carries a
 # direction turns with the Kabsch rotation of the geometry onto the one it was
 # frozen at. That rotation is undetermined where the atoms lie on a line: a
-# reference whose second principal spread is below this fraction of the first
-# keeps its conventions in the lab frame, and a geometry whose superposition
-# Sylvester denominators fall below it has no rotation derivative.
+# geometry whose superposition Sylvester denominators fall below this fraction
+# of the largest has no rotation derivative, nor has an axis rotation where the
+# leading spread gap closes to this fraction.
 BODY_FRAME_MIN_SPREAD = 1e-6
+
+# A reference whose second principal spread is at most this fraction of its
+# first is linear for the body frame: turned by its axis, not by Kabsch. The
+# Kabsch denominators at a geometry are about s1_ref s1_here cos(turn of the
+# bend plane), so a reference bent by little has none a step later, wherever
+# the walk turns the bend plane about the line (near a linear minimum, freely).
+# 1e-2 is a bend of about 0.6 degrees. The axis frame is a convention whose
+# force is the slope of its own energy, so taking it there costs no
+# consistency; a bent reference that takes it is flagged.
+BODY_FRAME_LINEAR_BEND = 1e-2
 
 # The refreeze of both optimizers, an outer loop around the walk. After a walk
 # converges at R*, its frozen conventions are rebuilt there -- the ones this
@@ -1368,6 +1548,24 @@ REFREEZE_MAX_PASSES = 4
 # it the same vector at every launch for a given geometry.
 START_NUDGE_BOHR = 0.02
 START_NUDGE_SEED = 1729
+
+# A walk held in its start's point group (`Base.geometry.point_group`) detects
+# the group at HOLD_POINT_GROUP_TOL_BOHR: pyscf's own detection tolerance
+# (1e-5 Bohr), ten times looser, so a start written to five decimals in
+# Angstrom is still found in its group and then symmetrized onto it exactly.
+HOLD_POINT_GROUP_TOL_BOHR = 1e-4
+# `point_group.transition_characters` evaluates a transition density on CHARACTER_SAMPLES_PER_ATOM points per atom,
+# drawn from a Gaussian cloud of spread CHARACTER_SAMPLE_SPREAD_BOHR around each atom by a generator seeded with
+# CHARACTER_SAMPLE_SEED, so the same molecule is sampled on the same points.
+CHARACTER_SAMPLES_PER_ATOM = 64
+CHARACTER_SAMPLE_SPREAD_BOHR = 1.5
+CHARACTER_SAMPLE_SEED = 1
+# A followed root in a held walk is of one irrep when every character of its
+# transition density under the held operations has |chi| at least
+# HOLD_IRREP_PURITY_MIN: 1 at a symmetric geometry up to rounding, so 0.9
+# only tolerates a geometry the projection holds to 1e-10 Bohr; a root below
+# it has left the walk's irrep (or mixed out of it).
+HOLD_IRREP_PURITY_MIN = 0.9
 
 # Conformer search over the soft torsions of a twisted emitter.
 # A bond is drawn when the internuclear distance is within this factor of the
@@ -1598,6 +1796,17 @@ DAVIDSON_MIN_NEW_FRACTION = 1e-3
 # and at 1e-11 a solve that stopped on a 9.3e-12 cycle was 3.7e-11 Ha off
 # the dense roots; at 1e-13 every solve met them to 2.8e-13.
 DAVIDSON_SUBSPACE_RESIDUAL_TOL = 1e-13
+
+# The projected Casida Hessian [[a, b], [b, a]] of a Davidson cycle with an
+# eigenvalue below -this x max |H| proves the Hessian not positive definite
+# ((A - B) or (A + B) not): a trial vector with a negative Rayleigh quotient,
+# whatever the basis' conditioning, which round-off alone puts at about 1e-15
+# x max |H|. The subspace solver keeps positive roots only, so without this
+# test a problem with an imaginary root returned the real roots above it as
+# its lowest (a model of 120 pairs, omega^2 = -0.0024 Ha^2: converged to
+# the second root in 10 cycles); nitrosomethane aug-cc-pVDZ, LRC-wPBEh, full
+# BSE has min eig(A + B) = -0.0017 Ha at max |H| about 2 Ha.
+DAVIDSON_INDEFINITE_TOL = 1e-10
 # The one symmetric Davidson (`Solvers.davidson.solve_symmetric`): its default
 # residual tolerance and cycle cap; the bounds its davidson1 linear-dependence
 # threshold is held between (1e-2 |r|^2, never looser than pyscf's own 1e-14
@@ -1635,6 +1844,33 @@ DF_JK_BLOCK_GB = 0.5
 DF_LADDER_BLOCK_GB = 2.0
 
 DF_JK_BLOCK_ROWS_MAX = 240
+
+# The least time (s) between two writes of the SCF's checkpoint file in a
+# distributed SCF (`distributed_df.distributed_mean_field`). pyscf writes it
+# after every cycle, on rank 0, and the other ranks wait for that write at the
+# next collective: on a shared file system 0.16 s a cycle of a 1300-function
+# molecule. Throttled, a cycle's write is skipped while the last one is younger
+# than this, and the newest cycle is always written when the loop ends, raise
+# or no raise, so a restart repeats at most this much of the SCF. 0 writes
+# every cycle, as pyscf does.
+SCF_CHKFILE_INTERVAL_S = 60.0
+
+# Rows of the orthonormal-basis DIIS error matrix in one block of the
+# distributed DIIS (`distributed_diis.DistributedCDIIS`): a block is made by
+# one rank, eight GEMMs of (rows, nao, nao), and blocks are dealt round-robin.
+# Fixed, not cut from the rank count, so a block is the same arithmetic at every
+# rank count and the DIIS coefficients are the same bits; 32 rows keep the GEMMs
+# BLAS-3 sized (41 blocks at nao 1297).
+DIIS_ROW_BLOCK = 32
+
+# An SCF DIIS extrapolation (`Base.pyscf.scaled_diis`) drops the eigen-directions
+# of its bordered DIIS matrix below this fraction of the largest eigenvalue,
+# after the error-overlap block is scaled to a largest diagonal of one: a
+# direction is dropped where the stored error vectors are linearly dependent to
+# about double precision, not where they are small. pyscf's own cut is 1e-14
+# absolute on the unscaled matrix, which drops every error direction once the
+# errors fall below about 1e-7.
+DIIS_RELATIVE_LINDEP = 1e-14
 
 # The most memory (MB) a rank's block of the distributed XC quadrature may plan
 # for (`distributed_df.DistributedNumInt`): pyscf's block loop sizes its AO
@@ -1686,15 +1922,13 @@ BSE_ADJOINTS = ('explicit', 'grid')
 # so a pass keeps a handful of (256, M) and (256, naux) tiles alive.
 BSE_ADJOINT_TILE_ROWS = 256
 
-# GB of float64: the largest particle-hole block C_ov = B[:, occ, virt],
-# naux * nocc * nvir * 8 bytes, that the explicit residue backend of the
-# quasiparticle solves may build. The backend holds C_ov, the adjoint Cov_bar
-# of the state in its reverse pass and one more block of that size inside each
-# residue evaluation or push, three at once, whole on every rank: at this limit
-# 768 GB a rank. Above it the route cannot run at any rank count, and the
-# answer is the Laplace backend (residues below the particle-hole gap, from
-# proj(tau)) or the pole model, which build no block.
-EXPLICIT_RESIDUE_MAX_GB = 256.0
+# Blocks of a rank's share of C_ov (its pair columns, naux * ceil(nocc*nvir /
+# ranks) * 8 bytes) the explicit residue backend of the quasiparticle solves
+# holds at once: its columns of C_ov, and inside each residue evaluation or
+# push one more of that size; in the reverse pass also the state's Cov_bar.
+# `qp_space_time.explicit_residue_gb` sizes the route by them against the
+# rank's max_memory, and the route is refused where they do not fit.
+EXPLICIT_RESIDUE_BLOCKS = 3
 
 # Auxiliary rows per slab of W_bar in the distributed grid BSE adjoint
 # (`gradients.gwbse.isdf_bse_adjoint`): slab s is summed by rank s % nranks
@@ -1707,6 +1941,12 @@ BSE_ADJOINT_AUX_ROWS = 256
 
 # The largest C int: a count a 32-bit LAPACK, MPI or libcint argument holds.
 INT32_MAX = 2 ** 31 - 1
+
+# The dimension at which a dense symmetric eigensolve of a method's final matrix
+# (ADC, Casida) leaves the local LAPACK: distributed by ELPA over the ranks, or on
+# a visible GPU under layout.eigh_device 'auto'. The default of
+# `LayoutNumerics.eigh_distribute_min`.
+EIGH_DISTRIBUTE_MIN_DIM = 5000
 
 # The largest count one MPI call may carry, in elements of the call's
 # datatype. mpi4py hands the library an MPI_Count only where the library has
@@ -1749,6 +1989,40 @@ ISDF_JK_CHECK_TOL = 1e-3
 # not from what the process holds at the moment, so one input always takes one
 # mode; rank 0's decision.
 ISDF_SCF_KERNEL_MEMORY_FRACTION = 0.33
+
+# The exchange guard after every converged ISDF-K SCF (`isdf_exchange_guard`):
+# dE_x = E_x(ISDF-K) - E_x(DF on the same -jkfit set) at the final density,
+# one density-fitted K build. Measured, PBE0/def2-TZVPP: healthy SCFs sit at
+# 0.01 mHa (thiophosgene), -0.23 mHa (selenoformaldehyde, shipped Se row) and
+# -1.8 mHa (a denser constructed Se row); the variational collapse of
+# selenoformaldehyde, where the SCF fills near-null overlap directions in which
+# the fitted K is up to 11x the density-fitted one, sits at +68 mHa to -200 Ha,
+# some of it with the SCF flagged converged. Above WARN: warned and flagged
+# 'isdf_exchange_offset'. Ha.
+ISDF_EXCHANGE_OFFSET_WARN = 2e-3
+
+# The refusal of the same guard: the state is unphysical, and the SCF fails
+# (`ISDFExchangeCollapse`, a StepFailed a walk catches), when the fitted
+# exchange at the converged density overshoots the density-fitted one by more
+# than this fraction, |tr(D K_ISDF) - tr(D K_DF)| / tr(D K_DF). Relative, so
+# the bar does not tighten with the size of the molecule. Measured: healthy SCFs
+# <= 1e-4; a coarse 200-point AO-product fit on formaldehyde/cc-pVDZ 1.2%
+# (warned and flagged, not refused); selenoformaldehyde's bad unconverged
+# state 0.4%; its collapsed one +1000%.
+ISDF_EXCHANGE_OVERSHOOT_REFUSE = 0.05
+
+# The second guard signal, on every ISDF-K SCF the guard sees: the largest population
+# of the density in an overlap eigenvector direction whose eigenvalue is below
+# ISDF_NULL_OVERLAP_CUT (s_u u^T D u, at most 2 for a closed shell). Measured on
+# selenoformaldehyde/def2-TZVPP (two such directions, S_min 6.2e-4): 2e-4 in the
+# guess, 2e-5 converged on DF; a collapsed ISDF-K state fills them (density
+# matrix elements ~1/S_min). Where the final value is both GROWTH x the first
+# cycle's and above FLOOR the SCF fails (`ISDFExchangeCollapse`): the density
+# sits where the fit is worst. The floor keeps a guess of 1e-6 from refusing
+# 1e-5.
+ISDF_NULL_OVERLAP_CUT = 1e-3
+ISDF_NULL_POPULATION_GROWTH = 10.0
+ISDF_NULL_POPULATION_FLOOR = 1e-2
 
 # The serial ISDFJK's row block when `layout.block` is None: the Hadamard
 # argument and, factored, the rebuilt Z rows (2 x b x M doubles) take
@@ -1922,6 +2196,14 @@ ISDF_ORBITAL_RESIDUAL_TOL = 5e-2
 
 ISDF_SPAN_OVERLAP_FLOOR = 1e-6
 
+# A span held at one count of overlap eigenvectors over a walk
+# (`isdf_jk.span_confined`): the factor by which its smallest kept eigenvalue
+# may fall under the cut it was counted at, or its largest dropped one rise
+# above it, at another geometry before the count no longer fits the cut
+# there; beyond it the mean field is warned about and flagged
+# 'span_count_strained'.
+SPAN_COUNT_STRAIN = 10.0
+
 # A refusal names at most ISDF_REFUSED_ORBITALS_NAMED orbitals, worst first;
 # the fitted densities D^T X_mo^2 are summed in tiles of
 # ISDF_FITTED_DENSITY_ROWS grid rows.
@@ -2003,6 +2285,13 @@ WALK_STEP_SHRINK = 0.25
 
 WALK_TRUST_MIN_BOHR = 2e-3
 
+# A walk that reaches its iteration cap while every one of its last
+# WALK_DESCENDING_STEPS evaluations lowered the energy ran out of steps on the
+# way down (a soft mode), it did not stall: it is flagged
+# 'walk_budget_exhausted_descending' instead of 'walk_not_converged', and a
+# relaunch resumes it from its checkpoint with a fresh budget.
+WALK_DESCENDING_STEPS = 5
+
 # A trial step refused because a frozen orbital group MIXED with orbitals
 # outside it (`ConventionsLost` naming them) is not a step too long: the walk
 # refreezes the conventions at the last accepted geometry with those orbitals
@@ -2080,6 +2369,34 @@ UPFOLDED_BSE_IMAG_TOL = 1e-6
 # and cross on the S1 walk.
 QP_HAMILTONIAN_WINDOW = 0.03
 
+# Broadening (Ha) of the off-diagonal elements of the quasiparticle
+# Hamiltonian over an energy window (`QPNumerics.offdiagonal`): each is taken
+# as Re Sigma^c_pq(E_p + i eta), the diagonal roots at eta = 0. A far orbital's
+# root lies among the satellites, where an element at eta = 0 can sit on a
+# pole of the model; 0.1 eV removes that (water aug-cc-pVDZ, LRC-wPBEh: max
+# |H_vv| 11.7 eV at eta = 0, 0.8 eV at 0.1 eV) and moves the lowest singlet
+# and triplet of DMABN by under 5 meV between 0.05 and 0.2 eV.
+QP_OFFDIAGONAL_ETA = 0.1 / HARTREE_TO_EV
+
+# The default energy window (Ha) of the off-diagonal quasiparticle elements
+# (`QPNumerics.offdiagonal`): orbitals with |eps - mu| below it, mu mid-gap.
+# An orbital the pole model does not carry takes its elements on poles fitted
+# to its own diagonal contraction; against explicit residues those are right
+# to a median 26 meV per element within 20 eV and off by a median 337 meV
+# (2.1 eV at most) beyond, and more poles do not mend it (DMABN cc-pVDZ,
+# LRC-wPBEh, 256 members to 2 Ha). The window is cut at 20 eV, and a wider one
+# asked for is warned about.
+QP_OFFDIAGONAL_CUT = 20.0 / HARTREE_TO_EV
+
+# The switched pair coupling of the quasiparticle Hamiltonian
+# (`QPNumerics.switch`): (Delta1, Delta2) in Ha. Two units on one side of the
+# gap (a group, or one orbital alone) take their off-diagonal elements at the
+# own roots scaled by s(Delta), Delta their quasiparticle gap: 1 below Delta1,
+# 0 above Delta2, a quintic smoothstep between (C2). A pair that comes close
+# only along a walk is then coupled and matched as one unit before it mixes;
+# far apart the diagonal roots are untouched.
+QP_SWITCH = (0.03, 0.1)
+
 # The quasiparticle Hamiltonian of one subspace solved to self-consistency
 # (`sum_over_poles.subspace_hamiltonian`): the largest element (Ha) of the
 # residual e0 + Sigma^c[H] - H at which the Newton takes its last step, and
@@ -2087,6 +2404,149 @@ QP_HAMILTONIAN_WINDOW = 0.03
 QP_SUBSPACE_TOL = 1e-13
 
 QP_SUBSPACE_MAX_ITER = 200
+
+# The IR grids of a Dyson equation on the imaginary axis (`GW.dyson.ir_grid_rule`):
+# omega_max = IR_OMEGA_MAX_FACTOR x (largest |eps - mu| + largest transition),
+# beta = IR_BETA_GAP_FACTOR / smallest |eps - mu|, and the Matsubara sampling
+# widened to reach about IR_MATSUBARA_REACH x omega_max, the IR size estimated
+# from above by IR_SIZE_GUESS (measured on Ne/cc-pVDZ: beta at 100 / min|eps - mu|
+# and a reach of 1.12 make the self-consistent cycle diverge).
+IR_OMEGA_MAX_FACTOR = 3.0
+
+IR_BETA_GAP_FACTOR = 25.0
+
+IR_MATSUBARA_REACH = 6.0
+
+IR_SIZE_GUESS = 100
+
+# The window quasiparticle equation (`Solvers.qp_equation.solve_window_qp`):
+# the eigenvalue of M(w) = F[D] + Sigma_c(w) on a window of levels followed by Newton
+# until a step is below QP_WINDOW_ROOT_TOL (Ha), at most QP_WINDOW_MAX_ITER
+# steps; a step longer than QP_WINDOW_STEP_CAP (Ha) is halved, which keeps the
+# eigenvalue on its level across the poles near the start.
+QP_WINDOW_ROOT_TOL = 1e-11
+
+QP_WINDOW_MAX_ITER = 100
+
+QP_WINDOW_STEP_CAP = 0.05
+
+# The window of that equation (`QPNumerics.matrix_levels`, `matrix_valence`):
+# the eigenvectors of F[D], FOV_WINDOW_LEVELS levels on either side
+# of the gap, the occupied ones only within FOV_VALENCE_WINDOW_HA (Ha) of the
+# mid-gap mu, so that no core level enters.
+FOV_WINDOW_LEVELS = 8
+
+FOV_VALENCE_WINDOW_HA = 3.0
+
+# The two choices of the quasiparticle problem on the window: the reference
+# (`QPNumerics.f_ov`) 'none', the route's own orbitals with Sigma_x - v_xc, or
+# 'rotated', the semicanonical orbitals of h + J - K/2 with its ov block f_ov;
+# and the static self-energy update (`QPNumerics.static_update`) 'none',
+# 'dlin' (F of the linearized density) or 'dyson' (F of the density of the
+# Dyson G solved once with Sigma_c).
+FOV_MODES = ('none', 'rotated')
+
+STATIC_UPDATES = ('none', 'dlin', 'dyson')
+
+# The grid subspace of the space-time BSE (`IsdfNumerics.subspace`,
+# `LinearResponse.space_time_subspace`): the Casida problem projected on the
+# pair products u_P(ia) = X_Pi X_Pa of orbitals on space-time points
+# P = (r, tau), X_Pi = phi_i(r) e^{e_i tau}, X_Pa = phi_a(r) e^{-e_a tau}.
+# ST_SUBSPACE_RATIO is the number of space-time vectors per orbital before the
+# dependent ones are dropped (ratio n / len(taus) spatial points of the ISDF
+# grid, each at every tau); at 20 about 13 n of them stay, and the HOMO and
+# LUMO of octane (cc-pVDZ, GWGammaInf at HF with BSE screening) lie within
+# 0.05 meV of the full Casida problem. ST_SUBSPACE_TAUS are the tau values in
+# units of 1 / (e_LUMO - e_HOMO).
+ST_SUBSPACE_RATIO = 20.0
+
+ST_SUBSPACE_TAUS = (0.0, 0.5, 1.0, 2.0, 4.0)
+
+# The dependent vectors are dropped twice: a pivoted Cholesky factorization of
+# the metric S = (Xo Xo^T) o (Xv Xv^T) stops at ST_SUBSPACE_PRUNE_TOL times its
+# largest diagonal, and the eigenvectors of the kept metric below
+# ST_SUBSPACE_METRIC_TOL times its largest eigenvalue are left out of the
+# orthonormal basis (a Cholesky factor of a nearly singular S would amplify the
+# near dependence; at 1e-10 instead of 1e-14 the lowest exciton of ethane moved
+# by 1.2 eV with every grid point kept).
+ST_SUBSPACE_PRUNE_TOL = 1e-12
+
+ST_SUBSPACE_METRIC_TOL = 1e-14
+
+# Precision of the W^1/2-dressed three-index tensor and of the exchange rows of
+# the subspace build: 'double', or 'single' (half the memory of the tensor,
+# quasiparticle energies moved by a few 1e-5 meV on octane); the metric, the
+# Hartree rows, the closing products and the solve stay in double.
+ST_SUBSPACE_PRECISIONS = ('double', 'single')
+
+# The spatial points are the pivots of a column-pivoted QR of a random sketch of
+# the pair vectors weighted by 1/Delta_ia^2 (Delta^-2 = sum_k w_k tau_k
+# e^{-Delta tau_k} on the minimax time grid of ST_SUBSPACE_SKETCH_NODES nodes),
+# ST_SUBSPACE_SKETCH_OVERSAMPLE columns per point, drawn from the generator
+# seeded with ST_SUBSPACE_SKETCH_SEED, so the same molecule picks the same
+# points on every run.
+ST_SUBSPACE_SKETCH_NODES = 8
+
+ST_SUBSPACE_SKETCH_OVERSAMPLE = 1.25
+
+ST_SUBSPACE_SKETCH_SEED = 7
+
+# The linearized density of the grid-subspace route (`GW.space_time_vertex`)
+# writes every pole denominator as an exponential sum, 1/x ~ sum_k w_k
+# e^{-x s_k} and 1/x^2 ~ sum_k w_k s_k e^{-x s_k} (the second for the
+# divided differences of the occupied-occupied and virtual-virtual double
+# poles), the tabulated minimax time grid of the run's pole range
+# (`Base.utils.grids.exponential_sum`): the smallest tabulated size of at least
+# ST_SUBSPACE_LAPLACE_NODES nodes that represents both to LAPLACE_SUM_TOL
+# relative. At 12 nodes the tables reach 7e-8 on octane's range (cc-pVDZ, 1 to
+# 28 Ha) and 6e-7 on water's (1 to 49 Ha); a sum of 4e-6 moved water's one-shot
+# energies by less than 1e-6 eV. A range 500 wide takes 18. The table replaces
+# a nonlinear fit whose optimizer stopped at platform-dependent node sets, some
+# of them cancelling by 1e4: its density moved by 2e-5 eV between two runs.
+ST_SUBSPACE_LAPLACE_NODES = 12
+
+LAPLACE_SUM_TOL = 1e-6
+
+# A restart of the linearized density reads partial sums only from a run with
+# the same pole energies: their sum, smallest and largest must agree to
+# CKPT_POLE_RTOL relative. The same points and orbitals reproduce the poles
+# only to about 1e-8 relative under threaded BLAS (1.4e-8 measured on
+# dodecane over four ranks), and partial sums mixed at that level move the
+# density by as little; another point set moves the count or the poles by far
+# more.
+CKPT_POLE_RTOL = 1e-6
+
+# The orbital gauge of a run that wrote space-time vectors or partial sums is
+# carried into a reading run by U = C_old^T S C, block by block (occupied,
+# virtual). U is snapped to its signed permutation where it is one to
+# MO_GAUGE_SNAP_TOL (the same gauge or flipped signs: unsnapped, its 1e-16
+# noise reaches the window Newton and moves a restarted energy by 5e-8 eV),
+# and a U that is not orthogonal to MO_GAUGE_ORTHO_TOL (another orbital space)
+# is refused.
+MO_GAUGE_SNAP_TOL = 1e-8
+
+MO_GAUGE_ORTHO_TOL = 1e-6
+
+# A U that mixes orbitals of different energies is refused as well: the
+# vectors and partial sums carry factors of e^{e tau} per orbital, which a
+# rotation carries over only within (near-)degenerate levels. The test is
+# max |U^T diag(e) U - diag(e)| <= MO_GAUGE_ENERGY_TOL (Ha); degenerate pairs
+# split by the SCF convergence (1e-6 Ha) and rotated give 1e-6 at most.
+MO_GAUGE_ENERGY_TOL = 1e-5
+
+# A points file of the subspace vectors or a checkpoint of the linearized
+# density is read only at the geometry it was written at, every coordinate
+# within SUBSPACE_FILE_GEOMETRY_TOL_BOHR (Bohr): a displaced geometry moves the
+# poles by less than CKPT_POLE_RTOL long before the vectors are right.
+SUBSPACE_FILE_GEOMETRY_TOL_BOHR = 1e-8
+
+# The linearized density of the grid-subspace route prints a progress line at
+# most every DLIN_PROGRESS_S seconds (the row blocks done and an estimate of
+# the rest), and with a checkpoint path writes its partial sums at most every
+# DLIN_CHECKPOINT_S seconds, at a row-block boundary.
+DLIN_PROGRESS_S = 300.0
+
+DLIN_CHECKPOINT_S = 1800.0
 
 # The Newton steps a group that stopped above QP_SUBSPACE_TOL takes once more
 # to report how far it is from self-consistency (the size of that step, Ha).
@@ -2118,6 +2578,14 @@ QP_SUBSPACE_POLE_CHUNK = 256
 # sum carries several states: fewer collectives, the same additions and bits.
 QP_CHAIN_BATCH_GB = 0.5
 
+# Ranks a contour-deformation frequency of the QP set's forward pass is shared by
+# (`gradients.gwbse.qp_space_time.forward_team`): each slice passes to one member of
+# each team alone, so a rank receives 1/team of the slices and factorizes team times
+# as many frequencies. A layout choice: who computes each (pair, frequency) entry,
+# never what it is. 4 balanced the slice traffic against the extra factorizations
+# and chi0 copies for a 71-atom emitter on aug-cc-pVDZ at 32 and 64 ranks.
+QP_FORWARD_TEAM = 4
+
 # Interior samples of an interval between neighbouring poles that no bound
 # certifies as holding exactly one root (`qp_equation.PoleSum`): a negative
 # fitted amplitude at one of its ends, or negative ones nearby strong enough
@@ -2136,6 +2604,14 @@ QP_POLE_INTERVAL_SAMPLES = 3
 # QP_SCAN_SPLIT_DEPTH times, until the sign changes show.
 QP_SCAN_SECANT_MIN = 0.5
 QP_SCAN_SPLIT_DEPTH = 6
+# Two roots of one scan cell closer than this many refinement tolerances are
+# one root refined twice: a cell split around a satellite
+# (`SampledEquation.solve`) keeps the root solved first and drops its copy.
+QP_SCAN_ROOT_SAME = 10.0
+# A followed root whose window holds no quasiparticle while the sum rule
+# says one is missing: the satellite cells nearest it scanned finer for the
+# root a pole hid beside it (`SampledEquation._hidden_beside`), at most this many.
+QP_SCAN_HIDDEN_CELLS = 3
 # The scan's points per window are QP_GRAPHICAL_N_OMEGA whether f has a
 # closed-form slope or not. A cell must not hold a root, a pole and a second
 # root, which show as one sign change: 40 points (25 mHa cells) lost the
@@ -2154,10 +2630,25 @@ OUTSIDE_CURVE_BIN_EV = 1.0
 
 # Largest excursion, eV, of the curve's spline beyond the values of the two
 # knots bounding an interval, read at the members' eigenvalues; a curve past it
-# is refused at build time. Measured on the reference curves of LRC-wPBEh
+# is kept, warned about and flagged at build time. Measured on the reference curves of LRC-wPBEh
 # ISDF-K/cc-pVDZ: formaldehyde 0.046 (gas) and 0.005 eV (toluene), DMABN 0.15
 # (gas) and 0.20 eV (toluene), all on the virtual side.
 OUTSIDE_CURVE_OVERSHOOT_EV = 0.5
+
+# Length, eV, over which the outside curve's tail past its outermost knot
+# saturates: Delta = y_end + s_end * L * tanh(u / L), u the distance past the
+# knot. Past the knots the curve has no data, so it holds the end value, as the
+# tiers hold the nearest explicit correction, and leaves it by at most
+# |s_end| * L; one bin (OUTSIDE_CURVE_BIN_EV), the knots' own resolution. The
+# linear tail it replaces carried benzene-TCNE/cc-pVTZ's end slope -2.9 over
+# 300 eV of virtuals (Delta -981 eV, 16 members across the window edge).
+OUTSIDE_CURVE_TAIL_EV = 1.0
+
+# Orbital energy, Ha, below which an orbital is a core level and no knot of
+# the outside curve (qp.curve_core): a core level from a continuation route is
+# not reliable data. -2 Ha (-54 eV) lies between the 2s valence of F (about
+# -1.1 Ha in PBE0) and every 1s or 2p core of C to Cl (C 1s about -10 Ha).
+OUTSIDE_CURVE_CORE_HA = -2.0
 
 # Ritz pairs the Davidson tracks beyond the requested roots, Tamm-Dancoff and
 # Casida alike, as max(floor, nroots // divisor). A root whose guess pair is
@@ -2174,8 +2665,9 @@ DAVIDSON_EXTRA_ROOTS_FLOOR = 2
 DAVIDSON_EXTRA_ROOTS_DIVISOR = 2
 
 # How a BSE state is followed between geometries beyond its index: by the
-# overlap of its Casida vector with the last accepted one.
-ROOT_FOLLOWING = ('overlap',)
+# overlap of its Casida vector with the last accepted one ('overlap'), or with
+# the one chosen at the walk's first evaluation ('anchor').
+ROOT_FOLLOWING = ('overlap', 'anchor')
 
 # Auxiliary gauge of a static W handed to the ISDF BSE: the separable fit's
 # symmetric V^-1/2 metric root. pyscf's cderi is L^-1-whitened, an orthogonal
@@ -2312,6 +2804,16 @@ HESSIAN_SCF_GRAD_TOL = SCF_GRAD_TOL
 # re-convergence copies it.
 SCF_MAX_CYCLE = 200
 
+# (conv_tol, conv_tol_grad) of a mean field converged only to start another:
+# the gas-phase SCF whose density starts the continuum's SCF
+# (`distributed_df.scf_prelude`). Only its density is used, and the continuum's
+# SCF converges to its own thresholds from it. Measured on CzBN1 (71 atoms,
+# LRC-wPBEh/aug-cc-pVDZ, density fitted, XC grid 4, IEF-PCM toluene, 8 ranks):
+# the gas SCF takes 9 cycles instead of 43 and the continuum's 37 instead of
+# 36, with E0 and S1 within 6e-12 Ha. Without a gas SCF (the continuum's from
+# the minimal-basis guess) the continuum's took 43.
+SCF_PRELUDE_TOL = (1e-6, 1e-3)
+
 # pyscf's exchange-correlation integration grid level of every production
 # Kohn-Sham mean field (`ScfNumerics.xc_grid`). On pyscf's default level 3, LRC-wPBEh
 # steps the Kohn-Sham orbital energies by up to 1.2e-7 Ha between geometries
@@ -2397,6 +2899,16 @@ GL_FREQUENCY_SCALE = 1.0
 # occupied average -4.6 eV, where the tiers lend -0.70 and -0.03 eV.
 OUTSIDE_SCISSOR_MODES = ('tiers', 'curve')
 
+# Where a member of the explicit set goes when the pole condition
+# does not admit it at a fresh reference: 'explicit' keeps it in the set on
+# the explicit residues (`qp_space_time.fallback_route`); 'outside' moves it
+# out of the set to the frozen scissor beyond the window (`outside_scissor`),
+# so no member is ever solved on the real axis. On a 50-atom emitter on
+# aug-cc-pVDZ in a continuum the explicit route costs about 1-40 h a member;
+# the set carried over a run's surfaces leaves the pole condition by 10-30
+# orbitals at the window's two edges (reach 1.01-1.2).
+QP_BEYOND_REACH_MODES = ('explicit', 'outside')
+
 # The Casida eigensolvers a surface may ask for; 'auto' is the memory rule
 # (`LinearResponse.casida.solver_choice`).
 BSE_SOLVERS = ('auto', 'dense', 'davidson')
@@ -2441,6 +2953,50 @@ RATE_MLJ_N_MAX = 400
 # Default eigenvalue tolerance (Hartree) of an excitation-energy ADC solve
 # (`eeADC.solve.solve_ee_adc` and the ADC(2) state model)
 EE_ADC_CONV_TOL = 1e-8
+
+# The vertical ee-ADC command line (`eeADC.vertical`): the fold's residual and
+# frequency tolerance (Hartree), and its density-fitted SCF's energy and
+# gradient tolerances and memory (MB).
+EE_ADC_VERTICAL_CONV_TOL = 1e-6
+EE_ADC_VERTICAL_SCF_CONV_TOL = 1e-10
+EE_ADC_VERTICAL_SCF_CONV_TOL_GRAD = 1e-6
+EE_ADC_VERTICAL_MAX_MEMORY_MB = 4000
+
+# The Davidson residual norm of a Dyson-ADC solve with tol=None (`ADC.base`):
+# the hand-written operators' and the generated ones'.
+ADC_HANDWRITTEN_TOL = 1e-6
+ADC_GENERATED_TOL = 1e-8
+
+# FLEX-ADC (`ADC.adc_r_flex`): a resolvent Lanczos grows by FLEX_LANCZOS_BLOCK
+# steps, up to FLEX_LANCZOS_MAX_STEPS, until Sigma(w) changes by less than
+# FLEX_SIGMA_CF_TOL Hartree over one block; the quasiparticle Newton stops at
+# FLEX_QP_NEWTON_TOL Hartree or after FLEX_QP_NEWTON_MAX_ITER steps.
+FLEX_LANCZOS_BLOCK = 20
+FLEX_LANCZOS_MAX_STEPS = 2000
+FLEX_SIGMA_CF_TOL = 1e-10
+FLEX_QP_NEWTON_TOL = 1e-8
+FLEX_QP_NEWTON_MAX_ITER = 30
+
+# Columns of the identity applied per matmat call when an ISR map is densified
+# (`ADC.isr_operator`).
+ISR_DENSE_COLUMN_BLOCK = 512
+
+# Elements of one batched spatial trial tensor of the batched ADC apply
+# (`ADC.batched_apply`, columns x spatial size): 2**25 doubles = 256 MB, so the
+# einsum intermediates, a few times that, stay well inside a task.
+ADC_BATCH_ELEMENTS = 2 ** 25
+
+# A channel of up to EE_DBSE2_DENSE_LIMIT singles builds A_eff densely in the
+# second-order dynamical BSE pieces (`eeADC.ee_dbse2_pieces`), as the GW
+# builder does.
+EE_DBSE2_DENSE_LIMIT = 40
+
+# |<S^2> - 3/4| below which an eigenvector of S^2 in a configuration class
+# counts as a doublet (`ADC.spin_adapt`).
+SPIN_ADAPT_S2_TOL = 1e-8
+
+# |Im omega| above which an EOM-CC eigenvalue is reported as complex (`CC.eom`).
+EOM_IMAG_TOL = 1e-6
 
 # GB of MP1 amplitudes (one spin channel, this rank's occupied tiles) that the
 # folded ADC(2) operator keeps for the second-order singles block instead of
@@ -2553,6 +3109,22 @@ RATE_FC_LAMBDA_RATIO_MAX = 2.0
 # and the lowest final state is a channel (exp(-10) = 4.5e-5).
 RATE_THERMAL_WINDOW_KT = 10.0
 
+# How many promoting modes the rate table names for each vibronically
+# promoted rate (the Herzberg-Teller part of ISC and RISC, internal
+# conversion), largest part first: what a reader needs to see why it runs.
+RATE_PROMOTING_MODES_SHOWN = 3
+
+# The largest imaginary frequency, cm^-1, a declared excited-state Hessian may
+# carry and still be read as a minimum, at its modulus: one soft rotor or
+# torsion (a methyl group, a twisted donor) whose harmonic curvature is noise.
+# A larger one, or two, is not a minimum and refuses the file.
+HESSIAN_SOFT_IMAGINARY_MAX_CM = 50.0
+
+# meV: how far the zero-point difference ZPE(S1) - ZPE(T1) of time-dependent
+# DFT Hessians at their own minima lay from GW-BSE's on DMABN, whose T1 low
+# modes disagree between the two; stated with every rate on such T1 modes.
+TDDFT_T1_ZPE_UNCERTAINTY_MEV = 12.0
+
 # A Duschinsky Franck-Condon density is a real-time integral (no contour
 # shift), whose roundoff floor sits near eps times the band's peak density
 # 1/sqrt(2 pi variance). A rate density below this fraction of that peak is
@@ -2653,6 +3225,15 @@ CURVILINEAR_PINV_RCOND = 1e-8
 # amplitude term divides by their gap. Refused, as `DIABAT_GAP_MIN` refuses a
 # diabat with a neighbour this close.
 COUPLING_GAP_MIN = 1e-4
+# The amplitude response of a bilinear element between two Casida roots
+# (gradients.gwbse.element_derivative): preconditioned conjugate gradients on the
+# complement of the roots a solve holds, run to a residual of ELEMENT_RESPONSE_TOL
+# times the projected right-hand side's norm in at most ELEMENT_RESPONSE_MAX_ITER
+# steps; the preconditioner divides by |d - omega|, d the pair diagonal, floored at
+# ELEMENT_RESPONSE_PRECONDITIONER_FLOOR Hartree where omega crosses a pair energy.
+ELEMENT_RESPONSE_TOL = 1e-10
+ELEMENT_RESPONSE_MAX_ITER = 500
+ELEMENT_RESPONSE_PRECONDITIONER_FLOOR = 5e-2
 
 # Vibronic and rate models (`properties.vibronic`, `rates`, `spin_vibronic`):
 # every normal mode they read must be a vibration at least this many cm^-1.
@@ -2726,8 +3307,38 @@ SOLVATION_LOOP_TOL_Q = 1e-7
 SOLVATION_LOOP_TOL_ENERGY = 1e-8
 # cycle cap of one loop
 SOLVATION_LOOP_MAX_CYCLE = 30
+# Hartree: converged loops of one state from different start charges whose G
+# spread more than this are two self-consistent solutions (warned, flagged
+# 'solvation_starts_disagree'); far above the loop's own tol_energy, far below
+# the tens of meV between two such solutions
+LOOP_START_SPREAD = 1e-5
 # vectors kept by the DIIS extrapolation of the charges
 SOLVATION_LOOP_DIIS_SPACE = 8
+# A loop that cannot converge inside its cycle cap stops before it: over its
+# last SOLVATION_LOOP_STALL_CYCLES cycles (since its surface was last rebuilt)
+# its smallest max|dq| does not fall, or falls at a rate that reaches the
+# loop's charge tolerance only after the cap (`solvation_loop.loop_stalled`).
+# A scheme-B loop near a 1e-9 e tolerance creeps at 0.8 a cycle (water in
+# toluene) and is let run; one held by a discontinuous map (two orbitals
+# trading a slot at a tie) does not fall at all, and each of its cycles is a
+# GW-BSE evaluation.
+SOLVATION_LOOP_STALL_CYCLES = 8
+# A loop that stalls so under DIIS goes on with damped steps, q + this times
+# (q_new - q), in a fresh DIIS (the old steps dropped), to its cap; it stops unconverged only where it
+# stalls again. Half a step takes the oscillation DIIS cycles on (a map
+# whose answer overshoots, eigenvalue near -1) to zero and keeps a
+# contracting map contracting.
+SOLVATION_LOOP_DAMPING = 0.5
+# The response of a ground state's solvation loop to a fixed operator h,
+# Tr[h dD_0/dR] (src.environments.solvation_loop.loop_response_by_difference,
+# any ground state without an analytic response), is the five-point
+# difference in lambda of the force of G_eq(S0) with lambda h added to the
+# core Hamiltonian, at +-lambda and +-2 lambda, lambda set so that
+# max |lambda h| is this (Ha). Water cc-pVDZ in toluene, HF S0 against its
+# analytic response: the central difference misses by 3.2e-6 at 1e-3 and
+# 8.1e-7 at 5e-4 (relative 5e-5, 1.2e-5, falling as lambda^2), the
+# five-point at 5e-4 by 1.6e-9. The loops' residual enters divided by it.
+LOOP_RESPONSE_FIELD_STEP = 5e-4
 # a walk's G_eq at its minimum and the vertical's at the same geometry, each
 # on its own frozen conventions, differing by more than this many loop
 # tol_energy is flagged in the photophysics record (walk_vs_vertical_flag)
@@ -2742,6 +3353,13 @@ PHOTOPHYSICS_LOOP_TOL_ENERGY = 1e-11
 # SolventNumerics.loop_force_fraction): it stops once its estimated force
 # error is at most this fraction of the current gradient.
 LOOP_FORCE_FRACTION = 1.0 / 3.0
+# A loop tied to its gradient stops only at a cycle whose largest charge change
+# max|dq| is at most this (e): its G then lies within ~1e-7 Ha of the loop
+# converged from the same start. On the DMABN S1 walk in toluene
+# (aug-cc-pVDZ, GW-BSE) an early stop at max|dq| 3.5e-5 / 9.5e-5 / 2.0e-4 /
+# 7.9e-4 left G 1.2e-7 / 3.1e-7 / 1.2e-6 / 2.85e-5 Ha above the converged
+# loop's, the last the fixed offset the walk stalled on.
+LOOP_TIED_Q_FLOOR = 5e-5
 # The state solvers a solvation loop drives (an ADC state's roots, the BSE's)
 # converge their residual to this fraction of the loop's charge tolerance
 # loop_tol_q (`Numerics.solved_for_the_loop`): the charges answer the state's
@@ -2808,6 +3426,13 @@ EE_FORCE_OMEGA_MATCH = 10.0
 DF_FORCE_MP2_TILE_ARRAYS = 5
 # ... and in one tile of ee_relaxed_density.tiled_pieces
 DF_FORCE_PIECES_TILE_ARRAYS = 14
+# ... and in one tile of ee_pair_density.tiled_pair_doubles: two roots' H, w and R,
+# their (Z, W) in the doubles' Fock block, the denominator and the temporaries
+DF_FORCE_PAIR_TILE_ARRAYS = 16
+# ... and in one tile of ee_transition_adjoint.amplitude_adjoint, beside two per weight:
+# tau, ts, the two roots' (Z, W), (ts + tau), the denominator, lambda, another tile's
+# tau and ts and the temporaries of the index products
+EE_TRANSITION_ADJOINT_TILE_ARRAYS = 14
 # (chunk, nao, block) arrays alive per unit of an AO shell block
 DF_FORCE_BLOCK_ARRAYS = 5
 
@@ -2935,3 +3560,79 @@ EE_GW_SLAB_BLOCKS = 3
 # w_t τ_t) are not bounded by it, pointwise 2e-9 on [0.3, 8], 8e-9 on [0.3, 40],
 # 3.4e-8 on [0.01, 100]; water 6-31G, every vector: <= 1.2e-10
 EE_GW_LAPLACE_TARGET = 1e-9
+
+# Progress lines of a run's long stages (`Base.progress`): a stage prints its
+# first line once it has run PROGRESS_FIRST_SECONDS, then one every
+# PROGRESS_EVERY_SECONDS, at most PROGRESS_MAX_LINES a stage (its last line
+# when it ends included); the heartbeat looks every PROGRESS_POLL_SECONDS.
+# A walk step's stages on a small molecule print nothing; a reference build
+# of hours on an emitter prints where it is every few minutes.
+PROGRESS_FIRST_SECONDS = 60.0
+PROGRESS_EVERY_SECONDS = 300.0
+PROGRESS_MAX_LINES = 20
+PROGRESS_POLL_SECONDS = 5.0
+
+# IP-UCC (`SingleReference.CC.ucc`): the projective ground state stops when
+# max |residual| (Hartree) is below UCC_CONV_TOL, by quasi-Newton steps with a
+# DIIS space of UCC_DIIS_SPACE vectors in at most UCC_MAX_CYCLE iterations; a
+# cation root is converged at residual norm UCC_ROOT_RESIDUAL_TOL and
+# eigenvalue change UCC_ROOT_EIG_TOL (Hartree), within UCC_ROOT_MAX_CYCLE
+# Davidson iterations on at most UCC_ROOT_MAX_SUBSPACE trial vectors; an M_s
+# sector of at most UCC_DENSE_LIMIT determinants is diagonalized densely.
+UCC_CONV_TOL = 1e-10
+UCC_MAX_CYCLE = 300
+UCC_DIIS_SPACE = 8
+UCC_ROOT_RESIDUAL_TOL = 1e-7
+UCC_ROOT_EIG_TOL = 1e-12
+UCC_ROOT_MAX_CYCLE = 200
+UCC_ROOT_MAX_SUBSPACE = 40
+UCC_DENSE_LIMIT = 40
+# Dyson-form UCC: the smallest admissible eigenvalue of the satellite metric 1 - S^T S after the satellites are
+# orthogonalized to the orbital vectors (Loewdin); below it an orbital vector lies in the span of the satellites.
+UCC_LOWDIN_FLOOR = 1e-10
+# Below UCC_LOWDIN_SERIES_S2 the Loewdin factor ((1 - s^2)^(-1/2) - 1) / s^2 is taken from its series 1/2 + 3/8 s^2,
+# whose O(s^4) error is far below round-off there (the closed form loses digits as s^2 -> 0).
+UCC_LOWDIN_SERIES_S2 = 1e-8
+# Dyson-form UCC keeps the orbital-satellite overlaps S and couplings U as dense n x n_satellite rows: above
+# UCC_DYSON_ROW_LIMIT elements (8 bytes each, two such matrices plus their unpacked spin blocks while they are built)
+# a system is refused, since the matrix-free products that larger satellite spaces need are not built.
+UCC_DYSON_ROW_LIMIT = 50_000_000
+# Folded UCC self-energy (`SingleReference.CC.ucc.folded`): block Lanczos from the primary unit vectors in at most
+# UCC_FOLD_MAX_STEPS blocks; a Krylov direction whose singular value is below UCC_FOLD_DEFLATION_TOL times the
+# largest of its block is dropped (an invariant subspace); every UCC_FOLD_CHECK_EVERY blocks the roots with weight
+# above UCC_FOLD_WEIGHT_MIN are compared with the Ritz values of the previous check, and the run stops when each lies
+# within UCC_FOLD_ROOT_TOL (Ha) of one and H_eff(i nu) on UCC_FOLD_CHECK_NU_HA (first, last, count; Ha,
+# log-spaced) moves less than UCC_FOLD_SIGMA_TOL (Ha) per element.
+UCC_FOLD_MAX_STEPS = 400
+UCC_FOLD_DEFLATION_TOL = 1e-10
+UCC_FOLD_CHECK_EVERY = 5
+UCC_FOLD_WEIGHT_MIN = 0.1
+UCC_FOLD_ROOT_TOL = 1e-10
+UCC_FOLD_CHECK_NU_HA = (1e-2, 1e2, 16)
+UCC_FOLD_SIGMA_TOL = 1e-9
+# Diagonal roots of the fold (PoleForm.diagonal_root): poles whose squared residue on the orbital is below
+# UCC_FOLD_RESIDUE_FLOOR times the largest are dropped from the secular equation; every interval between neighbouring
+# poles within UCC_FOLD_DIAG_WINDOW_HA of the static energy is bracketed (an inner-valence line in a dense satellite
+# band lies many intervals away), by UCC_FOLD_DIAG_BISECT_STEPS halvings with the secular sums in blocks of at most
+# UCC_FOLD_DIAG_BLOCK (interval x pole) elements, and the UCC_FOLD_DIAG_REFINE roots of largest weight are refined to
+# UCC_FOLD_ROOT_TOL; poles closer than UCC_FOLD_POLE_MERGE_TOL (Ha) are one pole (symmetry partners).
+UCC_FOLD_RESIDUE_FLOOR = 1e-14
+UCC_FOLD_DIAG_WINDOW_HA = 1.0
+UCC_FOLD_DIAG_REFINE = 4
+UCC_FOLD_DIAG_BISECT_STEPS = 30
+UCC_FOLD_DIAG_BLOCK = 2 ** 22
+UCC_FOLD_POLE_MERGE_TOL = 1e-12
+# A diagonal root holding less than UCC_FOLD_DIAG_Z_MIN of its orbital after the window is searched sends the search to
+# every interval between the poles, and is flagged if no heavier root is found there.
+UCC_FOLD_DIAG_Z_MIN = 0.5
+
+# The +T / CC3 vertical layer of the rate table (`photophysics.vertical_layer`): a correction record belongs to a
+# CC2 point when the atoms agree and every coordinate agrees within VERTICAL_LAYER_GEOMETRY_TOL_BOHR in the same frame
+# (the record's geometry is the point's own, written at 1e-12 Angstrom; no superposition); the record's own CC2
+# energies (E_0 and every omega) must equal the point's within VERTICAL_LAYER_CC2_MATCH_TOL Hartree (the runner's CC2
+# roots equal the rate layer's CC2 to 3e-10 Ha, its ground state to 1e-13): a record of another basis, frozen core,
+# auxiliary basis or root order, or a stale one, misses that by far more. The geometry hash rounds the coordinates to
+# VERTICAL_LAYER_HASH_DECIMALS decimals of a Bohr.
+VERTICAL_LAYER_GEOMETRY_TOL_BOHR = 1e-8
+VERTICAL_LAYER_CC2_MATCH_TOL = 1e-6
+VERTICAL_LAYER_HASH_DECIMALS = 8

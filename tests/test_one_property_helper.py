@@ -17,6 +17,8 @@ import pathlib
 import subprocess
 import types
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from pyscf import gto
@@ -97,7 +99,9 @@ class Evaluation:
         num = rng.standard_normal((3, 3))
         self.interstate = {(('singlet', 0), ('singlet', 1)):
                            (num, {'gap': float(0.27 - 0.20)})}
-        self.mol = self.mf = None
+        self.mol = None
+        # five orbitals (two occupied), no degenerate pair: nothing held
+        self.mf = SimpleNamespace(mo_energy=np.array([-1.0, -0.5, 0.3, 0.6, 0.9]))
 
     def require_scf_quality(self, where):
         return []
@@ -107,7 +111,8 @@ def test_one_evaluated_coupling(monkeypatch):
     """Both entry points read one function; either ordering of the stored pair
     serves, antisymmetric; the gap is the evaluation's own."""
     monkeypatch.setattr(dc, 'configuration_coupling',
-                        lambda mol, mf, nocc, goo, gvv, numerics: np.full((3, 3), 0.5))
+                        lambda mol, mf, nocc, goo, gvv, numerics, held=None:
+                        np.full((3, 3), 0.5))
     monkeypatch.setattr(dc, 'occupied_count', lambda mf: 2)
     ev = Evaluation()
     s0, s1 = ('singlet', 0), ('singlet', 1)

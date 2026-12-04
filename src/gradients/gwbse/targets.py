@@ -26,9 +26,14 @@ def rpa_partials(qb, nocc, norb):
     E_c = Tr[A G^A] + Tr[B G^B],  G^A = sinh^2 t, G^B = sinh t cosh t;
     A_IJ = d_ij F_ab - d_ab F_ij + 2(ia|jb),  B_IJ = 2(ia|jb).
     """
-    nvirt = norb - nocc
-    GA = _pair_views(qb.gamma_A(), nocc, norb)
-    GB = _pair_views(qb.gamma_B(), nocc, norb)
+    return rpa_partials_of(qb.gamma_A(), qb.gamma_B(), nocc, norb)
+
+
+def rpa_partials_of(gamma_a, gamma_b, nocc, norb):
+    """(gammaF, Gamma4) of the boson densities (gamma_A, gamma_B): linear in
+    them, so the same map carries their tangents (`rpa_partials_tangent`)."""
+    GA = _pair_views(gamma_a, nocc, norb)
+    GB = _pair_views(gamma_b, nocc, norb)
 
     gammaF = np.zeros((norb, norb))
     # dA/dF_ab = d_ij: sum over i of the (ia),(ib) diagonal-in-i block
@@ -39,6 +44,30 @@ def rpa_partials(qb, nocc, norb):
     Gamma4 = np.zeros((norb,) * 4)
     Gamma4[:nocc, nocc:, :nocc, nocc:] += 2.0 * (GA + GB)
     return gammaF, Gamma4
+
+
+def rpa_ab(F_mo, eri_mo, nocc):
+    """(A, B) of a general (not necessarily diagonal) MO Fock matrix:
+    A_IJ = d_ij F_ab - d_ab F_ij + 2(ia|jb), B_IJ = 2(ia|jb). Linear in
+    (F, eri), so (dF, deri) gives (dA, dB) -- the forward tangent `chain_AB`
+    is the adjoint of."""
+    norb = F_mo.shape[0]
+    nvirt = norb - nocc
+    n_ov = nocc * nvirt
+    o, v = slice(0, nocc), slice(nocc, norb)
+    V = eri_mo[o, v, o, v].reshape(n_ov, n_ov)
+    A = (np.einsum('ij,ab->iajb', np.eye(nocc), F_mo[v, v])
+         - np.einsum('ab,ij->iajb', np.eye(nvirt), F_mo[o, o])).reshape(n_ov,
+                                                                       n_ov)
+    return A + 2.0 * V, 2.0 * V
+
+
+def rpa_partials_tangent(qb, dA, dB, nocc, norb):
+    """(d gammaF, d Gamma4) of E_c^dRPA along (dA, dB): the boson densities'
+    tangent (`RPAAdjoint.boson_density_tangent`) through the same linear map
+    as `rpa_partials`."""
+    ta, tb = qb.boson_density_tangent(dA, dB)
+    return rpa_partials_of(ta, tb, nocc, norb)
 
 
 def chain_AB(XA, XB, nocc, norb, gammaF, Gamma4):

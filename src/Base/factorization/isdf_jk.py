@@ -77,12 +77,14 @@ from pyscf.lib import logger
 from src.Base.factorization.test_sets import is_ao_products, replicated_fit
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.orbital_spaces import occupied_count
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB,
                                          ISDF_JK_BLOCK_MEMORY_FRACTION,
                                          ISDF_JK_BLOCK_MIN_MB,
                                          ISDF_JK_BLOCK_MIN_ROWS,
                                          ISDF_JK_CHECK_TOL,
-                                         ISDF_SCF_KERNEL_MEMORY_FRACTION)
+                                         ISDF_SCF_KERNEL_MEMORY_FRACTION,
+                                         SPAN_COUNT_STRAIN)
 from src.Base.geometry.geometry import elements_of
 from src.Base.numerics.numerics import (ISDF_JK_REQUEST_FIELDS, IsdfNumerics,
                                         numerics_or_default, requested, same_setting)
@@ -94,6 +96,7 @@ from src.Base.factorization.separable_ri import (aux_metric_sqrt,
 from src.Base.geometry.body_frame import BodyFrame
 from src.Base.factorization.separable_ri import atomic_frames
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
+from src.Base.utils.parallel.threads import blas_single_threaded
 from src.Base.factorization.separable_ri import points_on_frames
 from src.Base.factorization.ao_product_fit import placed, pivoted_points
 
@@ -389,7 +392,8 @@ class ISDFJK(df.df.DF):
     def __init__(self, mol, auxbasis=None, counts=None, radii=None,
                  z_mode=None, block=None, j_route=None,
                  check_tol=ISDF_JK_CHECK_TOL,
-                 numerics=None, progress=None, n_start=None):
+                 numerics=None, progress=None, n_start=None,
+                 grid_auxbasis=None, fit_auxbasis=None):
         # The grid level, the J route, the Z mode and the row block are
         # `numerics`' (scf.grid_level, scf.j_route, layout.z_mode,
         # layout.block) where the keyword is None; a keyword naming another
@@ -398,10 +402,22 @@ class ISDFJK(df.df.DF):
                         auxbasis=auxbasis, grid_accuracy=None, j_route=j_route,
                         z_mode=z_mode, block=block)
         auxbasis = req['auxbasis'] or paired_auxbasis(mol.basis)
+        # The set the radii table's rows are looked up under (grid_auxbasis)
+        # and the set the exchange is fitted in (fit_auxbasis): J's own
+        # (`auxbasis`) where None. A mean field takes J on its -jkfit set and
+        # fits its exchange on the factors' -ri set, over the -ri grid rows
+        # (`chain.mean_field_factory`): an RI-C set does not fit a heavy
+        # atom's core Coulomb density (Se: J 9.0 Ha low), and the -ri rows
+        # are sized for the -ri metric. Fitted in the -jkfit metric on those
+        # rows, the exchange of CH2O/aug-cc-pVDZ ripples along a bond
+        # (second differences of E_KS of several hundred Ha/Bohr^2 on a
+        # 2.5e-4 Bohr scan, against 0.89 fitted on -ri or density-fitted).
+        grid_auxbasis = grid_auxbasis or auxbasis
+        fit_auxbasis = fit_auxbasis or auxbasis
         if req['grid_accuracy'] is not None:
             level_counts, level_n_start = resolve_isdf_grid(
                 req['grid_accuracy'], mol.basis, elements_of(mol),
-                auxbasis=auxbasis)
+                auxbasis=grid_auxbasis)
             if counts is not None and not same_setting(
                     {k: int(v) for k, v in dict(counts).items()}, level_counts):
                 raise ValueError(
@@ -414,6 +430,11 @@ class ISDFJK(df.df.DF):
         j_route = req['j_route'] or 'df-direct'
         z_mode, block = req['z_mode'] or 'auto', req['block']
         super().__init__(mol, auxbasis=auxbasis)
+        self.grid_auxbasis = grid_auxbasis
+        self.fit_auxbasis = fit_auxbasis
+        # the auxiliary Mole of the exchange fit (`fit_auxbasis`); `auxmol`
+        # itself where the two sets are one, else built beside it
+        self.fit_auxmol = None
         # The fit's choices (`IsdfNumerics`: the test set's l_max_second, the
         # Tikhonov shift) and the working set of its blocked loops
         # (`LayoutNumerics.fit_gb`). The working set reaches here because the
@@ -527,7 +548,7 @@ class ISDFJK(df.df.DF):
         pts, radii, origins = isdf_grid(
             self.mol, counts=self.counts if self._named_counts else None,
             radii=self.radii,
-            auxbasis=self.auxbasis, n_start=self.n_start, return_info=True,
+            auxbasis=self.grid_auxbasis, n_start=self.n_start, return_info=True,
             frames=frames,
             runtime_radii=self.numerics.isdf.runtime_radii)
         if not is_ao_products(self.test_set):
@@ -562,16 +583,15 @@ class ISDFJK(df.df.DF):
         log = logger.new_logger(self)
         t0 = (logger.process_clock(), logger.perf_counter())
         mol = self.mol
-        if self.auxmol is None:
-            self.auxmol = df.addons.make_auxmol(mol, auxbasis=self.auxbasis)
+        fit_auxmol = self.fit_mole()
         if self.coords is None:
             self.coords, self.grid_radii, self.grid_origins = self.place_grid()
-        self.X, self.M = replicated_fit(self.test_set, mol, self.auxmol,
+        self.X, self.M = replicated_fit(self.test_set, mol, fit_auxmol,
                                         self.coords, self.numerics,
                                         progress=self.progress,
                                         layout=self.fit_layout)
         log.timer('ISDF factorization (M = %d points, nao = %d, naux = %d)'
-                  % (self.nk, mol.nao_nr(), self.auxmol.nao_nr()), *t0)
+                  % (self.nk, mol.nao_nr(), fit_auxmol.nao_nr()), *t0)
         if self.j_route == 'isdf':
             # Not a tolerance question: on benzene/cc-pVDZ a basin-hopping grid
             # takes the probe error from 8.5e-3 to 3.3e-4 and the SCF still
@@ -585,6 +605,21 @@ class ISDFJK(df.df.DF):
                      "method; use j_route='df-direct' to compute with.")
         self._built = True
         return self
+
+    def fit_mole(self):
+        """The exchange fit's auxiliary Mole (`fit_auxbasis`), made on first
+        request: `auxmol` (J's) itself where the two sets are one, so a
+        handle on a single set fits exactly as before the two were told
+        apart."""
+        if self.auxmol is None:
+            self.auxmol = df.addons.make_auxmol(self.mol,
+                                                auxbasis=self.auxbasis)
+        if self.fit_auxmol is None:
+            self.fit_auxmol = (
+                self.auxmol if self.fit_auxbasis == self.auxbasis
+                else df.addons.make_auxmol(self.mol,
+                                           auxbasis=self.fit_auxbasis))
+        return self.fit_auxmol
 
     def fit_layout(self):
         """The pair layout the fit keeps: this handle's frozen one, else the
@@ -626,8 +661,9 @@ class ISDFJK(df.df.DF):
         om = 0.0 if omega is None else omega
 
         M = self.M
-        with self.mol.with_range_coulomb(om), self.auxmol.with_range_coulomb(om):
-            V = self.auxmol.intor('int2c2e', aosym='s1')
+        aux = self.fit_mole()
+        with self.mol.with_range_coulomb(om), aux.with_range_coulomb(om):
+            V = aux.intor('int2c2e', aosym='s1')
 
         mode = self._resolve_z_mode()
         if mode == 'dense':
@@ -784,6 +820,7 @@ class ISDFJK(df.df.DF):
         # choice of the walk, like the counts and radii, and a scanner's next
         # geometry fits on them too
         if mol is not None:
+            self.fit_auxmol = None
             self.coords = None
             self.X = self.M = None
             self.grid_radii = self.grid_origins = None
@@ -852,12 +889,13 @@ def separable_factors_from_jk(mf):
             'one needs its factors built by build_separable_ri.')
     if not with_df.built:
         with_df.build()
-    V = with_df.auxmol.intor('int2c2e', aosym='s1')
+    aux = with_df.fit_mole()
+    V = aux.intor('int2c2e', aosym='s1')
     root = aux_metric_sqrt(V=V)
     out = (with_df.X @ mf.mo_coeff, with_df.M.T @ root, with_df.X,
            with_df.coords)
     refuse_unrepresented_factors(
-        mf.mol, with_df.auxmol, np.asarray(mf.mo_coeff, float), out[0],
+        mf.mol, aux, np.asarray(mf.mo_coeff, float), out[0],
         out[1], root=root, nocc=occupied_count(mf))
     return out
 
@@ -903,6 +941,17 @@ def canonical_span_size(mol, cut):
     return None if kept == len(w) else kept
 
 
+def pyscf_overlap_cut():
+    """The overlap eigenvalue below which pyscf itself drops AO combinations
+    inside every SCF (pyscf >= 2.13: `scf.hf.overlap_zero_eigenvalue_threshold`
+    while `scf.hf.remove_overlap_zero_eigenvalue` is on), or None where it
+    drops none (earlier pyscf, or the removal off)."""
+    from pyscf.scf import hf
+    if not getattr(hf, 'remove_overlap_zero_eigenvalue', False):
+        return None
+    return float(hf.overlap_zero_eigenvalue_threshold)
+
+
 @contextlib.contextmanager
 def frozen_span(basis):
     """Every `span_confined` mean field built inside is solved in the span of
@@ -926,7 +975,7 @@ def frozen_span(basis):
         _FROZEN.span = previous
 
 
-def span_confined(mf, n_kept, cut=None):
+def span_confined(mf, n_kept, cut=None, by='declared'):
     """`mf` solved in a span of `n_kept` overlap eigenvector directions of its
     molecule (`solve_in_span`), or `mf` untouched where n_kept is None.
 
@@ -940,8 +989,10 @@ def span_confined(mf, n_kept, cut=None):
     `cut` is the threshold the count was taken at and is required with a
     count: it is what mf.span records. mf.span_basis
     is the basis's AO coefficients, which a chain freezes; mf.span records the
-    cut, the counts, whether the span was frozen, and the overlap eigenvalues
-    on either side of the boundary here.
+    cut, the counts, whether the span was frozen, the overlap eigenvalues
+    on either side of the boundary here, and who chose the cut (`by`:
+    'declared', a span the run declared, or 'pyscf', the cut pyscf takes in
+    its own SCF counted once, `photophysics.chain.span_choice`).
     """
     if n_kept is None:
         return mf
@@ -958,25 +1009,111 @@ def span_confined(mf, n_kept, cut=None):
         if frozen.shape != (nao, n_kept):
             raise ValueError(f'the frozen span is {frozen.shape}, this mean '
                              f'field keeps {n_kept} of {nao}')
-        # the same span, orthonormal in this geometry's overlap
-        m, V = np.linalg.eigh(frozen.T @ S @ frozen)
-        basis = frozen @ (V / np.sqrt(m)) @ V.T
+        basis = orthonormal_in(frozen, S)
         mf.span_basis = frozen
     else:
         w, U = np.linalg.eigh(S)
         basis = mf.span_basis = U[:, first:] / np.sqrt(w[first:])
-    mf.span = {'cut': cut, 'n_kept': int(n_kept), 'n_dropped': int(first),
-               'nao': int(nao), 'frozen': frozen is not None,
-               'smallest_kept_eigenvalue': float(w[first]),
-               'largest_dropped_eigenvalue': (float(w[first - 1]) if first
-                                              else 0.0)}
+    mf.span = span_record(w, n_kept, cut, by, frozen is not None)
     return solve_in_span(mf, basis)
+
+
+def orthonormal_in(frozen, S):
+    """The span of the AO coefficients `frozen` (nao, m), orthonormal in the
+    overlap S of this geometry (symmetric orthogonalization within it)."""
+    m, V = np.linalg.eigh(frozen.T @ S @ frozen)
+    return frozen @ (V / np.sqrt(m)) @ V.T
+
+
+def span_record(w, n_kept, cut, by, frozen):
+    """What a mean field records of its span: the cut, who chose it (`by`),
+    the counts, whether the span was frozen, and the overlap eigenvalues `w`
+    (ascending, this geometry's) on either side of its boundary; warned
+    about and flagged 'span_count_strained' where the count no longer fits
+    the cut here (SPAN_COUNT_STRAIN; a cut of None is not checked)."""
+    nao = len(w)
+    first = nao - n_kept
+    out = {'cut': cut, 'by': by, 'n_kept': int(n_kept),
+           'n_dropped': int(first), 'nao': int(nao), 'frozen': bool(frozen),
+           'smallest_kept_eigenvalue': float(w[first]),
+           'largest_dropped_eigenvalue': (float(w[first - 1]) if first
+                                          else 0.0)}
+    strained = cut is not None and (
+        w[first] < cut / SPAN_COUNT_STRAIN
+        or (first > 0 and w[first - 1] > cut * SPAN_COUNT_STRAIN))
+    out['strained'] = bool(strained)
+    if strained:
+        flag('span_count_strained',
+             f'the span keeps {n_kept} of {nao} overlap eigenvectors, counted '
+             f'at the cut {cut:.1e}; here its smallest kept eigenvalue is '
+             f'{w[first]:.2e} and its largest dropped one '
+             f'{out["largest_dropped_eigenvalue"]:.2e}, more than a factor '
+             f'{SPAN_COUNT_STRAIN:g} across the cut: the count no longer '
+             f'fits it', RuntimeWarning, stacklevel=3)
+    return out
+
+
+def who_cut(mf):
+    """Who cut the basis of a non-square mean field, and at which overlap
+    eigenvalue: ('factory', None) when the factory confined its SCF itself
+    (`solve_in_span`, or its own `check_linear_dependency` / `_eigh` on the
+    instance; the cut it took is its own), ('pyscf', `pyscf_overlap_cut`)
+    when pyscf's SCF dropped the directions by its class's rule."""
+    hooks = vars(mf)
+    if 'check_linear_dependency' in hooks or '_eigh' in hooks:
+        return 'factory', None
+    return 'pyscf', pyscf_overlap_cut()
+
+
+def own_cut_span(mf):
+    """The AO span (nao, m) of a mean field whose basis its factory or pyscf
+    cut inside the SCF (m = its orbital count < nao, and no span of
+    MBPTcode's): the m largest overlap eigenvectors at its geometry
+    (canonical orthogonalization, the span the SCF solved in), recorded on
+    `mf` as its `span_basis` and `span`, by whoever cut (`who_cut`); None for
+    a square mean field or one MBPTcode confined."""
+    if getattr(mf, 'span_basis', None) is not None:
+        return None
+    n = int(np.asarray(mf.mo_coeff).shape[-1])
+    S = mf.mol.intor('int1e_ovlp')
+    w, U = np.linalg.eigh(S)
+    if n >= len(w):
+        return None
+    first = len(w) - n
+    by, cut = who_cut(mf)
+    mf.span_basis = U[:, first:] / np.sqrt(w[first:])
+    mf.span = span_record(w, n, cut, by, False)
+    return mf.span_basis
+
+
+def held_in_span(mf, frozen, reference):
+    """`mf`, converged at its own geometry by a factory that cut its basis by
+    itself, or whose SCF pyscf cut (or neither), solved again in the span
+    `frozen` (nao, m) a chain froze at its reference (`own_cut_span`), from
+    its own density: so every geometry of a walk keeps the reference's
+    orbital count and span, and the force stays the slope of the energy,
+    wherever the factory or pyscf would have kept another number of
+    directions here. The record names who cut the reference and at which
+    cut (`reference`, the reference's `span` record)."""
+    S = mf.mol.intor('int1e_ovlp')
+    w = np.linalg.eigvalsh(S)
+    dm = mf.make_rdm1()
+    solve_in_span(mf, orthonormal_in(frozen, S))
+    mf.span_basis = frozen
+    mf.span = span_record(w, frozen.shape[1], reference.get('cut'),
+                          reference.get('by', 'declared'), True)
+    # BLAS at one thread under pyscf's OpenMP Fock build; the ISDF handle's
+    # GEMM stages take the pool back inside (`blas_full_pool`)
+    with blas_single_threaded():
+        mf.kernel(dm0=dm)
+    return mf
 
 
 def isdf_jk(mf, auxbasis=None, counts=None, radii=None, z_mode=None,
             block=None,
             j_route=None, check_tol=ISDF_JK_CHECK_TOL, numerics=None,
-            progress=None, n_start=None):
+            progress=None, n_start=None, grid_auxbasis=None,
+            fit_auxbasis=None):
     """Give `mf` an ISDF `with_df`. Returns the modified SCF object.
 
     Routes through pyscf's own `density_fit` so the `_DFHF` mixin (which is
@@ -999,7 +1136,8 @@ def isdf_jk(mf, auxbasis=None, counts=None, radii=None, z_mode=None,
                          z_mode=z_mode, block=block, j_route=j_route,
                          check_tol=check_tol, numerics=numerics,
                          progress=progress,
-                         n_start=n_start)
+                         n_start=n_start, grid_auxbasis=grid_auxbasis,
+                         fit_auxbasis=fit_auxbasis)
     out.with_df.max_memory = mf.max_memory
     return without_force(out)
 

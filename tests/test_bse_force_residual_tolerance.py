@@ -4,7 +4,7 @@ its Davidson stopped above BSE_DAVIDSON_CONV_TOL.
 
 Gated on formaldehyde and ethylene/cc-pVDZ with the seeded C1 distortion of
 tests/test_one_fit_forces_follow_their_energy.py, the SOP route of the
-production flag set (frontier states, outside scissor, grid BSE adjoint) on its
+production flag set (admitted states, outside scissor, grid BSE adjoint) on its
 density-fitted Hartree-Fock reference, 5 roots, the default preconditioner:
   * the solve at BSE_FORCE_RESIDUAL_TOL stops at other vectors than the one
     at BSE_DAVIDSON_CONV_TOL (their S1 energies differ), so the gate can fail;
@@ -43,7 +43,7 @@ def chain(mol, tol):
     """The SOP chain of the production flag set at Davidson tolerance `tol`."""
     spec = SurfaceSpec(GroundState('dft', 'hf'), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
-                       factorization='isdf', qp_states=QPStates(kind='frontier'),
+                       factorization='isdf', qp_states=QPStates(),
                        numerics=numerics_of({'bse_adjoint': 'grid', 'bse_conv_tol': tol}))
     return surface_of(spec, Excitation('singlet', root=1, kernel='bse'), mol,
                       sop_scf)

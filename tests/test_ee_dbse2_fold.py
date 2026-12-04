@@ -95,6 +95,7 @@ from src.SingleReference.ADC.eeADC.ee_spin_blocks import SB
 from src.SingleReference.LinearResponse.linear_response import (
     LinearResponseSolver, static_screened_coulomb_aux, static_second_order_kernel_df)
 from tests.molecules import WATER_AT_ORIGIN
+from src.Base.numerics.numerics import Numerics
 
 WATER = WATER_AT_ORIGIN
 # the two lowest roots (Ha) of check 2's pieces on sets=('eq71',), singles='eq62+eq59',
@@ -630,7 +631,7 @@ def check_static_limit(eps, B, no):
             got = ee_dbse2_pieces.static_limit_pieces(eps_gw, eps, B, no, kernel=kernel,
                                                       channel=channel)
             ref, _ = static_second_order_kernel_df(eps_gw, B, W_aux, no, eta=0.0,
-                                                   channel=channel, kernel=kernel)
+                                                   channel=channel, kernel=kernel, numerics=Numerics())
             d = float(np.max(np.abs(got - ref)))
             ok &= check(d < 1e-10, f'{kernel} {channel}: the static limit equals the '
                         'static kernel',
@@ -833,7 +834,7 @@ def check_step():
                                          triplet=spin == 'triplet')[0]
             # the static Theta at the HF energies: QuAcK master's static convention
             theta = static_second_order_kernel_df(eps, B, w_aux, no, eta=0.0,
-                                                  channel=spin, kernel=kernel)[0]
+                                                  channel=spin, kernel=kernel, numerics=Numerics())[0]
             w0, X0 = np.linalg.eigh(A + theta)
             om0, x = float(w0[0]), X0[:, 0]
             om, zeta, delta = ee_fold.fold_step(P, om0, spin, x)

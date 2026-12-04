@@ -1,13 +1,16 @@
-"""Imaginary-axis Green's function side of scGW: the Fock matrix and Dyson
-equation for G(i.omega), the density matrix read off G, the chemical
-potential search that fixes the particle number, and the Galitskii-Migdal
-total energy. Everything is in the MO basis of the starting mean-field
+"""Imaginary-axis Green's function side of scGW: the Fock matrix, the
+chemical potential search that fixes the particle number, and the
+Galitskii-Migdal total energy. The Dyson equation for G(i.omega) and the
+density matrix read off G are `GW.dyson.build_G_from_F` and
+`GW.dyson.density_matrix_ir`, shared with the one-shot window route. Everything is in the MO basis of the starting mean-field
 calculation, on the fermion IR grid.
 
     F = h + 2J[gamma] - K[gamma]
     G(i.omega) = [(i.omega + mu) I - F - Sigma(i.omega)]^-1
 """
 import numpy as np
+
+from src.SingleReference.GW.dyson import build_G_from_F, density_matrix_ir
 
 # mu search (mu_cycle)
 MU_STEP = 1e-6              # first step away from the starting mu
@@ -17,33 +20,6 @@ MU_TOL = 1e-10              # smallest bisection bracket width
 STALL_TRACE_TOL = 1e-4      # |Tr[gamma] - nocc| still accepted at that width
 MAX_BRACKET_ITER = 50
 MAX_BISECT_ITER = 100
-
-def density_matrix_ir(G, grid_f):
-    """Density matrix from G: gamma = -G(tau = beta).
-
-    Follows from G(0-) = gamma and fermion antiperiodicity,
-    G(tau - beta) = -G(tau). G is transformed to imaginary time and the IR
-    basis is evaluated at tau = beta, so no frequency quadrature is involved.
-
-    Checked for the bare G0 on H2/cc-pVDZ: matches the exact density to ~4e-6.
-
-    G: (nfreq, nmo, nmo) complex, on grid_f.omega_points.
-    Returns gamma, (nmo, nmo), in the MO basis.
-    """
-    G_even = np.einsum('tk,kpq->tpq', grid_f.cosft_tw, G.real)
-    G_odd = np.einsum('tk,kpq->tpq', grid_f.sinft_tw, G.imag)
-
-    ntau, nmo = G_even.shape[0], G_even.shape[1]
-    G_even_flat = G_even.reshape(ntau, nmo * nmo).T
-    G_odd_flat = G_odd.reshape(ntau, nmo * nmo).T
-
-    beta = grid_f.meta['beta']
-    tau_beta = np.array([beta])
-    G_even_beta = grid_f.project_tau(G_even_flat, tau_beta, parity='even').reshape(nmo, nmo)
-    G_odd_beta = grid_f.project_tau(G_odd_flat, tau_beta, parity='odd').reshape(nmo, nmo)
-
-    G_greater_beta = G_even_beta + G_odd_beta
-    return -G_greater_beta
 
 def galitskii_migdal_energy(G, sigma_mo, mf, h_mo, grid_f, e_nuc):
     """Closed-shell Galitskii-Migdal total energy from G and Sigma_c.
@@ -100,31 +76,6 @@ def build_new_F(gamma, mf, h_mo):
     J_ao, K_ao = mf.get_jk(mf.mol, C @ gamma @ C.T, hermi=0)
 
     return h_mo + C.T @ (2* J_ao - K_ao) @ C
-
-def build_G_from_F(mu, freq_points, sigma_mo, F, return_G_hf=False):
-    """Dyson equation on the imaginary axis:
-    G(i.omega) = [(i.omega + mu) I - F - Sigma(i.omega)]^-1.
-
-    sigma_mo: (nfreq, nmo, nmo) complex, on freq_points.
-    return_G_hf: also return G_hf, the same expression without Sigma.
-    """
-
-    G = np.empty_like(sigma_mo)
-    nmo = G.shape[-1]
-    eye = np.eye(nmo)
-
-    if not return_G_hf:
-        for k, w in enumerate(freq_points):
-            G[k] = np.linalg.inv((1j* w + mu)*eye - F - sigma_mo[k])
-        return G
-    
-    else:
-        G_hf = np.empty_like(sigma_mo)
-        for k, w in enumerate(freq_points):
-            G_hf_inv = (1j* w + mu)*eye - F 
-            G[k] = np.linalg.inv(G_hf_inv - sigma_mo[k])
-            G_hf[k] = np.linalg.inv((G_hf_inv))
-        return G, G_hf
 
 def _mu_cycle_find_trace(mu, F, sigma_mo, grid_f, grid_kind='IR'):
     """Build G and gamma for one trial mu, with F and Sigma fixed.

@@ -99,28 +99,35 @@ import scipy.linalg
 from pyscf import df as pyscf_df
 
 from src.Base.numerical_flags import flag
+from src.Base.basis.ri_fallback import element_basis_name
 from src.Base.geometry.geometry import grid_key
 from src.Base.numerics.constants import (AO_PRODUCT_BLOCK_SHARE, BYTES_PER_GB,
                                          FIT_CHOLESKY_BLOCK,
+                                         ISDF_GRID_PIVOTS_PER_ATOM,
                                          ISDF_PIVOT_CANDIDATES,
                                          ISDF_PIVOT_FRACTION,
+                                         ISDF_PIVOT_GROWTH,
                                          ISDF_PIVOT_MAX_GB,
                                          ISDF_PIVOT_PARENT_FACTOR,
                                          ISDF_PIVOT_POINTS_PER_ATOM)
-from src.Base.factorization.separable_ri import (Held, RowFit, ao_values,
+from src.Base.factorization.separable_ri import (Held, RowFit,
+                                                 UnrepresentedOrbitals,
+                                                 ao_values,
                                                  atomic_points, auxmol_key,
                                                  backward_tiles,
                                                  cholesky_tiles, content_key,
                                                  fit_settings, point_tiles,
-                                                 row_layout, tile_collocation,
+                                                 row_layout,
+                                                 tile_collocation,
                                                  tile_edge, total_bytes)
 from src.Base.factorization.shell_runs import shell_ranges
 from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (allgather_blocks,
                                               allgather_ranges, broadcast_rows,
                                               contiguous_block,
-                                              current_comm, lockstep,
-                                              node_comm, ordered_chain_sum)
+                                              current_comm, exchange_blocks,
+                                              lockstep, node_comm,
+                                              ordered_chain_sum)
 
 
 #: Pivots and fits already made, by content: the ISDF-K mean field and the
@@ -173,6 +180,12 @@ class ISDFPivotShort(RuntimeWarning):
     """The parent grid's Gram matrix has a numerical rank below the asked
     point count: the pivot keeps the points up to that rank, which already
     span every AO product the parent can."""
+
+
+class ISDFPivotsGrown(RuntimeWarning):
+    """The factors on the default pivot count missed an orbital density: the
+    points were pivoted again with ISDF_PIVOT_GROWTH times as many, at most
+    the parent (`grown_pivot_count`)."""
 
 
 # ---------------------------------------------------------------- the parent
@@ -448,20 +461,28 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
     (`fit_shell_runs`), largest first.
 
     Every node makes the whole pass itself: the runs go in rounds of one per
-    rank of the node, each rank evaluates its run's integrals and every run
-    is broadcast by its owner in turn inside the node, so no integral block
-    crosses a node and each tile adds the runs in the one fixed order
-    whoever evaluated them, the same calls on the same shapes: the same bits
-    at every rank and node count. node: the ranks that share the block
+    rank of the node, each rank evaluates its run's integrals, and no
+    integral block crosses a node. Each tile adds the runs in the one fixed
+    order whoever evaluated them, the same calls on the same shapes: the same
+    bits at every rank and node count. node: the ranks that share the block
     (`node_comm` of `comm` when None; a test hands smaller groups).
 
     Without `also` the pass reads the pairs once, by the symmetry (P|mn) =
     (P|nm): a run of AOs m takes nu up to its end (`lower_block`) and adds
     E^T += K B, one matrix product over the pairs (`pair_products`), half
-    the integrals and half the products of the full pass. also(t, T, a0,
-    a1), where given, is called with each tile's half-transformed run
-    T[m, P, g] = sum_n (m n|P) X[g, n] (`half_transformed`, every nu) and its
-    AO span (the adjoint reads the pass through it).
+    the integrals and half the products of the full pass. There the block
+    stays with the rank that evaluated it: the node's tiles' collocations
+    are shared once, the run's owner makes K B for every tile of the node,
+    tile by tile, and each tile's owner receives its products of the round
+    and adds them in run order (`_owner_products`), a tile's rows where the
+    block is the run's pairs times naux. With `also` the run's owner makes
+    the half-transformed run of every tile of the node and each tile's owner
+    receives its own, the tiles' j-th of every rank in one exchange
+    (`_owner_transforms`), a tile's points where the block has every AO.
+    also(t, T, a0, a1), where given, is called with each tile's
+    half-transformed run T[m, P, g] = sum_n (m n|P) X[g, n]
+    (`half_transformed`, every nu) and its AO span (the adjoint reads the
+    pass through it), on the tile's owner, in run order.
     """
     comm = current_comm() if comm is None else comm
     split = node is None
@@ -477,7 +498,19 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
     Et = {t: np.zeros((len(x), naux)) for t, x in X_own.items()}
     if hold is not None:
         hold('E_rows', total_bytes(Et.values()))
+        if not lower:
+            # every rank names them, a node without tiles too, so the
+            # ledgers have the same keys on every rank
+            for name in ('node_tiles', 'run_transforms', 'run_received'):
+                hold(name, 0)
     try:
+        # the node's tiles on every rank of it, in tile order per rank, for
+        # the runs' owners to make every tile's products
+        node_tiles = (None if nranks == 1 else
+                      [sorted(part.items()) for part in node.allgather(X_own)])
+        if hold is not None and node_tiles is not None:
+            hold('node_tiles', sum(X_t.nbytes for part in node_tiles
+                                   for _, X_t in part))
         for c0 in range(0, len(order), nranks):
             batch = order[c0:c0 + nranks]
             own = None
@@ -486,6 +519,17 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
                 own = (np.ascontiguousarray(lower_block(mol, auxmol, run))
                        if lower else half_transform_operand(
                            three_centre_block(mol, auxmol, run)))
+            if node_tiles is not None:
+                if hold is not None and own is not None:
+                    hold('run_block', own.nbytes)
+                if lower:
+                    _owner_products(own, runs, batch, node_tiles, X_own, Et,
+                                    naux, node, hold)
+                else:
+                    _owner_transforms(own, runs, batch, node_tiles, X_own,
+                                      Et, also, naux, node, hold)
+                own = None
+                continue
             for pos, ib in enumerate(batch):
                 a0, a1 = runs[ib][2], runs[ib][3]
                 nb = a1 - a0
@@ -513,6 +557,88 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
         if split and node is not None and node is not comm:
             node.Free()
     return Et
+
+
+def _owner_products(own, runs, batch, node_tiles, X_own, Et, naux, node,
+                    hold):
+    """One round of `projection_rows`' lower pass on a node: this rank's run
+    block `own` (None past the round's runs) times K of every tile of the
+    node (`pair_products`, one product a tile, the call a tile's owner would
+    make), each owner's products sent to it in one exchange, and every tile
+    of this rank adding the round's products in run order."""
+    rank, nranks = node.Get_rank(), node.Get_size()
+    empty = np.empty((0, naux))
+    send = [empty] * nranks
+    if own is not None:
+        a0, a1 = runs[batch[rank]][2], runs[batch[rank]][3]
+        made = 0
+        for peer, part in enumerate(node_tiles):
+            if not part:
+                continue
+            buf = np.empty((sum(len(X_t) for _, X_t in part), naux))
+            r = 0
+            for _, X_t in part:
+                K = pair_products(X_t, a0, a1)
+                if hold is not None:
+                    hold('pair_products', K.nbytes)
+                buf[r:r + len(X_t)] = K @ own
+                r += len(X_t)
+                del K
+            send[peer] = buf
+            made += buf.nbytes
+        if hold is not None:
+            hold('run_products', made)
+    rows = sum(len(X_t) for X_t in X_own.values())
+    recv = [(rows if pos < len(batch) else 0, naux) for pos in range(nranks)]
+    got = exchange_blocks(send, recv, node)
+    send = None
+    if hold is not None:
+        hold('run_received', sum(g.nbytes for g in got))
+    for pos in range(len(batch)):
+        r = 0
+        for t, X_t in sorted(X_own.items()):
+            Et[t] += got[pos][r:r + len(X_t)]
+            r += len(X_t)
+
+
+def _owner_transforms(own, runs, batch, node_tiles, X_own, Et, also, naux,
+                      node, hold):
+    """One round of `projection_rows`' full pass (with `also`) on a node:
+    this rank's run operand `own` (None past the round's runs) half-
+    transformed on every tile of the node (`half_transformed`, the call a
+    tile's owner would make), sent to the tiles' owners slot by slot -- the
+    j-th tile of every rank in one exchange -- and every tile of this rank
+    adding the round's runs in run order and handing each to `also`."""
+    rank, nranks = node.Get_rank(), node.Get_size()
+    mine = sorted(X_own.items())
+    nb = [runs[ib][3] - runs[ib][2] for ib in batch]
+    for j in range(max(len(part) for part in node_tiles)):
+        send = [np.empty((0, 0))] * nranks
+        if own is not None:
+            for peer, part in enumerate(node_tiles):
+                if j < len(part):
+                    X_t = part[j][1]
+                    send[peer] = half_transformed(
+                        own, X_t, 0, len(X_t), nb[rank]).reshape(-1, len(X_t))
+        made = sum(b.nbytes for b in send)
+        g = len(mine[j][1]) if j < len(mine) else 0
+        recv = [(nb[pos] * naux if pos < len(batch) and g else 0, g)
+                for pos in range(nranks)]
+        got = exchange_blocks(send, recv, node)
+        send = None
+        if hold is not None:
+            hold('run_transforms', made)
+            hold('run_received', sum(b.nbytes for b in got))
+        if not g:
+            continue
+        t, X_t = mine[j]
+        for pos, ib in enumerate(batch):
+            a0, a1 = runs[ib][2], runs[ib][3]
+            T = got[pos].reshape(nb[pos], naux, g)
+            Et[t] += np.einsum('mPg,gm->gP', T, X_t[:, a0:a1])
+            also(t, T, a0, a1)
+            del T
+        got = None
 
 
 def ao_product_fit_rows(mol, auxmol, coords, numerics=None, comm=None,
@@ -551,7 +677,8 @@ def ao_product_fit_rows(mol, auxmol, coords, numerics=None, comm=None,
     grid, owners, (e0, e1) = row_layout(nk, block, comm)
     mine = owners[rank]
     hold = Held(('metric_lu', 'X_rows', 'X_ext', 'stream_tile', 'S_rows',
-                 'E_rows', 'run_block', 'pair_products', 'panel', 'MT_rows'))
+                 'E_rows', 'node_tiles', 'run_block', 'pair_products',
+                 'run_products', 'run_received', 'panel', 'MT_rows'))
 
     _t = time.time()
     lu = scipy.linalg.lu_factor(auxmol.intor('int2c2e', aosym='s1'))
@@ -785,6 +912,83 @@ def pivot_count(natm, n_parent):
     return min(int(n_parent), want)
 
 
+def level_pivot_floor(mol, level, basis=None):
+    """The default pivot count's floor that a named accuracy level carries:
+    the sum over the atoms of ISDF_GRID_PIVOTS_PER_ATOM of `level` at each
+    atom's basis (`basis`, `mol`'s where None; a per-element or per-atom map
+    gives each atom its own), an atom whose basis carries none counting the
+    default count's ISDF_PIVOT_POINTS_PER_ATOM, so it never takes the total
+    below what those atoms get by default; None where no atom's basis
+    carries one. The floor only raises the default count
+    (`pivoted_points`' floor, `FrozenFactorization.pivots_grown`). Only a
+    level named ('G1', 'G2', 'G3') carries one. Explicit shell counts mean
+    what they say with the default count (`pivot_count`), also where they
+    equal a level's: an input never changes meaning because a level was
+    later defined at its counts."""
+    if not isinstance(level, str) or ',' in level:
+        return None
+    basis, name = basis or mol.basis, level.strip().upper()
+    per_atom = [ISDF_GRID_PIVOTS_PER_ATOM.get(
+        element_basis_name(basis, grid_key(mol, ia)), {}).get(name)
+        for ia in range(mol.natm)]
+    if all(n is None for n in per_atom):
+        return None
+    return sum(ISDF_PIVOT_POINTS_PER_ATOM if n is None else int(n)
+               for n in per_atom)
+
+
+def grown_pivot_count(count, n_parent):
+    """The point count a default count `count` grows to where its factors
+    miss an orbital density: ISDF_PIVOT_GROWTH times as many, at most the
+    parent's `n_parent`."""
+    return min(int(n_parent), ISDF_PIVOT_GROWTH * int(count))
+
+
+def pivots_grown(count, grown, n_parent, exc):
+    """Warn, as the named flag 'isdf_pivots_grown', that the factors on
+    `count` pivoted points missed the orbital densities `exc`
+    (`UnrepresentedOrbitals`) names and that the points are pivoted again,
+    `grown` of the parent's `n_parent`."""
+    worst = int(exc.orbitals[0])
+    flag('isdf_pivots_grown',
+         f'the separable-RI factors on {count} pivoted points miss '
+         f'{len(exc.orbitals)} orbital densities (worst orbital {worst}: '
+         f'relative Coulomb residual {exc.residuals[worst]:.3g}); the points '
+         f'are pivoted again, {grown} of the {n_parent} parent points',
+         ISDFPivotsGrown, stacklevel=3)
+
+
+def refused_on_parent(exc, count, n_parent):
+    """`exc` (`UnrepresentedOrbitals`) on a default count grown to the whole
+    parent, or to the parent's numerical rank, saying so."""
+    return UnrepresentedOrbitals(
+        f'{exc} The default pivot count was grown to {count} points of the '
+        f'{n_parent}-point parent grid, as far as the parent spans the AO '
+        f'products, and still misses them.', exc.orbitals, exc.residuals)
+
+
+def on_grown_pivots(attempt, count, n_parent, explicit, spent=None):
+    """(attempt(count), count): `attempt` on `count` pivoted points, where it
+    refuses (`UnrepresentedOrbitals`) on a count no caller asked for
+    (`explicit` False) again on `grown_pivot_count`'s, until it passes or the
+    count is the parent's `n_parent`; an explicit count, and the parent, are
+    refused as `attempt` refuses them. spent: () -> True where the last
+    attempt's pivot stopped below its count at the parent's numerical rank
+    (`ISDFPivotShort`), which more points cannot raise: refused then too."""
+    count = int(count)
+    while True:
+        try:
+            return attempt(count), count
+        except UnrepresentedOrbitals as exc:
+            if explicit:
+                raise
+            if count >= n_parent or (spent is not None and spent()):
+                raise refused_on_parent(exc, count, n_parent) from exc
+            grown = grown_pivot_count(count, n_parent)
+            pivots_grown(count, grown, n_parent, exc)
+            count = grown
+
+
 def pivot_key(mol, coords, count, numerics, comm):
     """The key a pivot is kept under (`_made`): this rank's place, the
     molecule, the placed parent, the count and the fit's regularization
@@ -795,12 +999,15 @@ def pivot_key(mol, coords, count, numerics, comm):
 
 
 def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
-                   comm=None):
+                   comm=None, floor=None):
     """(pts_local, owner, parent_size): the `count` points pivoted from the
     parent grid (`parent_layout` on `element_radii` and `origins`, placed on
     `frames`) for the AO-product test set (`column_pivots`), each kept with
     its atom, in the parent's order; the clouds as
-    `FrozenFactorization.coords` reads them. count None is `pivot_count`'s.
+    `FrozenFactorization.coords` reads them. count None is `pivot_count`'s,
+    or `floor` where that is larger (a default count grown before,
+    `grown_pivot_count`), at most the parent; `floor` is refused beside an
+    explicit count.
 
     A count above the parent's size, and a pivot whose factor columns would
     exceed ISDF_PIVOT_MAX_GB on one rank, are refused before anything is
@@ -810,8 +1017,12 @@ def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
     comm = current_comm() if comm is None else comm
     pts_local, owner = parent_layout(mol, element_radii, origins)
     n_parent = len(owner)
+    if floor is not None and count is not None:
+        raise ValueError(f'floor={floor} grows the default count; an explicit '
+                         f'pivot_points={count} is never grown')
     if count is None:
-        count = pivot_count(mol.natm, n_parent)
+        count = min(n_parent, max(pivot_count(mol.natm, n_parent),
+                                  0 if floor is None else int(floor)))
     if count > n_parent:
         raise ValueError(
             f'pivot_points={count} exceeds the {n_parent} points of the '

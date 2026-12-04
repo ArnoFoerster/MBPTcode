@@ -108,6 +108,55 @@ e, Z = ADCSolver(mf, level='adc4', pdaggerq=True, ntau=12,
                  construction='diagrammatic').solve()   # ADC(4)+ names its construction
 print(e, Z)                                # the HOMO ionization pole (Hartree) and its weight
 ```
+The unitary coupled-cluster equations (`src/SingleReference/CC/ucc`) come from
+a generator of their own, `src/CodeGeneration/ucc`, which is plain Python and
+needs neither pdaggerq nor anything else beyond NumPy. Their modules are not
+part of the repository either; each variant is written once per machine into
+`src/SingleReference/CC/ucc/generated/` (seconds for two commutators, under two
+minutes for three with 3h2p), and a missing or outdated one raises an
+ImportError naming the call:
+
+```python
+from pyscf import gto, scf
+from src.SingleReference.CC.ucc.cache import UCCSpec
+from src.CodeGeneration.ucc.generate import GenerateUCC
+from src.Base.numerics.constants import HARTREE_TO_EV
+from src.SingleReference.CC.ucc.ucc import IPUCC
+
+GenerateUCC(UCCSpec(rank=2, bch=2, kmax=3))   # UCCSD, two commutators, 1h + 2h1p + 3h2p
+mf = scf.RHF(gto.M(atom='Ne', basis='6-31g')).run()
+ucc = IPUCC(mf, rank=2, bch=2, kmax=3, frozen_core=1)
+ucc.solve_ground()
+ip, vector, z = ucc.principal_ip(ucc.homo())
+print(ip * HARTREE_TO_EV, z)                   # the 2p ionization potential (eV) and its 1h weight
+```
+
+`spin='restricted'` (with `UCCSpec(..., spin='restricted')`) solves the same
+equations in the spin blocks of the closed-shell reference, with the same
+energies and a smaller cation space; its holes are spatial orbital indices.
+`src/SingleReference/CC/ucc/presets.py` names the members of the ladder
+(`ip_ucc_preset(mf, 'qucc')` is UCCSD with two commutators, `'ucc2'` is IP-UCC2,
+`src/SingleReference/CC/ucc/ucc2.py`, which needs no generated code, and
+`'ucc3'` is IP-UCC3, `src/SingleReference/CC/ucc/ucc3.py`, exact through fourth
+order, from `GenerateUCC(UCCSpec(rank=3, bch=4, kmax=3, spin='restricted',
+truncation='ucc3'))`, 40 s on a workstation with two threads).
+The Dyson form (`src/SingleReference/CC/ucc/dyson.py`, `DysonUCC`) adds the
+electron-attachment satellites and gives IPs and electron affinities from one
+matrix (`ea(a)` returns E_0 - E_{N+1}: positive for a bound anion, negative
+for an unbound attachment state above E_0); it reads the restricted module and
+a Dyson module of the same variant,
+`GenerateUCC(UCCSpec(rank=2, bch=2, kmax=2, spin='restricted'),
+UCCSpec(rank=2, bch=2, kmax=2, spin='restricted', dyson=True))`.
+`src/SingleReference/CC/ucc/folded.py` folds either matrix onto the orbitals,
+the self-energy in pole form.
+Four or more nested commutators (`bch >= 4`) are built with 1h + 2h1p only
+(`kmax=2`); `kmax=3` is refused there, because the 3h2p blocks would need
+intermediates shared across their amplitude chains, which the generator does
+not build yet. At four commutators the restricted module is about 40 MB of
+generated Python (about 2.5 minutes to generate); importing it compiles the
+code and peaks at about 4.5 GB of memory, more than any array of a small
+molecule needs.
+
 The generator tests skip when pdaggerq is missing. The diagram engine
 (`src/CodeGeneration/diagrammatic`) and the QDPT generator also need `networkx`
 (`pip install networkx`; openfermion already pulls it in). The MPn-density, CC

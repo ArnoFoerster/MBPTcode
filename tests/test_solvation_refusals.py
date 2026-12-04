@@ -166,7 +166,8 @@ def _args(tmp_path, **kw):
     a = dict(xyz=str(xyz), basis='6-31g', auxbasis='cc-pvdz-ri',
              jk_auxbasis='cc-pvdz-jkfit', solvent='toluene', frozen=1, nroots=3,
              track='index', saddle_check=True, loop_tol_q=1e-9, loop_tol_energy=1e-11,
-             method='adc2', reference=None, grid_accuracy=None, bse_solver=None, bse_kernel=None,
+             method='adc2', reference=None, ground=None, grid_accuracy=None, bse_solver=None,
+             bse_kernel=None,
              refreeze=None, maxiter=100, max_memory=4000, out=str(tmp_path / 'rec.json'))
     a.update(kw)
     return SimpleNamespace(**a)
@@ -291,7 +292,7 @@ def test_walk_vs_vertical_bar(tmp_path, monkeypatch, refreeze, gap, flagged):
     REFREEZE_TOL_MEV (3 meV = 1.1e-4 Ha), of one that was not above ten loop
     tolerances."""
     mod = driver()
-    monkeypatch.setattr(mod, 'vertical', lambda *a: dict(
+    monkeypatch.setattr(mod, 'vertical', lambda *a, **k: dict(
         emission=0.1, G={'eq_state': -1.0}, flags={}))
     monkeypatch.setattr(mod, '_mol_of', lambda g, b, m: None)
     args = _args(tmp_path)
@@ -426,7 +427,7 @@ def test_kohn_sham_reference_force_in_a_continuum():
     r = sl.equilibrate(state, field, **SOLVATION_TIGHT)
     F = sl.force(state, field, r)
     env = SolventScreening(mol, solvent='toluene')
-    mf = env.mean_field(mol, lambda m: make_rks(m).run())
+    mf = env.mean_field(mol, lambda m: make_rks(m).run(), Numerics())
     assert abs(r.energy - mf.e_tot) < 1e-9, f'{r.energy - mf.e_tot:+.1e}'
     g = mf.nuc_grad_method()
     g.verbose, g.grid_response = 0, True
@@ -489,12 +490,12 @@ def test_loop_refuses_a_foreign_lr_continuum():
     field = toluene(mol)
     water = SolventScreening(mol, solvent='water')
     with pytest.raises(ValueError, match='transition_environment'):
-        sl.equilibrate(_WithLR(mol, make_scf_loop, water), field)
+        sl.equilibrate(_WithLR(mol, make_scf_loop, water), field, numerics=Numerics())
     with pytest.raises(ValueError, match='transition_environment'):
         sl.equilibrate(_WithLR(mol, make_scf_loop, field.transition_environment()),
-                       NoMedium(mol))
+                       NoMedium(mol), numerics=Numerics())
     r = sl.equilibrate(_WithLR(mol, make_scf_loop, field.transition_environment()),
-                       field)                      # the field's own is taken
+                       field, numerics=Numerics())                      # the field's own is taken
     assert r.converged
 
 
@@ -513,7 +514,7 @@ def test_a_refrozen_surface_shares_the_walks_flag_log():
     reads the walk's and the refrozen walk's evaluations alike."""
     from src.gradients.solvated_surface import SolvatedSurface
     mol = molecule(ATOMS)
-    surf = SolvatedSurface(mol, toluene, lambda m, f: None, label='stand-in')
+    surf = SolvatedSurface(mol, toluene, lambda m, f: None, label='stand-in', numerics=Numerics())
     state = SimpleNamespace(surface_key=object(), lr_environment=None,
                             make_scf=make_scf_loop)
     surf.last = {'state': state, 'mol': mol}
@@ -652,10 +653,12 @@ def test_driver_ao_product_fit_reaches_the_numerics(tmp_path):
 def test_an_older_record_resumes_without_the_later_settings(tmp_path):
     """A record written before the later settings existed resumes when this
     run leaves them unset; a Kohn-Sham one is refused, its grid was not the
-    one this run integrates on."""
+    one this run integrates on. The run names the ground state those
+    records stood on (E_ref), whatever the default."""
     mod = driver()
     for xc, refused in (('hf', False), ('pbe0', True)):
-        args = _args(tmp_path, **GWBSE_ARGS, reference=xc, out=str(tmp_path / f'{xc}.json'))
+        args = _args(tmp_path, **GWBSE_ARGS, reference=xc, ground='dft',
+                     out=str(tmp_path / f'{xc}.json'))
         mod._check_args(args, None)
         rec = mod._start_record(args)
         for key in SOLVATED_ABSENT:
@@ -724,4 +727,4 @@ def test_ee_adc_refuses_an_equilibrium_mode_continuum():
     env = SolventScreening(mol, eps=1.78, eps_static=78.0, equilibrium=True)
     mf = scf.RHF(mol).run()
     with pytest.raises(ValueError, match='equilibrium-mode continuum'):
-        solve_ee_adc(mf, mol, nroots=1, fold=True, environment=env)
+        solve_ee_adc(mf, mol, nroots=1, fold=True, environment=env, numerics=Numerics())

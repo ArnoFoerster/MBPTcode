@@ -54,13 +54,14 @@ def scf_factory(mol):
     return mf
 
 
-mol0 = gto.M(atom=CH2O, basis=BASIS, verbose=0)
-s0 = relax_state(MeanFieldSurface(mol0, scf_factory), mol0, engine='cartesian',
-                 verbose=False)
-mol_gs, mf_gs = s0['mol'], s0['mf']
 counts = resolve_isdf_grid(SURFACE_GRID_ACCURACY, BASIS)[0]
+numerics = Numerics(isdf={'counts': counts})
+mol0 = gto.M(atom=CH2O, basis=BASIS, verbose=0)
+s0 = relax_state(MeanFieldSurface(mol0, scf_factory, numerics=numerics), mol0,
+                 engine='cartesian', verbose=False)
+mol_gs, mf_gs = s0['mol'], s0['mf']
 chain = ExcitedStateChain(mol_gs, scf_factory, spin='singlet', mf=mf_gs,
-                          numerics=Numerics(isdf={'counts': counts}))
+                          numerics=numerics)
 s1 = relax_state(chain, mol_gs, engine='cartesian', verbose=False)
 print(f'S0 relaxed: {s0["info"].get("status")}, S1 relaxed: '
       f'{s1["info"].get("status")}')

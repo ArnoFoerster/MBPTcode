@@ -47,14 +47,18 @@ def sym(scale, dtype=float):
     return (G + G.conj().T) / 2
 
 
-def on(device):
-    """The Numerics whose layout.eigh_device is `device`."""
-    return Numerics(layout={'eigh_device': device})
+def on(device, threshold=None):
+    """The Numerics whose layout.eigh_device is `device` (and eigh_distribute_min
+    `threshold`, None: the default)."""
+    layout = {'eigh_device': device}
+    if threshold is not None:
+        layout['eigh_distribute_min'] = threshold
+    return Numerics(layout=layout)
 
 
-def solve(device, M, threshold=5000):
+def solve(device, M, threshold=None):
     """(w, Z) of diagonalize_matrix with layout.eigh_device=device."""
-    w, Z, _, _, _ = diagonalize_matrix(M, threshold=threshold, numerics=on(device))
+    w, Z, _, _, _ = diagonalize_matrix(M, numerics=on(device, threshold))
     return w, Z
 
 
@@ -138,10 +142,10 @@ else:
     for label, (A, B, tda) in {'A-B diagonal': (D + K, K, False),
                                'A-B full': (D + K, sym(0.02), False),
                                'TDA': (D + K, K, True)}.items():
-        ref = CasidaSolver(A.copy(), B.copy()).solve(threshold=10, tda=tda,
-                                                     numerics=on('cpu'))
-        got = CasidaSolver(A.copy(), B.copy()).solve(threshold=10, tda=tda,
-                                                     numerics=on('gpu'))
+        ref = CasidaSolver(A.copy(), B.copy()).solve(tda=tda,
+                                                     numerics=on('cpu', 10))
+        got = CasidaSolver(A.copy(), B.copy()).solve(tda=tda,
+                                                     numerics=on('gpu', 10))
         s = column_signs(ref[1], got[1])
         domega = np.abs(got[0] - ref[0]).max() / np.abs(ref[0]).max()
         dvec = max(np.abs(got[1] * s - ref[1]).max(), np.abs(got[2] * s - ref[2]).max())

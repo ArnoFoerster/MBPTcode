@@ -29,6 +29,7 @@ from src.environments.reaction_field import ContinuumField
 from src.environments.solvent_screening import SolventScreening
 from src.gradients.state_models import HFState, MP2State
 from src.gradients.adc.ee_state_model import ADC2State
+from src.Base.numerics.numerics import Numerics
 from tests.adc_common import (ADC_TIGHT, ADC_NUMERICS, ATOMS, AUX, FD_STEP_SOLVATION, NF, check,
                               make_scf_tight, molecule)
 
@@ -60,7 +61,7 @@ def test_hf_force_is_pyscf_pcm_gradient():
     assert r.converged
     F = sl.force(state, field, r)
     env = SolventScreening(mol, solvent='toluene')
-    mf = env.mean_field(mol, lambda m: make_scf_tight(m).run())
+    mf = env.mean_field(mol, lambda m: make_scf_tight(m).run(), Numerics())
     g = mf.nuc_grad_method()
     g.verbose = 0
     ref = g.kernel()

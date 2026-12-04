@@ -118,8 +118,8 @@ CORE_STATE_BAR_MEV = 10.0
 def test_a_core_state_is_reached_by_the_bosons_and_by_the_fit():
     """Water's oxygen 1s, many gaps outside the compression wall, against the
     contour: the AB route and the fitted pole model at M = 12 and 24 both land
-    within CORE_STATE_BAR_MEV. Eq. (27) still excludes the state from the
-    production route; this is the fit's conditioning, not that guard."""
+    within CORE_STATE_BAR_MEV. The pole condition still excludes the state from
+    the production route; this is the fit's conditioning, not that guard."""
     pyscf = pytest.importorskip('pyscf')
     from pyscf import gto, scf
     from src.Base.numerics.constants import HARTREE_TO_MEV

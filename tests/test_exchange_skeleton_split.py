@@ -5,26 +5,27 @@ over the ranks.
 channel (the erf-attenuated one of a range-separated hybrid is never density
 fitted) with pyscf's direct derivative integrals, nao^4 work. It runs both
 densities through ONE pass (`derivative_exchange_rows`) on fixed tiles of
-consecutive shells (`exchange_skeleton_tiles`), dealt to the ranks by their
-estimated cost (`exchange_tile_costs`, `balanced_owners`: costliest first onto
-the least loaded rank), and adds the tiles' (natm, 3) addends in tile order.
+consecutive shells (`exchange_skeleton_tiles`), claimed by the ranks as they
+finish (`mpi_grid.claimed`), costliest by the Schwarz estimate first
+(`exchange_tile_costs`), and adds the tiles' (natm, 3) addends in tile order.
 
 WHAT BREAKS IF THIS FAILS. Contiguous atom shares balanced by AO count left
 ranks idle for most of the pass on CzBN1 (2 nodes: 105 s mean, 177 s max
 waiting in the sum): a screened row's cost differs between atoms far more
 than its AO count says. Interleaved tiles (t % size) still left 129-197 s per
-rank on 4 nodes (32 ranks, 172 tiles); the tiles now go by their screened
-quartet count.
+rank on 4 nodes (32 ranks, 172 tiles), and so did a static assignment by
+the Schwarz estimate (127-192 s): the densities' screening reorders the
+costs. The ranks now claim tiles until none are left.
 
 Gates, formaldehyde/aug-cc-pVDZ, random symmetric densities, omega 0 and 0.3:
   * one rank: the skeleton of two separate `pyscf.grad.rhf.get_jk` passes
     within 1e-12 relative (one pass screens on both densities at once, so a
     quartet near the screening bound can move the last bits);
   * 2 and 3 simulated ranks: the one-rank result bit for bit on every rank,
-    each rank asking libcint for exactly its tiles (`balanced_owners`), and
-    together for every shell once;
-  * the longest-first owners hold no rank more than a fair share of the
-    estimated cost plus one tile, on a chain whose tiles differ in cost;
+    the ranks together asking libcint for every shell once, and a rank
+    slowed down claims fewer tiles than the others;
+  * `claimed` hands out every item once over 1, 2, 3 and 5 simulated ranks;
+  * the estimate orders the tiles of a chain whose tiles differ in cost;
   * the tiles cover the shells once, in order, none wider than the tile
     width unless a single shell is.
 """
@@ -40,7 +41,8 @@ from src.Base.utils.parallel.mpi_grid import distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.mean_field_response import exchange_channel_skeleton
 from src.Base.numerics.constants import SKELETON_EXCHANGE_TILE
-from src.gradients.skeleton_tiles import (_derivative_exchange_screen, balanced_owners,
+from src.Base.utils.parallel.mpi_grid import claimed
+from src.gradients.skeleton_tiles import (_derivative_exchange_screen,
                                           exchange_skeleton_tiles, exchange_tile_costs)
 
 FORMALDEHYDE = 'C 0 0 0; O 0 0 1.205; H 0 0.94 -0.59; H 0.02 -0.94 -0.6'
@@ -104,14 +106,11 @@ def test_ranks_take_interleaved_tiles(size, omega, monkeypatch):
     out = run_simulated(one_rank, size)
     tiles = exchange_skeleton_tiles(mol)
     assert len(tiles) > 2 * size
-    with mol.with_range_coulomb(omega):
-        owners = balanced_owners(exchange_tile_costs(mol, tiles, _derivative_exchange_screen(mol)),
-                                 size)
     shells = []
     for rank, (name, grad) in enumerate(out):
         np.testing.assert_array_equal(grad, serial)
         mine = [tuple(int(x) for x in sl) for sl in asked.get(name, [])]
-        assert mine == [tiles[t] for t in range(len(tiles)) if owners[t] == rank]
+        assert all(m in tiles for m in mine)
         shells.extend(s for s0, s1 in mine for s in range(s0, s1))
     assert sorted(shells) == list(range(mol.nbas))
 
@@ -127,18 +126,31 @@ def test_tiles_cover_the_shells():
                for s0, s1 in tiles)
 
 
-@pytest.mark.parametrize('size', [3, 5])
-def test_tiles_go_to_the_ranks_by_their_cost(size):
+@pytest.mark.parametrize('size', [1, 2, 3, 5])
+def test_every_item_is_claimed_once(size):
+    """The ranks claim every item once, whoever is quicker; a rank held up
+    for each of its items claims fewer of them."""
+    import time
+    items = list(range(40))[::-1]
+
+    def one_rank(comm):
+        got = []
+        for i in claimed(items, comm):
+            got.append(i)
+            time.sleep(0.02 if comm.Get_rank() == 0 and size > 1 else 0.002)
+        return got
+    out = run_simulated(one_rank, size)
+    assert sorted(i for got in out for i in got) == sorted(items)
+    if size > 2:
+        assert len(out[0]) < min(len(got) for got in out[1:]), [len(g) for g in out]
+
+
+def test_the_estimate_orders_tiles_that_differ_in_cost():
     """A chain of carbons and hydrogens in aug-cc-pVDZ: its tiles' estimated
-    costs differ over twofold, and the longest-first owners leave no rank
-    above a fair share plus the costliest tile, while every tile has one
-    owner."""
+    costs differ over twofold, which is what the claim order follows."""
     mol = gto.M(atom='\n'.join(f'C {1.4 * i} 0 0' if i % 3 else f'H {1.4 * i} 0 0'
                                for i in range(12)), basis='aug-cc-pvdz', verbose=0)
     tiles = exchange_skeleton_tiles(mol)
     costs = exchange_tile_costs(mol, tiles, _derivative_exchange_screen(mol))
+    assert len(costs) == len(tiles) and min(costs) > 0
     assert max(costs) > 2 * min(costs)
-    owners = balanced_owners(costs, size)
-    assert sorted(set(owners)) == list(range(size)) and len(owners) == len(tiles)
-    loads = [sum(c for c, o in zip(costs, owners) if o == r) for r in range(size)]
-    assert max(loads) <= sum(costs) / size + max(costs)

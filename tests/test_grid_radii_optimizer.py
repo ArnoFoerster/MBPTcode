@@ -38,7 +38,7 @@ from pyscf import df, gto
 from threadpoolctl import threadpool_limits
 
 from src.Base.factorization.separable_ri import (ELEMENT_R_MAX, SINGLE_DESCENT_R_MAX, _START_SHAPES,
-                                                 _shipped_key, _start_radii, atomic_points,
+                                                 shipped_key, start_radii, atomic_points,
                                                  fit_error_coulomb, lebedev_subshells,
                                                  optimize_atomic_radii, published_grids,
                                                  search_r_max, shipped_radii,
@@ -91,7 +91,7 @@ if __name__ == '__main__':
     # 2. n_start=1 must BE the single geometric descent, or every cached and
     #    shipped grid silently changes meaning.
     print('\n2. n_start=1 is the plain geometric ladder:')
-    s0 = _start_radii(COUNTS_148, 0.05, 5.0, 0)
+    s0 = start_radii(COUNTS_148, 0.05, 5.0, 0)
     ref = {n: np.geomspace(0.05 * 2, 5.0 * 0.8, k)
            for n, k in COUNTS_148.items() if k}
     d = max(float(np.abs(s0[n] - ref[n]).max()) for n in ref)
@@ -118,7 +118,7 @@ if __name__ == '__main__':
           'production settings):')
     from scipy.optimize import OptimizeResult
     from src.Base.factorization import separable_ri as sri
-    production_start, production_minimize = sri._start_radii, sri.minimize
+    production_start, production_minimize = sri.start_radii, sri.minimize
     PLANTED_RADIUS = 1.0
 
     def planted_stall(counts, r_min, r_max, k):
@@ -135,7 +135,7 @@ if __name__ == '__main__':
         return production_minimize(objective, x0, **kw)
 
     def descents(start):
-        sri._start_radii, sri.minimize = start, held_at_planted
+        sri.start_radii, sri.minimize = start, held_at_planted
         try:
             with threadpool_limits(limits=1, user_api='blas'):
                 one = optimize_atomic_radii(
@@ -146,7 +146,7 @@ if __name__ == '__main__':
                     maxiter=30, n_start=4, return_candidates=True)[:2]
             return one, many
         finally:
-            sri._start_radii, sri.minimize = production_start, production_minimize
+            sri.start_radii, sri.minimize = production_start, production_minimize
 
     def rescued(one, many_err):
         return many_err <= one and many_err < one / 2.0
@@ -178,10 +178,10 @@ if __name__ == '__main__':
     #    `search_r_max` -- a heuristic that picked the worse box in 272 of 612
     #    cases. There must be no way to spell a recipe into a key any more.
     print('\n5. the table key is the physics alone:')
-    key = _shipped_key('C', 'cc-pvdz', 'cc-pvdz-ri', COUNTS_148)
+    key = shipped_key('C', 'cc-pvdz', 'cc-pvdz-ri', COUNTS_148)
     table = shipped_radii()
     reachable = all(
-        _shipped_key(row['element'], row['basis'], row['auxbasis'],
+        shipped_key(row['element'], row['basis'], row['auxbasis'],
                      row['counts']) == k
         for k, row in table.items())
     # Each row must name a grid whose radii match its counts, or a lookup hands

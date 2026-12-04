@@ -167,7 +167,7 @@ def test_the_chain_holds_the_edge_with_the_outside():
     part = chain.resolved.qp_partition
     assert EDGE not in part.explicit and INNER in part.explicit
     assert part.tier_of[EDGE] == (INNER,)
-    assert chain.selection_record()['window_edge_holes'] == {EDGE: INNER}
+    assert chain.selection.selection_record()['window_edge_holes'] == {EDGE: INNER}
     shift = chain.conventions.outside_shift
     assert shift[EDGE] == shift[EDGE + 1]
     unit = [u for u in chain.conventions.units() if EDGE in u.slots]

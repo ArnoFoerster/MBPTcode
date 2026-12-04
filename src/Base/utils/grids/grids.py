@@ -35,8 +35,23 @@ def load_minimax_tau_data():
     global _minimax_tau_data_cache
     if _minimax_tau_data_cache is None:
         with open(_MINIMAX_TAU_DATA_PATH) as f:
-            _minimax_tau_data_cache = json.load(f)
+            data = json.load(f)
+        require_positive_tau_tables(data, _MINIMAX_TAU_DATA_PATH)
+        _minimax_tau_data_cache = data
     return _minimax_tau_data_cache
+
+
+def require_positive_tau_tables(data, where):
+    """Refuse a minimax tau table with a node or weight that is not positive.
+    The exponential sums built from it (`exponential_sum`) rely on positive
+    weights: a sum of positive terms cancels nothing, so the roundoff of
+    single-precision terms is not amplified."""
+    for key, table in data.items():
+        for i, row in enumerate(table['aw_erange_matrix']):
+            if not min(row) > 0.0:
+                raise ValueError(f'{where}: the {key}-point tau table, range row {i}, '
+                                 f'holds a node or weight that is not positive '
+                                 f'({min(row)!r})')
 
 
 def minimax_supported_sizes():

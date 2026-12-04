@@ -146,7 +146,7 @@ def test_a_responding_kernel_solves_its_own_multiplier(monkeypatch):
     mol = molecule()
     optical = SolventScreening(mol, solvent='toluene')
     env = solvent_scheme(optical, 'classical-ss', ss_equilibrium=True)
-    mf = env.mean_field(mol, lambda m: make_scf(m).run())
+    mf = env.mean_field(mol, lambda m: make_scf(m).run(), Numerics())
     chain = ExcitedStateChain(mol, None, mf=mf, spin='singlet',
                               environment=env, numerics=numerics(mol))
     counted = Counted(monkeypatch)

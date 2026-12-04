@@ -87,7 +87,7 @@ class Composed:
 
 def test_force_cache_tells_two_composed_surfaces_apart(h2, tmp_path):
     """A refrozen composed surface must not read its predecessor's forces."""
-    surface = MeanFieldSurface(h2, tight_rhf)
+    surface = MeanFieldSurface(h2, tight_rhf, numerics=Numerics())
     surface_hessian(Composed(surface, {'conventions': 1}), h2,
                     cache_dir=tmp_path)
     with pytest.raises(RuntimeError, match='another Hessian.*conventions'):
@@ -123,7 +123,7 @@ class Single:
 
 def test_force_cache_tells_two_single_chain_surfaces_apart(h2, tmp_path):
     """A refrozen single chain must not read its predecessor's forces."""
-    surface = MeanFieldSurface(h2, tight_rhf)
+    surface = MeanFieldSurface(h2, tight_rhf, numerics=Numerics())
     surface_hessian(Single(surface, {'points': 1}), h2, cache_dir=tmp_path)
     with pytest.raises(RuntimeError, match='another Hessian.*conventions'):
         surface_hessian(Single(surface, {'points': 2}), h2,
@@ -133,7 +133,7 @@ def test_force_cache_tells_two_single_chain_surfaces_apart(h2, tmp_path):
 def test_force_cache_refuses_a_chain_that_records_nothing(h2, tmp_path):
     """A FactorChain surface whose factorization writes no record is refused
     a cache instead of stamping ''."""
-    surface = MeanFieldSurface(h2, tight_rhf)
+    surface = MeanFieldSurface(h2, tight_rhf, numerics=Numerics())
     chain = Single(surface, None)
     chain.factorization = object()
     with pytest.raises(ValueError, match='cache_dir=None'):
@@ -143,7 +143,7 @@ def test_force_cache_refuses_a_chain_that_records_nothing(h2, tmp_path):
 def test_force_cache_ignores_the_fit_wall_time(h2, tmp_path):
     """Two factorizations that differ only in the seconds their fit took are
     one set of conventions: a rebuilt chain reads its own forces."""
-    surface = MeanFieldSurface(h2, tight_rhf)
+    surface = MeanFieldSurface(h2, tight_rhf, numerics=Numerics())
     surface_hessian(Single(surface, {'points': 1, 'seconds': 1.0}), h2,
                     cache_dir=tmp_path)
     surface_hessian(Single(surface, {'points': 1, 'seconds': 2.0}), h2,

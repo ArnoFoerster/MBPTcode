@@ -146,11 +146,11 @@ def isdf_factory(xc, grid_accuracy=None):
 
 def ladder_chain(xc):
     """The state-pair surface on water: space-time chi0, SOP residues on
-    the frontier states, the row fit, the grid BSE adjoint."""
+    the admitted states, the row fit, the grid BSE adjoint."""
     mol = gto.M(atom=WATER, basis=BASIS, verbose=0, max_memory=MAX_MEMORY)
     spec = SurfaceSpec(GroundState('dft', xc), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
-                       factorization='isdf', qp_states=QPStates(kind='frontier'),
+                       factorization='isdf', qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': 'G1', 'sliced': True,
                                  'test_set': DUCHEMIN_BLASE_FIT,
                                  'fit': 'rows', 'bse_adjoint': 'grid'}))

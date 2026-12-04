@@ -73,7 +73,7 @@ def orbital_Y(gamma_h, Gamma4, h_mo, eri_mo):
     return Y
 
 
-def _y_fold_lambda(Lam, F_mo, eri_mo, nocc):
+def y_fold_lambda(Lam, F_mo, eri_mo, nocc):
     """Y[fold(Lambda)] in closed form (Lambda symmetric, zero diagonal).
 
     = 2 F Lambda
@@ -94,11 +94,11 @@ def solve_multipliers(Y_E, F_mo, eri_mo, nocc, eps, numerics,
     """Solve antisym(Y_E + Y[fold(Lambda)]) = 0 for symmetric zero-diag Lambda.
 
     The dense route's entry to `solve_orbital_multipliers`: the matvec is the
-    closed-form `_y_fold_lambda` built from the four-index MO integral tensor;
+    closed-form `y_fold_lambda` built from the four-index MO integral tensor;
     numerics the run's `Numerics`, required. Returns (Lambda, res_norm).
     """
     return solve_orbital_multipliers(
-        lambda Lam: _y_fold_lambda(Lam, F_mo, eri_mo, nocc),
+        lambda Lam: y_fold_lambda(Lam, F_mo, eri_mo, nocc),
         Y_E, eps, numerics=numerics, verbose=verbose)
 
 
@@ -114,7 +114,7 @@ def ao_backtransform(Gamma4, C):
     return np.tensordot(C, G, axes=(1, 3)).transpose(1, 2, 3, 0)
 
 
-def _permutation_sum(G_ao):
+def permutation_sum(G_ao):
     """Gbar_abcd collecting the four index positions a derivative can sit in.
 
     d(pq|rs)/dR_A picks up one term per centre; each becomes a first-index
@@ -168,7 +168,7 @@ def kohn_sham_correlation_gradients(mol, mf, target_list, eri_mo, auxmol=None,
     """dL_X/dR with the Fock partial taken on the REFERENCE'S OWN Fock.
 
     `fold_fock` writes F_pq = h_pq + sum_k [2(pq|kk) - (pk|qk)], which is the
-    Hartree-Fock Fock, and `_y_fold_lambda` is its response kernel. A Kohn-Sham
+    Hartree-Fock Fock, and `y_fold_lambda` is its response kernel. A Kohn-Sham
     orbital energy is h + 2J - a_x K + v_xc, so folding dE/dF that way
     differentiates a different one-body matrix from the one that produced the
     orbital energies the target was built on, and the multiplier equation then
@@ -205,13 +205,13 @@ def kohn_sham_correlation_gradients(mol, mf, target_list, eri_mo, auxmol=None,
         diags.append({'stationarity': c.stationarity, 'multiplier_res': c.res,
                       'Lambda': c.lam, 'M': c.M})
     if auxmol is None:
-        Gbar = [_permutation_sum(ao_backtransform(G4, C)) for G4 in four]
+        Gbar = [permutation_sum(ao_backtransform(G4, C)) for G4 in four]
         G = two_electron_skeleton(mol, Gbar)
     else:
         three, two = zip(*(df_densities(G4, C, mol, auxmol) for G4 in four))
         G = two_electron_skeleton_df(mol, auxmol, three, two)
     G += lagrangian_skeleton(mol, mf, closed)
-    return [g + fock_partial_skeleton(mf, c.gamma, nocc)
+    return [g + fock_partial_skeleton(mf, c.gamma, nocc, numerics=numerics)
             for g, c in zip(G, closed)], diags
 
 
@@ -269,7 +269,7 @@ def correlation_gradients(mol, mf, target_list, eri_mo=None, auxmol=None,
         Y_E = orbital_Y(gh_E, Gamma4, h_mo, eri_mo)
         if Y_extra is not None:
             Y_E = Y_E + Y_extra
-        c = close_lagrangian(lambda Lam: _y_fold_lambda(Lam, F_mo, eri_mo, nocc),
+        c = close_lagrangian(lambda Lam: y_fold_lambda(Lam, F_mo, eri_mo, nocc),
                              Y_E, eps, gh_E, numerics=numerics, verbose=verbose)
         if verbose and (current_comm() is None or current_comm().Get_rank() == 0):
             print(f"    [stationarity] |antisym Y_tot| = {c.stationarity:.3e}")
@@ -283,7 +283,7 @@ def correlation_gradients(mol, mf, target_list, eri_mo=None, auxmol=None,
     # Back-transform ONCE per target and contract the derivative integrals in
     # the AO basis, not an MO transform per atom and direction.
     if auxmol is None:
-        Gbar = [_permutation_sum(ao_backtransform(G4, C)) for _, G4 in dens]
+        Gbar = [permutation_sum(ao_backtransform(G4, C)) for _, G4 in dens]
         G = two_electron_skeleton(mol, Gbar)
     else:
         three, two = zip(*(df_densities(G4, C, mol, auxmol) for _, G4 in dens))

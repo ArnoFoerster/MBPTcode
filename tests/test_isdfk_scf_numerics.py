@@ -35,6 +35,7 @@ from src.photophysics import chain
 from src.photophysics.cli import declaration_of, parser
 from src.photophysics.declaration import scf_fit
 from src.photophysics.stages import run_tadf, vertical
+from src.Base.numerics.numerics import Numerics
 from tests.photophysics_cases import argv, declaration, run_at_r0, run_in
 
 SCF_FIT = ('--scf-isdf-test-set', 'ao_products', '--scf-pivot-points', '200')
@@ -89,8 +90,8 @@ def test_the_record_names_the_fit():
 @pytest.mark.parametrize('extra', [(), FACTOR_FIT])
 def test_no_declared_fit_is_the_undeclared_build(monkeypatch, extra):
     """With no mean-field fit declared the factory calls
-    `isdf_jk_with_force` exactly as before (no Numerics), whatever the
-    factors are fitted on, so the mean field is the old one bit for bit."""
+    `isdf_jk_with_force` with no Numerics, whatever the factors are fitted
+    on: the fit's set, the grid row's set, the counts and the starts."""
     d = declaration(*extra)
     assert chain.scf_fit_keyword(d.numerics) == {}
     seen = []
@@ -102,7 +103,8 @@ def test_no_declared_fit_is_the_undeclared_build(monkeypatch, extra):
     monkeypatch.setattr(chain, 'isdf_jk_with_force', spy)
     run = run_in(tempfile.mkdtemp(), d)
     run.factory(run.mol_in)
-    assert seen == [['auxbasis', 'counts', 'n_start']]
+    assert seen == [['auxbasis', 'counts', 'fit_auxbasis', 'grid_auxbasis',
+                     'n_start']]
 
 
 def test_another_fit_is_refused(monkeypatch):
@@ -138,7 +140,8 @@ def test_the_s0_walk_runs(tmp_path, extra):
 def test_the_pivoted_ground_surface_keeps_its_selection():
     d = declaration(*SCF_FIT, *WATER)
     run = run_in(tempfile.mkdtemp(), d)
-    surface = MeanFieldSurface(run.mol_in, run.factory)
+    surface = MeanFieldSurface(run.mol_in, run.factory,
+                               numerics=run.declaration.numerics)
     frames = surface.frozen_frames()
     assert frames is not None and frames.selection is not None
     x0 = run.mol_in.atom_coords()

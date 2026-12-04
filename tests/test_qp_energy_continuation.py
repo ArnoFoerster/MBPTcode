@@ -51,7 +51,7 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.numerics.constants import (CD_NFREQ, HARTREE_TO_EV,
                                          LAPLACE_SCREENING_TOL)
 from src.SingleReference.GW.real_screening import ResidueRefused
@@ -162,7 +162,7 @@ def case(name):
     chain = ExcitedStateChain(
         mol, scf_factory, mf=mf,
         numerics=g1_numerics(mol, Numerics(isdf={'basis': rec['basis'], 'auxbasis': rec['auxbasis'], 'counts': rec['isdf']['counts'], 'n_start': rec['isdf']['n_start']},
-                                           qp={'residue_route': 'explicit'},
+                                           qp={'residue_route': 'explicit', **QP_SCHEME_D},
                                            quadrature={'ntau_gw': rec['cd_grid']['ntau_gw'], 'nfreq_cd': CD_NFREQ})))
     _CASES[name] = (mol, mf, chain.factors_at(mol, mf)[:2], chain, records)
     return _CASES[name]
@@ -274,7 +274,7 @@ def test_cd_residue_count_matches_the_record(name):
     for rec, got in zip(records, diagnostics['states']):
         row = rec['routes']['cd']['params']
         assert got['residues'] == row['residues'], rec['orbital_label']
-        assert got['sop_admits'] == row['sop_eq27_admits']
+        assert got['sop_admits'] == row['sop_pole_condition_admits']
 
 
 @pytest.mark.parametrize('name', MOLECULES)
@@ -384,8 +384,9 @@ def test_sop_reproduces_the_baseline(name):
                       z_slack=SOP_FACTORIZATION_MOVE_Z + SOP_POLE_MERGE_MOVE_Z)
 
 
-def test_sop_refuses_a_state_eq27_excludes():
-    """Eq. (27) excludes the oxygen 1s of water, and the refusal names it.
+def test_sop_refuses_a_state_the_pole_condition_excludes():
+    """The pole condition excludes the oxygen 1s of water, and the refusal
+    names it.
 
     A core state sweeps poles many particle-hole gaps away, where the
     individual poles of W matter rather than their envelope and no number of
@@ -397,7 +398,7 @@ def test_sop_refuses_a_state_eq27_excludes():
                        factors=factors, numerics=cd_numerics(records))
     message = str(refusal.value)
     assert 'orbital 0' in message
-    assert 'gaps away' in message and 'Eq. (27)' in message
+    assert 'gaps away' in message and 'pole condition' in message
     reach = float(message.split('sweeps a pole')[1].split()[0])
     assert reach > 1.0
     # and the state the pole model refuses is one the contour answers

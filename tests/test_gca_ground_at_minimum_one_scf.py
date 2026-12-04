@@ -11,6 +11,7 @@ from pyscf import gto, scf
 
 from src.properties.excitations import ground_at_minimum
 from src.gradients.mean_field_surface import MeanFieldSurface
+from src.Base.numerics.numerics import Numerics
 
 
 class Ground:
@@ -39,7 +40,7 @@ def test_the_ground_surface_is_rebuilt_on_the_walks_mean_field():
 
 def test_a_ground_surface_without_a_mean_field_argument_is_rebuilt():
     relaxed = relaxed_record(object())
-    ground = MeanFieldSurface(relaxed['mol'], lambda m: scf.RHF(m).run())
+    ground = MeanFieldSurface(relaxed['mol'], lambda m: scf.RHF(m).run(), numerics=Numerics())
     rebuilt = ground_at_minimum(ground, object(), relaxed)
     assert rebuilt.mol0 is relaxed['mol']
 

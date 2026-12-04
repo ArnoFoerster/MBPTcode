@@ -105,8 +105,11 @@ def refuse_diagonal_near_degeneracies(chain):
     the reference geometry; true degeneracies share one correction and pass."""
     frozen = getattr(chain, 'conventions', chain)
     record = getattr(frozen, 'qp_block_record', None) or {}
+    # the groups' coupled parts: a member outside them has its own root
+    coupled = getattr(frozen, 'coupled_slots', None)
     subspaces = getattr(frozen, 'qp_subspaces', None)
-    groups = [set(g) for g in subspaces[1]] if subspaces else []
+    groups = ([set(g) for g in coupled()] if coupled is not None else
+              [set(g) for g in subspaces[1]] if subspaces else [])
     loose = [b for b in record.get('rejected', [])
              if not any(set(b['members']) <= g for g in groups)]
     if loose:

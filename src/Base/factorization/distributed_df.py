@@ -169,15 +169,22 @@ from pyscf.df.outcore import _guess_shell_ranges
 from pyscf.dft import gen_grid, numint
 from pyscf.dft.gen_grid import ALIGNMENT_UNIT
 from pyscf.lib import logger
+from pyscf.scf import hf
 
+from src.Base import progress
 from src.Base.numerics.constants import (BYTES_PER_GB, DF_EXCHANGE_TRANSIENT_FRACTION, DF_JK_BLOCK_GB,
-                                         DF_JK_BLOCK_ROWS_MAX, XC_BLOCK_MAX_MB)
+                                         DF_JK_BLOCK_ROWS_MAX, SCF_CHKFILE_INTERVAL_S,
+                                         XC_BLOCK_MAX_MB)
+from src.Base.numerics.numerics import required_numerics
 from src.Base.environment_seam import attach_cavity_comm, detach_cavity_comm
 from src.Base.factorization.df_distribution import (InstalledWithDF, add_count, add_seconds,
                                                    distributed_handles, lockstep_density,
                                                    reduce_parts)
+from src.Base.factorization.distributed_diis import install_distributed_diis
+from src.Base.pyscf.scaled_diis import install_scaled_diis
 from src.Base.factorization.distributed_isdf_jk import distributed_isdf_jk
 from src.Base.factorization.isdf_jk import ISDFJK, omega_key
+from src.Base.utils.linear_algebra.diagonalization import elpa_eigh, elpa_ranks
 from src.Base.utils.parallel import memory
 from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (broadcast, contiguous_block,
@@ -237,9 +244,9 @@ _TIMED_STAGES = (('get_init_guess', 'scf_guess'),
                  ('initialize_grids', '_grid_build'))
 
 #: The dense linear algebra of pyscf's loop, which every rank runs whole on a
-#: nao x nao problem: the generalized eigensolve, DIIS's error vector
-#: C^T (S D F - F D S) C (four nao^3 GEMMs) and extrapolation, the density and
-#: the orbital gradient. Wrapped like `_TIMED_STAGES`, and each takes back the
+#: nao x nao problem: the generalized eigensolve, DIIS's extrapolation (its
+#: error vector C^T (S D F - F D S) C is divided over the ranks in row blocks,
+#: `distributed_diis`), the density and the orbital gradient. Wrapped like `_TIMED_STAGES`, and each takes back the
 #: BLAS pool the driver's wrap took (`blas_full_pool`): held at one thread
 #: they run a rank's whole nao^3 share of every cycle on one of its cores.
 #: A call that would build a Fock piece (`get_fock` without `vhf`, a solvent's
@@ -333,6 +340,62 @@ def _builds_nothing(mf, name, args, kwargs):
     return True
 
 
+def _shared_eigh(mf, comm, numerics=None):
+    """pyscf's generalized eigensolve of the loop (`_eigh`) solved by every
+    rank together (`elpa_eigh`) where that solver takes the orbital space and
+    `mf` has pyscf's own; what to put back. A collective on comm.
+
+    The installed solve takes pyscf's arguments of either version: (h, s) on
+    pyscf 2.12, (h, s, overwrite, x) on 2.13, whose loop passes the
+    orthogonalizer x (x^T s x = 1, near-null overlap directions dropped) and
+    no longer reads s. Where ELPA declines the size it is the class's own
+    `_eigh` with the same arguments, pyscf's bits."""
+    if '_eigh' in mf.__dict__ or getattr(type(mf), '_eigh', None) \
+            is not hf.SCF._eigh:
+        return []
+    if not elpa_ranks(mf.mol.nao_nr(), comm, numerics):
+        return []
+    saved = [('_eigh', None)]
+    own = type(mf)._eigh.__get__(mf)
+
+    def _eigh(h, s, *args, **kwargs):
+        x = kwargs.get('x', args[1] if len(args) > 1 else None)
+        solved = _shared_generalized_eigh(h, s, comm, numerics, x=x)
+        return solved if solved is not None else own(h, s, *args, **kwargs)
+    mf._eigh = _eigh
+    return saved
+
+
+def _shared_generalized_eigh(h, s, comm, numerics=None, x=None):
+    """(e, c) of h c = s c e as pyscf's `_eigh` returns them, solved by every
+    rank of comm together (`elpa_eigh`); None on every rank where that solver
+    declines (the caller's own solve then). h, s and x whole on every rank,
+    (e, c) on every rank; each c's component of largest magnitude positive,
+    pyscf's rule.
+
+    x None: the standard problem U^-T h U^-1 (s = U^T U). x given (pyscf
+    2.13's orthogonalizer, x^T s x = 1, possibly fewer columns than rows):
+    x^T h x, as pyscf solves it, and c = x Z."""
+    if x is None:
+        U = scipy.linalg.cholesky(s, lower=False)
+        a = scipy.linalg.solve_triangular(U, h, trans='T')
+        a = scipy.linalg.solve_triangular(U, a.T, trans='T')
+    else:
+        a = x.T @ h @ x
+    a += a.T
+    a *= 0.5
+    solved = elpa_eigh(a, comm, replicated=True, everywhere=True,
+                       numerics=numerics)
+    if solved is None:
+        return None
+    e, Z = solved
+    del a
+    c = scipy.linalg.solve_triangular(U, Z) if x is None else x @ Z
+    idx = np.argmax(np.abs(c), axis=0)
+    c[:, c[idx, np.arange(len(e))] < 0] *= -1
+    return e, c
+
+
 def _restore_methods(mf, saved):
     """The bound methods back as they were."""
     for name, original in saved:
@@ -342,83 +405,174 @@ def _restore_methods(mf, saved):
             setattr(mf, name, original)
 
 
-def metric_factor(mol, auxmol, j2c=None, mode=None):
-    """(L, mode) with (P|Q) = L L^T, or the eigen-replacement where it is not
-    positive definite -- the choice `pyscf/df/incore.py::cholesky_eri` makes:
-    mode 'eig' and L^T the kept eigenvectors over the square roots of their
-    eigenvalues (above LINEAR_DEP_THR), so L L^T is the pseudo-inverse.
-    j2c: the metric matrix itself, by default pyscf's (hermi=1). mode 'cd'
-    or 'eig' takes that factor instead of pyscf's choice (a correlation fit's,
-    `correlation_metric_mode`).
+def metric_mode(j2c):
+    """The factor a fit takes on the Coulomb metric j2c: 'eig' (the
+    eigen-replacement) where an eigenvalue lies below LINEAR_DEP_THR, the cut
+    that replacement applies, and 'cd' (Cholesky) otherwise.
 
-    Rank 0's alone across ranks (`rank0_metric_factor`), because `mode`
-    is a discrete decision taken from threaded dense arithmetic: a rank that
-    fell back to the eigendecomposition holds a factor with fewer rows than
-    one that did not, and the ranks would then be slicing auxiliary indices
-    of different lengths.
+    pyscf's own choice (`pyscf/df/incore.py::cholesky_eri`) is whether the
+    Cholesky factorization happens to fail, and on a metric whose smallest
+    eigenvalues lie near round-off that is a property of the BLAS: one library
+    whitens directions another drops, and the fit's energy and force move with
+    it (1e-7 Ha and more on augmented fitting sets). From the spectrum the
+    choice is the same on every library, and a metric it gives 'cd' is
+    positive definite far above round-off, so its Cholesky factor is pyscf's.
+    """
+    return 'eig' if scipy.linalg.eigvalsh(j2c)[0] < LINEAR_DEP_THR else 'cd'
+
+
+def metric_factor(mol, auxmol, j2c=None, mode=None):
+    """(L, mode) with (P|Q) = L L^T (mode 'cd'), or the eigen-replacement
+    (mode 'eig'): L^T the kept eigenvectors over the square roots of their
+    eigenvalues (above LINEAR_DEP_THR), so L L^T is the pseudo-inverse.
+    j2c: the metric matrix itself, by default pyscf's (hermi=1). mode None
+    is `metric_mode`'s choice from the spectrum; 'cd' or 'eig' takes that
+    factor.
+
+    Rank 0's alone across ranks (`rank0_metric_factor`): the factor is
+    threaded dense arithmetic, and rows built against two factors that differ
+    in the last bits are rows of two different tensors.
     """
     if j2c is None:
         j2c = auxmol.intor('int2c2e', hermi=1)
+    if mode is None:
+        mode = metric_mode(j2c)
     if mode == 'eig':
         return _eig_decompose(mol, j2c), 'eig'
-    if mode == 'cd':
-        return scipy.linalg.cholesky(j2c, lower=True), 'cd'
-    try:
-        return scipy.linalg.cholesky(j2c, lower=True), 'cd'
-    except scipy.linalg.LinAlgError:
-        return _eig_decompose(mol, j2c), 'eig'
+    return scipy.linalg.cholesky(j2c, lower=True), 'cd'
 
 
-def correlation_metric_mode(auxmol, comm=None):
-    """The factor a correlation fit takes on the metric of auxmol: 'eig' (the
-    eigen-replacement) where an eigenvalue lies below LINEAR_DEP_THR, the cut
-    that replacement applies, and 'cd' otherwise.
-
-    pyscf's own choice (`metric_factor` without a mode) is whether the
-    Cholesky factorization happens to fail, and on a metric whose smallest
-    eigenvalues are round-off that is a property of the BLAS: one library
-    whitens directions another drops, and the energy and the force of the fit
-    move with it. From the spectrum the choice is the same on every library,
-    and a metric it gives 'cd' is positive definite far above round-off, so
-    its Cholesky factor is pyscf's. Rank 0's on every rank of comm (None: this
-    process alone), as `rank0_metric_factor`'s.
-    """
+def auxmol_metric_mode(auxmol, comm=None):
+    """`metric_mode` of the Coulomb metric of auxmol (under whatever
+    range-separation parameter it carries now), rank 0's on every rank of comm
+    (None: this process alone), as `rank0_metric_factor`'s."""
     def decide():
-        j2c = auxmol.intor('int2c2e', hermi=1)
-        return 'eig' if scipy.linalg.eigvalsh(j2c)[0] < LINEAR_DEP_THR else 'cd'
+        return metric_mode(auxmol.intor('int2c2e', hermi=1))
     if comm is None or comm.Get_size() == 1:
         return decide()
     return broadcast(decide() if comm.Get_rank() == 0 else None, comm)
 
 
-def correlation_df(mol, auxbasis, max_memory):
-    """A built `pyscf.df.DF` of the correlation fit auxbasis on mol, with the
-    factor `correlation_metric_mode` chooses on this process (pyscf's
-    `DF.build` takes pyscf's): in memory where the tensor fits, on disk as
-    `DF.build` would put it otherwise."""
-    with_df = df.DF(mol, auxbasis=auxbasis)
-    with_df.max_memory = max_memory
-    auxmol = addons.make_auxmol(mol, auxbasis)
-    if correlation_metric_mode(auxmol) == 'cd':
-        return with_df.build()
-    with_df.auxmol = auxmol
+def build_by_spectrum(with_df, comm=None):
+    """`with_df` (a `pyscf.df.DF`) built in place with the factor
+    `auxmol_metric_mode` chooses on this process, where pyscf's `DF.build`
+    takes pyscf's: in memory where the tensor fits, on disk as `DF.build`
+    would put it otherwise. Returns with_df.
+
+    Over more than one rank of comm every rank builds the whole tensor, and
+    each choice is rank 0's (`_build_on_rank0_factor`): a choice taken on each
+    rank alone splits the ranks where the metric has an eigenvalue within
+    round-off of the cut, into tensors with different numbers of rows, and
+    every collective sized by those rows then differs between the ranks."""
+    if comm is not None and comm.Get_size() > 1:
+        return _build_on_rank0_factor(with_df, comm)
+    mol = with_df.mol
+    auxmol = with_df.auxmol = addons.make_auxmol(mol, with_df.auxbasis)
+    mode = auxmol_metric_mode(auxmol)
     nao_pair = mol.nao_nr() * (mol.nao_nr() + 1) // 2
     free = with_df.max_memory - lib.current_memory()[0]
     int3c, int2c = mol._add_suffix('int3c2e'), mol._add_suffix('int2c2e')
     if nao_pair * auxmol.nao_nr() * 8 / 1e6 < .9 * free:
         with_df._cderi = incore.cholesky_eri(mol, int3c=int3c, int2c=int2c, auxmol=auxmol,
-                                             max_memory=free, decompose_j2c='eig',
+                                             max_memory=free, decompose_j2c=mode,
                                              lindep=LINEAR_DEP_THR)
     else:
         with_df._cderi_to_save = tempfile.NamedTemporaryFile(dir=lib.param.TMPDIR)
         outcore.cholesky_eri_b(mol, with_df._cderi_to_save.name, dataname=with_df._dataname,
                                int3c=int3c, int2c=int2c, auxmol=auxmol, max_memory=free,
-                               decompose_j2c='ED', lindep=LINEAR_DEP_THR)
+                               decompose_j2c='ED' if mode == 'eig' else 'CD',
+                               lindep=LINEAR_DEP_THR)
         with_df._cderi = with_df._cderi_to_save
     return with_df
 
 
-def rank0_metric_factor(mol, auxmol, comm=None, j2c=None, mode=None):
+def _build_on_rank0_factor(with_df, comm):
+    """`build_by_spectrum` over the ranks of comm: rank 0's metric factor
+    (`rank0_metric_factor`: its mode, and in the eigen-replacement its kept
+    rows) on every rank, and rank 0's choice of memory or disk, so every rank
+    holds the same tensor, row for row and bit for bit.
+
+    Each rank solves the factor against every AO-pair column block of pyscf's
+    own boundaries (`_solve_column_block`, one iteration of
+    `incore.cholesky_eri`), on a block list that is a pure function of the
+    problem (`_column_blocks` at one rank), never of a rank's free memory. On
+    disk the tensor is one (naux, nao_pair) dataset, which `DF.loop` reads as
+    pyscf's own. The rows every rank built are checked against rank 0's, and a
+    difference raises on every rank: by construction it cannot happen, so it
+    is a defect, and a rank that went on would wait in a collective for
+    ever."""
+    mol = with_df.mol
+    auxmol = with_df.auxmol = addons.make_auxmol(mol, with_df.auxbasis)
+    nao_pair = mol.nao_nr() * (mol.nao_nr() + 1) // 2
+    in_memory = None
+    if comm.Get_rank() == 0:
+        free = with_df.max_memory - lib.current_memory()[0]
+        in_memory = bool(nao_pair * auxmol.nao_nr() * 8 / 1e6 < .9 * free)
+    in_memory = broadcast(in_memory, comm)
+    low, mode = rank0_metric_factor(mol, auxmol, comm)
+    naux = low.shape[0]
+    blocks = _column_blocks(mol, nao_pair, naux, 1)
+    if in_memory:
+        cderi = out = np.empty((naux, nao_pair))
+    else:
+        import h5py
+        with_df._cderi_to_save = tempfile.NamedTemporaryFile(dir=lib.param.TMPDIR)
+        feri = h5py.File(with_df._cderi_to_save.name, 'w')
+        out = feri.create_dataset(with_df._dataname, (naux, nao_pair), 'f8')
+    widest = max(width for _, _, width, _ in blocks)
+    bufs = [np.empty((widest, low.shape[1])), np.empty((widest, low.shape[1]))]
+    env = _int3c_env(mol, auxmol)
+    with blas_single_threaded():
+        for block in blocks:
+            offset, width = block[3], block[2]
+            out[:, offset:offset + width] = _solve_column_block(env, low, mode,
+                                                                block, bufs)
+    low = bufs = None
+    if in_memory:
+        with_df._cderi = cderi
+    else:
+        feri.close()
+        with_df._cderi = with_df._cderi_to_save
+    rows = comm.allgather(int(naux))
+    if any(n != rows[0] for n in rows):
+        raise RuntimeError(
+            f'the correlation fit has {rows} auxiliary rows on ranks 0..'
+            f'{len(rows) - 1} though every rank built it on rank 0\'s metric '
+            f'factor: a defect in the build, refused on every rank rather '
+            f'than left to the collectives sized by those rows')
+    return with_df
+
+
+def correlation_df(mol, auxbasis, max_memory, comm=None):
+    """A built `pyscf.df.DF` of the correlation fit auxbasis on mol, with the
+    factor `auxmol_metric_mode` chooses on this process, or over the ranks of
+    comm rank 0's (`build_by_spectrum`)."""
+    with_df = df.DF(mol, auxbasis=auxbasis)
+    with_df.max_memory = max_memory
+    return build_by_spectrum(with_df, comm)
+
+
+def fit_by_spectrum(mf):
+    """`mf`'s own density fit (pyscf's DF, not yet built) built now with the
+    factor `metric_mode` chooses (`build_by_spectrum`), and so is its
+    range-separated twin at the functional's attenuation, which pyscf's
+    exchange builds on demand from the same set. Nothing for any other fit
+    (ISDF, a distributed handle) or one already built. Returns mf."""
+    with_df = getattr(mf, 'with_df', None)
+    if type(with_df) is not df.df.DF or with_df._cderi is not None:
+        return mf
+    build_by_spectrum(with_df)
+    omega = 0.0
+    if hasattr(mf, 'xc'):
+        omega = mf._numint.rsh_and_hybrid_coeff(mf.xc, mf.mol.spin)[0]
+    if omega:
+        with with_df.range_coulomb(omega) as rsh_df:
+            build_by_spectrum(rsh_df)
+    return mf
+
+
+def rank0_metric_factor(mol, auxmol, comm=None, j2c=None, mode=None,
+                        numerics=None):
     """Rank 0's `metric_factor` and its mode on every rank of comm (default:
     the current region's; None or one rank: this process alone). Every rank
     takes rank 0's choice between the Cholesky factor and the
@@ -428,12 +582,30 @@ def rank0_metric_factor(mol, auxmol, comm=None, j2c=None, mode=None):
     two factors that differ in the last bits are rows of two different tensors
     and their partials are not partials of one sum. (naux, naux) doubles, one
     broadcast, once.
+
+    The eigen-replacement is solved by every rank together (`elpa_eigh`)
+    where that solver takes the metric (numerics.layout.shared_eigensolve_min,
+    None: its default), and on rank 0 alone otherwise. mode None is rank 0's
+    `metric_mode`.
     """
     comm = current_comm() if comm is None else comm
     if comm is None or comm.Get_size() == 1:
         return metric_factor(mol, auxmol, j2c, mode)
-    if comm.Get_rank() == 0:
-        low, mode = metric_factor(mol, auxmol, j2c, mode)
+    rank = comm.Get_rank()
+    low = None
+    if rank == 0:
+        if j2c is None:
+            j2c = auxmol.intor('int2c2e', hermi=1)
+        if mode is None:
+            mode = metric_mode(j2c)
+        if mode == 'cd':
+            low = scipy.linalg.cholesky(j2c, lower=True)
+    if broadcast(mode, comm) == 'eig':
+        solved = elpa_eigh(j2c, comm, numerics=numerics)
+        if rank == 0:
+            low = (_eig_decompose(mol, j2c) if solved is None
+                   else _eig_factor(*solved))
+    if rank == 0:
         order = 'C' if low.flags.c_contiguous else 'F'
         header = (mode, low.shape, low.dtype.str, order)
     else:
@@ -445,6 +617,16 @@ def rank0_metric_factor(mol, auxmol, comm=None, j2c=None, mode=None):
         low = np.empty(shape, dtype=dtype, order=order)
     replicate(low, comm=comm)
     return low, mode
+
+
+def _eig_factor(w, Z):
+    """`_eig_decompose`'s factor from the metric's eigensystem (w, Z): the
+    eigenvectors above LINEAR_DEP_THR over the square roots of their
+    eigenvalues, transposed."""
+    keep = w > LINEAR_DEP_THR
+    v = Z[:, keep]
+    v /= np.sqrt(w[keep])
+    return v.T
 
 
 def _column_blocks(mol, nao_pair, naux, size):
@@ -648,10 +830,11 @@ class DistributedDF(InstalledWithDF, df.df.DF):
     returns the total, which is what pyscf's SCF asked for.
     """
 
-    _keys = {'comm', 'row_slice', 'column_blocks', 'timings', 'omega'}
+    _keys = {'comm', 'row_slice', 'column_blocks', 'timings', 'omega',
+             'numerics'}
 
     def __init__(self, mol, auxbasis=None, comm=None, timings=None,
-                 omega=None):
+                 omega=None, numerics=None):
         super().__init__(mol, auxbasis=auxbasis)
         comm = current_comm() if comm is None else comm
         if comm is None or comm.Get_size() == 1:
@@ -672,6 +855,10 @@ class DistributedDF(InstalledWithDF, df.df.DF):
         #: convention: 0 bare, > 0 long-range erf(omega r)/r, < 0 its
         #: short-range complement.
         self.omega = 0.0 if omega is None else float(omega)
+        #: The run's Numerics, whose layout decides how the ranks solve the
+        #: metric's eigen-replacement (`rank0_metric_factor`); None: its
+        #: defaults.
+        self.numerics = numerics
         self._blocks = ()
         self._replaced = None
         self._range_separated = {}
@@ -694,7 +881,8 @@ class DistributedDF(InstalledWithDF, df.df.DF):
         t_build = time.time()
         mol = self.mol
         auxmol = self.auxmol = addons.make_auxmol(mol, self.auxbasis)
-        low, mode = rank0_metric_factor(mol, auxmol, self.comm)
+        low, mode = rank0_metric_factor(mol, auxmol, self.comm,
+                                        numerics=self.numerics)
         naux = low.shape[0]
         rank, size = self.comm.Get_rank(), self.comm.Get_size()
         start, stop = contiguous_block(naux, rank, size)
@@ -754,7 +942,7 @@ class DistributedDF(InstalledWithDF, df.df.DF):
         if rows is None:
             rows = DistributedDF(self.mol, auxbasis=self.auxbasis,
                                  comm=self.comm, timings=self.timings,
-                                 omega=omega)
+                                 omega=omega, numerics=self.numerics)
             rows.max_memory = self.max_memory
             rows.stdout, rows.verbose = self.stdout, self.verbose
             with blas_single_threaded():
@@ -773,7 +961,12 @@ class DistributedDF(InstalledWithDF, df.df.DF):
         dms = lockstep_density(dm, self.comm, self.timings)
         rows = self.range_separated(omega) if omega else self
         vj, vk = rows.partial_jk(dms, hermi, with_j, with_k, direct_scf_tol)
-        return self._reduce_jk(vj, vk, with_j, with_k)
+        # K on the read columns is K C C^+, not symmetric
+        on_columns = (getattr(dms, 'read_columns', None) is not None
+                      and np.ndim(dms) == 2)
+        return self._reduce_jk(vj, vk, with_j, with_k,
+                               symmetric=(hermi == 1, hermi == 1
+                                          and not on_columns))
 
     def partial_jk(self, dm, hermi=1, with_j=True, with_k=True,
                    direct_scf_tol=1e-13):
@@ -828,17 +1021,22 @@ class DistributedDF(InstalledWithDF, df.df.DF):
             KC += L.T @ T                                    # L_Q symmetric
         return KC @ np.linalg.pinv(C)
 
-    def _reduce_jk(self, vj, vk, with_j, with_k):
+    def _reduce_jk(self, vj, vk, with_j, with_k, symmetric=(False, False)):
         """The ranks' partials added, in one reduction of both matrices.
 
         The sum over the auxiliary index is re-associated here (rank
         boundaries first, then rows within a rank), so J and K differ from the
         serial ones in the last bits. `reduce_sum` adds in rank order, so they
         differ in the same last bits on every rank and in every repeat.
+        symmetric: (J's, K's) flag; a symmetric one travels as its lower
+        triangle (`reduce_parts`).
         """
         t0 = time.time()
-        out = iter(reduce_parts([x for x, want in ((vj, with_j), (vk, with_k))
-                                  if want], self.comm))
+        pick = [(x, sym) for x, want, sym in ((vj, with_j, symmetric[0]),
+                                              (vk, with_k, symmetric[1]))
+                if want]
+        out = iter(reduce_parts([x for x, _ in pick], self.comm,
+                                symmetric=[sym for _, sym in pick]))
         add_seconds(self.timings, 'scf_reduce', t0)
         return (next(out) if with_j else None), (next(out) if with_k else None)
 
@@ -927,7 +1125,7 @@ class DistributedNumInt(numint.NumInt):
         else:
             partial = (0.0, 0.0, np.zeros(np.shape(dm)[-2:]))
         add_seconds(self.timings, 'scf_fock_xc', t0)
-        return self._reduce_xc(partial)
+        return self._reduce_xc(partial, hermi)
 
     def _quadrature(self, method, mol, grids, xc_code, dms, relativity, hermi,
                     max_memory, verbose):
@@ -941,7 +1139,7 @@ class DistributedNumInt(numint.NumInt):
         dms = lockstep_density(dms, self.comm, self.timings)
         return self._reduce_xc(self.partial_xc(method, mol, xc_code, dms,
                                                relativity, hermi, max_memory,
-                                               verbose))
+                                               verbose), hermi)
 
     def _follow_grid(self, mol, grids, max_memory):
         """Rank 0's grid decision on every rank, this rank's points of it
@@ -1014,7 +1212,7 @@ class DistributedNumInt(numint.NumInt):
                                     max_memory, verbose)
         add_seconds(self.timings, 'scf_fock_xc', t0)
         t0 = time.time()
-        out = reduce_parts([partial], self.comm)[0]
+        out = reduce_parts([partial], self.comm, symmetric=[hermi == 1])[0]
         add_seconds(self.timings, 'scf_reduce', t0)
         return out
 
@@ -1059,17 +1257,19 @@ class DistributedNumInt(numint.NumInt):
         add_count(self.timings, 'scf_requests_xc')
         return out
 
-    def _reduce_xc(self, partial):
+    def _reduce_xc(self, partial, hermi=0):
         """(nelec, excsum, vmat) added over the ranks in one reduction.
 
         All three are sums over grid points (the electron count, the
         exchange-correlation energy and its potential matrix), so a block of
         points is a partial of each. The GGA hermitization inside `nr_rks` is
-        linear (V + V^T), so it commutes with the sum over blocks.
+        linear (V + V^T), so it commutes with the sum over blocks. A hermi=1
+        potential travels as its lower triangle (`reduce_parts`).
         """
         nelec, excsum, vmat = partial
         t0 = time.time()
-        out = reduce_parts([nelec, excsum, vmat], self.comm)
+        out = reduce_parts([nelec, excsum, vmat], self.comm,
+                           symmetric=[False, False, hermi == 1])
         add_seconds(self.timings, 'scf_reduce', t0)
         scalar = [float(x) if np.ndim(x) == 0 else x for x in out[:2]]
         return scalar[0], scalar[1], out[2]
@@ -1113,7 +1313,7 @@ class DistributedNumInt(numint.NumInt):
         return self
 
 
-def distributed_df_jk(mf, comm=None, timings=None):
+def distributed_df_jk(mf, comm=None, timings=None, numerics=None):
     """Give `mf` a `with_df` holding one block of the auxiliary index per rank.
 
     Returns the object, built and installed, or None on a one-rank world,
@@ -1152,7 +1352,7 @@ def distributed_df_jk(mf, comm=None, timings=None):
             'this mean field serially (comm=None, or inside '
             'distributed(None)), or build it with mf.density_fit().')
     dist = DistributedDF(mf.mol, auxbasis=with_df.auxbasis, comm=comm,
-                         timings=timings)
+                         timings=timings, numerics=numerics)
     dist.max_memory = with_df.max_memory
     dist.stdout, dist.verbose = with_df.stdout, with_df.verbose
     dist.install(mf)
@@ -1188,16 +1388,35 @@ def distributed_numint(mf, comm=None, timings=None, split=True):
                              split=split).install(mf)
 
 
-def share_distributed(source, *targets):
+def share_distributed(source, *targets, quadrature=True):
     """Hand `source`'s distributed handles (`distributed_handles`) to each of
     `targets` that holds none: mean fields on the same fit, so a stage that
-    differences two of them reads the one distributed SCF's slices."""
+    differences two of them reads the one distributed SCF's slices.
+    quadrature=False hands the J/K handle alone, for a Hartree-Fock target
+    of a Kohn-Sham source: it has no grid to answer."""
     handles = getattr(source, '_distributed', None)
     if handles is None:
         return
+    if not quadrature:
+        handles = (handles[0], None, handles[2])
     for target in targets:
         if getattr(target, '_distributed', None) is None:
             target._distributed = handles
+            _share_placement(source, target)
+
+
+def _share_placement(source, target):
+    """Where `source`'s ISDF fit pivoted its points (`selection`, the clouds
+    and their owners), hand them to `target`'s, which stands on the same
+    slices and never places its grid: its force's point chain then closes on
+    the points the slices were fitted on, not on the unpivoted parent."""
+    src = getattr(source, 'with_df', None)
+    dst = getattr(target, 'with_df', None)
+    held = getattr(src, 'selection', None)
+    if (held is not None and dst is not None
+            and getattr(dst, 'selection', 0) is None
+            and getattr(dst, 'coords', 0) is None):
+        dst.selection = held
 
 
 def distributed_timings(mf):
@@ -1292,7 +1511,8 @@ def _locked_call(func, comm, timings):
 
 
 @contextlib.contextmanager
-def distributed_fock(mf, comm=None, split_grid=True, timings=None, build=True):
+def distributed_fock(mf, comm=None, split_grid=True, timings=None, build=True,
+                     numerics=None):
     """`mf` answering J/K and the quadrature over the ranks inside the block.
 
     Yields the (J/K, quadrature, comm) handles, or None where there is nothing
@@ -1313,6 +1533,10 @@ def distributed_fock(mf, comm=None, split_grid=True, timings=None, build=True):
     reaction field locked inside the block as well (`_lock_solvent`): every
     rank computes it from the lockstepped density and every rank ends on
     rank 0's.
+
+    numerics: the run's Numerics the handles are built on (the layout's
+    shared eigensolve of the metric); a block that only reuses handles
+    (`build=False`) builds nothing and reads none.
     """
     comm = current_comm() if comm is None else comm
     handles = distributed_handles(mf, comm)
@@ -1333,7 +1557,7 @@ def distributed_fock(mf, comm=None, split_grid=True, timings=None, build=True):
         yield None
         return
     if handles is None:
-        handles = (distributed_df_jk(mf, comm, timings),
+        handles = (distributed_df_jk(mf, comm, timings, numerics),
                    distributed_numint(mf, comm, timings, split=split_grid),
                    comm)
         mf._distributed = handles
@@ -1390,7 +1614,8 @@ def distributed_df_storage(mf, comm=None):
                                        if r._cderi is not None))
 
 
-def distributed_mean_field(mf, comm=None, dm0=None, split_grid=True):
+def distributed_mean_field(mf, comm=None, dm0=None, split_grid=True,
+                           numerics=None):
     """`mf` converged, on every rank, with its Fock build divided over them.
 
     Takes an unconverged density-fitted mean field that every rank built
@@ -1402,7 +1627,9 @@ def distributed_mean_field(mf, comm=None, dm0=None, split_grid=True):
     the ranks agree bitwise before anything downstream decides a grid size or
     a point count from them.
 
-    comm: defaults to `current_comm()`.
+    comm: defaults to `current_comm()`. numerics: the run's Numerics, whose
+    layout.shared_eigensolve_min decides whether the ranks solve the loop's
+    generalized eigenproblem together through ELPA (None: its default).
 
     `split_grid=False` leaves the exchange-correlation quadrature whole on rank
     0 and divides the fit alone, which is the two effects timed apart rather
@@ -1417,25 +1644,101 @@ def distributed_mean_field(mf, comm=None, dm0=None, split_grid=True):
     because that is what pyscf's `check_sanity` leaves alone. The handles hold
     the slice: `release_distributed` is how a caller gives it back.
 
-    Without a communicator, or on a world of one, this is `mf.kernel()` and
-    nothing else: the serial path is pyscf's, bit for bit, and carries
-    neither timings nor handles.
+    Without a communicator, or on a world of one, this is `mf.kernel()` with
+    the DIIS extrapolation on a scaled matrix (`scaled_diis.ScaledCDIIS`) in
+    place of pyscf's, and nothing else: it carries neither timings nor
+    handles. Under ranks the DIIS is `distributed_diis.DistributedCDIIS`,
+    which extrapolates the same way.
+
+    Inside `scf_prelude` a mean field marked as a prelude (`mark_prelude`)
+    with no continuum of its own is converged to the prelude's thresholds
+    instead of its own, which it carries again on return.
     """
+    tol = _prelude_tol(mf)
+    if tol is None:
+        return _converged_mean_field(mf, comm, dm0, split_grid, numerics)
+    own = mf.conv_tol, mf.conv_tol_grad
+    mf.conv_tol, mf.conv_tol_grad = tol
+    try:
+        return _converged_mean_field(mf, comm, dm0, split_grid, numerics)
+    finally:
+        mf.conv_tol, mf.conv_tol_grad = own
+
+
+#: The thresholds of the open `scf_prelude` contexts, innermost last (they
+#: nest).
+_PRELUDES = []
+
+
+@contextlib.contextmanager
+def scf_prelude(numerics):
+    """Inside: the mean field `distributed_mean_field` converges is a prelude,
+    whose density only starts another SCF -- the gas-phase SCF before a
+    continuum's, which converges to its own thresholds from it.
+
+    numerics: the run's Numerics, whose `scf.prelude_tol` (SCF_PRELUDE_TOL)
+    is the (conv_tol, conv_tol_grad) a prelude is converged to, the gas SCF's
+    cycles cut by most of its length; None there converges every mean field
+    to its own. Only a
+    mean field its builder marked as one (`mark_prelude`) is a prelude; one
+    that carries a continuum itself (`with_solvent`, the SCF a caller keeps)
+    is converged to its own.
+    """
+    _PRELUDES.append(required_numerics(numerics, 'scf_prelude').scf.prelude_tol)
+    try:
+        yield
+    finally:
+        _PRELUDES.pop()
+
+
+def mark_prelude(mf):
+    """Mark `mf` as one whose SCF may be a prelude: inside `scf_prelude` its
+    density only starts another SCF, and it is converged to the prelude's
+    thresholds. Returns `mf`."""
+    mf._scf_prelude = True
+    return mf
+
+
+def _prelude_tol(mf):
+    """The thresholds `distributed_mean_field` converges `mf` to in place of
+    its own, None outside a prelude (`scf_prelude`) or for a mean field not
+    marked as one (`mark_prelude`)."""
+    if (not _PRELUDES or hasattr(mf, 'with_solvent')
+            or not getattr(mf, '_scf_prelude', False)):
+        return None
+    return _PRELUDES[-1]
+
+
+def _converged_mean_field(mf, comm, dm0, split_grid, numerics=None):
+    """`distributed_mean_field` at the mean field's own thresholds."""
     comm = current_comm() if comm is None else comm
     if comm is None or comm.Get_size() == 1:
-        mf.kernel(dm0=dm0)
+        fit_by_spectrum(mf)
+        saved = install_scaled_diis(mf)
+        try:
+            # pyscf's OpenMP runs the Fock build here as on the ranks below,
+            # so BLAS is held at one thread here too: a world of one
+            # left the two pools spinning against each other
+            with blas_single_threaded(), progress.stage('scf'):
+                mf.kernel(dm0=dm0)
+        finally:
+            _restore_methods(mf, saved)
         return mf
     timings = {}
     t_start = time.time()
     stats0 = lockstep_stats()
     _lockstep_exit_settings(mf, comm, timings)
-    with distributed_fock(mf, comm, split_grid, timings):
-        saved = _time_stages(mf, timings) + _driver_stages(mf, timings)
+    with distributed_fock(mf, comm, split_grid, timings, numerics=numerics):
+        saved = (_time_stages(mf, timings) + _driver_stages(mf, timings)
+                 + _shared_eigh(mf, comm, numerics))
         # The checkpoint is rank 0's to write: two ranks writing one HDF5
         # file corrupt it.
         chkfile = mf.chkfile
         if comm.Get_rank() != 0:
             mf.chkfile = None
+        checkpoint = _ThrottledCheckpoint(mf, SCF_CHKFILE_INTERVAL_S)
+        saved += checkpoint.saved + (install_distributed_diis(mf, comm)
+                                     or install_scaled_diis(mf))
         before = {key: timings.get(key, 0.0) for key in _KERNEL_STAGES}
         t_kernel = time.time()
         try:
@@ -1445,9 +1748,10 @@ def distributed_mean_field(mf, comm=None, dm0=None, split_grid=True):
             # GEMM stages (its row fit, Z, K) and the loop's own dense linear
             # algebra (`_DRIVER_STAGES`) take the pool back inside
             # (`blas_full_pool`).
-            with blas_single_threaded():
+            with blas_single_threaded(), progress.stage('scf'):
                 mf.kernel(dm0=dm0)
         finally:
+            checkpoint.flush()
             mf.chkfile = chkfile
             _restore_methods(mf, saved)
         _driver_time(timings, before, t_kernel)
@@ -1457,6 +1761,44 @@ def distributed_mean_field(mf, comm=None, dm0=None, split_grid=True):
     timings['scf_lockstep_skipped_mb'] = (stats['skipped_bytes']
                                           - stats0['skipped_bytes']) / 1e6
     return _attach_timings(mf, timings, t_start)
+
+
+class _ThrottledCheckpoint:
+    """`mf.dump_chk` writing a cycle's checkpoint only when the last write is
+    at least `interval` seconds old; `flush` writes the newest cycle held back.
+
+    pyscf's loop writes the checkpoint after every cycle on the ranks that
+    carry a `chkfile` (rank 0 alone here), and every other rank waits for that
+    write at the next collective. What a restart reads is the newest write, so
+    holding a cycle back costs a restart at most `interval` seconds of SCF; the
+    held cycle is written by `flush`, which `distributed_mean_field` calls when
+    the loop ends, raise or no raise. The written content is pyscf's own
+    `dump_chk` of that cycle. `interval` <= 0 is pyscf's every-cycle write.
+    """
+
+    def __init__(self, mf, interval):
+        self.saved = [('dump_chk', mf.__dict__.get('dump_chk'))]
+        self._dump, self.interval = mf.dump_chk, float(interval)
+        self._last, self._held = None, None
+        mf.dump_chk = self
+
+    def __call__(self, envs_or_file):
+        now = time.time()
+        if (not isinstance(envs_or_file, dict) or self.interval <= 0
+                or self._last is None or now - self._last >= self.interval):
+            self._held = None
+            self._last = now
+            return self._dump(envs_or_file)
+        # locals() of the loop, copied: the names are rebound next cycle
+        self._held = dict(envs_or_file)
+        return None
+
+    def flush(self):
+        """The newest cycle held back, written now; nothing if none is."""
+        held, self._held = self._held, None
+        if held is not None:
+            self._dump(held)
+            self._last = time.time()
 
 
 def _lockstep_exit_settings(mf, comm, timings):

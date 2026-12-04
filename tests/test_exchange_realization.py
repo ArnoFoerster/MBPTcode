@@ -24,8 +24,6 @@ from tests.isdf_test_grid import g1
 SRC = pathlib.Path(__file__).resolve().parent.parent / 'src'
 #: where the realizations themselves live
 OWNER = SRC / 'Base' / 'factorization'
-#: modules that still ask by isinstance: a list that only shrinks
-DEBT = {'properties/optimize.py'}
 
 
 def isinstance_isdfjk(tree):
@@ -51,16 +49,11 @@ def test_the_three_realizations():
 @pytest.mark.parametrize('path', sorted(SRC.rglob('*.py')),
                          ids=lambda p: str(p.relative_to(SRC)))
 def test_no_module_asks_by_isinstance(path):
-    if OWNER in path.parents or str(path.relative_to(SRC)) in DEBT:
+    if OWNER in path.parents:
         return
     found = isinstance_isdfjk(ast.parse(path.read_text()))
     assert not found, (f'{path.relative_to(SRC)}:{found} asks isinstance(..., ISDFJK): '
                        'use isdf_jk.exchange_realization')
-
-
-def test_the_debt_is_still_owed():
-    for name in DEBT:
-        assert isinstance_isdfjk(ast.parse((SRC / name).read_text())), name
 
 
 def test_the_scan_sees_a_planted_question():

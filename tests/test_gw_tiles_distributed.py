@@ -9,7 +9,9 @@ tile budget small enough that the grid is cut into tens of tiles:
   * the tile layer (`GridTileRows.from_rows`, `fetch`, `stream`): rows cut
     from every rank's contiguous block, in the grid's order or a permuted
     one, arrive verbatim, the same as tiles cut from the whole array;
-  * W(0) (`static_screening_matrix`): the one-rank bits at every rank count,
+  * W(0) (`static_screening_matrix`): the one-rank bits at every rank count
+    (also with chains of several ranks a tau point, each rank sweeping the
+    grid once a window),
     from whole factors and from `SlicedFactors` alike (beside their own D
     or a whole D in another gauge), and the old realization's to a few ulp;
     a running sum moved as it is handed between ranks breaks the bits (the
@@ -28,6 +30,7 @@ tile budget small enough that the grid is cut into tens of tiles:
 """
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -195,6 +198,39 @@ def test_static_w_fails_a_moved_running_sum(water, monkeypatch):
         space_time.static_screening_grid(mf.mo_energy, nocc).ntau + 2)
     assert moved, 'no running sum was handed over'
     assert not all(np.array_equal(W, one) for W in res)
+
+
+def test_static_w_sweeps_the_grid_once_a_window(water, monkeypatch):
+    """Ranks past the tau points split each point's tiles into chains of
+    several ranks; every rank still sweeps the grid once a window (not once
+    a hand-over round, which streamed the grid chain-length times while one
+    member of each chain worked), and W(0) stays the one-rank bits."""
+    mol, mf, nocc, factors = water
+    X, D = factors[:2]
+    one = space_time.static_screening_matrix(X, D, mf.mo_energy, nocc,
+                                             comm=None,
+                                             tile_memory_gb=TILE_GB)
+    ntau = space_time.static_screening_grid(mf.mo_energy, nocc).ntau
+    real, calls = GridTileRows.sweep, []
+
+    def count(self, *args, **kwargs):
+        calls.append(threading.get_ident())
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(GridTileRows, 'sweep', count)
+
+    def rank(comm):
+        W = space_time.static_screening_matrix(
+            sliced(factors, comm), None, mf.mo_energy, nocc,
+            tile_memory_gb=TILE_GB)
+        return W, threading.get_ident()
+
+    for size in (ntau + 2, 2 * ntau + 1):
+        calls.clear()
+        res = run_simulated(rank, size)
+        windows = len(space_time.sweep_waves(ntau, size))
+        assert all(np.array_equal(W, one) for W, _ in res), size
+        assert [calls.count(t) for _, t in res] == [windows] * size, size
 
 
 def sigma_sums(comm, factors, mf, nocc, Wt, tau, cut, slice_them):

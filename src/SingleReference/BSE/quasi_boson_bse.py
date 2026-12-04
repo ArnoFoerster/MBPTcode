@@ -177,7 +177,7 @@ class BSEqb:
             self.B_bse = self.kappa * v_iajb - W_swap
             self.Omega, self.X, self.Y, _, _ = casida_eigensolve(
                 [self.A_bse + self.B_bse, self.A_bse - self.B_bse], 'amb',
-                threshold=np.inf)
+                local=True)
 
 
 def largest_weight_roots(qp, orbitals):

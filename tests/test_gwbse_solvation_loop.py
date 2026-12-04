@@ -48,8 +48,10 @@ linear-response term (exchange at eps_inf), T1 none.
      along one direction.
  12. simulated ranks (each with its own molecule, as an MPI process): G_eq,
      q, D_eff, the cycle count and the force of S1 are rank 0's bits on every
-     rank and the same on two and three ranks to a few ulp; against one rank 1e-10 (the
-     ranks sum chunked kernels in pieces).
+     rank; two and three ranks agree to RANK_COUNT_ENERGY and
+     RANK_COUNT_FORCE on the same cycle (the SCF is divided over the ranks),
+     to RANK_COUNT_FORCE_CYCLE one cycle apart, on scheme D and on A_sw;
+     against one rank 1e-10 (the ranks sum chunked kernels in pieces).
  13. one rank's SCF unconverged: every rank takes rank 0's mean field (the
      lockstep before the flag) and the answer is the uncapped run's to a few
      ulp; rank 0's unconverged SCF is flagged alike on every rank.
@@ -96,7 +98,7 @@ from src.Base.geometry.geometry import molecule_at
 from src.gradients.rpa.chain_settings import with_setting
 from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, HARTREE_TO_MEV,
                                          REFREEZE_TOL_MEV)
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.environments.reaction_field import ContinuumField, NoMedium
 from src.environments.solvent_screening import SolventScreening
 from src.Base.utils.parallel.simulated_comm import run_simulated
@@ -106,7 +108,7 @@ from src.gradients.scf_loop_response import loop_density_response
 from src.properties.optimize import relax
 from src.gradients.solvated_surface import SolvatedSurface
 from src.gradients.surface import commit
-from tests.adc_common import (FD_STEP_SOLVATION, Stop, central, five_point,
+from tests.adc_common import (FD_STEP_DENSITY, FD_STEP_SOLVATION, Stop, central, five_point,
                               stop_after)
 from tests.isdf_test_grid import g1
 from tests.pins import assert_same
@@ -127,9 +129,11 @@ def molecule(shift=None):
 
 
 def numerics(mol):
-    """The one `Numerics` of a test: the chain's (dense Casida, G1) and the
-    loop's (tol_q 1e-10 e, tol_energy 1e-12 Ha)."""
+    """The one `Numerics` of a test: the chain's (dense Casida, G1, the
+    diagonal QP scheme D on the explicit residues its numbers were recorded
+    on) and the loop's (tol_q 1e-10 e, tol_energy 1e-12 Ha)."""
     return Numerics(bse={'solver': 'dense'}, isdf={'counts': g1(mol)},
+                    qp={**QP_SCHEME_D, 'residue_route': 'explicit'},
                     solvent={'loop_tol_q': 1e-10, 'loop_tol_energy': 1e-12})
 
 
@@ -205,7 +209,7 @@ def loops(mol):
 def test_the_reference_loop_is_the_pcm_scf(mol, loops):
     field, state, r = loops['ground']
     mf = SolventScreening(mol, solvent='toluene').mean_field(
-        mol, lambda m: make_scf(m).run())
+        mol, lambda m: make_scf(m).run(), Numerics())
     assert abs(r.energy - mf.e_tot) < 1e-10, (r.energy, mf.e_tot)
     g = mf.nuc_grad_method()
     g.verbose = 0
@@ -262,7 +266,7 @@ def test_the_first_cycle_is_the_first_order_term(mol, loops):
     first = state(*field.operator(r0.q))
     optical = SolventScreening(mol, solvent='toluene')
     env = solvent_scheme(optical, 'classical-ss', ss_equilibrium=True)
-    mf = env.mean_field(mol, lambda m: make_scf(m).run())
+    mf = env.mean_field(mol, lambda m: make_scf(m).run(), Numerics())
     chain = ExcitedStateChain(mol, None, mf=mf, spin='singlet',
                               environment=env, numerics=numerics(mol))
     rec = chain.state_specific_correction(mol, mf)
@@ -434,7 +438,12 @@ def test_a_kohn_sham_reference(mol):
     assert r.converged
     h, e = field.operator(r.q)
     rz = mol.intor('int1e_r')[2]
-    fd = five_point(lambda lam: state(h + lam * rz, e).energy)
+    # half the shared step: the admitted set holds orbital 7 (LUMO+1), whose
+    # root bends toward a satellite under the field (Z 0.93 -> 0.85 over
+    # +-2e-3), and the five-point stencil at 1e-3 truncates by 1.6e-7; at
+    # 5e-4 by 1.0e-8 (h^4), the analytic density unchanged
+    fd = five_point(lambda lam: state(h + lam * rz, e).energy,
+                    step=FD_STEP_DENSITY / 2)
     an = float(np.einsum('mn,mn', state(h, e).dm_eff, rz))
     assert abs(fd - an) < 2e-8, (an, fd)
     F = sl.force(state, field, r)
@@ -564,40 +573,91 @@ def test_a_surface_without_its_ground_is_refused(mol):
         surf.total_energy(mol)
 
 
-def _on_rank(comm):
+#: The QP schemes the rank test runs on: D on the explicit residues (the
+#: file's numerics) and the default, A_sw on the pole model.
+RANK_SCHEMES = {'D': {**QP_SCHEME_D, 'residue_route': 'explicit'},
+                'A_sw': {f: getattr(Numerics().qp, f)
+                         for f in ('hamiltonian', 'switch', 'residue_route')}}
+
+
+def rank_numerics(mol, scheme):
+    """`numerics` on the QP scheme `scheme` of RANK_SCHEMES."""
+    return with_qp(numerics(mol), RANK_SCHEMES[scheme])
+
+
+def with_qp(num, qp):
+    """`num` with the qp fields `qp` set."""
+    for field, value in qp.items():
+        num = with_setting(num, f'qp.{field}', value)
+    return num
+
+
+def _on_rank(comm, scheme='D'):
     """S1 in toluene on one rank, with its own molecule, medium and state, as
     an MPI process has: simulated ranks share one process, and a `Mole`
     shared between them shares the caches hung on it."""
     m = molecule()
-    field, state = setup(m, 'singlet')
+    field, state = setup(m, 'singlet', num=rank_numerics(m, scheme))
     r = loop(state, field)
     return (r.energy, r.q, r.dm_eff, len(r.history),
             sl.force(state, field, r))
 
 
-def test_ranks_reproduce_one_rank(loops):
-    """Every rank holds rank 0's bits; two ranks equal three; one rank's
-    serial kernels sum in one piece where the ranks sum in chunks, so the
-    distributed answer is held to 1e-10 against serial, the cycle
-    count to one (measured 19 vs 18: the round-off of the chunked sums tips
-    the last cycle at tol_energy 1e-12)."""
-    field0, state0, serial = loops['singlet']
+#: Ha/Bohr: the force of S1 on two ranks against three where both stop the
+#: loop on the same cycle (each rank count sums the distributed SCF's partials
+#: in its own pieces)
+RANK_COUNT_FORCE = 1e-12
+
+#: Ha: the energy of S1 on two ranks against three on the same cycle. Bitwise
+#: on scheme D; on A_sw the switch reads the solved roots, whose last bits
+#: follow the pieces summed, and the energies differ by up to 2.4e-13
+RANK_COUNT_ENERGY = 1e-12
+
+#: Ha/Bohr: the same where they stop one cycle apart. At the loop's floor the
+#: charges of two and three ranks differ by about 3e-11 e, and one more cycle
+#: moves the force by 2e-10 to 7.4e-10, depending on the BLAS; both rank
+#: counts can tip the stop onto different cycles on any QP scheme.
+RANK_COUNT_FORCE_CYCLE = 1e-9
+
+
+@pytest.mark.parametrize('scheme', sorted(RANK_SCHEMES))
+def test_ranks_reproduce_one_rank(mol, scheme):
+    """Every rank holds rank 0's bits; two ranks equal three where they stop
+    on the same cycle and agree to RANK_COUNT_FORCE_CYCLE one cycle apart,
+    never further; one rank's serial kernels sum in one piece where the ranks
+    sum in chunks, so the distributed answer is held to 1e-10 against serial,
+    the cycle count to one (measured 19 vs 18: the round-off of the chunked
+    sums tips the last cycle at tol_energy 1e-12)."""
+    field0, state0 = setup(mol, 'singlet', num=rank_numerics(mol, scheme))
+    serial = loop(state0, field0)
+    assert serial.converged
     f_serial = sl.force(state0, field0, serial)
-    runs = {size: run_simulated(_on_rank, size) for size in (2, 3)}
+    runs = {size: run_simulated(_on_rank, size, scheme) for size in (2, 3)}
     for size, out in runs.items():
         for rank in out[1:]:
             assert rank[0] == out[0][0] and rank[3] == out[0][3]
             for a, b in zip(rank[1:], out[0][1:]):
                 assert np.array_equal(a, b), size
     two, three = runs[2][0], runs[3][0]
-    # two runs, each on its own SCFs: to a few ulp, not bitwise
-    assert_same(two[0], three[0])
-    assert_same(two[4], three[4], quantity='gradient')
+    # two runs, each on its own SCFs divided over its ranks
+    # (`distributed_mean_field`): the J/K and quadrature partials are summed
+    # in other pieces on two ranks than on three, so G agrees to a few ulp and
+    # the force to the SCF's re-association (measured 7.3e-14 Ha/Bohr) on one
+    # cycle; one cycle apart the force follows the charges' floor
+    cycles = abs(two[3] - three[3])
+    assert cycles <= 1, (two[3], three[3])
+    force = np.abs(two[4] - three[4]).max()
+    if cycles == 0:
+        assert abs(two[0] - three[0]) < RANK_COUNT_ENERGY
+        assert force < RANK_COUNT_FORCE, force
+    else:
+        assert abs(two[0] - three[0]) < 1e-10
+        assert force < RANK_COUNT_FORCE_CYCLE, force
     assert abs(two[0] - serial.energy) < 1e-10
     # both loops start from the same charges (S0's, bitwise equal) and stop
     # within loop_tol_q = 1e-10 of the fixed point, at charges that differ
-    # by 3e-11 (cluster) between chunked and serial sums; the force follows
-    # the charges: 1e-11 on a workstation, 1.7e-10 on the cluster
+    # by up to 3e-11 between chunked and serial sums; the force follows the
+    # charges, by 1e-11 to 1.7e-10 depending on the BLAS
     assert np.abs(two[4] - f_serial).max() < 5e-10
     # the chunked sums' round-off can tip the last cycle at tol_energy 1e-12
     assert abs(two[3] - len(serial.history)) <= 1
@@ -1025,7 +1085,12 @@ def test_a_solvated_walk_refreezes():
     # pass 1 starts at the first walk's minimum R*: its first state is the
     # rebuilt surface there, which is the vertical's, and the drift is that
     # minus the old surface at R*
-    first = next(st for st in states if st['pass'] == 1)
+    # the state stored before the rebuild holds R* on the old surface; the
+    # first state of the walk after it is the rebuilt surface there
+    held = next(st for st in states if st['pass'] == 1 and st.get('rebuild'))
+    first = next(st for st in states if st['pass'] == 1 and not st.get('rebuild'))
+    assert np.array_equal(held['minimum'], first['minimum'])
+    assert held['energy'] == first['first_walk']['energy']
     r_star = molecule_at(start, first['minimum'])
     assert same_solve(first['energy'], vertical_g(r_star))
     assert passes[0]['drift_meV'] == (

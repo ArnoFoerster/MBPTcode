@@ -14,10 +14,12 @@ and the vertical energies of one state at one geometry.
 `make_state(kind)` ('S0', 'singlet' or 'triplet') returns `build(mol,
 field)`, the state model of `src.gradients.gwbse.state_model` at `mol` in the
 medium `field` (`src.environments.reaction_field`): the reference for 'S0'
-(it freezes nothing), else the root `roots[kind]` of the spin (zero-based,
+(on E_ref it freezes nothing; on the dRPA ground state, `ground` 'rpa', its
+first model's ground chain is the surface and moves with it), else the root `roots[kind]` of the spin (zero-based,
 the lowest by default), on the chain `build_chain` builds where it is given
 (`GWBSEState`). Each call of
-`make_state` is one surface: its first model builds the chain on its first
+`make_state` is one surface (for 'S0' too: every model's ISDF-K fit on the
+frames of its first geometry, `state_models.SurfaceFrames`): its first model builds the chain on its first
 evaluation and every later model is that one moved (`GWBSEState.at`), so a
 walk (`src.gradients.solvated_surface.SolvatedSurface`) stays on the
 conventions frozen at its first geometry. A singlet carries the
@@ -42,16 +44,17 @@ bar.
 `python -m src.photophysics solvated` (`solvated`) is the driver of these
 states.
 """
-import warnings
-
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (HARTREE_TO_MEV, REFREEZE_TOL_MEV,
                                          WALK_VERTICAL_G_FLAG_FACTOR)
 from src.environments import solvation_loop as sl
+from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.gwbse.state_model import GWBSEState
+from src.gradients.state_models import SurfaceFrames
 
 
 def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
-                 lr=True):
+                 lr=True, absorbed=None, ground='dft'):
     """make_state(kind) of GW-BSE (module docstring): each call is one
     surface, its first model built at the first geometry and moved to every
     later one. make_scf(mol): the reference's configured, unconverged mean
@@ -60,32 +63,57 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     root of each spin (None: the lowest); build_chain: the chain's builder
     (`GWBSEState`), None for its own; lr: whether a singlet carries the
     linear-response term (False: the bare-exchange arm, the medium in the
-    loop alone)."""
+    loop alone); absorbed: {kind: orbital groups} the first model of that
+    kind takes in (`GWBSEState`'s absorbed), the groups a vertical's loops
+    rebuilt its surface with at the same geometry; ground: E_0 under every
+    state (`state_model.GROUND_STATES`), on a dRPA ground state 'rpa' also
+    the reference's surface its first model's ground chain, moved to every
+    later geometry."""
     roots = dict({'singlet': 0, 'triplet': 0}, **(roots or {}))
+    absorbed = dict(absorbed or {})
 
     def make_state(kind):
         first = []
+        # the reference's surface: its mean field's conventions (an ISDF-K
+        # fit's frames) those of its first geometry
+        frames = SurfaceFrames()
 
         def build(m, field):
             if kind == 'S0':
-                return GWBSEState(m, make_scf, numerics=numerics)
+                if ground == 'rpa' and first:
+                    return first[0].at(m, make_scf)
+                model = GWBSEState(m, make_scf, numerics=numerics,
+                                   scf_frames=frames, ground=ground,
+                                   # the builder of its ground chain; an E_ref
+                                   # reference builds none
+                                   build_chain=(build_chain if ground == 'rpa'
+                                                else None))
+                if ground == 'rpa':
+                    first.append(model)
+                return model
             env = (field.transition_environment() if kind == 'singlet' and lr
                    else None)
             if first:
                 return first[0].at(m, make_scf, env)
             first.append(GWBSEState(m, make_scf, kind, roots[kind],
                                     bse_tda=bse_tda, lr_environment=env,
-                                    numerics=numerics, build_chain=build_chain))
+                                    numerics=numerics, build_chain=build_chain,
+                                    absorbed=absorbed.get(kind, ()),
+                                    ground=ground))
             return first[0]
         return build
     return make_state
 
 
-def vertical(make_field, make_state, kind, m, loop_kw):
+def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None):
     """Vertical S0 -> kind energies of m in the slow charges of S0 (and the reverse).
     Both loops of the state stand on one surface: its second model is the first's moved
     to the same nuclei (a GW-BSE chain is built and its conventions frozen once).
-    The result holds the medium and the first model of each (module docstring)."""
+    The result holds the medium and the first model of each (module docstring).
+    starts ({name: charges at m}) and partner (another kind, whose equilibrium
+    loop at m gives a start where `starts` holds no 'partner'): the equilibrium
+    loop's further starts where the Numerics asks for several
+    (`solvation_loop.vertical_energies`)."""
     f = make_field(m)
     build = make_state(kind)
     held = {'ground': [], 'state': []}
@@ -97,12 +125,79 @@ def vertical(make_field, make_state, kind, m, loop_kw):
     def state():
         held['state'].append(build(m, f))
         return held['state'][-1]
-    r = sl.vertical_energies(ground, state, f, **loop_kw)
-    # the loops run in the order eq_ground, eq_state, neq_state, neq_ground
-    models = dict(eq_ground=held['ground'][0], eq_state=held['state'][0],
-                  neq_state=held['state'][1], neq_ground=held['ground'][1])
+    make_partner = (None if partner is None
+                    else (lambda: make_state(partner)(m, f)))
+    r = sl.vertical_energies(ground, state, f, starts=starts,
+                             make_partner=make_partner, **loop_kw)
+    # the loops run in the order eq_ground, eq_state (one model per start),
+    # neq_state, neq_ground; the equilibrium's model is the start kept
+    eq = getattr(r['loops']['eq_state'], 'model', None) or held['state'][0]
+    models = dict(eq_ground=held['ground'][0], eq_state=eq,
+                  neq_state=held['state'][-1], neq_ground=held['ground'][1])
     return dict(r, field=f, models=models, ground=models['eq_ground'],
                 state=models['eq_state'])
+
+
+#: `properties_in_s0_charges`: the chain the properties were evaluated on
+PROPS_ON_EQ_STATE, PROPS_REBUILT = 'eq_state', 'rebuilt_in_s0_charges'
+
+
+def properties_in_s0_charges(r, m, evaluate):
+    """(evaluation, which chain, event) of the properties of the state of a
+    `vertical` result `r` at m in S0's equilibrium charges: evaluate(chain,
+    mf) on the chain of r's equilibrium model (r['state']) at S0's
+    equilibrium mean field (r['ground'].mf), which chain PROPS_ON_EQ_STATE
+    and no event.
+
+    That chain froze its conventions in the state's own charges. Where S0's
+    reaction field mixes orbitals across its frozen units there
+    (`ConventionsLost`; the state's non-equilibrium loop meets the same
+    field in its first cycle), the surface is rebuilt ONCE at m: the
+    orbitals the refusal names are absorbed, the model refrozen there
+    (`GWBSEState.refrozen`, the absorbed groups and the followed root
+    carried) and called once in S0's equilibrium charges
+    (r['loops']['eq_ground'].q), which freezes its chain in that mean field;
+    the properties are evaluated on that chain at that model's mean field,
+    which chain PROPS_REBUILT, the event {'refrozen', 'lost', 'absorbed'}
+    as a loop's (`solvation_loop.equilibrate`'s refreeze), warned about and
+    flagged 'vert_properties_refrozen'. A loss on the rebuilt chain raises,
+    naming both. Nothing else is caught: without a loss the evaluation is the
+    one it was."""
+    model = r['state']
+    try:
+        return evaluate(model.chain, r['ground'].mf), PROPS_ON_EQ_STATE, None
+    except ConventionsLost as exc:
+        first = exc
+    conventions = first.conventions
+    if first.mixing and conventions is not None:
+        links = tuple(getattr(first, 'links', ()))
+        if links:
+            conventions.absorb(first.mixing, links)
+        else:
+            conventions.absorb(first.mixing)
+    fresh = model.refrozen(m, model.lr_environment)
+    fresh(*r['field'].operator(r['loops']['eq_ground'].q))
+    try:
+        ev = evaluate(fresh.chain, fresh.mf)
+    except ConventionsLost as again:
+        raise ConventionsLost(
+            "the state's properties in S0's equilibrium charges: its "
+            "equilibrium chain cannot be read there (ConventionsLost: "
+            f"{first}), and the surface rebuilt there once cannot be read "
+            f"either (ConventionsLost: {again})", mixing=again.mixing,
+            conventions=again.conventions) from again
+    absorbed = ([] if conventions is None else
+                [[int(p) for p in g] for g in conventions.absorbed_at_keys()])
+    event = {'refrozen': True, 'lost': f'ConventionsLost: {first}',
+             'absorbed': absorbed}
+    flag('vert_properties_refrozen',
+         "the state's chain, frozen in its own equilibrium charges, cannot be "
+         "read in S0's equilibrium mean field at these nuclei "
+         f"(ConventionsLost: {first}); its surface was rebuilt there once, "
+         f"orbital groups {absorbed} absorbed, and the properties are those "
+         "of the rebuilt chain in S0's equilibrium charges", RuntimeWarning,
+         stacklevel=2)
+    return ev, PROPS_REBUILT, event
 
 
 def walk_vs_vertical(kind, g_walk, g_vertical, refrozen, tol_energy):
@@ -115,10 +210,11 @@ def walk_vs_vertical(kind, g_walk, g_vertical, refrozen, tol_energy):
     bar = (REFREEZE_TOL_MEV / HARTREE_TO_MEV if refrozen
            else WALK_VERTICAL_G_FLAG_FACTOR * tol_energy)
     if abs(gap) > bar:
-        warnings.warn(f'{kind} at its minimum: G_eq on the walk\'s surface and on '
-                      f'the vertical\'s differ by {gap:.2e} Ha (> {bar:.0e}): the two '
-                      'surfaces froze their conventions at different geometries',
-                      RuntimeWarning, stacklevel=2)
+        flag('walk_vs_vertical',
+             f'{kind} at its minimum: G_eq on the walk\'s surface and on '
+             f'the vertical\'s differ by {gap:.2e} Ha (> {bar:.0e}): the two '
+             'surfaces froze their conventions at different geometries',
+             RuntimeWarning, stacklevel=2)
     return gap, abs(gap) > bar
 
 
@@ -128,6 +224,9 @@ def in_slow_charges(make_state, kind, m, field, slow, q0, loop_kw):
     equilibrium there (`solvation_loop.slow_charges`), started from the
     charges q0: G_neq(kind | that state) (a `LoopResult`), the vertical
     energy of a state above the one the solvent equilibrated with, e.g. T2
-    and T3 at the T1 minimum."""
+    and T3 at the T1 minimum. A surface the loop's charges make unreadable
+    is rebuilt once at m (`equilibrate`'s refreeze, as the vertical's loops
+    are); one that cannot be rebuilt ends the loop unconverged and flagged
+    'solvation_loop_refreeze_failed'."""
     return sl.equilibrate(make_state(kind)(m, field), field, slow=slow, q0=q0,
-                          **loop_kw)
+                          refreeze=True, **loop_kw)

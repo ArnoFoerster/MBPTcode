@@ -34,15 +34,17 @@ import datetime
 import functools
 import inspect
 import time
-import warnings
 from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
 
 from src.Base.basis.ri_fallback import paired_auxbasis
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (HARTREE_TO_EV, HARTREE_TO_MEV,
-                                         SURFACE_GRID_ACCURACY)
+                                         HOLD_POINT_GROUP_TOL_BOHR,
+                                         SURFACE_GRID_ACCURACY,
+                                         WALK_DESCENDING_STEPS)
 from src.Base.declaration import (Excitation, GroundState, PhysicsMismatch,
                                   SurfacePhysics)
 from src.Base.utils.record_io import git_commit
@@ -189,12 +191,15 @@ def entry_point_defaults():
             if params[name].default is not inspect.Parameter.empty}
 
 
-def surface_of(spec, excitation, mol, scf_factory, mf=None, settings=None):
+def surface_of(spec, excitation, mol, scf_factory, mf=None, settings=None,
+               qp_explicit=None):
     """The surface `spec` declares with `excitation` on it; None gives E_0's own.
 
     `mf` is a reference mean field already converged for this declaration at
     `mol`; None converges one. `settings` is the `Numerics` E_0's chain stands
     on (`ground_surface_of`); an excited surface builds its own.
+    `qp_explicit`: an excited surface's explicit orbitals carried from
+    another surface (`potential_energy_surface`); None resolves them here.
 
     Both surfaces come from one spec, so their difference is of one
     functional with itself at two geometries. The axes only a state has (the
@@ -206,7 +211,8 @@ def surface_of(spec, excitation, mol, scf_factory, mf=None, settings=None):
     kwargs = spec.as_kwargs()
     if excitation is not None:
         return potential_energy_surface(mol, scf_factory, mf=mf,
-                                        excitation=excitation, **kwargs)
+                                        excitation=excitation,
+                                        qp_explicit=qp_explicit, **kwargs)
     row = find_row(spec.ground_state, None, spec.chi0, spec.factorization)
     ground = {name: kwargs[name] for name in GROUND_AXES}
     ground.update((key, value) for key, value in spec.options
@@ -236,6 +242,17 @@ def ground_surface_of(spec, excited, mol, scf_factory):
         kwargs['settings'] = held
     return surface_of(spec, None, mol, scf_factory,
                       mf=getattr(excited, 'mf0', None), **kwargs)
+
+
+def refuse_unforceable(*surfaces):
+    """Refuse, before any walk or force, a surface whose force would refuse
+    its mean field (`force_integrals`, e.g. a density-fitted reference under
+    exact post-SCF integrals). A driver takes the ground surface's first
+    force only after the excited relaxation, so a refusal there loses that
+    walk; checked up front, it costs one look at the reference mean field."""
+    for surface in surfaces:
+        if provides(surface, 'force_integrals'):
+            surface.force_integrals()
 
 
 def provenance(seconds):
@@ -414,26 +431,77 @@ class WalkNotRelaxed(RuntimeWarning):
 def relaxation_flags(stage, info):
     """{flag: what it says} of the walk of `stage` (a name: 's0', 's1', 't1',
     or a saddle check's escape walk) whose record is `info`, each warned about
-    (`WalkNotRelaxed`): 'walk_not_converged' (the last walk's status) and
-    'refreeze_not_converged' (the drift, meV). Empty for a relaxed walk; the stage
+    (`WalkNotRelaxed`): 'walk_not_converged' (the last walk's status), or
+    'walk_budget_exhausted_descending' for a walk that reached its iteration
+    cap still on its way down (`still_descending`), and
+    'refreeze_not_converged' (the drift, meV, or the pass that raised and
+    why), and 'held_walk_left_group' (Bohr) for a walk held in a point group
+    that ended further than HOLD_POINT_GROUP_TOL_BOHR from it. Empty for a
+    relaxed walk; the stage
     carries on where the walk stopped (the policy: refuse inputs, warn
     numerics)."""
     name = stage.upper()
     last = info.get('refreeze_info') or info
     flags = {}
-    if not last.get('converged'):
+    if not last.get('converged') and still_descending(last):
+        flags['walk_budget_exhausted_descending'] = (
+            f'{last.get("status")}, every one of its last '
+            f'{WALK_DESCENDING_STEPS} evaluations lower in energy: resume it '
+            f'from its checkpoint with a fresh budget')
+        flag('walk_budget_exhausted_descending',
+             f'{name} did not relax: {last.get("status")} while every one of '
+             f'its last {WALK_DESCENDING_STEPS} evaluations lowered its energy '
+             f'(out of steps on the way down, not stalled); the stage carries '
+             f'on where the walk stopped, its record is flagged, and a '
+             f'relaunch resumes the walk from its checkpoint with a fresh '
+             f'budget', WalkNotRelaxed, stacklevel=2)
+    elif not last.get('converged'):
         flags['walk_not_converged'] = str(last.get('status'))
-        warnings.warn(f'{name} did not relax: {last.get("status")}; the '
-                      f'stage carries on where the walk stopped and its '
-                      f'record is flagged', WalkNotRelaxed, stacklevel=2)
-    if info.get('refreeze') == 'not converged':
+        flag('walk_not_converged',
+             f'{name} did not relax: {last.get("status")}; the '
+             f'stage carries on where the walk stopped and its '
+             f'record is flagged', WalkNotRelaxed, stacklevel=2)
+    failed = info.get('refreeze_failed')
+    if info.get('refreeze') == 'not converged' and failed is not None:
+        flags['refreeze_not_converged'] = (f'pass {failed["pass"]} raised: '
+                                           f'{failed["reason"]}')
+        flag('refreeze_not_converged',
+             f'{name}: pass {failed["pass"]} of the refreeze loop raised '
+             f'({failed["reason"]}); the stage carries on at the minimum of '
+             f'the pass before and its record is flagged', WalkNotRelaxed,
+             stacklevel=2)
+    elif info.get('refreeze') == 'not converged':
         drift = info.get('refreeze_drift_meV')
         flags['refreeze_not_converged'] = drift
-        warnings.warn(f'{name}: the conventions rebuilt at its minimum move '
-                      f'its energy by {drift:+.3f} meV, above '
-                      f'REFREEZE_TOL_MEV; the stage carries on and its '
-                      f'record is flagged', WalkNotRelaxed, stacklevel=2)
+        flag('refreeze_not_converged',
+             f'{name}: the conventions rebuilt at its minimum move '
+             f'its energy by {drift:+.3f} meV, above '
+             f'REFREEZE_TOL_MEV; the stage carries on and its '
+             f'record is flagged', WalkNotRelaxed, stacklevel=2)
+    group = info.get('held_point_group') or {}
+    asymmetry = group.get('asymmetry_bohr')
+    if asymmetry is not None and asymmetry > HOLD_POINT_GROUP_TOL_BOHR:
+        flags['held_walk_left_group'] = asymmetry
+        flag('held_walk_left_group',
+             f'{name}: the walk held in {group.get("group")} ended '
+             f'{asymmetry:.2e} Bohr off the group; the stage carries on and '
+             f'its record is flagged', WalkNotRelaxed, stacklevel=2)
     return flags
+
+def still_descending(info, n=WALK_DESCENDING_STEPS):
+    """Whether the walk whose record is `info` stopped at its iteration
+    cap while every one of its last `n` evaluations lowered the energy (a
+    rejected step raises it, so a walk that rejected one is not). False for
+    another status or a history of `n` evaluations or fewer."""
+    status = str(info.get('status') or '')
+    history = info.get('history') or []
+    if not status.startswith('maxiter') and not status.startswith('max_cycle'):
+        return False
+    if len(history) <= n:
+        return False
+    e = [float(h['e']) for h in history[-(n + 1):]]
+    return all(b < a for a, b in zip(e, e[1:]))
+
 
 def saddle_verdict(stage, record):
     """{flag: what it says} of a saddle check's `record` (`saddle_check`):
@@ -449,9 +517,10 @@ def saddle_verdict(stage, record):
         flags['hessian_asymmetric'] = record['hessian_asymmetric']
     if record.get('status') in ('minimum', 'escaped'):
         return flags
-    warnings.warn(f'{stage.upper()}: {record["status"]} (saddle check); the '
-                  f'walk carries on where the escape walk stopped and its '
-                  f'record is flagged', WalkNotRelaxed, stacklevel=2)
+    flag('saddle_check',
+         f'{stage.upper()}: {record["status"]} (saddle check); the '
+         f'walk carries on where the escape walk stopped and its '
+         f'record is flagged', WalkNotRelaxed, stacklevel=2)
     return dict(flags, saddle_check=record['status'])
 
 def nudge_record(nudge):
@@ -849,11 +918,14 @@ def calc_vertical_excitation(spec, excitation, mol, scf_factory, timer=None,
         # the reference mean field `potential_energy_surface` would converge
         # first, converged here so that its seconds are its own
         with stage(parts, 'reference_scf'):
-            mf = reference_mean_field(mol, scf_factory, spec.environment)
+            mf = reference_mean_field(mol, scf_factory, spec.environment,
+                                      spec.numerics)
         with stage(parts, 'excited_surface'):
             excited = surface_of(spec, excitation, mol, scf_factory, mf=mf)
         with stage(parts, 'ground_surface'):
             ground = ground_surface_of(spec, excited, mol, scf_factory)
+    if gradient:
+        refuse_unforceable(excited, ground)
     time_stages(excited, timer)
     record = vertical_block(excited, ground, mol, timer=timer,
                             gradient=gradient)
@@ -903,11 +975,14 @@ def calc_vertical_states(spec, excitations, mol, scf_factory, timer=None,
     parts = {}
     with stage(timer, 'record_surface'):
         with stage(parts, 'reference_scf'):
-            mf = reference_mean_field(mol, scf_factory, spec.environment)
+            mf = reference_mean_field(mol, scf_factory, spec.environment,
+                                      spec.numerics)
         with stage(parts, 'excited_surface'):
             excited = surface_of(spec, first, mol, scf_factory, mf=mf)
         with stage(parts, 'ground_surface'):
             ground = ground_surface_of(spec, excited, mol, scf_factory)
+    if gradient:
+        refuse_unforceable(excited, ground)
     if not StateManifold(excited).shares_forward:
         raise NoSharedForward(
             f'{type(driven_chain(excited)).__name__} solves one root per '
@@ -958,6 +1033,7 @@ def calc_adiabatic_excitation(spec, excitation, mol, scf_factory, refreeze=1,
     started = time.perf_counter()
     excited = surface_of(spec, excitation, mol, scf_factory)
     ground = ground_surface_of(spec, excited, mol, scf_factory)
+    refuse_unforceable(excited, ground)
     record = adiabatic_energy(excited, ground, mol, refreeze=refreeze,
                               engine=engine, hess_init=hess_init,
                               saddle_check=saddle_check, **optimizer)
@@ -990,12 +1066,13 @@ def calc_adiabatic_gap(spec_a, excitation_a, spec_b, excitation_b, mol,
     require_same_identity(numerics_identity(surface_a),
                           numerics_identity(surface_b), 'adiabatic gap')
     report = compare_surfaces(surface_a, surface_b)
-    record_a, relaxed_a = emission_block(
-        surface_a, ground_surface_of(spec_a, surface_a, mol, scf_factory),
-        mol, refreeze, engine, optimizer)
-    record_b, relaxed_b = emission_block(
-        surface_b, ground_surface_of(spec_b, surface_b, mol, scf_factory),
-        mol, refreeze, engine, optimizer)
+    ground_a = ground_surface_of(spec_a, surface_a, mol, scf_factory)
+    ground_b = ground_surface_of(spec_b, surface_b, mol, scf_factory)
+    refuse_unforceable(surface_a, ground_a, surface_b, ground_b)
+    record_a, relaxed_a = emission_block(surface_a, ground_a, mol, refreeze,
+                                         engine, optimizer)
+    record_b, relaxed_b = emission_block(surface_b, ground_b, mol, refreeze,
+                                         engine, optimizer)
     return {'gap_eV': adiabatic_gap(relaxed_a, relaxed_b) * HARTREE_TO_EV,
             'physics': {'label': report['physics'],
                         'record': (surface_a.physics, surface_b.physics)},

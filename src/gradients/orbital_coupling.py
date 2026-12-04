@@ -21,13 +21,37 @@ kernel): nothing here depends on the excited-state method.
 """
 import numpy as np
 
-from src.Base.numerics.constants import (EXCITED_SPIN_FACTOR,
-                                         ORBITAL_MULTIPLIER_DEGENERACY_TOL,
-                                         ORBITAL_MULTIPLIER_RESIDUAL_TOL)
+from src.Base.numerics.constants import (COUPLING_DEGENERACY_TOL,
+                                         EXCITED_SPIN_FACTOR,
+                                         ORBITAL_MULTIPLIER_DEGENERACY_TOL)
 from src.Base.pyscf.pyscf_interface import response_kernel
 from src.gradients.mean_field_response import (fock_partial_skeleton,
                                                solve_lambda)
 from src.gradients.one_electron import one_electron_skeleton
+
+
+def _orbital_gaps(eps):
+    """(norb, norb) |eps_q - eps_p|, infinite on the diagonal, so that a pair
+    p != q is degenerate when its gap lies under a degeneracy constant."""
+    eps = np.asarray(eps, float)
+    gaps = np.abs(eps[None, :] - eps[:, None])
+    np.fill_diagonal(gaps, np.inf)
+    return gaps
+
+
+def degenerate_pairs(eps):
+    """(norb, norb) booleans: the pairs p != q whose orbital energies lie
+    within ORBITAL_MULTIPLIER_DEGENERACY_TOL, the multiplier solve's
+    degenerate pairs, which have no canonical rotation."""
+    return _orbital_gaps(eps) < ORBITAL_MULTIPLIER_DEGENERACY_TOL
+
+
+def coupling_degenerate_pairs(eps):
+    """The degenerate pairs of a derivative coupling between excited states,
+    within COUPLING_DEGENERACY_TOL: the interstate element's multiplier solve
+    holds them (`interstate_gradient_of`'s `held`) and its configuration term
+    moves them with A^sym (`configuration_coupling`'s `held`)."""
+    return _orbital_gaps(eps) < COUPLING_DEGENERACY_TOL
 
 
 def _transition_weight(goo, gvv, nocc, norb):
@@ -108,7 +132,7 @@ def z_vector_contraction(mol, mf, nocc, w_f, w_s, numerics):
     omega = w_s + v + np.where(oo, 2.0 * (ghat_z - ghat), 0.0)
     return (one_electron_skeleton(mol, mf, [c @ theta @ c.T],
                                   [c @ omega @ c.T])[0]
-            + fock_partial_skeleton(mf, theta, nocc))
+            + fock_partial_skeleton(mf, theta, nocc, numerics=numerics))
 
 
 def _pair_matrix(block, nocc, norb):
@@ -122,7 +146,7 @@ def _pair_matrix(block, nocc, norb):
     return out + out.T
 
 
-def configuration_coupling(mol, mf, nocc, goo, gvv, numerics):
+def configuration_coupling(mol, mf, nocc, goo, gvv, numerics, held=None):
     """(natm, 3) the configuration term between two EXCITED states.
 
     Writing A = A^sym + kappa, the canonical condition gives, for p != q inside
@@ -142,36 +166,53 @@ def configuration_coupling(mol, mf, nocc, goo, gvv, numerics):
     two singly excited states has no occupied-virtual block, so the one part of
     the rotation a gauge cannot fix never appears.
 
-    A pair inside ORBITAL_MULTIPLIER_DEGENERACY_TOL has no canonical rotation:
-    it is dropped when gamma vanishes on it (by symmetry) and refused when it
-    does not, as `multipliers` refuses such a pair's right-hand side.
-    numerics: the run's `Numerics` (the one Z-vector's solve), required.
+    A degenerate pair has no canonical rotation and is held at none
+    (`weighted_configuration_coupling`); held: the pairs held, by default
+    `degenerate_pairs`, the multiplier solve's own. numerics: the run's
+    `Numerics` (the one Z-vector's solve), required.
     """
+    norb = np.asarray(mf.mo_energy).shape[0]
+    return weighted_configuration_coupling(
+        mol, mf, nocc, _transition_weight(goo, gvv, nocc, norb), numerics,
+        held=held)
+
+
+def weighted_configuration_coupling(mol, mf, nocc, weight, numerics,
+                                    held=None):
+    """(natm, 3) sum_pq W_pq A_pq over the occupied-occupied and the
+    virtual-virtual blocks of any weight W (norb, norb), canonical: the
+    construction of `configuration_coupling`, whose W is the state-to-state
+    density's (`_transition_weight`); the occupied-virtual blocks of W are
+    not read (`ov_coupling` takes those).
+
+    A held pair (`held`, by default `degenerate_pairs`) has no canonical
+    rotation and takes none: it moves with the symmetric-gauge part A^sym
+    alone. That is the gauge the multiplier solve of the term's partner
+    leaves it in (its Lambda held at zero, `solve_orbital_multipliers`'s
+    `free`), so the partner must hold the same pairs. Inside a degenerate
+    pair of a symmetric molecule, the one Fock partial this gauge leaves out,
+    its off-diagonal dE/dF_pq, vanishes by symmetry between two
+    non-degenerate states. numerics: the one Z-vector's."""
     c = np.asarray(mf.mo_coeff, float)
     eps = np.asarray(mf.mo_energy, float)
     norb = len(eps)
-    gam = _transition_weight(goo, gvv, nocc, norb)
-
-    de = eps[None, :] - eps[:, None]
     block = np.zeros((norb, norb), bool)
     block[:nocc, :nocc] = block[nocc:, nocc:] = True
+    gam = np.where(block, np.asarray(weight, float), 0.0)
+
+    de = eps[None, :] - eps[:, None]
     np.fill_diagonal(block, False)
-    degenerate = block & (np.abs(de) < ORBITAL_MULTIPLIER_DEGENERACY_TOL)
-    if degenerate.any():
-        bad = float(np.abs(gam[degenerate]).max())
-        if bad > ORBITAL_MULTIPLIER_RESIDUAL_TOL:
-            raise RuntimeError(
-                f'a degenerate orbital pair carries state-to-state density '
-                f'{bad:.2e}: its canonical rotation is undefined, so the '
-                f'configuration term is too; symmetry-adapted treatment '
-                f'needed')
-    safe = np.where(degenerate, np.inf, de)
-    g = np.where(block, gam / safe, 0.0)
+    canonical = block & ~(degenerate_pairs(eps) if held is None
+                          else np.asarray(held, bool))
+    # inf off the pairs that divide (the diagonal, the ov blocks and the
+    # degenerate pairs), so no element divides by zero
+    safe = np.where(canonical, de, np.inf)
+    g = np.where(canonical, gam / safe, 0.0)
     w_f = 0.5 * (g + g.T)
-    w_s = np.where(block, -g * eps[None, :] + 0.5 * gam, 0.0)
+    w_s = np.where(canonical, -g * eps[None, :] + 0.5 * gam, 0.0)
     w_s = 0.5 * (w_s + w_s.T)
     return (z_vector_contraction(mol, mf, nocc, w_f, w_s, numerics)
-            + symmetric_gauge_coupling(mol, mf, nocc, goo, gvv))
+            + sigma_contraction(mol, c, gam, True))
 
 
 def symmetric_gauge_coupling(mol, mf, nocc, goo, gvv):
@@ -212,3 +253,24 @@ def ov_coupling(mol, mf, nocc, w, numerics):
     w_sig[:nocc, nocc:] = w
     return (z_vector_contraction(mol, mf, nocc, w_f, w_s, numerics)
             + sigma_contraction(mol, mf.mo_coeff, w_sig, False))
+
+
+def rotation_contraction(mol, mf, nocc, weight, numerics):
+    """(natm, 3) sum_pq W_pq U_pq over every block, U the canonical
+    derivative of the mean field's coefficients (dC/dR = C U), for any
+    weight W (norb, norb): what an MO-basis matrix element of a fixed AO
+    operator, sum_pq G_pq h_pq with h = C^T h_AO C, gains from its
+    orbitals' motion, with W = h G^T + h^T G (h the MO-basis matrix).
+
+    A_pq = <phi_p | d phi_q / dR> = U_pq + Sigma_pq (Sigma the basis motion
+    at fixed coefficients, `sigma_contraction`), and A is antisymmetric, so
+    the occupied-virtual blocks enter as one (W_ia - W_ai) A_ia
+    (`ov_coupling`), the within-block ones as `weighted_configuration_coupling`,
+    and the basis motion is taken back out over every block. Two Z-vectors,
+    solved on `numerics`, the run's."""
+    w = np.asarray(weight, float)
+    c = np.asarray(mf.mo_coeff, float)
+    return (weighted_configuration_coupling(mol, mf, nocc, w, numerics)
+            + ov_coupling(mol, mf, nocc, w[:nocc, nocc:] - w[nocc:, :nocc].T,
+                          numerics)
+            - sigma_contraction(mol, c, w, False))

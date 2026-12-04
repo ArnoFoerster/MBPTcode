@@ -116,6 +116,8 @@ def chain(factory=rhf, qp_hamiltonian=False, solver='dense',
     numerics = Numerics() if numerics is None else numerics
     for field, value in (('qp.window', qp_window), ('qp.residue_route', 'sop'),
                          ('qp.hamiltonian', qp_hamiltonian),
+                         # the groups alone (scheme A) or diagonal (D)
+                         ('qp.switch', None),
                          ('bse.solver', solver)):
         numerics = with_setting(numerics, field, value)
     return ExcitedStateChain(
@@ -244,7 +246,8 @@ def solvated(qp_hamiltonian=False):
     return ExcitedStateChain(
         mol, rhf, mf=rhf(mol),
         environment=SolventScreening(mol, solvent='toluene'),
-        numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop', 'hamiltonian': qp_hamiltonian},
+        numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop',
+                                               'hamiltonian': qp_hamiltonian, 'switch': None},
                                            bse={'solver': 'dense'})))
 
 
@@ -311,7 +314,8 @@ def test_sliced_factors_over_ranks_are_the_whole_layout(environment, coupled):
                    else None)
             ch = ExcitedStateChain(
                 mol, factory, mf=factory(mol), environment=env,
-                numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop', 'hamiltonian': coupled},
+                numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop',
+                                                       'hamiltonian': coupled, 'switch': None},
                                                    bse={'solver': 'davidson', 'nroots': 4, 'conv_tol': 1e-9},
                                                    layout={'sliced': sliced})))
             grad, diags = ch.excitation_gradient()

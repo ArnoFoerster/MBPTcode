@@ -24,6 +24,7 @@ from pyscf import scf as pyscf_scf
 
 from src.Base.declaration import GroundState
 from src.Base.numerics.numerics import numerics_or_default, rpa_quadrature
+from src.Base.factorization.distributed_df import distributed_fock, share_distributed
 from src.Base.factorization.isdf_jk import interpolated_exchange
 from src.Base.utils.grids.grids import gauss_legendre_grid, gap_scaled_w0, minimax_frequency_grid
 from src.Base.utils.parallel.mpi_grid import lockstep
@@ -230,9 +231,20 @@ def reference_energy(mf, mol=None):
     if with_df is not None:
         hf = hf.density_fit(auxbasis=with_df.auxbasis)
     if interpolated_exchange(mf):
-        # the SCF's own factors: a new fit would carry its own interpolation
+        # the SCF's own factors: a new fit would carry its own interpolation,
+        # and under ranks the distributed SCF's slices with them, which answer
+        # the mirror's J and K inside `distributed_fock` (the fit itself is
+        # never built whole there)
         hf.with_df = with_df
-    e_hf = lockstep(float(hf.energy_tot(dm=dm)))
+        share_distributed(mf, hf, quadrature=False)
+    # the mean field's own one-electron Hamiltonian and nuclear energy: point
+    # charges (`qmmm.mm_charge`) and a solvation loop's held charges
+    # (`state_models.HFState`) live there, and a mirror on the gas phase's
+    # would drop Tr[h D] from E_HF while E_KS keeps it
+    h1 = mf.get_hcore(mol)
+    with distributed_fock(hf, build=False):
+        e_hf = lockstep(float(hf.energy_elec(dm=dm, h1e=h1)[0]
+                              + mf.energy_nuc()))
     if not hasattr(mf, 'with_solvent'):
         return e_hf
     # The reaction field is the same functional of the same density in both
@@ -241,7 +253,10 @@ def reference_energy(mf, mol=None):
     # surface with no solvation energy under a force that has one, which is
     # stationary for neither.
     gas = mf.undo_solvent()
-    return e_hf + lockstep(float(mf.e_tot) - float(gas.energy_tot(dm=dm)))
+    share_distributed(mf, gas)
+    with distributed_fock(gas, build=False):
+        e_gas = float(gas.energy_tot(dm=dm))
+    return e_hf + lockstep(float(mf.e_tot) - e_gas)
 
 
 def declared_ground_state(mf, kind='rpa'):

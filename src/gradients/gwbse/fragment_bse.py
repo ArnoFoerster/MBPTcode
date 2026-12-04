@@ -27,7 +27,6 @@ WHAT IS NOT HERE. No nuclear derivatives: the method-neutral Lagrangian is
 import numpy as np
 
 from src.Base.numerics.constants import FRAGMENT_DENSE_MAX
-from src.Base.factorization.sliced_factors import SlicedFactors
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.gradients.gwbse.bse_isdf import bse_blocks
 from src.gradients.gwbse.state_following import dense_one_body
@@ -35,6 +34,7 @@ from src.SingleReference.LinearResponse.block_actions import isdf_block_action
 from src.SingleReference.LinearResponse.davidson import with_one_body
 from src.SingleReference.LinearResponse.linear_response import (
     LinearResponseSolver)
+from src.Base.factorization.factor_storage import paired_factors
 
 
 class BSEOperator:
@@ -124,7 +124,7 @@ class BSEOperator:
                              f"{route!r}")
         lr = LinearResponseSolver(np.asarray(eps_qp, float),
                                   spin_mode='restricted')
-        factors = x_mo if isinstance(x_mo, SlicedFactors) else (x_mo, d)
+        factors = paired_factors(x_mo, d)
         apply_ab = with_one_body(isdf_block_action(lr, nocc, True, w_aux,
                                                    factors,
                                                    spin=chain.spin)[0],

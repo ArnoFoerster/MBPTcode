@@ -19,6 +19,7 @@ from src.Base.numerics.constants import (HESSIAN_ASYMMETRY_WORST, NUCLEAR_FD_STE
                                          ISDF_GRADIENT_FLOOR)
 from src.properties.hessian import HessianAsymmetric, surface_hessian
 from src.gradients.mean_field_surface import MeanFieldSurface
+from src.Base.numerics.numerics import Numerics
 from tests.blas_bar import assert_same_within
 
 
@@ -61,7 +62,7 @@ def water():
         mf = scf.RHF(m)
         mf.conv_tol, mf.conv_tol_grad = 1e-12, 1e-9
         return mf.run()
-    return mol, MeanFieldSurface(mol, factory)
+    return mol, MeanFieldSurface(mol, factory, numerics=Numerics())
 
 
 def test_a_half_filled_cache_computes_only_the_missing_forces(tmp_path):

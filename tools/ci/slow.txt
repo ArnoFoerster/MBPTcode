@@ -1,10 +1,12 @@
 pytest test_adaptive_qp_set.py
 script test_adc3.py
 pytest test_adjoint_grid_tiles.py
+pytest test_qp_set_by_rows.py
 pytest test_ao_product_isdf_k.py
 pytest test_autograd_oracle.py   # torch oracle, skips without torch
 pytest test_band_shape.py
 pytest test_body_fixed_frames.py
+pytest test_linear_frames.py
 pytest test_bse_force_residual_quick.py
 pytest test_bse_force_residual_tolerance.py
 pytest test_bse_grid_adjoint.py
@@ -12,21 +14,25 @@ pytest test_bse_grid_adjoint_ranks.py
 pytest test_bse_upfolded.py
 script test_cc_polarizability.py
 pytest test_chain_record.py
+pytest test_chain_record_admitted.py
 pytest test_chain_row_fit.py
 pytest test_chain_row_fit_adjoint.py
 pytest test_chain_sliced_factors.py
 pytest test_conformer_space.py
 pytest test_conformers.py
+pytest test_coupling_gap_undefined.py
 pytest test_davidson_preconditioner.py
 pytest test_dense_qp_roots.py
 pytest test_dense_surfaces.py
 pytest test_derivative_coupling.py
 pytest test_derivative_coupling_quick.py
+pytest test_coupling_degenerate_pairs_fd.py
 pytest test_dispersion.py
 pytest test_dispersion_quick.py
 pytest test_distributed_df.py
 pytest test_distributed_scf_grid.py
 pytest test_distributed_trial_space.py
+pytest test_drpa_single_lagrangian.py
 pytest test_docs_property_examples.py
 pytest test_duschinsky.py
 pytest test_fitted_mean_field_force.py
@@ -57,6 +63,14 @@ pytest test_herzberg_teller.py
 pytest test_herzberg_teller_bse.py
 pytest test_hessian_frozen_pair_layout.py
 script test_imaginary_axis_gw.py
+pytest test_ip_ucc.py  # ~5 min on a workstation, most of it generating M=4
+pytest test_ip_ucc_restricted.py  # ~6 min; importing the restricted M=4 module peaks at ~4.5 GB
+pytest test_ip_ucc_pins.py  # ~12 min; ~4.5 GB peak (restricted M=4 module import)
+pytest test_dyson_ucc.py  # ~21 min on a workstation, generating the modules included (M=4: ~4 min)
+pytest test_dyson_ucc_pins.py  # ~20 min, most of it the four-commutator variant on Ne/aug-cc-pVDZ
+pytest test_ucc_folded.py
+pytest test_ip_ucc2.py
+pytest test_ip_ucc3.py  # ~14 min on a workstation (generation under a minute per spin form)
 pytest test_isdf_fock_partial.py
 pytest test_kernel_lockstep.py
 pytest test_mean_field_force_tiles.py
@@ -83,7 +97,10 @@ script test_pbc_self_energy.py
 pytest test_pbc_solvent_screening.py
 pytest test_pbc_wav.py
 pytest test_pcm_bilinear_gradient.py
-pytest test_photophysics_scheme_b_run.py
+pytest test_photophysics_scheme_b_forces.py
+pytest test_photophysics_scheme_b_saddle.py
+pytest test_photophysics_scheme_b_stages.py
+pytest test_minimum_diagnostics_refusal.py
 pytest test_polarizable_sites_shift.py
 pytest test_probe_after_davidson.py
 pytest test_production_walk_gate.py
@@ -91,11 +108,13 @@ pytest test_properties.py
 pytest test_qp_energy_assembly.py
 pytest test_qp_energy_assembly_quick.py
 pytest test_qp_solve_memory.py
+pytest test_explicit_residues_over_ranks.py
 pytest test_qp_states_over_ranks.py
 pytest test_quasiparticle_character.py
 pytest test_range_separated_exchange.py
 pytest test_rpa_bse_surface.py
 pytest test_rpa_ground_state.py
+pytest test_s0_declared_ground.py
 pytest test_scf_convergence.py
 pytest test_scf_frozen_pair_layout.py
 pytest test_separable_factors_grid_keywords.py
@@ -109,6 +128,7 @@ pytest test_solvated_chain.py
 pytest test_solvated_rpa_energy.py
 pytest test_sop_force_follows_its_energy.py
 pytest test_sop_force_quick.py
+pytest test_span_count_held.py
 pytest test_spin_vibronic_formaldehyde.py
 pytest test_state_pair_force_distributed_ks.py
 pytest test_surface_comm.py
@@ -134,6 +154,7 @@ pytest test_davidson_warm_start.py
 # Placed by the 60 s rule on full-suite wall times on a cluster node (2 threads per lane): 60 s or more
 pytest test_ee_adc_fold_block.py
 pytest test_qp_hamiltonian.py
+pytest test_qp_root_hidden_formaldehyde_toluene.py
 pytest test_walk_checkpoint.py
 # test_classical_state_specific: 59 s on a cluster node (on the line), 72 s on a workstation, so slow
 pytest test_classical_state_specific.py
@@ -155,14 +176,21 @@ pytest test_sigma_davidson.py
 pytest test_sigma_restricted_df.py
 pytest test_sigma_restricted_full.py
 pytest test_sigma_u4_laplace.py
-# GW-BSE state model in the solvation loop: 11 min on the workstation (2 threads), slow by the 60 s rule
+# GW-BSE state model in the solvation loop: 11 min on 2 threads, slow by the 60 s rule
 pytest test_gwbse_solvation_loop.py
+pytest test_scheme_b_drpa_ground.py
 # any medium on a non-default cavity: the GW-BSE gas limit and FD forces of both families (slow by the 60 s rule)
 pytest test_host_medium_loops.py
 # SCS-ADC(2) in the solvation loop: finite field, stationarity, FD forces, gas limit (about 70 s on the workstation, slow by the 60 s rule)
 pytest test_scs_adc2_solvation.py
 # the ADC(2) solvent arms (ss+lr, ss): FD forces, stationarity, arm checks (about 85 s on the workstation)
 pytest test_adc2_lr_arms.py
+# the solvated driver's T1 walk from a given start reaches the S0-nudge minimum (formaldehyde ADC(2) cc-pVDZ, gas and toluene)
+pytest test_solvated_walk_start_walks.py
+# the photophysics T1 walk from --t1-far-start reaches the minimum of the T1 walk from R0 (formaldehyde GW-BSE cc-pVDZ, gas)
+pytest test_t1_far_start.py
+# the scheme-B S1 walk from --far-start reaches the stationary point of the walk from R0 (formaldehyde GW-BSE cc-pVDZ, toluene, held in C2v)
+pytest test_s1_far_start_scheme_b.py
 pytest test_generated_committed.py   # regenerates the committed CC, MPn and QDPT modules (pdaggerq; ~8 min)
 # Faddeev-ADC(4): slow by the 60 s rule (workstation: test_faddeev_adc4 ~4 min, test_faddeev_adc4_restricted ~3 min and test_adc4_scale_walls ~2 min on LiH/STO-3G; the complete settings are the _full twins in heavy.txt)
 pytest test_faddeev_adc4.py
@@ -171,6 +199,7 @@ pytest test_adc4_scale_walls.py
 pytest test_distributed_fit.py
 pytest test_tadf_rank_paths.py
 pytest test_isdf_mean_field_gradient.py
+pytest test_isdfk_jkfit_heavy_core.py  # ISDF-K on -jkfit: Se/S def2-TZVPP SCFs and finite differences, about 4 min
 pytest test_one_fit_adjoint.py
 pytest test_adc5_archive_pins.py  # needs the ADC(5) runtime; skips without it
 pytest test_adc5_decoupling_laplace.py  # needs the ADC(5) runtime; skips without it
@@ -181,3 +210,22 @@ script test_ee_dbse2_ri_fold.py
 script test_ee_dbse2_fold.py
 # Placed by the 60 s rule on workstation wall times (2 threads): test_ee_ri_flip 136 s
 script test_ee_ri_flip.py
+pytest test_qp_offdiagonal_window.py
+pytest test_qp_blend_pair_unit.py
+pytest test_b_vertical_at_input.py
+pytest test_qp_switch.py
+pytest test_qp_switched_pair_tie.py
+pytest test_df_factorization.py
+pytest test_df_space_time.py
+pytest test_df_quasiparticle.py
+pytest test_df_frequency_chi0.py
+pytest test_df_bse.py
+pytest test_df_excited_state.py
+pytest test_method_stages.py   # the ADC(2) stage driver's walks, minutes
+pytest test_adc2_noneq.py   # ADC(2) G_neq forces in toluene, loops at every FD point
+pytest test_space_time_subspace_alkane.py   # octane, minutes
+pytest test_space_time_oneshot.py   # water, every grid point: 160 s on 2 threads, slow by the 60 s rule
+pytest test_space_time_oneshot_restart.py   # benzene and water points files, restarts: 120 s on 2 threads
+pytest test_space_time_oneshot_alkane.py   # octane, minutes
+pytest test_drpa_hessian.py  # finite-difference gate of the dense dRPA Hessian, HF and Kohn-Sham, exact and fitted (minutes)
+pytest test_xc_grid_jets.py  # moving-grid XC derivatives against finite differences (minutes)

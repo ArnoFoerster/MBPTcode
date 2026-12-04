@@ -83,11 +83,11 @@ import numpy as np
 
 from src.Base.numerics.constants import (BSE_ADJOINT_AUX_ROWS, BSE_ADJOINT_TILE_ROWS,
                                          KAPPA)
-from src.Base.factorization.sliced_factors import SlicedFactors
 from src.Base.utils.parallel.mpi_grid import (allgather_ranges, allgather_rows, broadcast_rows,
                                               contiguous_block, current_comm, lockstep)
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.SingleReference.LinearResponse.block_actions import GridTiles
+from src.Base.factorization.factor_storage import is_sliced, grid_size
 
 #: S = -(H + H^T) as products of blocks of P_T ('P') and of P_T^T ('Q'),
 #: Casida blocks 0 x_m, 1 x_n, 2 y_m, 3 y_n; Tamm-Dancoff keeps x alone.
@@ -410,14 +410,14 @@ def isdf_bse_backward_rows(n, X_mo, D, eps_qp, W_aux, nocc, Xn, Yn,
 
 def _grid_size(factor):
     """The number of grid points of whole or sliced factors."""
-    return factor.npts if isinstance(factor, SlicedFactors) else len(factor)
+    return grid_size(factor)
 
 
 def _own_rows(factor, name, comm):
     """This rank's `contiguous_block` rows of the factor `name`: a
     `SlicedFactors`' own, refused over any other rank layout, or cut from a
     whole array."""
-    if isinstance(factor, SlicedFactors):
+    if is_sliced(factor):
         return getattr(factor.require(comm), name)
     size = 1 if comm is None else comm.Get_size()
     rank = 0 if comm is None else comm.Get_rank()

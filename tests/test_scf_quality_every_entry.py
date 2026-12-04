@@ -84,7 +84,7 @@ def past_the_check(*args, **kwargs):
 
 def test_interstate_gradient_warns_and_flags(case, monkeypatch):
     chain, mol, loose = case
-    monkeypatch.setattr(chain, 'forward', past_the_check)
+    monkeypatch.setattr(chain.follower, 'forward', past_the_check)
     with pytest.warns(RuntimeWarning, match='F_ia'):
         with pytest.raises(RuntimeError, match='past the SCF check'):
             chain.interstate_gradient(0, 1, mol=mol, mf=loose)

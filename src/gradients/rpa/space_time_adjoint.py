@@ -76,16 +76,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK, ISDF_TILE_GB
-from src.Base.factorization.sliced_factors import (GridTileRows, SlicedFactors,
-                                                   whole_factor)
+from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import (agreement, allgather_ranges,
                                               current_comm, partition, reduce_sum)
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.SingleReference.LinearResponse.space_time import (
     ProjRows, chi0_imaginary_frequency, frequency_blocks,
     owned_frequency_blocks, polarizability_projected_sweep,
-    rpa_correlation_energy_space_time, split_branches, square_tile_rows,
-    tile_rows)
+    grid_factor_tiles, layout_tile_gb, rpa_correlation_energy_space_time,
+    split_branches, square_tile_rows, tile_rows)
+from src.Base.factorization.factor_storage import is_sliced
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +176,7 @@ def _sweep_backward(slabs, X, D, eps, nocc, grid, mu, tile_gb):
     rows = square_tile_rows(tile_rows(M, tile_gb, 4 * M * 8))
 
     eps_bar = np.zeros_like(np.asarray(eps, float))
-    X_bar = (np.zeros((M, X.nmo)) if isinstance(X, SlicedFactors)
+    X_bar = (np.zeros((M, X.nmo)) if is_sliced(X)
              else np.zeros_like(X))
     D_bar = np.zeros_like(D)
 
@@ -262,7 +262,7 @@ def _static_sweep_backward(chi0_bar, X, D, eps, nocc, grid, mu,
     wt = np.asarray(grid.cosft_wt)[0]
 
     eps_bar = np.zeros_like(np.asarray(eps, float))
-    X_bar = (np.zeros((M, X.nmo)) if isinstance(X, SlicedFactors)
+    X_bar = (np.zeros((M, X.nmo)) if is_sliced(X)
              else np.zeros_like(X))
     D_bar = np.zeros_like(D)
     E0 = D @ (0.5 * (chi0_bar + chi0_bar.T))
@@ -358,7 +358,11 @@ def _sweep_backward_rows(slabs, X, D, eps, nocc, grid, mu, block, comm=None):
 
     A whole X is read through column views of its two branches where they
     are contiguous ranges, so no copy of either stands beside it; slices are
-    gathered as the two branches (`split_branches`)."""
+    gathered as the two branches (`split_branches`), or, with D sliced as
+    well, never gathered (`_sweep_backward_tiles`)."""
+    if is_sliced(X) and (is_sliced(D) or D is None):
+        return _sweep_backward_tiles(slabs, X, D, eps, nocc, grid, mu, block,
+                                     comm)
     viewed = isinstance(X, np.ndarray)
     # on a whole X the split reads one row, for the energies and index sets
     X_o, X_v, e_o, e_v, _, occ, virt = split_branches(X[:1] if viewed else X,
@@ -409,6 +413,88 @@ def _sweep_backward_rows(slabs, X, D, eps, nocc, grid, mu, block, comm=None):
     return eps_bar, X_bar, D_bar
 
 
+def _sweep_backward_tiles(slabs, X, D, eps, nocc, grid, mu, block,
+                          comm=None):
+    """`_sweep_backward_rows` on `SlicedFactors` X and D (D another gauge on
+    X's rows, or X's own): [X_mo | D] held in the adjoint's own tiles of
+    `block` points (`grid_factor_tiles`), each column tile q streamed from
+    its owner as the sweep reaches it (`GridTileRows.sweep`), so neither
+    factor is whole on any rank. Each own tile takes the same products on
+    the same rows in the same q order as on whole factors, and the energies
+    are the same `split_branches` shift: the same bits. comm: None is
+    `current_comm()`."""
+    comm = current_comm() if comm is None else comm
+    tiled = grid_factor_tiles(X, None if D is X else D, eps, nocc, mu, comm,
+                              block=block)
+    F, no, nmo, naux = tiled.tiles, tiled.nocc, tiled.nmo, tiled.naux
+    occ, virt = get_occ_virt_indices(np.asarray(eps, float), nocc)
+    X_bar = GridTileRows.zeros(F.npts, nmo, block, comm)
+    D_bar = GridTileRows.zeros(F.npts, naux, block, comm)
+    eps_tile = np.zeros((len(F.bounds), nmo))
+    items = [(t, t) for t in F.mine]
+
+    def branches(rows):
+        # contiguous, as the gathered branches are: a kernel's inner loop
+        # (einsum's above all) is chosen by the operands' strides
+        return (np.ascontiguousarray(rows[:, :no]),
+                np.ascontiguousarray(rows[:, no:nmo]),
+                np.ascontiguousarray(rows[:, nmo:]))
+    for k, slab in slabs:
+        tau = grid.tau_points[k]
+        pb = 0.5 * (slab + slab.T)
+        w, u = np.exp(tiled.e_o * tau), np.exp(-tiled.e_v * tau)
+
+        def start(t, p, rows):
+            n = rows.shape[0]
+            E = branches(rows)[2] @ pb
+            E *= -2.0
+            return (rows[:, :no] * w, rows[:, no:nmo] * u, E,
+                    np.zeros((n, naux)), np.zeros((n, no)),
+                    np.zeros((n, nmo - no)))
+
+        def step(state, q, rows):
+            Xo_t, Xv_t, E, PiD, GoX, GvX = state
+            Xo_q, Xv_q, D_q = branches(rows)
+            Go = Xo_t @ Xo_q.T
+            Gv = Xv_t @ Xv_q.T
+            PiD += (Go * Gv) @ D_q
+            Pb = E @ D_q.T
+            GoX += (Pb * Gv) @ Xo_q
+            GvX += (Pb * Go) @ Xv_q
+
+        def finish(t, p, rows, state):
+            PiD, GoX, GvX = state[3:]
+            db = PiD @ pb
+            db *= -4.0
+            D_bar.tile(t)[...] += db
+            xt = X_bar.tile(t)
+            xt[:, occ] += 2.0 * GoX * w
+            xt[:, virt] += 2.0 * GvX * u
+            Xo_t, Xv_t, _ = branches(rows)
+            eps_tile[t, occ] += tau * w * np.einsum('bi,bi->i', Xo_t, GoX)
+            eps_tile[t, virt] -= tau * u * np.einsum('ba,ba->a', Xv_t, GvX)
+
+        F.sweep(items, start, step, finish,
+                lambda p: (F.bounds[p][1] - F.bounds[p][0]) * 8
+                * (2 * nmo + 2 * naux + F.rows.shape[1]))
+    if X_bar.comm is not None:
+        allgather_ranges(eps_tile, [[(t, t + 1) for t in X_bar.owned(r)]
+                                    for r in range(X_bar.size)], X_bar.comm)
+    eps_bar = np.zeros(nmo)
+    for t in range(len(F.bounds)):
+        eps_bar += eps_tile[t]
+    return eps_bar, X_bar, D_bar
+
+
+def factor_tiles(X, D, eps, nocc, block, comm=None):
+    """[X_mo | D] of `SlicedFactors` X and D (another gauge on X's rows, or
+    X's own) in the fixed tiles of `block` points an adjoint's `GridTileRows`
+    use (`grid_factor_tiles`): what the tile kernels below read a tile's
+    rows from, every row verbatim."""
+    return grid_factor_tiles(X, None if D is X else D, eps, nocc,
+                             comm=comm, block=block)
+
+
 def _branch_views(X, occ, virt):
     """(X_o, X_v) as column views of X where each index set is a contiguous
     range, copies where it is not."""
@@ -420,21 +506,70 @@ def _branch_views(X, occ, virt):
     return view(occ), view(virt)
 
 
-def three_index_slice_backward_rows(X, D, p, Bp_bar, out):
+def three_index_slice_backward_rows(X, D, p, Bp_bar, out, tiles=None):
     """`three_index_slice_backward` into `GridTileRows` (X_acc, D_acc), on
     this rank's tiles: every term of a row reads that row and the replicated
     Bp_bar alone, so a tile is the same bits whoever owns it. X and D whole
-    (or `SlicedFactors`, gathered whole once each)."""
-    X, D = whole_factor(X, 'X_mo'), whole_factor(D, 'D')
+    (or `SlicedFactors`, gathered whole once each). tiles: `factor_tiles` of
+    X and D in the accumulators' layout, read in their place, so nothing is
+    gathered; the same rows, the same bits."""
     X_bar, D_bar = out
+    if tiles is None:
+        X, D = whole_factor(X, 'X_mo'), whole_factor(D, 'D')
+
+        def rows_of(t):
+            return X[slice(*X_bar.bounds[t])], D[slice(*X_bar.bounds[t])]
+    else:
+        if (tiles.tiles.block != X_bar.block
+                or tiles.tiles.mine != X_bar.mine):
+            raise ValueError('factor tiles of another layout than the '
+                             'adjoint accumulators')
+        nmo = tiles.nmo
+
+        def rows_of(t):
+            rows = tiles.tiles.tile(t)
+            return (np.ascontiguousarray(rows[:, :nmo]),
+                    np.ascontiguousarray(rows[:, nmo:]))
     for t in X_bar.mine:
-        t0, t1 = X_bar.bounds[t]
-        xp = X[t0:t1, p, None]
-        G = D[t0:t1] @ Bp_bar
+        Xt, Dt = rows_of(t)
+        xp = Xt[:, p, None]
+        G = Dt @ Bp_bar
         term = xp * G
-        term[:, p] += np.einsum('kq,kq->k', G, X[t0:t1])
+        term[:, p] += np.einsum('kq,kq->k', G, Xt)
         X_bar.tile(t)[...] += term
-        D_bar.tile(t)[...] += xp * (X[t0:t1] @ Bp_bar.T)
+        D_bar.tile(t)[...] += xp * (Xt @ Bp_bar.T)
+    return X_bar, D_bar
+
+
+def three_index_ov_backward_tiles(tiles, eps, nocc, Cov_bar, out,
+                                  numerics=None, columns=None, comm=None):
+    """`three_index_ov_backward` added into `GridTileRows` (X_acc, D_acc)
+    from `factor_tiles` in their layout, no factor whole on any rank.
+
+    Every tile of the grid goes in order: its owner sends its rows
+    (`GridTileRows.broadcast_tile`), each rank forms its pairs' adjoint of
+    those rows (the kernel's own products, in row blocks of tile_gb) and,
+    with `columns` (a rank's share of C_ov), the partials are summed over
+    the ranks (`reduce_sum`) before the owner adds them. A collective.
+    numerics: the row blocks' budget (`layout_tile_gb`)."""
+    tile_gb = layout_tile_gb(numerics)
+    X_bar, D_bar = out
+    F, nmo = tiles.tiles, tiles.nmo
+    if F.block != X_bar.block or F.mine != X_bar.mine:
+        raise ValueError('factor tiles of another layout than the adjoint '
+                         'accumulators')
+    for t in range(len(F.bounds)):
+        rows = F.broadcast_tile(t)
+        X3, D3 = three_index_ov_backward(np.ascontiguousarray(rows[:, :nmo]),
+                                         np.ascontiguousarray(rows[:, nmo:]),
+                                         eps, nocc, Cov_bar, tile_gb=tile_gb,
+                                         columns=columns)
+        if columns is not None and comm is not None and comm.Get_size() > 1:
+            reduce_sum(X3, comm)
+            reduce_sum(D3, comm)
+        if t in X_bar.offsets:
+            X_bar.tile(t)[...] += X3
+            D_bar.tile(t)[...] += D3
     return X_bar, D_bar
 
 
@@ -623,9 +758,14 @@ def three_index_slice_backward(X, D, p, Bp_bar, tile_gb=ISDF_TILE_GB,
     return X_bar, D_bar
 
 
-def three_index_ov_backward(X, D, eps, nocc, Cov_bar, tile_gb=ISDF_TILE_GB):
+def three_index_ov_backward(X, D, eps, nocc, Cov_bar, tile_gb=ISDF_TILE_GB,
+                            columns=None):
     """(X_bar, D_bar) of sum Cov_bar[P,(i,a)] C_ov[P,(i,a)]; same tiling.
-    `SlicedFactors` are gathered whole, once each."""
+    `SlicedFactors` are gathered whole, once each.
+
+    columns: (c0, c1), Cov_bar holding the pairs c0 <= i*nvirt + a < c1
+    alone (`three_index_ov(columns=)`): the adjoints of those pairs, a
+    partial sum over a rank's share (None: every pair)."""
     X, D = whole_factor(X, 'X_mo'), whole_factor(D, 'D')
     occ, virt = get_occ_virt_indices(eps, nocc)
     M = X.shape[0]
@@ -636,11 +776,17 @@ def three_index_ov_backward(X, D, eps, nocc, Cov_bar, tile_gb=ISDF_TILE_GB):
     for p0 in range(0, M, rows):
         p1 = min(p0 + rows, M)
         Xo, Xv = X[p0:p1][:, occ], X[p0:p1][:, virt]
-        G = (D[p0:p1] @ Cov_bar).reshape(p1 - p0, n_o, n_v)
+        if columns is None:
+            G = (D[p0:p1] @ Cov_bar).reshape(p1 - p0, n_o, n_v)
+        else:
+            G = np.zeros((p1 - p0, n_o * n_v))
+            G[:, columns[0]:columns[1]] = D[p0:p1] @ Cov_bar
+            G = G.reshape(p1 - p0, n_o, n_v)
         X_bar[p0:p1, occ] += np.einsum('kia,ka->ki', G, Xv)
         X_bar[p0:p1, virt] += np.einsum('kia,ki->ka', G, Xo)
         pair = (Xo[:, :, None] * Xv[:, None, :]).reshape(p1 - p0, n_o * n_v)
-        D_bar[p0:p1] += pair @ Cov_bar.T
+        D_bar[p0:p1] += (pair @ Cov_bar.T if columns is None else
+                         pair[:, columns[0]:columns[1]] @ Cov_bar.T)
     return X_bar, D_bar
 
 

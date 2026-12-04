@@ -20,7 +20,7 @@ KERNELS = ('bse', 'bse-tda')
 _QP_METHODS = ('g0w0', 'evgw')
 _SCREENINGS = ('rpa',)
 _CHARGE_CHANGES = (-1, 1)
-_QP_STATES_KINDS = ('admitted', 'frontier', 'valence', 'all', 'adaptive')
+_QP_STATES_KINDS = ('admitted', 'valence', 'all', 'adaptive')
 _QP_STATES_THRESHOLDS = ('gap', 'omega1')
 
 
@@ -121,8 +121,11 @@ class QPStates:
                      threshold='gap' tests against the particle-hole gap E_g,
                      a lower bound on Omega_1 that needs no solve;
                      threshold='omega1' tests against the lowest dRPA root.
-    kind='frontier'  [nocc - half_width, nocc + half_width), widened over
-                     degenerate blocks.
+    kind='frontier'  retired, refused: a half-width around the gap solves too
+                     few orbitals for the lowest excitations' diagonal (water
+                     aug-cc-pVDZ, S1 on the BSE diagonal: frontier 6.726 eV,
+                     admitted 6.812, every orbital 6.815). half_width stays a
+                     field, read by no kind, so declarations keep their record.
     kind='valence'   the valence occupied orbitals plus extra_virtuals
                      virtuals, optionally filtered on pole strength Z > 0.5.
     kind='all'       every orbital.
@@ -148,6 +151,12 @@ class QPStates:
     targets: Optional[Tuple[Tuple[str, int], ...]] = None
 
     def __post_init__(self) -> None:
+        if self.kind == 'frontier':
+            raise ValueError(
+                "QPStates(kind='frontier') is retired: a half-width around the "
+                'gap leaves out orbitals the lowest excitations need on their '
+                "diagonal. Declare 'admitted' (the pole condition, the "
+                "default), 'valence' or 'all'")
         if self.kind not in _QP_STATES_KINDS:
             raise ValueError(f"QPStates.kind={self.kind!r} not in {_QP_STATES_KINDS}")
         if self.threshold not in _QP_STATES_THRESHOLDS:

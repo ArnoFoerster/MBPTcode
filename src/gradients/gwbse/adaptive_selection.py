@@ -5,11 +5,10 @@ decides which candidates are solved explicitly; the selection is verified
 against the production eigenvectors, frozen for the walk, and re-opened
 grow-only by `refreeze`. `ExcitedStateChain` inherits these methods.
 """
-import warnings
-
 import numpy as np
 
 from src.Base.factorization.sliced_factors import whole_factor
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (ADAPTIVE_AC_CALIBRATION_MAX_EV,
                                          ADAPTIVE_AC_SHIFT_MAX_EV, ADAPTIVE_HOLE_MAX_EV,
                                          ADAPTIVE_MAX_ROUNDS, ADAPTIVE_QP_TOL_MEV,
@@ -45,19 +44,19 @@ class QuasiparticleSelection:
         return sel is not None and sel['owner'] is self.chain.selection_owner
 
     def init_adaptive(self, qp_select, qp_partition):
-        """The adaptive explicit set's state: what selects, what was selected.
+        """The adaptive explicit set's state: what was selected. What selects
+        is the chain's setting (`qp_select`, `Numerics.qp.select`).
 
         qp_partition, when given, is the set already: `qp_set` becomes its
         explicit orbitals and nothing is selected. Otherwise `qp_set` holds the
         candidates until the first forward selects.
         """
-        self.chain.qp_select = qp_select
-        self.chain.conventions.qp_partition = qp_partition
         # the quadrature asked for, which a re-solve of the selection starts
-        # from again
-        self.chain.conventions.nfreq_cd_asked = self.chain.conventions.nfreq_cd
-        # the record of how the partition was chosen (`selection_record`)
-        self.chain.conventions.qp_selection = None
+        # from again, and the record of how the partition was chosen
+        # (`selection_record`)
+        self.chain.conventions.set_up(
+            qp_partition=qp_partition,
+            nfreq_cd_asked=self.chain.conventions.nfreq_cd, qp_selection=None)
         # the selection's working state at the reference geometry
         self.chain.selecting = None
         if qp_select is None and qp_partition is None:
@@ -68,11 +67,12 @@ class QuasiparticleSelection:
                 raise ValueError(
                     'a frozen partition belongs to its candidates: qp_window '
                     f'{window} is not {list(qp_partition.candidates)}')
-            frozen = self.chain.conventions
-            frozen.qp_partition = self._promoted(
+            promoted = self._promoted(
                 qp_partition, np.asarray(self.chain.mf0.mo_energy, float))
-            frozen.qp_set = np.asarray(frozen.qp_partition.explicit, int)
-            frozen.qp_selection = dict(qp_partition.provenance) or None
+            self.chain.conventions.set_up(
+                qp_partition=promoted,
+                qp_set=np.asarray(promoted.explicit, int),
+                qp_selection=dict(qp_partition.provenance) or None)
 
     def _promoted(self, partition, eps, barred=()):
         """`partition` with the holes the quasiparticle Hamiltonian must
@@ -355,7 +355,7 @@ class QuasiparticleSelection:
             solved = dict(solved)
             for spin in dict.fromkeys(t[0] for t in sel['targets']):
                 if spin not in solved:
-                    solved[spin] = self.chain.spin_view(spin).solve_casida(shared)
+                    solved[spin] = self.chain.spin_view(spin).follower.solve_casida(shared)
             spectra = {spin: (s.omega, s.x, s.y) for spin, s in solved.items()}
             check = self._exact_budgets(shared.eps, spectra, sel)
         sel['verify_pending'] = False
@@ -582,7 +582,7 @@ class QuasiparticleSelection:
             out['targets'].append(row)
             if budget[t] * HARTREE_TO_MEV > tol:
                 exceeds = True
-                warnings.warn(
+                flag('adaptive_set_over_budget',
                     f'the adaptive set frozen at the reference geometry is '
                     f'over its {tol} meV budget at the end of the walk: '
                     f'{t[0]} root {t[1]} B = {budget[t] * HARTREE_TO_MEV:.2f} '

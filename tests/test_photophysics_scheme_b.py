@@ -24,6 +24,8 @@ GW-BSE evaluation.
      (or raising) at the triplet instability goes to the single point there;
      the loop tied to the gradient by name, stamped, and its surfaces handed
      the walk's convergence bar.
+  6. a finite-difference Hessian grid below the floor is refused before the
+     first SCF only for a run that takes the hess stage.
 
 Run: python -m pytest tests/test_photophysics_scheme_b.py
 """
@@ -36,7 +38,7 @@ from pyscf import gto
 from src.Base.numerics.constants import (EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR,
                                          GEOM_OPT_CONV, LOOP_FORCE_FRACTION,
                                          PHOTOPHYSICS_LOOP_TOL_ENERGY,
-                                         PHOTOPHYSICS_LOOP_TOL_Q)
+                                         PHOTOPHYSICS_LOOP_TOL_Q, QP_SWITCH)
 from src.Base.declaration import QPStates
 from src.photophysics import stages, walks
 from src.photophysics.declaration import (DeclarationRefused,
@@ -50,7 +52,7 @@ from tests.test_duschinsky import write_orca_hessian
 
 TOLUENE = ('--environment', 'toluene', '--relaxed-solvation', 'equilibrium')
 SCHEME_B = TOLUENE + ('--solvent-scheme', 'scheme-b-eq', '--scf', 'df',
-                      '--qp-states', 'frontier')
+                      '--qp-states', 'admitted')
 #: Formaldehyde bent out of plane: six pair springs hold all six internal
 #: modes (`spring_hessian`).
 BENT = ('--atom', 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; '
@@ -75,17 +77,14 @@ def test_the_scheme_matches_the_environment():
 
 
 @pytest.mark.parametrize('change,why', [
-    (dict(ground='rpa'), 'ground'),
     (dict(policies={'df_check': True}), 'df_check'),
     (dict(policies={'scf_finish': 'newton'}), 'scf_finish'),
     (dict(policies={'relaxed_solvation': 'nonequilibrium'}),
      'relaxed_solvation'),
     (dict(rate_model=UiscModel(1, 0.1, 2, 2, (0.1, 0.1))), 'rate_model'),
-    (dict(qp_states=QPStates('admitted')), 'qp_states'),
     (dict(qp_states=QPStates('adaptive', targets=(('singlet', 0),
                                                  ('triplet', 0)))),
      'qp_states'),
-    (dict(qp_states=QPStates('valence', filter_z=True)), 'qp_states'),
 ])
 def test_scheme_b_refuses_what_the_loop_does_not_run(change, why):
     d = declaration(*SCHEME_B)
@@ -100,8 +99,18 @@ def test_scheme_b_refuses_what_the_loop_does_not_run(change, why):
         replace(d, **change)
 
 
+def test_scheme_b_takes_the_drpa_ground_state():
+    """E_HF + E_c^dRPA is declared under scheme-b-eq and scheme-b-noneq."""
+    rpa = ('--ground', 'rpa', '--hessian', 'numerical', '--hessian-grid', 'G3')
+    assert declaration(*SCHEME_B, *rpa).ground == 'rpa'
+    noneq = ('--environment', 'toluene', '--relaxed-solvation',
+             'nonequilibrium', '--solvent-scheme', 'scheme-b-noneq', '--scf',
+             'df', '--qp-states', 'admitted')
+    assert declaration(*noneq).scheme_b_noneq
+    assert declaration(*noneq, *rpa).ground == 'rpa'
+
+
 @pytest.mark.parametrize('extra,why', [
-    (('--scf', 'isdf'), 'route'),
     (('--span', '1e-6'), 'span'),
     (('--scf-grad-tol', '1e-8'), 'conv_tol_grad')])
 def test_scheme_b_refuses_numerics_the_loop_does_not_run(extra, why):
@@ -109,12 +118,36 @@ def test_scheme_b_refuses_numerics_the_loop_does_not_run(extra, why):
         declaration(*SCHEME_B, *extra)
 
 
+def test_scheme_b_takes_a_resolved_set_and_refuses_frontier():
+    """Any resolved set is carried over the run's surfaces
+    (`chain.CarriedQPSet`): admitted (the default), valence with or without
+    the Z filter, all; the adaptive set is refused (`refusals above`) and
+    frontier is retired."""
+    d = declaration(*SCHEME_B)
+    for qp in (QPStates('admitted'), QPStates('valence', filter_z=True),
+               QPStates('all')):
+        assert replace(d, qp_states=qp).qp_states == qp
+    with pytest.raises(SystemExit, match='retired'):
+        declaration(*SCHEME_B, '--qp-states', 'frontier')
+
+
+def test_scheme_b_runs_on_either_mean_field():
+    """The loop converges the declared mean field in each set of charges,
+    density-fitted or ISDF-K on its grid and its own pivoted fit."""
+    assert declaration(*SCHEME_B).numerics.scf.route == 'df'
+    d = declaration(*SCHEME_B, '--scf', 'isdf', '--scf-grid', 'G3',
+                    '--scf-isdf-test-set', 'ao_products',
+                    '--scf-pivot-points', '600')
+    assert d.scheme_b and d.numerics.scf.route == 'isdf'
+    assert d.mean_field_name == 'ISDF-K G3, ao_products fit on 600 pivoted points'
+
+
 def test_four_named_schemes():
     """Each scheme by its name, with the relaxed states its loop declares;
     the old unnamed default and a mismatched relaxed solvation are refused."""
     noneq = declaration(*TOLUENE[:2], '--solvent-scheme', 'scheme-b-noneq',
                         '--relaxed-solvation', 'nonequilibrium', '--scf', 'df',
-                        '--qp-states', 'frontier')
+                        '--qp-states', 'admitted')
     assert noneq.scheme_b and noneq.solvation == 'nonequilibrium'
     with pytest.raises(DeclarationRefused, match='scheme-b-noneq: .*relaxed'):
         replace(noneq, policies=replace(noneq.policies,
@@ -135,7 +168,7 @@ def test_every_record_names_its_scheme(tmp_path):
     noneq = run_in(tmp_path / 'b', declaration(
         *TOLUENE[:2], '--solvent-scheme', 'scheme-b-noneq',
         '--relaxed-solvation', 'nonequilibrium', '--scf', 'df',
-        '--qp-states', 'frontier'))
+        '--qp-states', 'admitted'))
     with pytest.raises(StoreRefused, match='solvent_scheme'):
         noneq.read('s0')
 
@@ -172,17 +205,17 @@ def test_the_loop_tolerances_belong_to_scheme_b():
 def test_scheme_b_solves_the_quasiparticle_hamiltonian_by_default():
     """Scheme B's loop moves the charges under which a near-degenerate
     explicit pair (DMABN's LUMO and LUMO+1) mixes, so the pair has to be one
-    frozen group: scheme B declares `qp.hamiltonian` on unless the command
-    line turns it off; the other schemes keep it off. The choice is in the
-    numerics identity the vertical stage's stamp carries."""
+    frozen group: scheme B declares the scheme A_sw (`qp.hamiltonian` on,
+    the switched pairs at QP_SWITCH) unless the command line names another,
+    as every other scheme does. The choice is in the numerics identity the
+    vertical stage's stamp carries."""
     on = declaration(*SCHEME_B)
     assert on.numerics.qp.hamiltonian
+    assert on.numerics.qp.switch == QP_SWITCH
     off = declaration(*SCHEME_B, '--no-qp-hamiltonian')
-    assert not off.numerics.qp.hamiltonian
-    assert not declaration(*TOLUENE, '--solvent-scheme', 'scheme-a'
-                           ).numerics.qp.hamiltonian
-    assert declaration(*TOLUENE, '--solvent-scheme', 'scheme-a',
-                       '--qp-hamiltonian').numerics.qp.hamiltonian
+    assert not off.numerics.qp.hamiltonian and off.numerics.qp.switch is None
+    scheme_a = declaration(*TOLUENE, '--solvent-scheme', 'scheme-a').numerics
+    assert scheme_a.qp.hamiltonian and scheme_a.qp.switch == QP_SWITCH
     assert on.numerics.identity() != off.numerics.identity()
 
 
@@ -303,7 +336,7 @@ def test_free_energies_anchor_each_spin():
 
 # -------------------------------------------------------- the walk arms
 NONEQ = TOLUENE[:2] + ('--relaxed-solvation', 'nonequilibrium', '--scf', 'df',
-                       '--qp-states', 'frontier')
+                       '--qp-states', 'admitted')
 
 
 def test_the_bare_and_non_equilibrium_arms_by_name():
@@ -441,3 +474,18 @@ def test_the_saddle_check_takes_its_forces_on_untied_loops(tmp_path, monkeypatch
     final = seen['final']
     assert final is not surface and final._untied and not surface._untied
     assert final.loop_log is surface.loop_log and final.flags is surface.flags
+
+
+def test_the_hessian_grid_is_refused_early_only_with_the_hess_stage(tmp_path):
+    """`Run.refuse_early` refuses a finite-difference Hessian grid below the
+    floor where the run takes the hess stage, and not where it builds no
+    Hessian (a walk from an input R0 on E_HF + E_c^dRPA, which has no
+    analytic Hessian)."""
+    from tests.photophysics_cases import run_of
+    run = run_of(tmp_path, '--ground', 'rpa', '--hessian', 'numerical',
+                 '--hessian-grid', 'G1')
+    assert run.refuse_early(('s0', 'vert', 's1')) is not None
+    with pytest.raises((NotImplementedError, KeyError)):
+        run.refuse_early(('s0', 'hess'))
+    with pytest.raises((NotImplementedError, KeyError)):
+        run.refuse_early()

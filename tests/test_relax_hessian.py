@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 from src.properties.optimize import derived_walk, relax
 from src.gradients.mean_field_surface import MeanFieldSurface  # noqa: E402
+from src.Base.numerics.numerics import Numerics
 
 DISTORTED = 'O 0 0 0.25; H 0 0.92 -0.40; H 0 -0.70 -0.52'
 
@@ -43,7 +44,7 @@ def water():
 
 def walk(mol, engine, hess_init=None):
     """(minimum, info) of the Hartree-Fock relaxation from `mol`."""
-    surface = MeanFieldSurface(mol, factory)
+    surface = MeanFieldSurface(mol, factory, numerics=Numerics())
     extra = {} if hess_init is None else {'hess_init': hess_init}
     if engine == 'cartesian':
         extra.update(numerics=derived_walk(surface, 'a capped test walk',

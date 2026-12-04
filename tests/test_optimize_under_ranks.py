@@ -199,7 +199,7 @@ def mean_field_surface(factory):
     """E_KS as a surface, on this rank's own water. Its one stage is the SCF."""
     mol = own_water()
     return potential_energy_surface(
-        mol, factory, ground_state=GroundState('dft', 'hf')), mol
+        mol, factory, ground_state=GroundState('dft', 'hf'), numerics=Numerics()), mol
 
 
 def bse_surface(factory):
@@ -207,7 +207,7 @@ def bse_surface(factory):
     mol = own_water()
     return potential_energy_surface(
         mol, factory, ground_state=GroundState('rpa', 'hf'),
-        excitation=Excitation('singlet')), mol
+        excitation=Excitation('singlet'), numerics=Numerics()), mol
 
 
 def walked(surface, mol, steps=None, **kw):
@@ -362,7 +362,7 @@ def test_the_adiabatic_entry_point_relaxes_both_surfaces_over_the_ranks():
         mol = own_water()
         # both surfaces walk on the spec's numerics: one step each
         spec = SurfaceSpec(GroundState('dft', 'hf'),
-                           qp_states=QPStates('frontier'),
+                           qp_states=QPStates(),
                            numerics=Numerics(walk={'max_cycle': 1}))
         record = calc_adiabatic_excitation(
             spec, Excitation('singlet'), mol, factory, refreeze=0,

@@ -29,7 +29,6 @@ by the round-trip == dense_config_block @ v in tests/test_sigma_driver.py.
 import functools
 import gc
 import inspect
-import warnings
 
 import numpy as np
 
@@ -37,6 +36,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from src.Base.numerics.constants import (ADC_DOWNFOLD_DAVIDSON_TOL_CAP, ADC_DOWNFOLD_MAX_OUTER,
                                          ADC_SCHUR_POLE_GUARD, HARTREE_TO_EV)
+from src.Base.numerical_flags import flag
 from src.Base.utils.grids.grids import minimax_time_grid
 from src.Solvers.qp_equation import solve_qp_equation_poles
 
@@ -2639,10 +2639,11 @@ def schur_shift(omega, K2, clamped, where):
     near = np.abs(shift) < ADC_SCHUR_POLE_GUARD
     if near.any():
         if not clamped:
-            warnings.warn(f"{where}: omega = {omega:.12f} Ha sits "
-                          f"within {ADC_SCHUR_POLE_GUARD:g} Ha of {int(near.sum())} k=2 "
-                          f"pole(s); (omega - K2) is held at that distance "
-                          f"(schur_pole_clamped)", RuntimeWarning, stacklevel=4)
+            flag('schur_pole_clamped',
+                 f"{where}: omega = {omega:.12f} Ha sits "
+                 f"within {ADC_SCHUR_POLE_GUARD:g} Ha of {int(near.sum())} k=2 "
+                 f"pole(s); (omega - K2) is held at that distance "
+                 f"(schur_pole_clamped)", RuntimeWarning, stacklevel=4)
         clamped.append(float(omega))
         shift = np.where(near, np.copysign(ADC_SCHUR_POLE_GUARD, shift), shift)
     return shift
@@ -2691,9 +2692,10 @@ def downfold_eigensolve(make_op, op_k1, diag1, homo_index, norb, v0=None, tol=1e
         it = max_outer - 1
         outer_conv = on_shell             # one step is the scheme, not a failure
     if not outer_conv:
-        warnings.warn(f"{where}: omega not self-consistent after "
-                      f"{max_outer} outer iterations (tol {tol:g} Ha); 'e' is the last "
-                      f"iterate (conv False)", RuntimeWarning, stacklevel=3)
+        flag('sigma_omega_not_self_consistent',
+             f"{where}: omega not self-consistent after "
+             f"{max_outer} outer iterations (tol {tol:g} Ha); 'e' is the last "
+             f"iterate (conv False)", RuntimeWarning, stacklevel=3)
 
     return {'e': omega, 'vec': vec, 'n_outer': it + 1,
             'weight': float(vec[:norb] @ vec[:norb]),

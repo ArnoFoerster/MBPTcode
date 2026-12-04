@@ -10,6 +10,7 @@ from src.Base.pyscf.pyscf_interface import (
 from src.Base.numerics.constants import MPN_DENSITY_LAPLACE_NTAU
 from src.Base.numerics.numerics import required_numerics
 from src.Base.pyscf.cphf import solve as cphf_solve
+from src.SingleReference.common.mean_field_operators import hartree_fock_operator
 from src.SingleReference.DensityMatrix.mpn_density_driver_unrestricted import (
     MPnDensityDriverUnrestricted)
 from src.SingleReference.DensityMatrix.mpn_density_driver_restricted import (
@@ -234,20 +235,24 @@ def _semicanonicalize_fock_blocks(F_mo, nocc):
 
 
 def semicanonicalize_restricted(mf, mol=None, dm=None, nocc=None):
-    """
-    MP2/MP3 ... can not be run in KS basis.
-    To do so: RHF/RKS semicanonicalizationrotate exists.
-    Rotate mf's own (KS) occupied and virtual MO subspaces
-    separately so that F_HF[gamma] = h + Sigma_Hx[gamma] is block-diagonal
-    in the new basis, with a residual ov coupling f_ov_semi
-    that cannot be rotated away. See _semicanonicalize_fock_blocks.
+    """Rotate mf's occupied and virtual orbitals separately so that the
+    Hartree-Fock operator of the density, F[gamma] = h + J - K/2, is
+    block-diagonal in the new basis (the renormalized-singles reference of
+    Li and Yang, J. Phys. Chem. Lett. 13, 9372 (2022)), leaving the
+    occupied-virtual block f_ov_semi that no such rotation removes.
+
+    J and K are the mean field's own (`hartree_fock_operator`): on a
+    density-fitted mean field F carries its fit, so f_ov_semi vanishes on a
+    converged Hartree-Fock reference to its SCF tolerance and is the
+    Sigma_x - v_xc coupling of a Kohn-Sham one. dm: the density gamma
+    (default mf's own). Returns (mo_coeff_semi, eps_semi, f_ov_semi, U_oo,
+    U_vv); see _semicanonicalize_fock_blocks.
     """
     mol = mol if mol is not None else mf.mol
     nocc = nocc if nocc is not None else mol.nelectron // 2
     dm = dm if dm is not None else mf.make_rdm1(mf.mo_coeff, mf.mo_occ)
 
-    mf_hf = scf.RHF(mol)
-    F_ao = mf_hf.get_hcore(mol) + mf_hf.get_veff(mol, dm)
+    F_ao = hartree_fock_operator(mf, mol, dm)
     mo = mf.mo_coeff
     F_mo = mo.T @ F_ao @ mo
 

@@ -72,25 +72,29 @@ import dataclasses
 
 import numpy as np
 
+from src.gradients.orbital_coupling import coupling_degenerate_pairs
 from src.Base.numerics.constants import KAPPA
 from src.Base.numerics.numerics import Stamped, surface_numerics
 from src.Base.orbital_spaces import occupied_count
-from src.Base.factorization.sliced_factors import SlicedFactors
 from src.gradients.surface_identity import FirstPoint
 from src.gradients.gwbse.derivative_coupling import evaluated_coupling
+from src.gradients.gwbse.element_derivative import element_response, fold_bra
 from src.gradients.reference_mean_field import (check_scf_quality, require_run,
                                                scf_quality_flags)
-from src.gradients.surface import (driven_chain, own_root_attribute,
+from src.gradients.surface import (composed_force, driven_chain,
+                                   own_root_attribute, protocol_member,
                                    provides, root_attribute)
+from src.Base.factorization.factor_storage import is_sliced
 
 
 def select_root(surface, n):
     """Set root `n` on `surface` and on the half that holds its spectrum.
 
-    BOTH, because the two composed surfaces read the index from different
-    places -- the BSE one from `excited.state`, the quasiparticle one from its
-    own, where it also fixes the sign of eps^QP -- and an object whose two
-    copies disagree reports one state's energy under another's label.
+    BOTH, because the composed surfaces read the index from different places
+    -- the BSE one from `excited.state` (its own `state` is a view of it), the
+    quasiparticle one from its own, where it also fixes the sign of eps^QP --
+    and an object whose two copies disagree reports one state's energy under
+    another's label.
     """
     half = driven_chain(surface)
     setattr(half, root_attribute(half), n)
@@ -124,7 +128,9 @@ class StateEvaluation:
     (the root the state is at here), `gradient` and `info` for the force
     targets, `interstate` {(m, n): (d<m|H|n>/dR, diagnostics)}, `spectrum`
     {spin: (omega, X, Y)}, `g0` the ground-state force (None without a force
-    target), `target` {key: (spin, root)} and `scf_residual`, max |F_ia| of
+    target), `element_response` {label: {'held', 'rest': (natm, 3), 'info'}}
+    the amplitude responses folded for `evaluate(elements=)`
+    (`element_derivative`), `target` {key: (spin, root)} and `scf_residual`, max |F_ia| of
     `mf` (None until measured). `numerics` is the `Numerics` the whole
     evaluation stands on (the chain's; the couplings read off it solve their
     Z-vector on it), and `numerics_identity` its identity, which stamps every
@@ -140,6 +146,7 @@ class StateEvaluation:
         self.energy, self.omega, self.root, self.target = {}, {}, {}, {}
         self.gradient, self.info, self.interstate = {}, {}, {}
         self.spectrum = {}
+        self.element_response = {}
         self.g0 = None
         self.e0 = None
         self.scf_residual = None
@@ -165,10 +172,11 @@ class StateEvaluation:
         return scf_quality_flags(self.__dict__.setdefault('scf_flags', []), self.mf,
                                  self.scf_residual, where, once=True, stacklevel=4)
 
-    def coupling(self, m, n):
+    def coupling(self, m, n, below_gap='refuse'):
         """(d_mn (natm, 3) in 1/Bohr, diagnostics) between two of this
-        evaluation's states (`derivative_coupling.evaluated_coupling`)."""
-        return evaluated_coupling(self, m, n)
+        evaluation's states (`derivative_coupling.evaluated_coupling`;
+        below_gap there)."""
+        return evaluated_coupling(self, m, n, below_gap)
 
     def first_point(self, key):
         """The `FirstPoint` of force target `key`: this geometry, its spin
@@ -319,7 +327,7 @@ class StateManifold:
         half = (self.driven.spin_view(spin, state=root) if view is None
                 else copy.copy(view))
         half.follow_log = list(half.follow_log)
-        half.follow_coords = list(getattr(half, 'follow_coords', []))
+        half.follow_coords = list(protocol_member(half, 'follow_coords'))
         half.davidson_solves = list(half.davidson_solves)
         if self.driven is self.chain:
             return half
@@ -398,7 +406,7 @@ class StateManifold:
 
     # ------------------------------------------------ one shared evaluation
     def evaluate(self, mol=None, mf=None, states=None, gradients=(),
-                 couplings=()):
+                 couplings=(), elements=None):
         """A `StateEvaluation` of several states at one geometry.
 
         states: the keys whose energies are wanted (every state of the
@@ -410,6 +418,14 @@ class StateManifold:
         spins first appear, the force targets in the order given, then the
         couplings. The quasiparticle tape is held from the forward to the
         last reverse pass and released when this returns.
+
+        elements: None, or a callable taking the evaluation (its spectra,
+        roots and mean field in place, before any element is folded) and
+        returning `ElementRequest`s; each is the amplitude response of one
+        bilinear element at one state (`element_derivative`), its held and
+        remaining parts folded after the couplings into
+        `ev.element_response[label]`. Tamm-Dancoff only: a full-BSE chain is
+        refused.
 
         Each spin's Casida solve reads the highest root asked of it: that
         decides which roots may refuse an unconverged residual and not the
@@ -438,7 +454,12 @@ class StateManifold:
                     f'Casida solve; got {m!r} and {n!r}')
         mol, mf = self._mean_field(mol, mf)
         ev = StateEvaluation(mol, mf, surface_numerics(self.driven))
-        if gradients or couplings:
+        if elements is not None and not self.driven.bse_tda:
+            raise ValueError(
+                'an element response is the Tamm-Dancoff A\'s pseudo-inverse; '
+                'this chain solves the full BSE, whose response needs the '
+                '(A, B) pair')
+        if gradients or couplings or elements is not None:
             self.driven.require_differentiable_environment()
             ev.scf_residual = self.driven.residual_of(mf)
             # flagged on the chain, which the record reads, and held here
@@ -454,7 +475,7 @@ class StateManifold:
             for k in wanted:
                 ev.target[k] = self._target(k)
                 spin = ev.target[k][0]
-                root, solution = self._view(k).tracked_root(
+                root, solution = self._view(k).follower.tracked_root(
                     mol, mf, shared, solved[spin])
                 # a wider re-solve replaces the spin's solve for what follows
                 solved[spin] = solution
@@ -481,10 +502,48 @@ class StateManifold:
                 ev.interstate[(m, n)] = self._solvers[
                     spin].reverse.interstate_gradient_of(
                     shared, solved[spin], ev.root[m], ev.root[n],
-                    release_tape=False)
+                    release_tape=False,
+                    held=coupling_degenerate_pairs(shared.mf.mo_energy))
+            if elements is not None:
+                self._elements(elements(ev), shared, solved, ev)
         finally:
             shared.release()
         return ev
+
+    def _elements(self, requests, shared, solved, ev):
+        """Fold every `ElementRequest` into `ev.element_response`: the
+        requests of one state share its response solve (one conjugate
+        gradient per request, every request through one pair action) and
+        each is folded twice, its held part and the rest."""
+        by_key = {}
+        for req in requests:
+            if req.key not in ev.root:
+                raise ValueError(f'an element response at {req.key!r}, which '
+                                 f'this evaluation does not hold: '
+                                 f'{tuple(ev.root)}')
+            if req.label in ev.element_response:
+                raise ValueError(f'element response {req.label!r} asked twice')
+            by_key.setdefault((req.key, req.below_gap), []).append(req)
+        for (key, below_gap), reqs in by_key.items():
+            spin = ev.target[key][0]
+            solver, solution, root = self._solvers[spin], solved[spin], ev.root[key]
+            rhs = np.stack([np.asarray(r.rhs, float).ravel() for r in reqs], axis=1)
+            z_held, z_rest, info = element_response(
+                solution, root, rhs, action=lambda: solver.follower.pair_action(shared),
+                key=key, mol=ev.mol, below_gap=below_gap)
+            for j, req in enumerate(reqs):
+                if info['undefined']:
+                    nan = np.full((ev.mol.natm, 3), np.nan)
+                    parts = {'held': nan, 'rest': nan.copy()}
+                else:
+                    parts = {part: fold_bra(solver.reverse, shared, solution, root,
+                                            z[:, j])
+                             for part, z in (('held', z_held), ('rest', z_rest))}
+                ev.element_response[req.label] = dict(parts, info=dict(
+                    info, residual=(None if info['residual'] is None
+                                    else info['residual'][j]),
+                    converged=(None if info['converged'] is None
+                               else info['converged'][j])))
 
     # ------------------------------------------- the forward, step by step
     def mean_field(self, mol=None, mf=None):
@@ -510,15 +569,14 @@ class StateManifold:
             self._solvers.clear()
             self._views.clear()
             return self._solve_spins(fresh, wanted, ev)
-        return self.driven.verified(mol, mf, shared, solved, again)
+        return self.driven.follower.verified(mol, mf, shared, solved, again)
 
     def ac_shifts(self, mol, mf, shared, states):
         """({p: a_p}, {p: Z_p}, failures) of the chain's own analytic
         continuation (`continuation_shifts`) on `states`, on the bare factors and the
         static term of the shared forward `shared`."""
         d_sigma = shared.d if shared.d_bare is None else shared.d_bare
-        if not isinstance(d_sigma, SlicedFactors) and \
-                isinstance(shared.x_mo, SlicedFactors):
+        if not is_sliced(d_sigma) and is_sliced(shared.x_mo):
             # sliced, the rows the self-energy reads are X_mo's
             d_sigma = shared.x_mo
         return self.driven.quasiparticles.continuation_shifts(mol, mf, shared.x_mo, d_sigma, states,
@@ -528,7 +586,7 @@ class StateManifold:
         """{spin: Omega} of every spin solved on `shared`, solved again on
         the quasiparticle energies `eps_qp` with the same W."""
         moved = dataclasses.replace(shared, eps_qp=eps_qp, qp_h=None)
-        return {spin: solver.solve_casida(moved, warm=False).omega
+        return {spin: solver.follower.solve_casida(moved, warm=False).omega
                 for spin, solver in self._solvers.items()}
 
     def _solve_spins(self, shared, wanted, ev):
@@ -541,7 +599,7 @@ class StateManifold:
             if solver is None:
                 solver = self._solvers[spin] = self.driven.spin_view(spin)
             solver.state, solver.timer = top, self.driven.timer
-            solved[spin] = solver.solve_casida(shared)
+            solved[spin] = solver.follower.solve_casida(shared)
             ev.spectrum[spin] = ev.spectrum_of(solved[spin])
         return solved
 
@@ -564,7 +622,7 @@ class StateManifold:
         view = self._view(k)
         root = ev.root[k]
         if ground is not None:
-            return self.chain.composed(
+            return composed_force(
                 ground, view.reverse.root_gradient(shared, solution, root,
                                                    release_tape=False))
         if ev.g0 is None:
@@ -575,7 +633,7 @@ class StateManifold:
         else:
             g_om, diags = view.reverse.root_gradient(shared, solution, root,
                                                      release_tape=False)
-        return view.composed_total(mf, ev.g0, g_om, diags)
+        return composed_force((ev.g0, mf.e_tot, {}), (g_om, diags))
 
     def refreeze(self, mol, mf=None):
         """The whole manifold with the chain's frozen conventions rebuilt at

@@ -11,7 +11,7 @@ every correlated force, `one_electron.one_electron_skeleton`, read
 core Hamiltonian derivative missing the charges' field. The excitation
 energy Omega carries no mean-field term, so its force sees the Lagrangian
 alone. Water/cc-pVDZ B3LYP, ISDF-K on the G3 grid, three point charges, the
-production realization (SOP residues, frontier set, Davidson, grid adjoint):
+production realization (SOP residues, admitted set, Davidson, grid adjoint):
 dOmega/dR within TOL of a five-point difference of Omega on two components.
 """
 import numpy as np
@@ -74,7 +74,7 @@ def test_excitation_force_in_point_charges_is_the_energy_derivative():
                        environment=PointCharges(CHARGE_COORDS, CHARGES),
                        chi0='space-time', residues='sop', solver='davidson',
                        factorization='isdf',
-                       qp_states=QPStates(kind='frontier'),
+                       qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': 'G3', 'bse_adjoint': 'grid',
                                  'nroots': 3}))
     chain = surface_of(spec, Excitation('singlet', root=1), mol0, isdf_b3lyp)

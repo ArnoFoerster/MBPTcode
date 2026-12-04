@@ -119,6 +119,52 @@ def _combine_vertex(mode, sums, prefactor, scales, triplet):
     return k * val + w_restricted * ((0.5 * prefactor) * s_t)
 
 
+def pole_sum_terms(vertex_mode, chi_a, chi_b=None, omega=None, chi_b_t=None,
+                   omega_t=None, prefactor=2.0):
+    """A restricted self-energy of `vertex_mode` as weighted pole sums:
+    ([(left, right, omega_k)], weights), so that
+
+        Sigma_pq(w) = sum_k weights[k]/2 sum_{S,r} [left_Srp right_Srq + (p <-> q)]
+                      / (w - eps_r + s_r omega_k,S),
+
+    whose diagonal is `self_energy_evaluator`'s at eta = 0. Amplitudes
+    (nstate, nmo, nmo), axes (state, internal r, external p); chi_b_t and
+    omega_t the triplet excitons of a mode with a triplet sum. prefactor:
+    the spin factor (2 restricted)."""
+    factors = _singlet_factors(vertex_mode, chi_a, chi_b)
+    terms = [(left, right, omega) for left, right, _ in factors]
+    scales = [scale for _, _, scale in factors]
+    triplet = None
+    if vertex_mode in TRIPLET_VERTEX_MODES:
+        triplet = 'restricted'
+        terms.append((chi_b_t, chi_b_t, omega_t))
+    weights = _combine_vertex(vertex_mode, np.eye(len(terms)), prefactor, scales,
+                              triplet)
+    return terms, np.asarray(weights, float)
+
+
+def diagonal_poles(vertex_mode, eps, nocc, chi_a, chi_b=None, omega=None,
+                   chi_b_t=None, omega_t=None):
+    """(num, pol): Sigma_pp(w) = sum_i num_i / (w - pol_i) of a restricted
+    self-energy of `vertex_mode` at eta = 0, from the amplitudes of one
+    external orbital p, (nstate, nmo) over (state, internal r): the diagonal
+    of `pole_sum_terms`, poles pol = eps_r - s_r omega_S (s_r = +1 occupied,
+    -1 virtual), flattened."""
+    terms, weights = pole_sum_terms(vertex_mode, chi_a, chi_b, omega, chi_b_t, omega_t)
+    num = [(c * left * right).ravel() for c, (left, right, _) in zip(weights, terms)]
+    pol = [pole_positions(eps, nocc, om) for _, _, om in terms]
+    return np.concatenate(num), np.concatenate(pol)
+
+
+def pole_positions(eps, nocc, omega):
+    """The poles of a restricted Lehmann pole sum, P_Sr = eps_r - s_r omega_S
+    (s_r = +1 occupied, -1 virtual), flattened state-major as the amplitudes
+    (state, internal r) are."""
+    eps = np.asarray(eps, float)
+    sign = np.where(np.arange(len(eps)) < nocc, 1.0, -1.0)
+    return (eps[None, :] - sign[None, :] * np.asarray(omega, float)[:, None]).ravel()
+
+
 def _pole_sums(weights, omegas, w_grid, eps, nocc_spin, eta, calc_imag,
                block_elems=2**19):
     """sums[k, iw] = sum_{S,q} weights[k][S, q] g(w_grid[iw] - eps_q +

@@ -47,12 +47,10 @@ from src.SingleReference.LinearResponse.pp_rpa import (
     build_pprpa_matrices_restricted, pair_indices, singlet_pair_indices)
 from src.SingleReference.LinearResponse.riccati import channel_corrections_from_amplitudes
 from src.Solvers.qp_equation import solve_qp_equation_scan
+from src.Base.numerics.constants import (FLEX_LANCZOS_BLOCK, FLEX_LANCZOS_MAX_STEPS,
+                                         FLEX_QP_NEWTON_MAX_ITER, FLEX_QP_NEWTON_TOL,
+                                         FLEX_SIGMA_CF_TOL)
 
-LANCZOS_BLOCK = 20          # steps added per extension of a resolvent Lanczos
-LANCZOS_MAX_STEPS = 2000
-SIGMA_CF_TOL = 1e-10        # |change of Sigma(w)| over one block, Ha
-QP_NEWTON_TOL = 1e-8
-QP_NEWTON_MAX_ITER = 30
 
 
 class _Resolvent:
@@ -63,7 +61,7 @@ class _Resolvent:
     for stops changing. The recurrence is solve.lanczos_extend without
     reorthogonalization or stored vectors: loss of orthogonality only
     duplicates converged Ritz values, which the quadrature tolerates. A
-    Sigma(w) not settled in LANCZOS_MAX_STEPS warns (ADCNotConverged), the
+    Sigma(w) not settled in FLEX_LANCZOS_MAX_STEPS warns (ADCNotConverged), the
     last value is used and `settled` turns False."""
 
     def __init__(self, matvec, u):
@@ -104,22 +102,22 @@ class _Resolvent:
 
     def __call__(self, w):
         if not self.state.a:
-            self._extend(2 * LANCZOS_BLOCK)
+            self._extend(2 * FLEX_LANCZOS_BLOCK)
         while True:
             n = len(self.state.a)
             s1, d1 = self._eval(w, n)
             if self.state.breakdown:
                 return s1, d1
-            s0, _ = self._eval(w, max(1, n - LANCZOS_BLOCK))
-            if abs(s1 - s0) < SIGMA_CF_TOL:
+            s0, _ = self._eval(w, max(1, n - FLEX_LANCZOS_BLOCK))
+            if abs(s1 - s0) < FLEX_SIGMA_CF_TOL:
                 return s1, d1
-            if n >= LANCZOS_MAX_STEPS:
+            if n >= FLEX_LANCZOS_MAX_STEPS:
                 flag('flex_resolvent_not_settled', f"FLEX resolvent: Sigma({w}) not settled in {n} Lanczos "
                               f"steps (last change {abs(s1 - s0):.2e}); the last value "
                               f"is used (converged=False)", ADCNotConverged, stacklevel=3)
                 self.settled = False
                 return s1, d1
-            self._extend(LANCZOS_BLOCK)
+            self._extend(FLEX_LANCZOS_BLOCK)
 
 
 def spin_adapted_ladder_amplitudes(t, nocc, nv):
@@ -395,7 +393,7 @@ class FlexSelfEnergy:
         return se + sp - 2 * s2, dse + dsp - 2 * ds2
 
     def solve_qp(self, p, which='flex', static=0.0, eh_triplet='rpa',
-                 tol=QP_NEWTON_TOL, max_iter=QP_NEWTON_MAX_ITER, w0=None):
+                 tol=FLEX_QP_NEWTON_TOL, max_iter=FLEX_QP_NEWTON_MAX_ITER, w0=None):
         """Diagonal QP w = eps_p + static + Sigma_pp(w) by the one root finder
         of `Solvers.qp_equation`: bracketed about eps_p + static, refined on
         the closed-form slope, the largest Z kept; with w0, the root that

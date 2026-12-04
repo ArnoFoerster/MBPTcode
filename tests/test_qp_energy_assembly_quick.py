@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.gradients.gwbse.surface_factory import reference_mean_field
+from src.Base.numerics.numerics import Numerics
 from tests import directional_difference as dd
 from tests.test_qp_energy_assembly import (FD_STEP, FD_TOL, WINDOWS, build,
                                            environment, factory_for, molecule)
@@ -27,7 +28,7 @@ def test_the_force_is_the_derivative_of_its_energy_along_a_direction():
     mol = molecule('formaldehyde')
     env = environment(mol, 'toluene')
     chain = build('window', mol, factory, reference_mean_field(
-        mol, factory, env), env, WINDOWS['formaldehyde'])
+        mol, factory, env, Numerics()), env, WINDOWS['formaldehyde'])
     analytic, _ = chain.excitation_gradient()
     assert chain.resolved.scissor_map
     assert chain.resolved.outside_shift

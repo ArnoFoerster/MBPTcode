@@ -336,8 +336,9 @@ def skeleton_hash(skel):
 # Calibrated at n=2 elementwise on H2 AND H4 (H4 essential: H2's vv/sector-I
 # and oo/sector-II entries vanish by parity -- a "two zeros compared" trap)
 # and CONFIRMED at n=3 against the exact lambda^3 self-energy: this exact
-# form also reproduces SCW83's published third-order objects including the
-# Eq. (45b) sign C^II = -C^(1)-bar, which any per-sector constant-sign
+# form also reproduces the published third-order objects of SCW83
+# (Schirmer, Cederbaum and Walter, Phys. Rev. A 28, 1237 (1983)) including
+# their Eq. (45b) sign C^II = -C^(1)-bar, which any per-sector constant-sign
 # variant gets wrong once two omega-cuts occur.  sigma_ket is the hole-line
 # parity of the amputated ket external line ((-1)^h counts it; the
 # pdaggerq vacuum-expectation sign does not).  Free cuts (dir = 0) enter

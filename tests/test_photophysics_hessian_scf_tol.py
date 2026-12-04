@@ -12,7 +12,10 @@ Gates, on the tests' formaldehyde declaration (`photophysics_cases`):
     tighter (1e-11) keeps its own; a run on the release's command line (density-fitted at
     1e-9), in gas and toluene, hands its twin its own numerics (deriving nothing is
     refused, which aborted the Hessian stage at the release settings);
-  * the numerical route's displaced forces (`cli.hessian_numerics_of`) the same.
+  * the numerical route's displaced forces (`cli.hessian_numerics_of`) the same;
+  * a run whose ISDF-K mean field declares its own fit (test set and pivoted
+    points) hands its density-fitted twin no fit: the twin's numerics were
+    refused (a fit's fields beside route 'df'), so the Hessian stage aborted.
 """
 import pytest
 
@@ -77,3 +80,19 @@ def test_a_density_fitted_run_at_the_ceiling_is_its_own_twin(tmp_path, monkeypat
     with pytest.raises(_Built):
         run.analytic_df_hessian()
     assert seen['numerics'] is run.declaration.numerics
+
+
+def test_the_twin_of_a_declared_isdf_k_fit_has_none(tmp_path, monkeypatch):
+    run = run_of(tmp_path, '--scf', 'isdf', '--scf-isdf-test-set', 'ao_products',
+                 '--scf-pivot-points', '60')
+    assert run.declaration.numerics.scf.test_set == 'ao_products'
+    seen = {}
+
+    def factory(numerics):
+        seen['scf'] = numerics.scf
+        raise _Built
+    monkeypatch.setattr(run, 'mean_field_factory', factory)
+    with pytest.raises(_Built):
+        run.analytic_df_hessian()
+    assert seen['scf'].route == 'df'
+    assert (seen['scf'].test_set, seen['scf'].pivot_points) == (None, None)

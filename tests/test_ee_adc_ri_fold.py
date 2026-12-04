@@ -70,6 +70,7 @@ from src.SingleReference.ADC.eeADC import ee_fold, ee_r_sigma_df, ee_ri_fold
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 from tests.adc_common import H2CO, WATER_ORIGIN, check, df_rhf_converged, rhf_df, ee_numerics
 from tests.pins import RECORDING_BLAS, matches
+from src.Base.numerics.numerics import Numerics
 
 
 def check_operator(mf):
@@ -151,7 +152,7 @@ def toluene(atom, basis):
     mol = gto.M(atom=atom, basis=basis, verbose=0)
     env = SolventScreening(mol, solvent='toluene')
 
-    return mol, env, env.mean_field(mol, df_rhf_converged)
+    return mol, env, env.mean_field(mol, df_rhf_converged, Numerics())
 
 
 def pyscf_tda_pcm(mf, eps_optical, spin, nroots):
@@ -229,9 +230,9 @@ def check_adc2_pcm():
 
 def check_gas_default(mf):
     """Check 7."""
-    a, _ = solve_ee_adc(mf, level='adc2', df=True, spin='singlet', nroots=2)
+    a, _ = solve_ee_adc(mf, level='adc2', df=True, spin='singlet', nroots=2, numerics=Numerics())
     b, _ = solve_ee_adc(mf, level='adc2', df=True, spin='singlet', nroots=2,
-                        environment=NoEnvironment())
+                        environment=NoEnvironment(), numerics=Numerics())
     # two solves: the same roots to a few ulp, not bitwise
     return check(matches(a, b, RECORDING_BLAS, quantity='root'),
                  'gas phase: NoEnvironment is the default')
@@ -253,7 +254,7 @@ def check_refusals(mf):
     ]
     for label, exc, kw in cases:
         try:
-            solve_ee_adc(mf, **kw)
+            solve_ee_adc(mf, **kw, numerics=Numerics())
             ok &= check(False, f'{label} raises')
         except exc as err:
             ok &= check(True, f'{label} raises', str(err)[:60])
@@ -300,19 +301,6 @@ def check_ranks(mf):
     return ok
 
 
-class _RankStub:
-    """Get_rank/Get_size of one rank, for a build that only asks its place."""
-
-    def __init__(self, rank, size):
-        self.rank, self.size = rank, size
-
-    def Get_rank(self):
-        return self.rank
-
-    def Get_size(self):
-        return self.size
-
-
 def check_split_bvv(mf):
     """Check 10."""
     ok = True
@@ -325,9 +313,11 @@ def check_split_bvv(mf):
     wvv = np.concatenate([whole.bvv(c, p0, p1) for c, (p0, p1) in enumerate(
         ee_ri_fold.aux_chunks(whole.naux, whole.nv, 1)[0])], axis=1)
     chunks, owners = ee_ri_fold.aux_chunks(whole.naux, whole.nv, 3, width)
-    for r in range(3):
-        part = ee_ri_fold.bare_factors(mol, mf, auxbasis='cc-pvdz-ri',
-                                       comm=_RankStub(r, 3), aux_chunk=width)
+    # the build is a collective over the ranks (the fit on rank 0's metric
+    # factor), so the three ranks run together, simulated
+    parts = run_simulated(lambda comm: ee_ri_fold.bare_factors(
+        mol, mf, auxbasis='cc-pvdz-ri', comm=comm, aux_chunk=width), 3)
+    for r, part in enumerate(parts):
         mine = [c for c, o in enumerate(owners) if o == r]
         # each chunk built again on the rank: to a few ulp
         same = (part.Bvv is None and sorted(part.bvv_chunks) == mine and all(

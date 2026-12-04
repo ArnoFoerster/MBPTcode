@@ -241,26 +241,26 @@ if __name__ == '__main__':
     scale = max(np.abs(A_ref).max(), np.abs(B_ref).max())
     for blksize in (8, 4):
         A_df, B_df = static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc,
-                                                   blksize=blksize)
+                                                   blksize=blksize, numerics=Numerics())
         dev = max(np.abs(A_df - A_ref).max(), np.abs(B_df - B_ref).max()) / scale
         all_ok &= check(dev < 1e-10, f'DF Theta^A/Theta^B vs dense, blksize={blksize}',
                         f'max rel dev {dev:.1e}')
     # 1b. the triplet channel is the particle-hole part of the dense transcription
     A_ph, B_ph = dense_theta(eps_hf, coeff, w_aux, nocc, ladders=False)
     A_t, B_t = static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc,
-                                             channel='triplet')
+                                             channel='triplet', numerics=Numerics())
     dev = max(np.abs(A_t - A_ph).max(), np.abs(B_t - B_ph).max()) / scale
     all_ok &= check(dev < 1e-10, "channel='triplet' vs dense particle-hole terms",
                     f'max rel dev {dev:.1e}')
     try:
-        static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc, channel='doublet')
+        static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc, channel='doublet', numerics=Numerics())
         all_ok &= check(False, 'unknown channel raises ValueError')
     except ValueError:
         all_ok &= check(True, 'unknown channel raises ValueError')
 
     # 2. BSE@GW and BSE2@GW energies on QuAcK's QP energies vs QuAcK
     eps_qp = QUACK_QP_EV / HARTREE_TO_EV
-    theta = static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc)
+    theta = static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc, numerics=Numerics())
     lr = LinearResponseSolver(eps_qp, coeff_df=coeff, spin_mode='restricted')
     for kernel in ('bse', 'bse2'):
         for tda in (False, True):
@@ -283,7 +283,7 @@ if __name__ == '__main__':
     for shift, expect in ((0.0, 0), (-0.3, 1)):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
-            static_second_order_kernel_df(eps_hf + shift, coeff, w_aux, nocc)
+            static_second_order_kernel_df(eps_hf + shift, coeff, w_aux, nocc, numerics=Numerics())
         hits = [w for w in caught if 'changes sign' in str(w.message)]
         all_ok &= check(len(hits) == expect,
                         f'sign-change warning with eps shifted by {shift} Ha',
@@ -301,12 +301,12 @@ if __name__ == '__main__':
     coeff1 = get_density_fitting_coefficients(mol1, mf1, representation='spatial')
     w1 = LinearResponseSolver(eps1, coeff_df=coeff1,
                               spin_mode='restricted').static_screening_aux(1)
-    A1, B1 = static_second_order_kernel_df(eps1, coeff1, w1, 1)
+    A1, B1 = static_second_order_kernel_df(eps1, coeff1, w1, 1, numerics=Numerics())
     A1_ref, B1_ref = dense_theta(eps1, coeff1, w1, 1)
     dev = max(abs(A1 - A1_ref).max(), abs(B1 - B1_ref).max())
     all_ok &= check(A1.shape == (1, 1) and dev < 1e-12 * max(abs(A1_ref).max(), 1.0),
                     'nocc = nvirt = 1 block shape vs dense', f'abs dev {dev:.1e}')
-    A1, B1 = static_second_order_kernel_df(eps1, coeff1, w1, 1, kernel='eq71')
+    A1, B1 = static_second_order_kernel_df(eps1, coeff1, w1, 1, kernel='eq71', numerics=Numerics())
     A1_ref, B1_ref = eq71_reference(eps1, coeff1, w1, 1)
     dev = max(abs(A1 - A1_ref).max(), abs(B1 - B1_ref).max())
     all_ok &= check(A1.shape == (1, 1) and dev < 1e-12 * max(abs(A1_ref).max(), 1.0),
@@ -334,7 +334,7 @@ if __name__ == '__main__':
                     'particle-hole term', f'max rel dev {dev:.1e}')
     for blksize in (8, 3):
         A5, B5 = static_second_order_kernel_df(eps5, coeff5, w5, nocc, blksize=blksize,
-                                               kernel='eq71')
+                                               kernel='eq71', numerics=Numerics())
         dev = max(np.abs(A5 - A5_ref).max(), np.abs(B5 - B5_ref).max()) / scale5
         all_ok &= check(dev < 1e-10, f"kernel='eq71' vs crossed class + ladders, "
                         f'blksize={blksize} (nvirt={nv5})', f'max rel dev {dev:.1e}')
@@ -343,11 +343,11 @@ if __name__ == '__main__':
     all_ok &= check(dev < 1e-12, 'crossed class triplet vanishes, A (vertex form) '
                     'and B (letter swap)', f'max rel {dev:.1e}')
     A5_t, B5_t = static_second_order_kernel_df(eps5, coeff5, w5, nocc, kernel='eq71',
-                                               channel='triplet')
+                                               channel='triplet', numerics=Numerics())
     all_ok &= check(A5_t.shape == (nocc * nv5,) * 2 and not A5_t.any()
                     and not B5_t.any(), "kernel='eq71', channel='triplet' is zero")
     try:
-        static_second_order_kernel_df(eps5, coeff5, w5, nocc, kernel='eq74')
+        static_second_order_kernel_df(eps5, coeff5, w5, nocc, kernel='eq74', numerics=Numerics())
         all_ok &= check(False, 'unknown kernel raises ValueError')
     except ValueError:
         all_ok &= check(True, 'unknown kernel raises ValueError')
@@ -405,7 +405,7 @@ if __name__ == '__main__':
         try:
             for kernel in ('printed', 'eq71'):
                 ref = static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc,
-                                                    kernel=kernel)
+                                                    kernel=kernel, numerics=Numerics())
                 got = static_second_order_kernel_df(eps_hf, coeff, w_aux, nocc,
                                                     kernel=kernel, numerics=ON_GPU)
                 scale = max(np.abs(ref[0]).max(), np.abs(ref[1]).max())

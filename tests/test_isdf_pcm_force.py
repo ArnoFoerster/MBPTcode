@@ -28,6 +28,7 @@ from pyscf import gto, scf, solvent
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
 from src.environments.solvent_screening import SolventScreening
+from src.Base.numerics.numerics import Numerics
 from tests.isdf_test_grid import g1
 
 WATER = [['O', (0.0, 0.0, 0.117)], ['H', (0.0, 0.757, -0.469)],
@@ -82,7 +83,7 @@ def test_mean_field_wrapping_rebinds_the_gradient(reference):
     env = SolventScreening(mol, eps=1.78, eps_static=EPS_STATIC, method='C-PCM')
     mf = env.mean_field(mol, lambda m: isdf_jk_with_force(scf.RHF(m),
                                                auxbasis='cc-pvdz-ri',
-                                               counts=g1(m)).run())
+                                               counts=g1(m)).run(), Numerics())
     g = mf.Gradients().kernel()
     assert np.all(np.isfinite(g))
     # a different cavity discretization than the pyscf-default reference, so

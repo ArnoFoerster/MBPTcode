@@ -48,9 +48,11 @@ def declaration(*extra, rate_model='uisc'):
          '--environment', 'gas', '--temperature', '300', '--lambda-env',
          '0.05', '--nudge', '0.01', '--no-far-start', '--refreeze', '1',
          '--saddle-check', '0', '--df-check', '0', '--hessian',
-         'analytic-df', '--relaxed-solvation', 'equilibrium', '--span',
+         'analytic-df', '--ground', 'dft', '--relaxed-solvation', 'equilibrium',
+         '--span',
          'full', '--manifold-gaps', 'stacked', '--scf', 'df', '--grid-accuracy', 'G1',
-         '--qp-states', 'frontier', '--rate-model', rate_model,
+         '--qp-states', 'admitted', '--recipe', 'none',
+         '--rate-model', rate_model,
          '--uisc-modes', '2', '--uisc-blocks', '2', '2', '--out', 'x',
          *extra])
     return cli.declaration_of(args)

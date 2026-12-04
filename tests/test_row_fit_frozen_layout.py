@@ -42,9 +42,10 @@ def _displaced(mol, atom, axis, h):
 
 def test_the_row_fit_keeps_the_reference_pairs_at_a_displaced_geometry():
     mol = gto.M(atom=ATOM, basis='cc-pvdz', verbose=0)
-    fac = FrozenFactorization(mol, Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'fit': 'rows', 'counts': g1(mol)},
-                                            layout={'sliced': True}))
-    chain = RPAGroundStateChain(mol, _rhf, factorization=fac)
+    numerics = Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'fit': 'rows', 'counts': g1(mol)},
+                        layout={'sliced': True})
+    fac = FrozenFactorization(mol, numerics)
+    chain = RPAGroundStateChain(mol, _rhf, factorization=fac, numerics=numerics)
     m = _displaced(mol, 2, 1, 0.1)
     here = separable_ri.fit_test_set_layout(m, fac.coords(m))
     # the case is only a test if the geometry's own screen differs

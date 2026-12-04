@@ -51,8 +51,7 @@ grids and never reached 1e-5 below inner Gauss-Legendre 256.
 OUTER-GRID STUDY (sets GW_DENSITY_NFREQ and GW_DENSITY_GRID): max
 |imagfrequency - casida| over the whole Delta gamma_MO, 'none', W grid
 minimax 20, against the ratio span/gap of the particle-hole window; minimax
-on [gap/2, span] (scripts and full output: design notes,
-runs/2026-11-06-gw-density-outer-grid and -outer-window):
+on [gap/2, span]:
 
     system (cc-pVDZ)     ratio   GL48     GL96     MM16     MM24     MM34
     H2O        HF          36    2.0e-9   3.6e-10  1.2e-9   3.6e-10  3.6e-10

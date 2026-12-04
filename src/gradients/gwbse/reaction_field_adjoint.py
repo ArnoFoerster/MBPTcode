@@ -25,13 +25,14 @@ omega transform runs in that direction only.
 """
 import numpy as np
 
-from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors, whole_factor
+from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import agreement, current_comm, lockstep
 from src.SingleReference.GW.reaction_field import (
     density_projection, pair_densities, projected_quasiparticle_shift)
 from src.SingleReference.LinearResponse.space_time import (
     static_screening_grid, static_screening_matrix)
 from src.gradients.rpa.space_time_adjoint import chi0_backward, chi0_backward_rows
+from src.Base.factorization.factor_storage import is_sliced, audit_view
 
 
 def static_screening(x_mo, d, eps, nocc, grid=None, mu=None, comm=None,
@@ -61,12 +62,12 @@ def static_screening(x_mo, d, eps, nocc, grid=None, mu=None, comm=None,
     """
     comm = current_comm() if comm is None else comm
     multi = comm is not None and comm.Get_size() > 1
-    sliced = isinstance(x_mo, SlicedFactors)
+    sliced = is_sliced(x_mo)
     a = (density_projection(x_mo, d) if sliced and densities else None)
     d = whole_factor(d, 'D')
     if multi:
         eps = lockstep(np.asarray(eps, float), comm)
-        agreement((x_mo.coords if sliced else x_mo, d), comm, audit_only=True,
+        agreement((audit_view(x_mo), d), comm, audit_only=True,
                   label='static_screening inputs')
     grid = static_screening_grid(eps, nocc) if grid is None else grid
     if densities and not sliced:
@@ -126,7 +127,7 @@ def reaction_field_backward(weights, x_mo, d_dressed, d_bare, eps, nocc,
     # the occupancy sign and the one half ride the weights
     u = 0.5 * np.asarray(weights, float).copy()
     u[:nocc] *= -1.0
-    if isinstance(x_mo, SlicedFactors):
+    if is_sliced(x_mo):
         return _backward_rows(u, x_mo, (d_dressed, d_bare), screening, eps,
                               nocc, grid, mu, block,
                               (dressed_chi0_bar, bare_chi0_bar))
@@ -180,7 +181,7 @@ def offdiagonal_reaction_field_backward(weights, pairs, x_mo, d_dressed,
         offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed,
                                          d_bare, eps, nocc, grid, mu,
                                          screening, block)
-    sliced = isinstance(x_mo, SlicedFactors)
+    sliced = is_sliced(x_mo)
     d_bars = []
     for chi_bar, d, d_rest in zip(seeds, (d_dressed, d_bare),
                                   (d_dressed_bar, d_bare_bar)):
@@ -217,7 +218,7 @@ def offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed, d_bare,
     p = np.array([int(a) for a, _ in pairs])
     q = np.array([int(b) for _, b in pairs])
     t = 0.5 * np.asarray(weights, float) * np.where(p < nocc, -1.0, 1.0)
-    sliced = isinstance(x_mo, SlicedFactors)
+    sliced = is_sliced(x_mo)
     if sliced and block is None:
         raise ValueError('sliced factors return the adjoints in grid tiles; '
                          'pass their tile edge (block)')

@@ -37,9 +37,9 @@ anchored bar (`scf_bars`): `COMPOSED_GRAD_K` times what running the serial SCF
 again moves the energy, the density and the orbital energies (one ulp at the
 least), floored at `E_TOL`, `DM_TOL` and `MO_TOL`; two distributed runs of one
 layout are compared within `COMPOSED_GRAD_K` times the repeat alone. The
-checks that the serial path is pyscf's own SCF, and the subprocess probe
-against the archived tree, are `==` on two runs: single-machine gates, met
-where pyscf repeats its bits.
+checks that the serial path is pyscf's loop with the scaled DIIS, and the
+subprocess probe against the archived tree, are `==` on two runs:
+single-machine gates, met where pyscf repeats its bits.
 
 The timers read the clock at stage boundaries and are gated like every other
 instrumented route: every key present on every rank, the stages inside the
@@ -67,6 +67,8 @@ from src.Base.factorization import distributed_df
 from src.Base.utils.parallel import memory
 from src.Base.numerics.constants import COMPOSED_GRAD_K
 from src.Base.factorization.df_distribution import distributed_handles
+from src.Base.factorization.distributed_diis import install_distributed_diis
+from src.Base.pyscf.scaled_diis import ScaledCDIIS
 from src.Base.factorization.distributed_df import (TIMING_KEYS, DistributedDF, DistributedNumInt,
                                                    distributed_df_jk, distributed_df_storage,
                                                    distributed_mean_field, distributed_numint)
@@ -219,14 +221,20 @@ def serial():
     stands at, read off the same SCF converged a second time."""
     out = {}
     for name, atom, basis, xc in CASES:
-        mf = mean_field(atom, basis, xc)
-        mf.kernel()
-        again = mean_field(atom, basis, xc)
-        again.kernel()
+        mf = serial_kernel(mean_field(atom, basis, xc))
+        again = serial_kernel(mean_field(atom, basis, xc))
         out[(name, xc)] = dict(e=mf.e_tot, dm=mf.make_rdm1(),
                                eps=np.asarray(mf.mo_energy), mf=mf,
                                bars=scf_bars(mf, again))
     return out
+
+
+def serial_kernel(mf):
+    """`mf` converged as `distributed_mean_field` converges it without
+    ranks: pyscf's loop with the scaled DIIS extrapolation."""
+    mf.DIIS = ScaledCDIIS
+    mf.kernel()
+    return mf
 
 
 def on_ranks(fn, size, atom, basis, xc, charge=0, spin=0):
@@ -517,10 +525,8 @@ def test_unrestricted_matches_serial():
     with one density matrix per spin, so both partials add exactly as the
     closed-shell ones do.
     """
-    mf = mean_field(WATER, 'cc-pvdz', 'pbe0', charge=1, spin=1)
-    mf.kernel()
-    again = mean_field(WATER, 'cc-pvdz', 'pbe0', charge=1, spin=1)
-    again.kernel()
+    mf = serial_kernel(mean_field(WATER, 'cc-pvdz', 'pbe0', charge=1, spin=1))
+    again = serial_kernel(mean_field(WATER, 'cc-pvdz', 'pbe0', charge=1, spin=1))
     bars = scf_bars(mf, again)
     out = on_ranks(converge, 2, WATER, 'cc-pvdz', 'pbe0', charge=1, spin=1)
     assert all(r['converged'] for r in out)
@@ -554,8 +560,11 @@ def test_split_grid_off_leaves_the_quadrature_whole(serial, monkeypatch):
     assert all(mf._numint is ni for mf, ni in zip(mfs, numints))
 
     def jk_only(comm, mf):
+        # the distributed SCF's DIIS as well, so the two runs are one layout
         dist = distributed_df_jk(mf, comm)
+        install_distributed_diis(mf, comm)
         mf.kernel()
+        del mf.DIIS
         dist.release()
         return mf.e_tot
 
@@ -632,6 +641,48 @@ def test_worker_takes_no_decision(serial):
     assert np.array_equal(out[1]['mo'], out[0]['mo'])
     assert (mfs[1].conv_tol, mfs[1].max_cycle) == (mfs[0].conv_tol,
                                                    mfs[0].max_cycle)
+
+
+def test_checkpoint_writes_are_throttled_and_keep_the_last_cycle(
+        serial, monkeypatch, tmp_path):
+    """Rank 0 writes the SCF's checkpoint at most once an interval, and the
+    newest cycle whatever the interval: the file a restart reads holds the
+    converged orbitals, and the answer is the every-cycle one.
+
+    `SCF_CHKFILE_INTERVAL_S` 0 is pyscf's write after every cycle; an
+    interval longer than the SCF leaves the first cycle's write and the one
+    the end of the loop flushes.
+    """
+    from pyscf.scf import chkfile as pyscf_chkfile
+    from pyscf.scf import hf
+    writes, dump_chk = [], hf.SCF.dump_chk
+
+    def counted(self, envs_or_file):
+        if isinstance(envs_or_file, dict):
+            writes.append(1)
+        return dump_chk(self, envs_or_file)
+
+    monkeypatch.setattr(hf.SCF, 'dump_chk', counted)
+    ref = serial[('water', None)]
+    runs = {}
+    for interval in (0.0, 3600.0):
+        monkeypatch.setattr(distributed_df, 'SCF_CHKFILE_INTERVAL_S', interval)
+        writes.clear()
+        mfs = [mean_field(WATER, 'cc-pvdz', None) for _ in range(2)]
+        path = str(tmp_path / f'scf_{interval:.0f}.chk')
+        for mf in mfs:
+            mf.chkfile = path
+        out = run_simulated(lambda comm: converge(comm, mfs[comm.Get_rank()]), 2)
+        assert out[0]['converged'] and out[1]['e'] == out[0]['e']
+        assert abs(out[0]['e'] - ref['e']) <= ref['bars']['e']
+        assert np.array_equal(pyscf_chkfile.load(path, 'scf/mo_coeff'),
+                              out[0]['mo']), 'the file is not the last cycle'
+        runs[interval] = dict(writes=len(writes), cycles=mfs[0].cycles,
+                              e=out[0]['e'])
+    assert runs[0.0]['writes'] >= runs[0.0]['cycles'] > 2
+    assert runs[3600.0]['writes'] == 2, runs
+    assert runs[3600.0]['cycles'] == runs[0.0]['cycles']
+    assert abs(runs[3600.0]['e'] - runs[0.0]['e']) <= ref['bars']['e']
 
 
 def test_a_perturbed_density_is_repaired_at_entry(serial, monkeypatch):
@@ -722,11 +773,12 @@ def test_the_context_is_the_communicator(serial):
         assert not r['handles'] and not r['timed']
 
 
-def test_one_rank_world_is_pyscf(serial):
-    """Without a communicator, and on a world of one, nothing here runs.
+def test_one_rank_world_is_the_serial_loop(serial):
+    """Without a communicator, and on a world of one, nothing distributed
+    runs.
 
-    Against pyscf's own SCF, and the mean field still carries pyscf's own DF
-    object and numint: a rank count of one must not pay a reduction, a
+    Against pyscf's own SCF loop with the scaled DIIS (`serial_kernel`), and
+    the mean field still carries pyscf's own DF object and numint: a rank count of one must not pay a reduction, a
     broadcast or a re-associated sum for a distribution that is not happening.
     The energies are two SCF runs, so they agree to a few ulp (`assert_same`
     of tests/pins.py), not bitwise; the objects say which path ran.
@@ -776,7 +828,7 @@ def test_a_foreign_with_df_is_refused_while_isdf_is_dispatched():
     `tests/test_distributed_isdf_scf.py` gates that SCF, so this only checks
     that the dispatch reaches a converged mean field. Without a communicator
     the refusal does not run and the foreign mean field is its own serial
-    kernel, to a few ulp (two SCF runs)."""
+    kernel (`serial_kernel`), to a few ulp (two SCF runs)."""
     mfs = [foreign_mean_field() for _ in range(2)]
 
     def one_rank(comm):
@@ -799,8 +851,7 @@ def test_a_foreign_with_df_is_refused_while_isdf_is_dispatched():
         2)
     assert all(mf is not None for mf in out), 'ISDF was refused over ranks'
 
-    ref = foreign_mean_field()
-    ref.kernel()
+    ref = serial_kernel(foreign_mean_field())
     mf = foreign_mean_field()
     distributed_mean_field(mf, comm=None)
     assert type(mf.with_df).__name__ == 'ForeignDF'

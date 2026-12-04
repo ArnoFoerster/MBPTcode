@@ -63,6 +63,7 @@ from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, MIN_SITE_SEPARATION,
                                          MIN_SITE_TO_QM_DISTANCE, POLARIZABILITY_FIELD,
                                          POLARIZABILITY_SCF_TOL, THOLE_FACTOR)
 from src.Base.factorization.separable_ri import auxmol_key
+from src.Base.utils.finite_difference import central_differences
 from src.Base.utils.parallel.threads import blas_single_threaded
 
 
@@ -315,22 +316,22 @@ def finite_field_polarizability(mol, field=POLARIZABILITY_FIELD,
     with mol.with_common_orig((0.0, 0.0, 0.0)):
         r = mol.intor('int1e_r', comp=3)
     h0 = scf.RHF(mol).get_hcore()
-    alpha = np.zeros((3, 3))
-    for y in range(3):
-        dipoles = []
-        for sign in (1.0, -1.0):
-            mf = scf.RHF(mol)
-            mf.get_hcore = lambda *args, s=sign, c=y, **kwargs: h0 + s * field * r[c]
-            mf.conv_tol = conv_tol
-            with blas_single_threaded():
-                mf.kernel()
-            if not mf.converged:
-                raise RuntimeError('the finite-field SCF did not converge; no '
-                                   'polarizability follows from it')
-            dipoles.append(np.asarray(mf.dip_moment(mol, mf.make_rdm1(),
-                                                    unit='AU', verbose=0)))
-        alpha[:, y] = (dipoles[0] - dipoles[1]) / (2.0 * field)
-    return alpha
+    def dipole(job):
+        y, sign = job
+        mf = scf.RHF(mol)
+        mf.get_hcore = lambda *args, **kwargs: h0 + sign * field * r[y]
+        mf.conv_tol = conv_tol
+        with blas_single_threaded():
+            mf.kernel()
+        if not mf.converged:
+            raise RuntimeError('the finite-field SCF did not converge; no '
+                               'polarizability follows from it')
+        return np.asarray(mf.dip_moment(mol, mf.make_rdm1(), unit='AU',
+                                        verbose=0))
+
+    slopes, _ = central_differences(dipole, range(3), field,
+                                    signs=(1.0, -1.0))
+    return np.array(slopes).T
 
 
 def rpa_polarizability(mol, conv_tol=POLARIZABILITY_SCF_TOL):
@@ -473,7 +474,7 @@ class PolarizableSites:
         """The same sites: an environment does not ride the atoms it surrounds."""
         return self
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         """The factory's own mean field; this screening is post-SCF."""
         return scf_factory(mol)
 

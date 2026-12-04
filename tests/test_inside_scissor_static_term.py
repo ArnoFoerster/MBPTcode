@@ -1,8 +1,8 @@
 """The calibrated scissor inside the set carries the static term once.
 
-With `scissor='calibrate'`, a state of the explicit set whose pole model
-Eq. (27) refuses is solved on the quadrature at the reference geometry R0 and
-takes the 'scissor' route afterwards,
+With `scissor='calibrate'`, a state of the explicit set the pole condition
+refuses to the pole model is solved on the quadrature at the reference geometry
+R0 and takes the 'scissor' route afterwards,
 
     eps^QP_p = eps_p + xc_p + s_p + Sigma^env_pp,
 

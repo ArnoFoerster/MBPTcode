@@ -105,8 +105,10 @@ def _lowdin(P):
 class ExactPPISR:
     """The exact ISR of one molecule (module docstring)."""
 
-    def __init__(self, atom, basis='sto-3g'):
-        eps, h1, g, nocc = build_system(atom, basis)
+    def __init__(self, atom, basis='sto-3g', system=None):
+        # system: (eps, h1, g, nocc) of another Hamiltonian in place of
+        # build_system's (a density-fitted one, tests/test_adc2_ground_coupling)
+        eps, h1, g, nocc = system if system is not None else build_system(atom, basis)
         self.eps, self.g, self.nocc = eps, g, nocc
         self.norb = norb = len(eps)
         orc = LambdaSelfEnergyOracle(eps, h1, g, nocc)

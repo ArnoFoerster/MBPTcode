@@ -29,7 +29,7 @@ aug-cc-pVDZ on an emitter's atoms and cc-pVDZ on its hosts.
     field (per-element -jkfit) and on the ISDF-K mean field (per-element
     grid rows); and with aug-cc-pVDZ on O and one H, cc-pVDZ on the other
     (a per-atom map), on the ISDF-K mean field (the tiered outside scissor:
-    the curve overshoots its knots for this split and is refused).
+    the curve overshoots its knots for this split, past the warning bar).
 """
 import argparse
 import json
@@ -53,6 +53,7 @@ from src.photophysics.declaration import DeclarationRefused, System
 from src.photophysics.stages import ground_minimum
 from src.photophysics.store import StoreRefused
 from src.properties.hessian import require_hessian_counts
+from src.Base.numerics.numerics import Numerics
 from tests.photophysics_cases import FORMALDEHYDE, declaration, run_in
 from tests.pins import (CROSS_PATH_RTOL, PIN_CROSS_BLAS_GRADIENT_BAR,
                          isdf_gradient_bar)
@@ -100,17 +101,16 @@ def test_each_element_pairs_its_own_auxiliary_sets():
     mol = gto.M(atom=WATER, basis=HYBRID, verbose=0)
     ri = {'H': 'cc-pvdz-ri', 'O': 'aug-cc-pvdz-ri'}
     assert paired_auxbasis(HYBRID) == chain.factor_auxbasis(mol) == ri
-    assert chain.scf_auxbasis(mol, 'isdf') == ri
-    assert paired_jk_auxbasis(HYBRID) == chain.scf_auxbasis(mol, 'df') == {
+    assert paired_jk_auxbasis(HYBRID) == chain.scf_auxbasis(mol) == {
         'H': 'cc-pvdz-jkfit', 'O': 'aug-cc-pvdz-jkfit'}
     plain = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
-    assert chain.scf_auxbasis(plain, 'df') == 'cc-pvdz-jkfit'
+    assert chain.scf_auxbasis(plain) == 'cc-pvdz-jkfit'
     labelled = gto.M(atom=PER_ATOM[0], basis=PER_ATOM[1], verbose=0)
     assert labelled.nao_nr() == 23 + 9 + 5
     assert elements_of(labelled) == ['H', 'H@1', 'O']
     assert chain.factor_auxbasis(labelled) == {
         'H': 'aug-cc-pvdz-ri', 'H@1': 'cc-pvdz-ri', 'O': 'aug-cc-pvdz-ri'}
-    assert chain.scf_auxbasis(labelled, 'df')['H@1'] == 'cc-pvdz-jkfit'
+    assert chain.scf_auxbasis(labelled)['H@1'] == 'cc-pvdz-jkfit'
     aux = pyscf_df.addons.make_auxmol(labelled, chain.factor_auxbasis(labelled))
     def nao(atom, basis):
         return gto.M(atom=atom, basis=basis, spin=None, verbose=0).nao_nr()
@@ -232,7 +232,8 @@ def s1_chain(store_root, decl):
     run = run_in(store_root, replace(decl, qp_states=type(decl.qp_states)(
         kind='admitted')))
     mf0 = reference_mean_field(run.mol_in, run.factory,
-                               run.relaxed_spec.environment)
+                               run.relaxed_spec.environment,
+                               run.declaration.numerics)
     return run, run.excited_at(run.relaxed_spec, run.mol_in, mf0)
 
 
@@ -295,7 +296,7 @@ def internal_direction(mol, seed):
 @pytest.mark.parametrize('route,basis_for,nao', [
     (('--scf', 'df'), ('H=cc-pvdz',), 33),
     (('--scf', 'isdf', '--scf-grid', 'G3'), ('H=cc-pvdz',), 33),
-    # this split's outside curve overshoots its knots and is refused there
+    # this split's outside curve overshoots its knots past the warning bar
     (('--scf', 'isdf', '--scf-grid', 'G3', '--outside-scissor', 'tiers'),
      ('atoms=3:cc-pvdz',), 37)])
 def test_the_s1_force_on_a_hybrid_basis(route, basis_for, nao, tmp_path):

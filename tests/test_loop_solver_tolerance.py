@@ -16,7 +16,10 @@ residual, while the roots' energies need only its square.
      (aug-cc-pvdz-ri, frozen 1; the fold iterated as on a molecule of DMABN's
      size, adc.dense_limit 0), loop_tol_q 1e-9: with the roots at the bar of
      their energies alone its charges still move above loop_tol_q after G has
-     settled below loop_tol_energy, and the loop runs to its cap (12 cycles);
+     settled below loop_tol_energy, and the loop runs to its cap (12 cycles):
+     at cycle 11 its charge change falls too slowly to reach loop_tol_q inside
+     the cap, so the stall rule takes it on in damped steps
+     ('solvation_loop_damped') to the cap, not converged;
      with the rule it converges well before it.
 
 Run: python -m pytest -s tests/test_loop_solver_tolerance.py
@@ -117,6 +120,8 @@ def test_the_stall_it_removes():
     print(f'roots at the energy bar: {len(dq)} cycles, last max|dq| {dq[-3:]}, |dG| {dG:.1e}; '
           f'below the loop: {len(solved.history)} cycles')
     assert not stalled.converged and len(dq) == LOOP['loop_max_cycle']
+    assert [f['flag'] for f in stalled.flags] == ['solvation_loop_damped',
+                                                  'solvation_loop_not_converged']
     assert dG < LOOP['loop_tol_energy'] and min(dq[-3:]) > LOOP['loop_tol_q']
     assert check(solved.converged and len(solved.history) <= 8,
                  'with the roots below the loop its charges converge',

@@ -193,15 +193,15 @@ def check_point_charges_move_the_mean_field_and_nothing_after_it(mol):
     see a different reference and the same interaction."""
     charges, coords = np.array([-0.4, 0.4]), np.array([[0, 0, 4.0], [0, 0, 5.0]])
     env = PointCharges(coords, charges)
-    mf = env.mean_field(mol, factory)
+    mf = env.mean_field(mol, factory, Numerics())
     ok = check(isinstance(mf, qmmm.itrf.QMMM) and mf.converged,
                'the SCF re-converges inside the charges',
                f'E = {mf.e_tot:.8f} Ha')
-    ok &= check(env.mean_field(mol, lambda _m: mf) is mf,
+    ok &= check(env.mean_field(mol, lambda _m: mf, Numerics()) is mf,
                 'a factory that already carries THESE charges is passed through')
     other = PointCharges(coords, -charges)
     try:
-        other.mean_field(mol, lambda _m: mf)
+        other.mean_field(mol, lambda _m: mf, Numerics())
         ok &= check(False, 'a factory carrying DIFFERENT charges is refused')
     except ValueError as exc:
         ok &= check('different set of point charges' in str(exc),
@@ -395,7 +395,7 @@ def check_the_gas_phase_is_the_default_everywhere(mol):
     return check(env.aux_kernel(auxmol) is None
                  and env.static_self_energy(mf) is None
                  and env.for_geometry(mol) is env
-                 and env.mean_field(mol, factory) is not None,
+                 and env.mean_field(mol, factory, Numerics()) is not None,
                  'NoEnvironment answers every channel with nothing')
 
 

@@ -14,7 +14,7 @@ import pathlib
 import numpy as np
 
 from src.Base.environment_seam import NoEnvironment
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.utils import record_io
 from src.gradients.surface_identity import FirstPoint
 
@@ -24,7 +24,10 @@ FIXTURE = pathlib.Path(__file__).resolve().parent / 'data' / 'pre_r3' / 'pre_r3_
 def test_a_record_written_before_r3_reads_back_as_the_moved_classes():
     value = record_io.read_record(FIXTURE)
     assert type(value['numerics']) is Numerics
-    assert value['numerics'] == Numerics()
+    # written before the quasiparticle scheme was recorded: D on the explicit
+    # residues, the default then
+    assert value['numerics'] == Numerics(qp={'residue_route': 'explicit',
+                                             **QP_SCHEME_D})
     assert type(value['gas']) is NoEnvironment
     point = value['first_point']
     assert type(point) is FirstPoint

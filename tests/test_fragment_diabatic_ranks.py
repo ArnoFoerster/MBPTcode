@@ -230,54 +230,108 @@ def sites_reached(sites, seen):
             if any(f == s[0] and s[1] <= n <= s[2] for f, n in seen)}
 
 
-class LockstepRecorder:
-    """Wraps the RANK_AGREEMENT functions in MODULES and records the calling
-    line."""
+#: The probes below replace module and class attributes, which every rank
+#: shares when the ranks are threads of one process (`run_simulated`). One
+#: shared wrapper per attribute, installed by the first probe and restored by
+#: the last, hands each call to the probe its own thread installed, so a rank
+#: sees only its own calls and one rank's exit does not remove another's probe.
+#: A wrapper per probe cannot do it (one attribute holds one value for every
+#: thread), and a lock around the probed run would serialize ranks that must
+#: meet in collectives.
+_PATCH_LOCK = threading.Lock()
+_PATCHES = {}
+
+
+def _shared_wrapper(owner, name):
+    """The one wrapper of `owner.name`: the calling thread's innermost hook,
+    the real attribute in a thread without one."""
+    def wrapper(*args, **kwargs):
+        entry = _PATCHES[(id(owner), name)]
+        hooks = entry['hooks'].get(threading.get_ident())
+        if not hooks:
+            return entry['real'](*args, **kwargs)
+        return hooks[-1](entry['real'], *args, **kwargs)
+    return wrapper
+
+
+def install_hook(owner, name, hook):
+    """Route the calling thread's calls of `owner.name` through
+    `hook(real, *args, **kwargs)` until `remove_hook`."""
+    with _PATCH_LOCK:
+        key = (id(owner), name)
+        if key not in _PATCHES:
+            _PATCHES[key] = dict(owner=owner, real=getattr(owner, name),
+                                 hooks={}, count=0)
+            setattr(owner, name, _shared_wrapper(owner, name))
+        entry = _PATCHES[key]
+        entry['hooks'].setdefault(threading.get_ident(), []).append(hook)
+        entry['count'] += 1
+
+
+def remove_hook(owner, name, hook):
+    """Undo one `install_hook` of the calling thread; the last one restores
+    the real attribute."""
+    with _PATCH_LOCK:
+        key = (id(owner), name)
+        entry = _PATCHES[key]
+        hooks = entry['hooks'][threading.get_ident()]
+        hooks.remove(hook)
+        if not hooks:
+            del entry['hooks'][threading.get_ident()]
+        entry['count'] -= 1
+        if entry['count'] == 0:
+            setattr(owner, name, entry['real'])
+            del _PATCHES[key]
+
+
+class _Probe:
+    """Installs `self._hooks` [(owner, name, hook)] for the calling thread."""
+
+    def _install(self):
+        for owner, name, hook in self._hooks:
+            install_hook(owner, name, hook)
+
+    def __exit__(self, *exc):
+        for owner, name, hook in reversed(self._hooks):
+            remove_hook(owner, name, hook)
+
+
+class LockstepRecorder(_Probe):
+    """Wraps the RANK_AGREEMENT functions in MODULES and records this rank's
+    calling lines."""
 
     def __init__(self):
         self.seen = set()
-        self._saved = []
+
+    def _record(self, real, *args, **kwargs):
+        frame = sys._getframe(2)
+        self.seen.add((os.path.basename(frame.f_code.co_filename),
+                       frame.f_lineno))
+        return real(*args, **kwargs)
 
     def __enter__(self):
-        for module in MODULES:
-            for name in RANK_AGREEMENT:
-                if not hasattr(module, name):
-                    continue
-                real = getattr(module, name)
-                self._saved.append((module, name, real))
-
-                def wrapped(*args, _real=real, **kwargs):
-                    frame = sys._getframe(1)
-                    self.seen.add((os.path.basename(frame.f_code.co_filename),
-                                   frame.f_lineno))
-                    return _real(*args, **kwargs)
-                setattr(module, name, wrapped)
+        self._hooks = [(module, name, self._record) for module in MODULES
+                       for name in RANK_AGREEMENT if hasattr(module, name)]
+        self._install()
         return self
 
-    def __exit__(self, *exc):
-        for module, name, real in self._saved:
-            setattr(module, name, real)
 
-
-class ActionCounter:
+class ActionCounter(_Probe):
     """The widths of this rank's applications of the collective BSE action,
     in order (`BSEOperator.apply`)."""
 
+    def _count(self, real, op, x):
+        self.widths.append(int(np.shape(x)[1]) if np.ndim(x) > 1 else 1)
+        return real(op, x)
+
     def __enter__(self):
         self.widths = []
-        self._real = real = fragment_bse.BSEOperator.apply
-
-        def counted(op, x):
-            self.widths.append(int(np.shape(x)[1]) if np.ndim(x) > 1 else 1)
-            return real(op, x)
-        fragment_bse.BSEOperator.apply = counted
+        self._hooks = [(fragment_bse.BSEOperator, 'apply', self._count)]
+        self._install()
         return self
 
-    def __exit__(self, *exc):
-        fragment_bse.BSEOperator.apply = self._real
 
-
-class SolverProbe:
+class SolverProbe(_Probe):
     """Counts this rank's calls of every solver that iterates on the
     collective action; with `loosen`, hands each a tolerance DISAGREE_FACTOR
     looser and the guard Newton a step tolerance of DISAGREE_NEWTON_TOL.
@@ -297,33 +351,38 @@ class SolverProbe:
     def __init__(self, loosen):
         self.loosen = loosen
         self.calls = {name: 0 for _, name, _, _ in self.SOLVERS}
-        self._saved = []
+        self._saved_tol = None
+
+    def _solver_hook(self, name, key, index):
+        def hook(real, *args, **kwargs):
+            self.calls[name] += 1
+            if self.loosen:
+                if key in kwargs:
+                    kwargs[key] *= DISAGREE_FACTOR
+                else:
+                    args = list(args)
+                    args[index] *= DISAGREE_FACTOR
+            return real(*args, **kwargs)
+        return hook
 
     def __enter__(self):
-        for module, name, key, index in self.SOLVERS:
-            real = getattr(module, name)
-            self._saved.append((module, name, real))
-
-            def wrapped(*args, _real=real, _name=name, _key=key, _index=index,
-                        **kwargs):
-                self.calls[_name] += 1
-                if self.loosen:
-                    if _key in kwargs:
-                        kwargs[_key] *= DISAGREE_FACTOR
-                    else:
-                        args = list(args)
-                        args[_index] *= DISAGREE_FACTOR
-                return _real(*args, **kwargs)
-            setattr(module, name, wrapped)
+        if self.loosen and threading.current_thread() is not threading.main_thread():
+            # the guard's Newton tolerance is one module constant: thread
+            # ranks would all see the loosened one
+            raise RuntimeError('--skew loosens a module constant, which thread '
+                               'ranks share: run it under real MPI ranks')
+        self._hooks = [(module, name, self._solver_hook(name, key, index))
+                       for module, name, key, index in self.SOLVERS]
+        self._install()
         if self.loosen:
-            self._saved.append((fragment_partition, 'FRAGMENT_GUARD_NEWTON_TOL',
-                                fragment_partition.FRAGMENT_GUARD_NEWTON_TOL))
+            self._saved_tol = fragment_partition.FRAGMENT_GUARD_NEWTON_TOL
             fragment_partition.FRAGMENT_GUARD_NEWTON_TOL = DISAGREE_NEWTON_TOL
         return self
 
     def __exit__(self, *exc):
-        for module, name, real in self._saved:
-            setattr(module, name, real)
+        if self._saved_tol is not None:
+            fragment_partition.FRAGMENT_GUARD_NEWTON_TOL = self._saved_tol
+        super().__exit__(*exc)
 
 
 def watchdog(comm, seconds):

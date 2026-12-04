@@ -7,7 +7,8 @@ import warnings
 import numpy as np
 import scipy.linalg as la
 
-from src.Base.numerics.constants import INT32_MAX, MPI_COUNT_MAX
+from src.Base.numerics.constants import (EIGH_DEGENERATE_RTOL, INT32_MAX,
+                                          MPI_COUNT_MAX)
 from src.Base.numerics.numerics import numerics_or_default
 
 # mpi4py/ELPA are imported ON DEMAND, never at module import time.
@@ -232,10 +233,31 @@ def _warn_elpa_unavailable(global_N):
         f'MBPT_USE_ELPA=0 to silence this.', RuntimeWarning, stacklevel=3)
 
 
-def diagonalize_matrix(M, threshold=5000, numerics=None):
+def evd_fits(n):
+    """Whether LAPACK's divide-and-conquer eigensolver ('evd', what
+    `numpy.linalg.eigh` calls) can size its workspace for an n x n symmetric
+    matrix: it needs 1 + 6n + 2n^2 words, a 32-bit integer up to n = 32766.
+    Above that a 32-bit LAPACK refuses the call ("DSTEDC parameter number 8
+    had an illegal value") and numpy reports a LinAlgError."""
+    return 1 + 6 * n + 2 * n * n <= INT32_MAX
+
+
+def lapack_safe_eigh(M):
+    """(w, v) of the symmetric M, ascending: `numpy.linalg.eigh` where its
+    workspace fits a 32-bit LAPACK (`evd_fits`), the same call and bits as
+    before; above that scipy's RRR driver ('evr', 26n words of workspace),
+    which agrees to the matrix's own round-off but not bitwise."""
+    if evd_fits(M.shape[0]):
+        return np.linalg.eigh(M)
+    return la.eigh(M, driver='evr', check_finite=False)
+
+
+def diagonalize_matrix(M, numerics=None, local=False):
     """Diagonalize symmetric M: on the GPU as numerics.layout.eigh_device
-    selects (None: its default), else distributed ELPA if dim >= threshold and
-    MPI available, else local scipy.linalg.eigh.
+    selects (None: its default), else distributed ELPA if dim >=
+    numerics.layout.eigh_distribute_min and MPI available, else local
+    scipy.linalg.eigh. `local` keeps the solve on this rank's LAPACK at any
+    size: a factorization every rank needs whole.
 
     Returns (eigenvalues, Z, is_distributed, solver, comm). Distributed, M is
     read on rank 0 only, scattered in block-cyclic chunks, and Z comes back whole
@@ -243,6 +265,8 @@ def diagonalize_matrix(M, threshold=5000, numerics=None):
     From the GPU, both are host arrays and the solve is local.
     """
     global_N = M.shape[0] if M is not None else 0
+    threshold = (np.inf if local else
+                 numerics_or_default(numerics).layout.eigh_distribute_min)
 
     device = _eigh_device(numerics)
     if M is not None and (device == 'gpu'
@@ -288,16 +312,16 @@ def diagonalize_matrix(M, threshold=5000, numerics=None):
     # For a Casida problem that is N_ov, so it bites between anthracene
     # (N_ov = 24111, 0.54 x INT32_MAX) and tetracene (38880, 1.41 x).
     # 'evr' (RRR) needs O(N) workspace instead and has no such ceiling.
-    driver = 'evd' if 1 + 6*global_N + 2*global_N**2 <= INT32_MAX else 'evr'
+    driver = 'evd' if evd_fits(global_N) else 'evr'
     eigenvalues, Z = la.eigh(M, driver=driver)
     return eigenvalues, Z, False, None, None
 
 
-def eigh_symmetric(M, threshold=5000, numerics=None):
+def eigh_symmetric(M, numerics=None, local=False):
     """THE dense symmetric eigensolver for a method's final matrix. Every
     route that ends in a dense diagonalization -- ADC (charged and ee),
-    Casida -- goes through here, so they share one backend, one threshold and
-    one distributed convention instead of a mix of this and bare
+    Casida -- goes through here, so they share one backend, one threshold
+    (numerics.layout.eigh_distribute_min) and one distributed convention instead of a mix of this and bare
     `np.linalg.eigh`.
 
     Wraps diagonalize_matrix and absorbs the bookkeeping every caller was
@@ -319,14 +343,158 @@ def eigh_symmetric(M, threshold=5000, numerics=None):
     downfolded seed window) stay local too -- there is nothing to distribute,
     and diagonalize_matrix would short-circuit anyway.
     """
-    w, Z, is_distributed, solver, comm = diagonalize_matrix(M, threshold=threshold,
-                                                            numerics=numerics)
+    w, Z, is_distributed, solver, comm = diagonalize_matrix(M, numerics=numerics,
+                                                            local=local)
     if is_distributed:
         # Z came back whole on rank 0; the other ranks are done.
         solver.destroy()
         if comm.Get_rank() != 0:
             return w, None, True
     return w, Z, is_distributed
+
+
+def eigenvector_gauge(w, Z, rtol=EIGH_DEGENERATE_RTOL):
+    """Z, the eigenvectors of ascending eigenvalues w, with a basis that the
+    eigenspaces fix rather than the solver, in place.
+
+    A simple eigenvector takes the sign that makes its first component of at
+    least half its largest magnitude positive (the largest one alone would
+    flip between two components of equal size, which a symmetric molecule
+    makes common). Eigenvalues within rtol of the largest |w| of their
+    neighbours span one subspace, whose basis is the subspace's projector
+    applied to the unit vectors of the rows a pivoted QR picks, made
+    orthonormal in pivot order with a positive diagonal: a function of the
+    projector alone. Two solvers then return the same vectors up to rounding.
+    """
+    n = len(w)
+    scale = max(float(np.max(np.abs(w))), np.finfo(float).tiny) if n else 1.0
+    start = 0
+    while start < n:
+        stop = start + 1
+        while stop < n and w[stop] - w[stop - 1] <= rtol * scale:
+            stop += 1
+        if stop - start > 1:
+            Zc = Z[:, start:stop]
+            k = stop - start
+            piv = la.qr(Zc.T, mode='r', pivoting=True)[1][:k]
+            Q, R = np.linalg.qr(Zc @ Zc[piv].T)
+            Q *= np.where(np.diag(R) < 0, -1.0, 1.0)[None, :]
+            Z[:, start:stop] = Q
+        start = stop
+    for c0 in range(0, Z.shape[1], 512):
+        block = Z[:, c0:c0 + 512]
+        size = np.abs(block)
+        first = np.argmax(size >= 0.5 * size.max(axis=0)[None, :], axis=0)
+        block *= np.where(block[first, np.arange(block.shape[1])] < 0,
+                          -1.0, 1.0)[None, :]
+    return Z
+
+
+_ELPA_FALLBACK_WARNED = False
+
+
+def _elpa_grid_edge(size):
+    """The larger side of `ElpaEigensolver`'s process grid over `size` ranks."""
+    pc = int(np.floor(np.sqrt(size)))
+    while size % pc:
+        pc -= 1
+    return max(pc, size // pc)
+
+
+def _elpa_block(n, size):
+    """The block edge of a shared solve of an n x n matrix over `size` ranks:
+    64, or less where n is too small for every process row and column of
+    `ElpaEigensolver`'s grid to hold a whole block. A process with no rows
+    makes ELPA fail or hand back wrong eigenvectors (water's 41 orbitals and
+    118 fit functions on 3 and 4 ranks). Wherever n holds 64 rows per process
+    row and column the edge stays 64. n below the grid's larger side has no
+    such edge: `elpa_ranks` keeps that solve serial."""
+    return min(64, n // _elpa_grid_edge(size))
+
+
+def shares_eigensolves(comm):
+    """Whether the ranks of comm can solve an eigenproblem together: an
+    mpi4py communicator of more than one rank (not None, a world of one or
+    simulated thread-ranks). Nothing here starts MPI."""
+    mod = sys.modules.get('mpi4py.MPI')
+    return (comm is not None and mod is not None and isinstance(comm, mod.Comm)
+            and comm.Get_size() > 1)
+
+
+def elpa_ranks(n, comm, numerics=None):
+    """Whether `elpa_eigh` solves an n x n problem over comm: a genuine MPI
+    communicator of more than one rank, numerics.layout.shared_eigensolve_min
+    set (numerics None: the default Numerics, whose field is None, off) and n
+    at least it and at least the
+    larger side of the process grid (every process row and column holds a
+    row), and ELPA importable on every rank. The same answer on every rank (a
+    collective where the first two hold); said once where ELPA is missing."""
+    global _ELPA_FALLBACK_WARNED
+    least = numerics_or_default(numerics).layout.shared_eigensolve_min
+    if (least is None or not shares_eigensolves(comm) or n < least
+            or n < _elpa_grid_edge(comm.Get_size())):
+        return False
+    here = _try_init_mpi()
+    every = comm.allreduce(int(here), op=sys.modules['mpi4py.MPI'].MIN)
+    if not every and not _ELPA_FALLBACK_WARNED and os.environ.get(
+            'MBPT_USE_ELPA', '').lower() not in ('0', 'false', 'no'):
+        _ELPA_FALLBACK_WARNED = True
+        if comm.Get_rank() == 0:
+            warnings.warn(
+                f'ELPA is unavailable on some of the {comm.Get_size()} ranks '
+                f'(pyelpa did not import, or was imported after mpi4py), so '
+                f'the N={n} eigensolves stay serial; install pyelpa (see '
+                f'"Distributed eigensolve" in docs/parallel.md) or set '
+                f'MBPT_USE_ELPA=0 to silence this.', RuntimeWarning,
+                stacklevel=3)
+    return bool(every)
+
+
+def elpa_eigh(M, comm, replicated=False, everywhere=False, numerics=None):
+    """(w, Z) of the real symmetric M solved by every rank of comm together
+    with ELPA, `eigenvector_gauge` applied on rank 0; None on every rank
+    where `elpa_ranks` says the solve stays serial, for the caller's own.
+
+    M: whole on rank 0 (anything elsewhere), scattered in block-cyclic chunks;
+    with `replicated`, whole on every rank, each taking its own chunk. w is on
+    every rank; Z whole on rank 0 and None elsewhere, or on every rank with
+    `everywhere`. numerics: the run's Numerics, whose
+    layout.shared_eigensolve_min decides (None: the default). A collective on
+    comm.
+    """
+    if not shares_eigensolves(comm):
+        return None
+    rank = comm.Get_rank()
+    n = M.shape[0] if replicated else comm.bcast(
+        M.shape[0] if rank == 0 else None, root=0)
+    if not elpa_ranks(n, comm, numerics):
+        return None
+    solver = ElpaEigensolver(global_N=n, block_size=_elpa_block(n, comm.Get_size()),
+                             comm=comm)
+    try:
+        if replicated:
+            rows, cols = _chunk_indices(solver, rank)
+            M_local = np.asarray(M, dtype=float)[np.ix_(rows, cols)]
+        else:
+            M_local = scatter_block_cyclic(np.asarray(M, dtype=float)
+                                           if rank == 0 else None, solver, comm)
+        w, Z_local = solver.solve(M_local)
+        del M_local
+        Z = gather_block_cyclic(Z_local, n, solver, comm)
+        del Z_local
+    finally:
+        solver.destroy()
+    if rank == 0:
+        Z = eigenvector_gauge(w, Z)
+    if everywhere:
+        if rank != 0:
+            Z = np.empty((n, n))
+        rows = max(1, MPI_COUNT_MAX // n)
+        for r0 in range(0, n, rows):
+            part = np.ascontiguousarray(Z[r0:r0 + rows])
+            comm.Bcast(part, root=0)
+            Z[r0:r0 + rows] = part
+    return w, Z
 
 
 _SERVING = False
@@ -374,10 +542,16 @@ def serve_distributed_solves():
 
 
 def _abort(exc):
-    """Print exc and abort every rank; a served solve cannot recover."""
+    """Print exc and abort every rank; a served solve cannot recover. The
+    process then ends itself, in case MPI_Abort returns or leaves it behind
+    (`mpi_grid.abort_on_exception`)."""
     traceback.print_exception(exc)
     sys.stderr.flush()
-    MPI.COMM_WORLD.Abort(1)
+    sys.stdout.flush()
+    try:
+        MPI.COMM_WORLD.Abort(1)
+    finally:
+        os._exit(1)
 
 
 def release_workers():

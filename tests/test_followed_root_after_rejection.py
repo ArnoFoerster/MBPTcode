@@ -1,6 +1,6 @@
 """The root a walk followed is read at the geometry the walk returned.
 
-`ExcitedStateChain.tracked_state` logs a root at every evaluation, and an
+`StateFollower.tracked_state` logs a root at every evaluation, and an
 optimizer evaluates the steps it then rejects: after a trust radius collapses
 the last entry of `follow_log` is the root of a geometry the walk did not stay
 at. `followed_root`, which `refreeze` and `diagnostics.adaptive_check` read,

@@ -204,7 +204,7 @@ def check_operator(eps, B, no, sets):
                 # zero with zero
                 zero = zero_doubles(kernel, spin, sets)
                 op = make(eps_gw, eps, B, no, spin, kernel=kernel, singles=singles,
-                          sets=sets, form='exact')
+                          sets=sets, form='exact', numerics=Numerics())
                 Bm03 = None
                 for omega in (None, 0.3, 0.5):
                     mv, dmv, diag_s, embed, _ = ee_fold.folded_operator(P, omega, spin)
@@ -261,7 +261,7 @@ def check_operator(eps, B, no, sets):
                 ok &= check(rel(Bm, A) < 1e-12, f'{tag} w=d_min+0.05: product inside '
                             "the lower set's continuum", f'{rel(Bm, A):.1e}')
                 tiny = make(eps_gw, eps, B, no, spin, kernel=kernel, singles=singles,
-                            tile_gb=1e-9, sets=sets, form='exact')
+                            tile_gb=1e-9, sets=sets, form='exact', numerics=Numerics())
                 e = rel(tiny.apply(U, np.full(3, 0.3))[0], Bm03)
                 ok &= check(tiny.kt == 1 and e < 1e-12,
                             f'{tag}: one occupied per tile gives the same products',
@@ -284,21 +284,21 @@ def check_refusals(eps, B, no):
     direct = ee_dbse2_ri_fold.RIFoldDBSE2
     cases = (
         ('eV', lambda: make(eps_gw * HARTREE_TO_EV, eps * HARTREE_TO_EV, B, no,
-                            'singlet')),
-        ('energies', lambda: direct(bare_hf, dressed_gw, 'singlet')),
-        ('kernel', lambda: make(eps_gw, eps, B, no, 'singlet', kernel='x')),
-        ('singles', lambda: make(eps_gw, eps, B, no, 'singlet', singles='x')),
+                            'singlet', numerics=Numerics())),
+        ('energies', lambda: direct(bare_hf, dressed_gw, 'singlet', numerics=Numerics())),
+        ('kernel', lambda: make(eps_gw, eps, B, no, 'singlet', kernel='x', numerics=Numerics())),
+        ('singles', lambda: make(eps_gw, eps, B, no, 'singlet', singles='x', numerics=Numerics())),
         ('device', lambda: make(eps_gw, eps, B, no, 'singlet',
                                 numerics=Numerics(layout={'device': 'tpu'}))),
-        ('dressed', lambda: direct(bare_gw, None, 'singlet')),
-        ('modes', lambda: direct(bare_gw, None, 'singlet', sets=('eq61',))),
+        ('dressed', lambda: direct(bare_gw, None, 'singlet', numerics=Numerics())),
+        ('modes', lambda: direct(bare_gw, None, 'singlet', sets=('eq61',), numerics=Numerics())),
         ('naux', lambda: direct(bare_gw, None, 'singlet', sets=('eq61',),
-                                modes=(om, bad_rho))),
+                                modes=(om, bad_rho), numerics=Numerics())),
         ('sets', lambda: make(eps_gw, eps, B, no, 'singlet',
-                              sets=('eq61', 'eq71', 'x'))),
+                              sets=('eq61', 'eq71', 'x'), numerics=Numerics())),
         ('omega', lambda: direct(bare_gw, None, 'singlet', sets=('eq61',),
-                                 modes=(om[:-1], rho))),
-        ('auxiliary', lambda: direct(bare_gw, dressed_bad, 'singlet')),
+                                 modes=(om[:-1], rho), numerics=Numerics())),
+        ('auxiliary', lambda: direct(bare_gw, dressed_bad, 'singlet', numerics=Numerics())),
     )
     for word, build in cases:
         try:
@@ -322,7 +322,7 @@ def check_solves(eps, B, no):
             for spin, form in ((s, f) for s in SPINS for f in ee_dbse2_ri_fold.FORMS):
                 op = ee_dbse2_ri_fold.RIFoldDBSE2.from_mo(eps_gw, eps, B, no, spin,
                                                           kernel=kernel, sets=sets,
-                                                          form=form)
+                                                          form=form, numerics=Numerics())
                 for solver in ('newton', 'davidson', 'block'):
                     with warnings.catch_warnings():
                         warnings.simplefilter('ignore', RuntimeWarning)
@@ -383,7 +383,7 @@ def check_ranks(eps, B, no):
             op = ee_dbse2_ri_fold.RIFoldDBSE2(bare, dressed, spin, kernel='printed',
                                               form='exact', sets=('eq61', 'eq71'),
                                               modes=modes, tile_gb=1e-9, threads=1,
-                                              comm=comm)
+                                              comm=comm, numerics=Numerics())
             prod = op.apply(u, [0.3, 0.5])
             return drive(op, solve), op.diag, prod
 
@@ -404,7 +404,7 @@ def check_ranks(eps, B, no):
     def rank66(comm):
         op = ee_dbse2_ri_fold.RIFoldDBSE2(bare_hf, None, 'singlet', sets=('eq66',),
                                           modes=modes, tile_gb=1e-9, threads=1,
-                                          comm=comm, form='exact')
+                                          comm=comm, form='exact', numerics=Numerics())
         return op.diag, op.apply(u, [0.3, 0.5])
 
     ser66 = rank66(None)
@@ -426,15 +426,15 @@ def check_modes(eps, B, no):
     make = ee_dbse2_ri_fold.RIFoldDBSE2.from_mo
     bare = RIFactors.from_full(eps_gw, B, no)
     for spin in SPINS:
-        op = make(eps_gw, eps, B, no, spin, sets=('eq61',), form='exact')
+        op = make(eps_gw, eps, B, no, spin, sets=('eq61',), form='exact', numerics=Numerics())
         hf = ee_dbse2_ri_fold.RIFoldDBSE2(bare, None, spin, form='exact',
                                           sets=('eq61',),
                                           modes=ee_gw_pieces.gw_modes_df(eps, B, no,
-                                                                         'rpa'))
+                                                                         'rpa'), numerics=Numerics())
         gw = ee_dbse2_ri_fold.RIFoldDBSE2(bare, None, spin, form='exact',
                                           sets=('eq61',),
                                           modes=ee_gw_pieces.gw_modes_df(eps_gw, B, no,
-                                                                         'rpa'))
+                                                                         'rpa'), numerics=Numerics())
         A = op.apply(U, np.full(3, 0.3))[0]
         d_hf, d_gw = rel(hf.apply(U, np.full(3, 0.3))[0], A), rel(
             gw.apply(U, np.full(3, 0.3))[0], A)
@@ -449,7 +449,7 @@ def check_modes(eps, B, no):
         # the screening of the modes reaches both routes: 'tda' against the pieces
         # at 'tda', apart from the 'rpa' modes
         opt = make(eps_gw, eps, B, no, spin, form='exact', sets=('eq61',),
-                   screening='tda')
+                   screening='tda', numerics=Numerics())
         Pt = ee_dbse2_pieces.build_pieces_dbse2(eps_gw, eps, B, no, sets=('eq61',),
                                                 screening='tda')
         mv = ee_fold.folded_operator(Pt, 0.3, spin)[0]
@@ -460,8 +460,8 @@ def check_modes(eps, B, no):
                     f"eq61 {spin}: screening='tda' reaches the operator's modes and "
                     "the pieces' alike", f'pieces {rel(prod_t, At):.1e}, against rpa '
                     f'{rel(prod_t, A):.1e}')
-        ope = make(eps_gw, eps, B, no, spin, sets=('eq61', 'eq71'), form='exact')
-        opl = make(eps_gw, eps, B, no, spin, sets=('eq61', 'eq71'), form='laplace')
+        ope = make(eps_gw, eps, B, no, spin, sets=('eq61', 'eq71'), form='exact', numerics=Numerics())
+        opl = make(eps_gw, eps, B, no, spin, sets=('eq61', 'eq71'), form='laplace', numerics=Numerics())
         Ae, ne = ope.apply(U, np.full(3, 0.3))
         Al, nl = opl.apply(U, np.full(3, 0.3))
         ok &= check(rel(Al, Ae) < 1e-8 and rel(nl, ne) < 1e-8
@@ -489,9 +489,9 @@ def check_minimal():
             P = ee_dbse2_pieces.build_pieces_dbse2(eps_gw, eps, B, no, sets=sets)
         for spin in SPINS:
             op = make(eps if square else eps_gw, eps, B, no, spin, form='exact',
-                      sets=sets)
+                      sets=sets, numerics=Numerics())
             opl = make(eps if square else eps_gw, eps, B, no, spin, form='laplace',
-                       sets=sets)
+                       sets=sets, numerics=Numerics())
             for omega in (None, 0.3):
                 mv = ee_fold.folded_operator(P, omega, spin)[0]
                 A = np.column_stack([mv(U[:, j]) for j in range(2)])
@@ -525,7 +525,7 @@ def check_eq66(eps, B, no):
         for spin in SPINS:
             tag = f'eq66 {screening} {spin}'
             op = make(eps, eps, B, no, spin, form='exact', sets=('eq66',),
-                      screening=screening)
+                      screening=screening, numerics=Numerics())
             for omega in (None, 0.3, 0.5):
                 mv, dmv, _, _, _ = ee_fold.folded_operator(P, omega, spin)
                 A = np.column_stack([mv(U[:, j]) for j in range(3)])
@@ -570,14 +570,14 @@ def check_eq66(eps, B, no):
     direct = ee_dbse2_ri_fold.RIFoldDBSE2
     cases = (
         ('dressed', lambda: direct(bare, dressed, 'singlet', sets=('eq66',),
-                                   modes=modes)),
+                                   modes=modes, numerics=Numerics())),
         ('singles', lambda: make(eps, eps, B, no, 'singlet', sets=('eq66',),
-                                 singles='eq62+eq59')),
-        ('sets', lambda: make(eps, eps, B, no, 'singlet', sets=('eq61', 'eq66'))),
+                                 singles='eq62+eq59', numerics=Numerics())),
+        ('sets', lambda: make(eps, eps, B, no, 'singlet', sets=('eq61', 'eq66'), numerics=Numerics())),
         # level gw runs at the reference energies: GW energies beside HF ones would
         # build a hybrid level, D and A-bar at the GW energies with the HF modes
         ('energies', lambda: make(gw_like(eps, no), eps, B, no, 'singlet',
-                                  sets=('eq66',))),
+                                  sets=('eq66',), numerics=Numerics())),
     )
     for word, build in cases:
         try:
@@ -632,8 +632,8 @@ def check_device(eps, B, no):
             for spin in SPINS:
                 tag = f'{kernel} {spin} {form} stand-in'
                 zero = kernel == 'eq71' and spin == 'triplet'
-                oph = make(eps_gw, eps, B, no, spin, kernel=kernel, form=form)
-                opd = make(eps_gw, eps, B, no, spin, kernel=kernel, form=form)
+                oph = make(eps_gw, eps, B, no, spin, kernel=kernel, form=form, numerics=Numerics())
+                opd = make(eps_gw, eps, B, no, spin, kernel=kernel, form=form, numerics=Numerics())
                 opd.gpu = device(opd, xp=np)
                 Ah, nh = oph.apply(U, np.full(3, 0.3))
                 Ad, nd = opd.apply(U, np.full(3, 0.3))
@@ -663,7 +663,7 @@ def check_device(eps, B, no):
                                 and oph.laplace_fallbacks == 3,
                                 f'{tag}: the fallback node through the device tile',
                                 f'{rel(Ad, Ah):.1e}, {opd.laplace_fallbacks} fallbacks')
-        op = make(eps_gw, eps, B, no, 'singlet', kernel='printed', form=form)
+        op = make(eps_gw, eps, B, no, 'singlet', kernel='printed', form=form, numerics=Numerics())
         try:
             device(op, xp=_TinyDevice())
             ok &= check(False, f'{form}: a device with one byte free is refused')
@@ -682,12 +682,12 @@ def check_device(eps, B, no):
             tag = f"{'+'.join(sets)} {kernel} {form} {screening or ''} {spin} stand-in"
             kw = dict(kernel=kernel, form=form, sets=sets)
             if screening is None:
-                oph, opd = make(eps_gw, eps, B, no, spin, **kw), make(
-                    eps_gw, eps, B, no, spin, **kw)
+                oph, opd = make(eps_gw, eps, B, no, spin, **kw, numerics=Numerics()), make(
+                    eps_gw, eps, B, no, spin, **kw, numerics=Numerics())
             else:
                 kw['screening'] = screening
-                oph, opd = make(eps, eps, B, no, spin, **kw), make(eps, eps, B, no,
-                                                                    spin, **kw)
+                oph, opd = make(eps, eps, B, no, spin, **kw, numerics=Numerics()), make(eps, eps, B, no,
+                                                                    spin, **kw, numerics=Numerics())
             opd.gpu = device(opd, xp=np)
             Ah, nh = oph.apply(U, np.full(3, 0.3))
             Ad, nd = opd.apply(U, np.full(3, 0.3))
@@ -728,7 +728,7 @@ def check_device(eps, B, no):
                             f'{rel(Ad, Ah):.1e}, {opd.laplace_fallbacks} fallbacks, '
                             f'{expect} expected')
     for form in ee_dbse2_ri_fold.FORMS:
-        op = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form=form)
+        op = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form=form, numerics=Numerics())
         try:
             device(op, xp=_TinyDevice())
             ok &= check(False, f'eq61+eq71 {form}: a device with one byte free is '
@@ -749,7 +749,7 @@ def check_device(eps, B, no):
     def rank(comm, form='exact', sets=('eq71',)):
         op = ee_dbse2_ri_fold.RIFoldDBSE2(bare, dressed, 'singlet', kernel='printed',
                                           form=form, sets=sets, modes=modes,
-                                          tile_gb=1e-9, threads=1, comm=comm)
+                                          tile_gb=1e-9, threads=1, comm=comm, numerics=Numerics())
         op.gpu = device(op, xp=np)
         return (op.apply(U[:, :2], [0.3, 0.5]),
                 op.doubles_dot(U[:, 0], 0.3, U[:, 1], 0.5))
@@ -772,10 +772,10 @@ def check_device(eps, B, no):
     cases = (('two ranks', 'one rank',
               lambda: run_simulated(rank, 2, form='laplace')),
              ('no whole B~_vv', 'one rank', lambda: ee_dbse2_ri_fold.RIFoldDBSE2(
-                 bare, streamed, 'singlet', form='laplace')),
+                 bare, streamed, 'singlet', form='laplace', numerics=Numerics())),
              ('no whole bare B_vv', 'bare B_vv', lambda: ee_dbse2_ri_fold.RIFoldDBSE2(
                  chunked, None, 'singlet', sets=('eq61',), modes=modes,
-                 form='laplace')))
+                 form='laplace', numerics=Numerics())))
     for word, named, build in cases:
         try:
             build()
@@ -816,8 +816,8 @@ def check_laplace(eps, B, no):
         for spin in SPINS:
             tag = f'{kernel} {spin} laplace'
             zero = kernel == 'eq71' and spin == 'triplet'
-            ope = make(eps_gw, eps, B, no, spin, kernel=kernel, form='exact')
-            opl = make(eps_gw, eps, B, no, spin, kernel=kernel, form='laplace')
+            ope = make(eps_gw, eps, B, no, spin, kernel=kernel, form='exact', numerics=Numerics())
+            opl = make(eps_gw, eps, B, no, spin, kernel=kernel, form='laplace', numerics=Numerics())
             for omega in (0.3, 0.5):
                 om = np.full(3, omega)
                 Ae, ne = ope.apply(U, om)
@@ -901,12 +901,12 @@ def check_laplace(eps, B, no):
             ok &= check(len(calls) == 1, f'{tag}: one grid for the image and its '
                         'derivative at one frequency', f'{len(calls)} grids built')
     try:
-        make(eps_gw, eps, B, no, 'singlet', form='x')
+        make(eps_gw, eps, B, no, 'singlet', form='x', numerics=Numerics())
         ok &= check(False, 'form: raises ValueError')
     except ValueError as err:
         ok &= check('form' in str(err), 'form: raises ValueError naming it',
                     str(err)[:70])
-    ok &= check(make(eps_gw, eps, B, no, 'singlet').form == 'laplace',
+    ok &= check(make(eps_gw, eps, B, no, 'singlet', numerics=Numerics()).form == 'laplace',
                 'form: laplace by default')
     # form=None where the Laplace form cannot run: 'exact' with one UserWarning naming
     # the reason; on simulated ranks the form alone (the warning is raised on their
@@ -920,7 +920,7 @@ def check_laplace(eps, B, no):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         opc = ee_dbse2_ri_fold.RIFoldDBSE2(chunked, None, 'singlet', sets=('eq61',),
-                                           modes=modes)
+                                           modes=modes, numerics=Numerics())
     ok &= check(opc.form == 'exact' and len(caught) == 1
                 and issubclass(caught[0].category, UserWarning)
                 and 'bare B_vv' in str(caught[0].message),
@@ -933,7 +933,7 @@ def check_laplace(eps, B, no):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', UserWarning)  # emitted on the ranks' threads
         forms = run_simulated(lambda comm: ee_dbse2_ri_fold.RIFoldDBSE2(
-            bare, None, 'singlet', sets=('eq61',), modes=modes, comm=comm).form, 2)
+            bare, None, 'singlet', sets=('eq61',), modes=modes, comm=comm, numerics=Numerics()).form, 2)
     ok &= check(forms == ['exact', 'exact'],
                 "form: None on two simulated ranks resolves to 'exact'", str(forms))
     return ok
@@ -955,9 +955,9 @@ def check_laplace_shifted(eps, B, no):
     d71 = 2.0 * float(eps_gw[no:].min() - eps_gw[:no].max())
     for spin in SPINS:
         ope = make(eps_gw, eps, B, no, spin, form='exact', sets=('eq61', 'eq71'),
-                   modes=modes)
+                   modes=modes, numerics=Numerics())
         opl = make(eps_gw, eps, B, no, spin, sets=('eq61', 'eq71'), modes=modes,
-                   form='laplace')
+                   form='laplace', numerics=Numerics())
         ok &= check(ope.d_min < d71 - 1e-6, f'eq61+eq71 {spin}: the shifted modes put '
                     "the level's minimum below eq 71's",
                     f'd_min {ope.d_min:.4f}, eq 71 {d71:.4f} Ha')
@@ -1014,8 +1014,8 @@ def check_mode_laplace(eps, B, no):
             if screening is not None:
                 kw['screening'] = screening
                 energies = (eps, eps)
-            ope = make(*energies, B, no, spin, **kw, form='exact')
-            opl = make(*energies, B, no, spin, form='laplace', **kw)
+            ope = make(*energies, B, no, spin, **kw, form='exact', numerics=Numerics())
+            opl = make(*energies, B, no, spin, form='laplace', **kw, numerics=Numerics())
             for omega in (0.3, 0.5):
                 om = np.full(3, omega)
                 Ae, ne = ope.apply(U, om)
@@ -1107,11 +1107,11 @@ def check_tiles(eps, B, no):
     n = no * nv
     U = np.random.default_rng(29).standard_normal((n, 2))
     make = ee_dbse2_ri_fold.RIFoldDBSE2.from_mo
-    one = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form='exact')
+    one = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form='exact', numerics=Numerics())
     per_k = (ee_dbse2_ri_fold._tile_bytes(1, no, nv, B.shape[0])
              + ee_dbse2_ri_fold._mode_bytes(1, nv, one.nm, B.shape[0]))
     two = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'),
-               tile_gb=2.5 * per_k / 1024 ** 3, form='exact')
+               tile_gb=2.5 * per_k / 1024 ** 3, form='exact', numerics=Numerics())
     last = two.tiles[-1][1] - two.tiles[-1][0]
     ok &= check(one.kt == no and two.kt == 2 and last == 1,
                 'kt 2 gives tiles of 2, 2, 1 rows against the one tile',
@@ -1134,7 +1134,7 @@ def check_budget(eps, B, no):
     ok = True
     eps_gw = gw_like(eps, no)
     make = ee_dbse2_ri_fold.RIFoldDBSE2.from_mo
-    op = make(eps_gw, eps, B, no, 'triplet', kernel='printed', form='laplace')
+    op = make(eps_gw, eps, B, no, 'triplet', kernel='printed', form='laplace', numerics=Numerics())
     nv, naux = op.nv, op.f.naux
     u = np.random.default_rng(17).standard_normal((2, op.n))
     Zr, Zs = op._vertex_factors(u[0]), op._vertex_factors(u[1])
@@ -1164,7 +1164,7 @@ def check_budget(eps, B, no):
     tile = ee_dbse2_ri_fold._tile_bytes(kt, no, nv, naux)
     ok &= bounded(overlap, tile, 'the tile budget bounds _tile_overlap of two vectors')
     # the printed singlet holds every closure, the largest Laplace node
-    opl = make(eps_gw, eps, B, no, 'singlet', kernel='printed', form='laplace')
+    opl = make(eps_gw, eps, B, no, 'singlet', kernel='printed', form='laplace', numerics=Numerics())
     Zl = opl._vertex_factors(u[0])
     grid = opl._grid(0.3)
     node = peak(lambda: opl._laplace(Zl, grid, [lambda t, w: w, lambda t, w: w * t]))
@@ -1177,7 +1177,7 @@ def check_budget(eps, B, no):
                 "the Laplace device's need carries the residents, the uploaded "
                 'factors, one Laplace node and the fallback tile',
                 f'{op.gpu.need / 1e6:.1f} MB')
-    ope = make(eps_gw, eps, B, no, 'triplet', kernel='printed', form='exact')
+    ope = make(eps_gw, eps, B, no, 'triplet', kernel='printed', form='exact', numerics=Numerics())
     ope.gpu = ee_dbse2_ri_fold._DoublesDBSE2GPU(ope, xp=np)
     ok &= check(ope.gpu.need >= 3 * ope.L2.nbytes + tile,
                 "the exact device's need carries the factor, the uploaded factors and "
@@ -1185,7 +1185,7 @@ def check_budget(eps, B, no):
     # the mode tile: eq 61's cross and eq 66's square, the overlap of two vectors
     for sets, square, args in ((('eq61',), False, (eps_gw, eps)),
                                (('eq66',), True, (eps, eps))):
-        opm = make(*args, B, no, 'triplet', sets=sets, form='exact')
+        opm = make(*args, B, no, 'triplet', sets=sets, form='exact', numerics=Numerics())
         fb = opm.m_op.f
         (k0, k1), = opm.tiles
         Zr = opm._vertex_factors(u[0], fb)
@@ -1204,7 +1204,7 @@ def check_budget(eps, B, no):
                       f"{'+'.join(sets)}: the mode budget's tile arrays alone bound "
                       '_mode_overlap of two vectors')
     # the mode set's Laplace node: eq 61's cross, image and derivative
-    opml = make(eps_gw, eps, B, no, 'singlet', sets=('eq61',), form='laplace')
+    opml = make(eps_gw, eps, B, no, 'singlet', sets=('eq61',), form='laplace', numerics=Numerics())
     Zb = opml._vertex_factors(u[0], opml.m_op.f)
     grid = opml._grid(0.3, span=(opml.dm_min, opml.dm_max))
     node = peak(lambda: opml._mode_laplace(Zb, grid, [lambda t, w: w,
@@ -1212,7 +1212,7 @@ def check_budget(eps, B, no):
     mlap = ee_dbse2_ri_fold._mode_laplace_bytes(no, nv, naux, opml.nm)
     ok &= bounded(node, mlap, "the mode set's Laplace budget bounds one of its "
                   'nodes (eq 61, image and derivative)')
-    opms = make(eps, eps, B, no, 'singlet', sets=('eq66',), form='laplace')
+    opms = make(eps, eps, B, no, 'singlet', sets=('eq66',), form='laplace', numerics=Numerics())
     Zbs = opms._vertex_factors(u[0], opms.m_op.f)
     grids = opms._grid(0.3, span=(opms.dm_min, opms.dm_max))
     node_sq = peak(lambda: opms._mode_laplace(Zbs, grids, [lambda t, w: w,
@@ -1220,7 +1220,7 @@ def check_budget(eps, B, no):
     ok &= bounded(node_sq, ee_dbse2_ri_fold._mode_laplace_bytes(no, nv, naux, opms.nm),
                   "the mode set's Laplace budget bounds one of its nodes (eq 66, the "
                   'square with its ZK - ZI copy)')
-    op3 = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form='laplace')
+    op3 = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form='laplace', numerics=Numerics())
     op3.gpu = ee_dbse2_ri_fold._DoublesDBSE2GPU(op3, xp=np)
     need3 = (3 * op3.L2.nbytes + op3.Boo_i.nbytes + op3.Bvv_a.nbytes + lap + tile
              + op3.rho.nbytes + op3.om.nbytes + 2 * op3.L2b.nbytes + op3.Boo_ib.nbytes
@@ -1229,7 +1229,7 @@ def check_budget(eps, B, no):
     ok &= check(op3.gpu.need >= need3,
                 "the two-set Laplace device's need carries both sets' residents, "
                 'nodes and fallback tiles', f'{op3.gpu.need / 1e6:.1f} MB')
-    op2 = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form='exact')
+    op2 = make(eps_gw, eps, B, no, 'singlet', sets=('eq61', 'eq71'), form='exact', numerics=Numerics())
     op2.gpu = ee_dbse2_ri_fold._DoublesDBSE2GPU(op2, xp=np)
     mode = ee_dbse2_ri_fold._mode_bytes(op2.kt, nv, op2.nm, naux)
     ok &= check(op2.gpu.need >= (3 * op2.L2.nbytes + tile + op2.rho.nbytes

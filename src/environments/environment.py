@@ -23,11 +23,15 @@ from pyscf import qmmm
 from pyscf.qmmm import itrf as qmmm_itrf
 
 from src.Base.environment_seam import NoEnvironment
+from src.Base.factorization.distributed_df import (distributed_mean_field,
+                                                   scf_prelude)
+from src.Base.numerics.numerics import required_numerics
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 from src.environments.solvent_vocabulary import (CONSTRUCTION_SCHEMES,
                                                   SS_DENSITY_DEFAULT)
 from src.environments.split_equilibrium import (ClassicalStateSpecific,
                                                 SplitEquilibrium)
+from src.Base.utils.parallel.mpi_grid import current_comm
 from src.Base.utils.parallel.threads import blas_single_threaded
 
 
@@ -69,7 +73,7 @@ class PointCharges:
     def for_geometry(self, mol):
         return self
 
-    def mean_field(self, mol, scf_factory):
+    def mean_field(self, mol, scf_factory, numerics):
         """
         The factory's mean field with the charges in its Hamiltonian.
 
@@ -77,14 +81,37 @@ class PointCharges:
         returned as it is. Otherwise the converged gas-phase mean field is
         wrapped and re-converged from its own density: one extra SCF from a
         good guess, avoided by putting the charges into the factory.
+
+        Over more than one rank of the current region the gas-phase SCF is a
+        prelude (`distributed_df.scf_prelude`: only its density is used) and
+        the SCF with the charges runs through `distributed_mean_field`, every
+        rank against the distributed J/K and quadrature, rank 0's result on
+        every rank, as `SolventScreening.mean_field` converges its continuum;
+        `numerics`, the run's, is then required. In one process the wrapped
+        mean field's own `kernel` converges it, as before. An ISDF mean
+        field's force is rebound to the wrapped object (`force_hook`).
         """
-        mf = scf_factory(mol)
+        comm = current_comm()
+        many = comm is not None and comm.Get_size() > 1
+        if many:
+            numerics = required_numerics(numerics, 'PointCharges.mean_field')
+            with scf_prelude(numerics):
+                mf = scf_factory(mol)
+        else:
+            mf = scf_factory(mol)
         if isinstance(mf, qmmm_itrf.QMMM):
             self._check(mf)
             return mf
         wrapped = qmmm.mm_charge(mf, self.coords, self.charges, unit=self.unit)
+        hook = getattr(mf, 'force_hook', None)
+        if hook is not None:
+            hook(wrapped)
         with blas_single_threaded():
-            wrapped.kernel(dm0=mf.make_rdm1())
+            if many:
+                distributed_mean_field(wrapped, comm=comm, dm0=mf.make_rdm1(),
+                                       numerics=numerics)
+            else:
+                wrapped.kernel(dm0=mf.make_rdm1())
         if not wrapped.converged:
             raise RuntimeError('the SCF did not re-converge with the point '
                                'charges attached')

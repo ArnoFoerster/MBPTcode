@@ -49,11 +49,14 @@ from src.Base.pyscf.pyscf_interface import (get_orbital_energies,
                                             require_closed_shell_or_unrestricted,
                                             require_gas_phase_ground_state, spin_index)
 from src.Base.orbital_spaces import occupied_count
-from src.Base.factorization.separable_ri import (atomic_frames, aux_metric_sqrt,
+from src.Base.factorization.separable_ri import (UnrepresentedOrbitals,
+                                                 atomic_frames, aux_metric_sqrt,
                                                  molecular_points_covariant,
                                                  refuse_unrepresented_factors,
                                                  resolve_grid)
-from src.Base.factorization.ao_product_fit import pivoted_points, placed
+from src.Base.factorization.ao_product_fit import (level_pivot_floor,
+                                                   on_grown_pivots, pivot_count,
+                                                   pivoted_points, placed)
 from src.Base.factorization.sliced_factors import SlicedFactors, unpack_factors
 from src.Base.utils.grids.analytic_continuation import pade_nodes
 from src.Base.utils.grids.grids import (gauss_legendre_grid, minimax_time_grid,
@@ -81,6 +84,7 @@ from src.SingleReference.LinearResponse.space_time import (
     grid_factor_tiles, minimax_points_for_bse, spin_summed,
     static_screening_grid,
     static_screening_matrix, static_screening_matrix_unrestricted)
+from src.Base.factorization.factor_storage import is_sliced, audit_view
 
 
 def separable_factors(mf, mol, auxbasis=None, radii=None, counts=None,
@@ -178,7 +182,11 @@ def separable_factors(mf, mol, auxbasis=None, radii=None, counts=None,
     fits every AO product in the Coulomb metric (`ao_product_fit`; with
     fit='rows' `ao_product_fit_rows`) on `numerics.isdf.pivot_points`
     (else `ao_product_fit.pivot_count`) points pivoted from the grid at
-    this geometry (`ao_product_fit.pivoted_points`); 'duchemin_blase'
+    this geometry (`ao_product_fit.pivoted_points`); a default count whose
+    factors miss an orbital density is grown and the points pivoted again
+    (`ao_product_fit.on_grown_pivots`, warned as 'isdf_pivots_grown',
+    `timings['pivot_points']` the count kept), refused only on the whole
+    parent, while an explicit count is refused as it is; 'duchemin_blase'
     places the grid as it is:
     a selection made per call, for energies at one geometry; a gradient
     chain freezes its selection (`FrozenFactorization`).
@@ -228,12 +236,64 @@ def _separable_factors(mf, mol, refuse, auxbasis=None, radii=None,
                      level=req['grid_accuracy'], n_start=req['n_start']),
         where='separable_factors')
 
+    grid = (radii, origins)
+    realization = (fit, sliced, fit_block, fit_tiles)
+    # a named level carries the floor of its default pivot count
+    level_floor = level_pivot_floor(mol, req['grid_accuracy'])
+    if not (ao_products and refuse):
+        return _factors_on_points(
+            mf, mol, auxmol, grid, isdf.pivot_points, refuse, test_set,
+            numerics, comm, timings, realization, _t0,
+            level_floor=level_floor)
+    # the AO-product fit on a default count grows it where the factors miss
+    # an orbital density (`ao_product_fit.on_grown_pivots`); an explicit
+    # count is refused as it is
+    held = {}
+
+    def attempt(count):
+        return _factors_on_points(
+            mf, mol, auxmol, grid, count, refuse, test_set, numerics, comm,
+            timings, realization, _t0, held, level_floor=level_floor)
+
+    explicit = isdf.pivot_points is not None
+    try:
+        return attempt(isdf.pivot_points)
+    except UnrepresentedOrbitals:
+        if explicit:
+            raise
+    out, count = on_grown_pivots(attempt, held['count'], held['n_parent'],
+                                 False, spent=lambda: held['short'])
+    if timings is not None:
+        timings['pivot_points'] = count
+    return out
+
+
+def _factors_on_points(mf, mol, auxmol, grid, count, refuse, test_set,
+                       numerics, comm, timings, realization, t0, held=None,
+                       level_floor=None):
+    """`_separable_factors` once the grid (radii, origins) is resolved: the
+    points (on the AO-product test set `count` pivoted ones, None the default
+    count), the fit in its `realization` (fit, sliced, fit_block, fit_tiles)
+    and, where `refuse`, the bar. held: filled with the count asked
+    ('count'), the parent's size ('n_parent') and whether the pivot stopped
+    short of the count ('short'). level_floor: the floor a named accuracy
+    level puts under the default count (`level_pivot_floor`), None else."""
+    radii, origins = grid
+    fit, sliced, fit_block, fit_tiles = realization
     _t = _time.time()
-    if ao_products:
+    if is_ao_products(test_set):
         frames = atomic_frames(mol)[0]
-        pts_local, _, _ = pivoted_points(mol, radii, origins, frames,
-                                         isdf.pivot_points, numerics, comm)
+        floor = None if count is not None else level_floor
+        pts_local, _, n_parent = pivoted_points(mol, radii, origins, frames,
+                                                count, numerics, comm,
+                                                floor=floor)
         coords = placed(mol, pts_local, frames)
+        if held is not None:
+            asked = (min(n_parent, max(pivot_count(mol.natm, n_parent),
+                                       floor or 0))
+                     if count is None else int(count))
+            held.update(count=asked, n_parent=n_parent,
+                        short=len(coords) < asked)
     else:
         coords = molecular_points_covariant(mol, radii,
                                             origin_by_element=origins)
@@ -247,7 +307,7 @@ def _separable_factors(mf, mol, refuse, auxbasis=None, radii=None,
             (mf.mo_energy, mf.mo_coeff, mf.mo_occ, coords), comm, check=True)
     if fit == 'rows':
         out = _row_factors(mf, mol, auxmol, coords, numerics, comm, timings,
-                           fit_block, _t0, fit_tiles, test_set)
+                           fit_block, t0, fit_tiles, test_set)
         return _represented(out, mf, mol, auxmol, comm) if refuse else out
     # Z = M^T V M is never read here: D = M^T V^1/2 below carries the metric.
     # the AO-product projection divided over the ranks by point tiles, the
@@ -266,17 +326,17 @@ def _separable_factors(mf, mol, refuse, auxbasis=None, radii=None,
     if timings is not None:
         timings['fit_assembly'] = (timings.get('fit_assembly', 0.0)
                                    + (_time.time() - _t))
-        timings['fit_total'] = _time.time() - _t0
+        timings['fit_total'] = _time.time() - t0
     return _represented(out, mf, mol, auxmol, comm, V_half) if refuse else out
 
 
 def _represented(factors, mf, mol, auxmol, comm, root=None):
     """`factors` once every orbital density of `mf` passes
     `refuse_unrepresented_factors` at the bar, D measured in its own gauge:
-    `root`, or the mean field's environment's metric root."""
-    if root is None:
-        root = aux_metric_sqrt(auxmol, environment_of(mf))
-    if isinstance(factors, SlicedFactors):
+    `root`, or the mean field's environment's metric root, which the check
+    forms on rank 0 alone."""
+    environment = environment_of(mf) if root is None else None
+    if is_sliced(factors):
         x_mo, d = factors, None
     else:
         x_mo, d = factors[0], factors[1]
@@ -287,12 +347,12 @@ def _represented(factors, mf, mol, auxmol, comm, root=None):
             refuse_unrepresented_factors(
                 mol, auxmol, mo_coeff[s], x_mo[s], d, root=root,
                 nocc=int(np.count_nonzero(mf.mo_occ[s] > 0)),
-                comm=comm)
+                comm=comm, environment=environment)
         return factors
     refuse_unrepresented_factors(mol, auxmol, mo_coeff,
                                  x_mo, d, root=root,
                                  nocc=occupied_count(mf),
-                                 comm=comm)
+                                 comm=comm, environment=environment)
     return factors
 
 
@@ -307,8 +367,9 @@ def _row_factors(mf, mol, auxmol, coords, numerics, comm, timings, fit_block,
     _t = _time.time()
     many = comm is not None and comm.Get_size() > 1
     X_mo = fit.mo_rows(mf.mo_coeff)
-    # the metric root is formed on rank 0 alone and streamed in slabs
-    D = fit.metric_root_rows(auxmol, environment_of(mf))
+    # the metric root is formed on rank 0 (its decomposition shared over the
+    # ranks where they share eigensolves) and streamed in slabs
+    D = fit.metric_root_rows(auxmol, environment_of(mf), numerics=numerics)
     X_ao = fit.ao_rows()
     out = (SlicedFactors.from_rows(X_mo, D, X_ao, coords, comm,
                                    fit_held=fit.held)
@@ -341,7 +402,7 @@ def _density_factor(X_mo, D):
     """The D Eq. (18)'s orbital densities D^T X_mo^2 are read from, in X_mo's
     layout: on `SlicedFactors` their own rows (the whole D the sweeps read is
     the gather of them), else D."""
-    return X_mo if isinstance(X_mo, SlicedFactors) else D
+    return X_mo if is_sliced(X_mo) else D
 
 
 def _bare_gauge(X_mo, D, transform):
@@ -350,7 +411,7 @@ def _bare_gauge(X_mo, D, transform):
     is carried over in place, a tile of rows at a time, so the continuum holds
     no second whole (M, naux) beside the gas phase's; else a new array, the
     caller's D left as it was."""
-    if not isinstance(X_mo, SlicedFactors):
+    if not is_sliced(X_mo):
         return D @ transform
     for r0 in range(0, D.shape[0], FIT_CHOLESKY_BLOCK):
         rows = slice(r0, r0 + FIT_CHOLESKY_BLOCK)
@@ -376,7 +437,7 @@ def replicate_factors(factors, comm):
     `separable_factors` already locked whole, so only the grid points they
     were cut on are checked, and a layout other than theirs is refused.
     """
-    if isinstance(factors, SlicedFactors):
+    if is_sliced(factors):
         lockstep(factors.require(comm).coords, comm, check=True)
         return factors
     if comm is None or comm.Get_size() == 1:
@@ -509,7 +570,7 @@ def _qp_grid_rows(X_mo, D, X_ao, coords, mf, mol, eps, nocc, mu, grid,
         timings['t_dyson'] = _time.time() - _t
 
     _t = _time.time()
-    sliced = isinstance(X_mo, SlicedFactors)
+    sliced = is_sliced(X_mo)
     tiled, far = sigma_factor_tiles(
         X_mo if sliced else X_ao, None if sliced else D, mf.mo_coeff, eps,
         nocc, mu, comm, transform, coords, screen_r_cut,
@@ -548,7 +609,7 @@ def _sigma_mo_diagonal(X_mo, D, W_omega, mf, eps, nocc, tau_points, freq_points,
 
     Returns (nstates, nfreq), or a bare (nfreq,) for a scalar state.
     """
-    if isinstance(X_ao, SlicedFactors):
+    if is_sliced(X_ao):
         X_ao = X_ao.gather('X_ao')
     elif X_ao is None:
         X_ao = _ao_collocation(X_mo, mf)
@@ -818,9 +879,15 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                                       counts=counts,
                                       grid_accuracy=grid_accuracy,
                                       comm=mpi_comm, numerics=numerics))
-    sliced = isinstance(factors, SlicedFactors)
+    if getattr(factors, 'density_fitted', False):
+        return _density_fitted_quasiparticles(
+            factors, mf, mol, eps, nocc, mu, grid, tau_points, freq_points,
+            pade_freq, p_state, nranks, freq_block, scratch_dir, extras,
+            environment_of(mf), dm_correction, greedy, timings, sigma_x,
+            eps_anchor, sigma_x_matrix, xc_diagonal, with_z, failures)
+    sliced = is_sliced(factors)
     if nranks > 1:
-        agreement((factors.coords if sliced else factors, sigma_x_matrix),
+        agreement((audit_view(factors), sigma_x_matrix),
                   mpi_comm, audit_only=True,
                   label='solve_qp_energy_space_time inputs')
 
@@ -904,6 +971,51 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                       after_solve=shift_after_solve(eps_anchor))
 
 
+def _density_fitted_quasiparticles(factors, mf, mol, eps, nocc, mu, grid,
+                                    tau_points, freq_points, pade_freq,
+                                    p_state, nranks, freq_block, scratch_dir,
+                                    extras, environment, dm_correction,
+                                    greedy, timings, sigma_x, eps_anchor,
+                                    sigma_x_matrix, xc_diagonal, with_z,
+                                    failures):
+    """`solve_qp_energy_space_time` on a density-fitted factor (a handle
+    carrying `density_fitted` and its B): the same time and frequency axes,
+    chi0 by the same transform of proj(tau) (`df_space_time`), the same
+    Dyson inversion, the diagonal self-energy on the same quadrature
+    (`self_energy_diagonal_density_fitted`) and the same root finish. The gas
+    phase on one rank, whole: anything else is refused."""
+    if nranks > 1 or freq_block or scratch_dir:
+        raise ValueError('the density-fitted space-time GW runs on one rank, '
+                         'whole')
+    if extras is not None or separable_gauge_transform(
+            mol, environment, None) is not None:
+        raise ValueError('the density-fitted space-time GW is the gas phase '
+                         'and builds no static screening for a caller')
+    from src.SingleReference.LinearResponse.df_space_time import (
+        df_chi0_frequency)
+    from src.SingleReference.GW.imaginary_time import (
+        self_energy_diagonal_density_fitted)
+    B = factors.B
+    _t = _time.time()
+    W_omega = df_chi0_frequency(B, eps, nocc, grid)
+    _dyson_in_place(W_omega, range(W_omega.shape[0]), None)
+    sigma = self_energy_diagonal_density_fitted(
+        B, W_omega, eps, nocc, tau_points, freq_points, pade_freq, p_state,
+        mu=mu)
+    if np.ndim(p_state) == 0:
+        sigma = sigma[0]
+    if timings is not None:
+        timings['t_sigma'] = _time.time() - _t
+        timings['nranks'] = nranks
+    return finish_qp(sigma, eps if eps_anchor is None else eps_anchor,
+                     nocc, p_state, mu, pade_freq, mf, mol,
+                     dm_correction, greedy, timings, sigma_x,
+                     reaction_field=None, sigma_x_matrix=sigma_x_matrix,
+                     xc_diagonal=xc_diagonal, with_z=with_z,
+                     failures=failures,
+                     after_solve=shift_after_solve(eps_anchor))
+
+
 def self_energy_matrix_space_time(mf, mol, nocc, query_freqs, numerics,
                                   auxbasis=None, screen_r_cut=None):
     """(sigma, mu): the full MO-basis correlation self-energy
@@ -984,7 +1096,7 @@ def _space_time_unrestricted(mf, mol, nocc, p_state, spin, ntau, nfreq, pade_fre
         raise NotImplementedError(
             'freq_block / scratch_dir on an unrestricted reference: the '
             'blocked space-time path is built for one spin; run it unblocked')
-    if isinstance(factors, SlicedFactors):
+    if is_sliced(factors):
         raise NotImplementedError(
             'sliced factors on an unrestricted reference: each spin projects '
             'the AO collocation on its own orbitals, which the sliced solve '

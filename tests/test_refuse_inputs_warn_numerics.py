@@ -52,5 +52,5 @@ def test_a_converged_relaxation_carries_the_flag():
     mol = gto.M(atom=STRETCHED_WATER, basis='sto-3g', verbose=0)
     with warnings.catch_warnings():
         warnings.simplefilter('error', UnconvergedRelaxation)
-        _, mf = relax_ground_state(mol, tight_rhf, engine='cartesian')
+        _, mf = relax_ground_state(mol, tight_rhf, engine='cartesian', numerics=Numerics())
     assert mf.relaxation['relaxation_converged'] is True

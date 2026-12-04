@@ -58,7 +58,7 @@ def test_a_stored_identity_other_than_the_runs_is_refused_naming_both():
 def spec(level):
     return SurfaceSpec(GroundState('rpa', 'hf'), chi0='space-time',
                        residues='sop', factorization='isdf',
-                       qp_states=QPStates('frontier'),
+                       qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': level}))
 
 

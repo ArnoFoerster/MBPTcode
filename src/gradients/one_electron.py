@@ -27,19 +27,23 @@ def one_electron_gradient(mf):
     return grad
 
 
-def one_electron_skeleton(mol, mf, gamma_ao_list, M_ao_list):
+def one_electron_skeleton(mol, mf, gamma_ao_list, M_ao_list, atoms=None):
     """sum_ab gamma_ab dh_ab/dR_A + sum_ab M_ab dS_ab/dR_A for every target.
 
     dh carries every external potential of `mf`'s Hamiltonian, point charges
     included, through the gradient object its mean-field force reads
     (`one_electron_gradient`): `mf.Gradients()` of an ISDF
     mean field wrapped after its gradient was attached is the gas phase's.
+
+    atoms: the atoms evaluated, every atom for None; the others' rows stay
+    zero (`skeleton_tiles.one_electron_skeleton_split` deals them over the
+    ranks).
     """
     hgen = one_electron_gradient(mf).hcore_generator(mol)
     s1 = -mol.intor('int1e_ipovlp', comp=3)
     aoslices = mol.aoslice_by_atom()
     out = np.zeros((len(gamma_ao_list), mol.natm, 3))
-    for iatm in range(mol.natm):
+    for iatm in (range(mol.natm) if atoms is None else atoms):
         p0, p1 = aoslices[iatm, 2:]
         dh_all = hgen(iatm)
         for xyz in range(3):

@@ -13,7 +13,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from src.Base.geometry.body_frame import BodyFrame
 from src.Base.geometry.geometry import grid_key
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import AUX_METRIC_ROOT_FLOOR
 from src.Base.factorization.shell_runs import functions_to_atoms
 from src.Base.factorization.separable_ri import (FRAME_DECAY, atomic_frames,
@@ -278,9 +280,25 @@ def mean_field_point_chain(with_df, mol, pts_local, owner):
     """The `PointChain` of an ISDF-K mean field's points: the covariant
     frames of `mol`, turning with each atom's environment, or the frames its
     fit was placed on inside `isdf_jk.frozen_frames`, turned by their body
-    frame alone."""
+    frame alone.
+
+    Covariant frames with a degenerate atom (a linear molecule, a symmetric
+    top) have no derivative there: a distortion picks the undetermined axes
+    discontinuously. The chain is then the one of these same frames frozen at
+    this geometry, the convention every surface places its other geometries
+    on (`isdf_jk.FrozenFrames`): its energy here is this mean field's, and
+    the force is its derivative. Flagged 'isdf_frames_frozen_here'."""
     frozen = getattr(with_df, 'frozen_frames', None)
     if frozen is None:
-        return PointChain(pts_local, owner, atomic_frames(mol)[0], True)
+        frames, degenerate = atomic_frames(mol)
+        if not degenerate.any():
+            return PointChain(pts_local, owner, frames, True)
+        flag('isdf_frames_frozen_here',
+             f'atom(s) {np.flatnonzero(degenerate).tolist()} of this ISDF-K '
+             f'mean field have a degenerate covariant frame, which has no '
+             f'derivative; its force is taken on these frames frozen at this '
+             f'geometry, turned with the molecule', RuntimeWarning)
+        return PointChain(pts_local, owner, frames, False,
+                          body=BodyFrame(mol.atom_coords()))
     return PointChain(pts_local, owner, frozen.frames, False,
                       body=frozen.body)

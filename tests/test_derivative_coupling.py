@@ -223,7 +223,7 @@ def test_configuration_term_z_vector_matches_displaced_solves(chain):
     virtuals and is exactly what the symmetric-gauge form throws away.
     """
     mol, mf = chain.mean_field()
-    solution = chain.forward(mol, mf)[1]
+    solution = chain.follower.forward(mol, mf)[1]
     xn, yn, nocc = solution.x, solution.y, chain.nocc
     goo, gvv = state_to_state_density(nocc, xn[:, 0], yn[:, 0],
                                       xn[:, 1], yn[:, 1])
@@ -277,7 +277,7 @@ def test_the_shared_forward_is_the_forward_before_the_casida_step(chain):
     one fold per element, so the tape is kept (`release_tape=False`).
     """
     mol, mf = chain.mean_field()
-    full, solution = chain.forward(mol, mf)
+    full, solution = chain.follower.forward(mol, mf)
     kern = chain.shared_forward(mol, mf)
     # built again, not read back: the factors, eps, eps^QP, W and mu to a
     # few ulp (the quasiparticle roots are solved a second time)
@@ -368,7 +368,7 @@ def test_translational_sum_rule(chain):
     coupling, a different object.
     """
     mol, mf = chain.mean_field()
-    solution = chain.forward(mol, mf)[1]
+    solution = chain.follower.forward(mol, mf)[1]
     ref = translational_sum(mol, mf.mo_coeff, chain.nocc, solution.x,
                             solution.y, states=(0, 1, 2))
     for n in (0, 1, 2):

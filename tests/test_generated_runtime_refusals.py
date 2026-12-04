@@ -106,11 +106,6 @@ def test_nondyson_restricted_refuses_df_above_adc3_and_order6():
         NonDysonRestricted(_Dense(), 'IP').raw_series(6)
 
 
-def test_matrix_free_routes_refuse_a_dense_threshold():
-    with pytest.raises(ValueError, match='matrix-free'):
-        _toy_restricted(pdaggerq=True, level='adc3').solve(threshold=100)
-
-
 def test_a_missing_generated_module_names_its_producer():
     with pytest.raises(ImportError, match='GenerateRuntime'):
         generated('adc9_no_such_blocks')

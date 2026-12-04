@@ -22,6 +22,7 @@ from pyscf import gto, scf, adc
 
 from src.SingleReference.ADC.eeADC import ee_utils
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
+from src.Base.numerics.numerics import Numerics
 
 RADICALS = [('O 0 0 0; H 0 0 0.97', 1, 'OH'),
             ('N 0 0 0; H 0 0 1.04; H 1.0 0 -0.3', 1, 'NH2')]
@@ -40,8 +41,8 @@ def test_uhf_reproduces_rhf_on_closed_shell(atom, level):
     # of one state rather than four states.
     kw = dict(level=level, nroots=4, route='spinorbital', matrix_free=False,
               ms_sector=0)
-    er = np.sort(solve_ee_adc(r, **kw)[0])
-    eu = np.sort(solve_ee_adc(u, **kw)[0])
+    er = np.sort(solve_ee_adc(r, **kw, numerics=Numerics())[0])
+    eu = np.sort(solve_ee_adc(u, **kw, numerics=Numerics())[0])
     # tolerance is set by the two SCF solutions, which agree in energy to
     # 1e-8 but whose orbitals differ by ~1e-6
     assert np.abs(er - eu).max() < 1e-5
@@ -57,7 +58,7 @@ def test_open_shell_matches_pyscf_uadc(atom, spin, label, level, method):
     a = adc.ADC(mf); a.method = method; a.method_type = 'ee'; a.verbose = 0
     ref = np.sort(np.array(a.kernel(nroots=4)[0]))
     e = np.sort(solve_ee_adc(mf, level=level, nroots=8, route='spinorbital',
-                             matrix_free=False)[0])
+                             matrix_free=False, numerics=Numerics())[0])
     for r in ref:
         assert np.abs(e - r).min() < 1e-8, (label, level, r)
 
@@ -90,8 +91,8 @@ def test_ms_sector_removes_spurious_near_zero_roots(atom, spin, label):
     mol = gto.M(atom=atom, basis='sto-3g', spin=spin, verbose=0)
     mf = scf.UHF(mol).run()
     kw = dict(level='adc2', nroots=8, route='spinorbital', matrix_free=False)
-    restricted = np.sort(solve_ee_adc(mf, **kw)[0])
-    full = np.sort(solve_ee_adc(mf, ms_sector=None, **kw)[0])
+    restricted = np.sort(solve_ee_adc(mf, **kw, numerics=Numerics())[0])
+    full = np.sort(solve_ee_adc(mf, ms_sector=None, **kw, numerics=Numerics())[0])
     assert (np.abs(full) < 1e-2).sum() > (np.abs(restricted) < 1e-2).sum()
 
 
@@ -116,7 +117,7 @@ def test_spinfree_route_refuses_uhf():
     mol = gto.M(atom=RADICALS[0][0], basis='sto-3g', spin=1, verbose=0)
     mf = scf.UHF(mol).run()
     with pytest.raises(ValueError):
-        solve_ee_adc(mf, level='adc2', nroots=1, route='spinfree')
+        solve_ee_adc(mf, level='adc2', nroots=1, route='spinfree', numerics=Numerics())
     with pytest.raises(ValueError):
         solve_ee_adc(mf, level='adc2', nroots=1, route='spinorbital',
-                     spin='singlet')
+                     spin='singlet', numerics=Numerics())

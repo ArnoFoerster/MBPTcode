@@ -60,14 +60,46 @@ the couplings and the elements come from the same Casida vectors: one
 
 One evaluation serves every mode: the shared forward pass, one reverse pass
 and one Z-vector per coupling pair (T1-T2, S1-S2).
+
+THE COMPLETE DERIVATIVE (direct='complete', Tamm-Dancoff). Eq. (1) with
+every state and D is the element's own nuclear derivative, which is built
+directly, V^eta = X_S^T M^eta X_T = sum_pq G_pq h^eta_pq
+(`spin_orbit.element_weight`, `element_rhs`):
+
+    dV/dR = (dX_S/dR) . b_S + (dX_T/dR) . b_T                  amplitudes
+          + sum_pq W_pq U_pq                                  orbitals
+          + sum_mn (C G C^T)_mn dh_mn/dR |_(density fixed)     operator
+
+b = dV/dX at a fixed operator. The amplitude terms are each root's response
+folded through its chain (`gradients.gwbse.element_derivative`, asked of
+the evaluation with `element_requests`): the roots the solve holds, inverted
+spectrally ('held': the amplitude part of Eq. (1) summed over all of them),
+and the rest of the space by conjugate gradients ('rest'). The orbital term
+takes W = h G^T + h^T G plus the density the two-electron term is built at
+(`spin_orbit_mean_field.mean_field_adjoint`, 4 C^T A C on the occupied
+columns), U the canonical motion of the mean field's coefficients
+(`orbital_coupling.rotation_contraction`, two Z-vectors). The operator term
+is a Richardson difference of the AO operator at the fixed density, its
+one- and two-electron terms apart on the steps the run's numerics names
+(`spin_orbit.richardson_operator_derivative`): the one piece that is not
+analytic, its steps and their measured floors recorded (the X2C one-electron
+term 3e-5 of itself at 0.04 Bohr, its decoupling's noise; the others 2e-9).
+The parts are kept apart (COMPLETE_PARTS), and their sum is 'dv_cart'. Full BSE is refused: its amplitude response needs the
+(A, B) pair.
 """
 import numpy as np
 from scipy.special import k0e
 
 from src.Base.numerics.constants import BOLTZMANN_HARTREE_PER_KELVIN
 from src.Base.orbital_spaces import occupied_count
+from src.Base.pyscf.spin_orbit_mean_field import mean_field_adjoint
+from src.gradients.gwbse.element_derivative import ElementRequest
+from src.gradients.orbital_coupling import rotation_contraction
 from src.gradients.surface import require
-from src.properties.spin_orbit import soc_vectors
+from src.properties.spin_orbit import (SOC_PREFACTOR, declared_operator, element_rhs,
+                                       element_weight,
+                                       richardson_operator_derivative,
+                                       soc_operator_mo, soc_vectors)
 from src.properties.franck_condon import bose, require_vibrational_modes
 from src.properties.vibronic import project_coupling
 from src.SingleReference.LinearResponse.linear_response import (
@@ -226,9 +258,126 @@ def condon_element(ev, h_mo, singlet, triplet):
     return float(np.linalg.norm(v0)), v0
 
 
+#: The parts of the complete derivative, in the order they are summed: the
+#: amplitude responses (the held roots, the rest of the space), the orbitals,
+#: and the operator's one- and two-electron terms.
+COMPLETE_PARTS = ('held', 'rest', 'orbital', 'operator_one_electron',
+                  'operator_two_electron')
+
+
+def element_label(singlet, triplet, side, eta):
+    """The `StateEvaluation.element_response` label of one amplitude
+    response of <singlet|H_SO^eta|triplet>: side 'singlet' or 'triplet'."""
+    return ('soc_element', singlet, triplet, side, int(eta))
+
+
+def element_requests(operator, pairs, below_gap='undefined'):
+    """The `StateManifold.evaluate(elements=)` callable of the complete
+    derivative of each (singlet, triplet) of `pairs` (module docstring):
+    at the evaluation, the declared operator (`spin_orbit.declared_operator`
+    keywords) in its orbitals and, per pair, component and root, the
+    element's derivative with respect to that root's amplitudes."""
+    pairs = tuple(tuple(p) for p in pairs)
+
+    def requests(ev):
+        h_mo = soc_operator_mo(ev.mf, ev.mol, **operator)
+        nocc = occupied_count(ev.mf)
+        out = []
+        for singlet, triplet in pairs:
+            (xs, ys), (xt, yt) = _condon(ev, h_mo, singlet, triplet)[1:]
+            _require_tda(ys, yt)
+            b_s, b_t = element_rhs(h_mo, nocc, xs, xt)
+            for eta in range(3):
+                out.append(ElementRequest(
+                    element_label(singlet, triplet, 'singlet', eta), singlet,
+                    b_s[eta], below_gap))
+                out.append(ElementRequest(
+                    element_label(singlet, triplet, 'triplet', eta), triplet,
+                    b_t[eta], below_gap))
+        return out
+    return requests
+
+
+def _require_tda(*ys):
+    if any(np.any(np.asarray(y)) for y in ys):
+        raise ValueError("direct='complete' is the Tamm-Dancoff element's "
+                         "derivative; these roots carry Y (full BSE), whose "
+                         "amplitude response needs the (A, B) pair")
+
+
+def complete_derivatives(ev, pairs, numerics):
+    """{(singlet, triplet): out} the complete derivative of each element of
+    `pairs` off ONE evaluation that folded `element_requests(operator,
+    pairs)` (module docstring), the operator the run's `numerics` declares
+    (`spin_orbit.declared_operator`) and its difference's steps, one
+    operator difference for all of them.
+
+    out: 'dv_cart' (natm, 3, 3) the sum of 'parts' {COMPLETE_PARTS: (natm,
+    3, 3)}, 'v0_vector' (3,), 'response' {(side, eta): the response's info},
+    'undefined' (a held root within COUPLING_GAP_MIN: every part NaN),
+    'operator_numerics' the operator difference's record (per term: the
+    operator, the step, the Richardson pair and its floor)."""
+    operator = declared_operator(numerics)
+    pairs = tuple(tuple(p) for p in pairs)
+    mol, mf = ev.mol, ev.mf
+    nocc = occupied_count(mf)
+    c = np.asarray(mf.mo_coeff, float)
+    dm = mf.make_rdm1()
+    h_mo = soc_operator_mo(mf, mol, **operator)
+    weights, held = [], {}
+    for singlet, triplet in pairs:
+        v0, (xs, ys), (xt, yt) = _condon(ev, h_mo, singlet, triplet)
+        _require_tda(ys, yt)
+        g = element_weight(nocc, xs, xt)
+        weights.append(c @ g @ c.T)
+        held[(singlet, triplet)] = (v0, g)
+    op, op_numerics = richardson_operator_derivative(mol, dm, weights, operator,
+                                                     numerics)
+    out = {}
+    for i, (singlet, triplet) in enumerate(pairs):
+        v0, g = held[(singlet, triplet)]
+        parts = {k: np.zeros((mol.natm, 3, 3)) for k in COMPLETE_PARTS}
+        response, undefined = {}, False
+        for eta in range(3):
+            for side in ('singlet', 'triplet'):
+                label = element_label(singlet, triplet, side, eta)
+                if label not in ev.element_response:
+                    raise ValueError(
+                        f'the evaluation folded no response {label!r}: '
+                        f'evaluate it with elements=element_requests('
+                        f'operator, {pairs!r})')
+                got = ev.element_response[label]
+                parts['held'][..., eta] += got['held']
+                parts['rest'][..., eta] += got['rest']
+                response[(side, eta)] = got['info']
+                undefined |= bool(got['info']['undefined'])
+        a_adj = (None if operator['two_electron'] is None else
+                 SOC_PREFACTOR * mean_field_adjoint(
+                     mol, weights[i], operator['two_electron'],
+                     auxbasis=operator['auxbasis']))
+        for eta in range(3):
+            h = h_mo[eta]
+            w = h @ g.T + h.T @ g
+            if a_adj is not None:
+                w[:, :nocc] += 4.0 * (c.T @ a_adj[eta] @ c)[:, :nocc]
+            parts['orbital'][..., eta] = rotation_contraction(mol, mf, nocc, w,
+                                                              ev.numerics)
+        for term in ('one_electron', 'two_electron'):
+            if op[term] is not None:
+                parts[f'operator_{term}'] = op[term][i]
+        if undefined:
+            parts = {k: np.full_like(v, np.nan) for k, v in parts.items()}
+        out[(singlet, triplet)] = {
+            'dv_cart': sum(parts[k] for k in COMPLETE_PARTS), 'parts': parts,
+            'v0_vector': v0, 'response': response, 'undefined': undefined,
+            'operator_numerics': op_numerics}
+    return out
+
+
 def spin_vibronic_coupling(ev, h_mo, singlet, triplet, singlet_paths=(),
                            triplet_paths=(), modes=None, masses=None,
-                           omega=None, rotation=None, direct=None):
+                           omega=None, rotation=None, direct=None,
+                           below_gap='refuse', numerics=None, complete=None):
     """Condon element and its second-order derivative off ONE evaluation.
 
         man = StateManifold(chain, states=(S1, S2, T1, T2))
@@ -242,7 +391,12 @@ def spin_vibronic_coupling(ev, h_mo, singlet, triplet, singlet_paths=(),
     with S1 = ('singlet', 0) etc. `singlet_paths`/`triplet_paths` are the
     intermediate states of Eq. (1) as keys of `ev`; each needs its pair with
     `singlet`/`triplet` in `ev.interstate`. `direct` is the optional remainder
-    D, (natm, 3, 3), in the frame of `ev`.
+    D, (natm, 3, 3), in the frame of `ev`, or 'complete': 'dv_cart' is then
+    the element's complete derivative (module docstring), read off `ev`'s
+    folded responses with the run's `numerics` and `complete`
+    (`complete_derivatives` of this pair, computed here where None), with
+    'parts' its parts (COMPLETE_PARTS), 'operator_numerics' and 'model'
+    'complete'; the paths are kept as the record's breakdown, not summed.
 
     Returns a dict: 'v0' |V(S, T)| and 'v0_vector', 'dv_cart' (natm, 3, 3),
     'paths' {label: (natm, 3, 3)} per intermediate state, 'couplings'
@@ -251,6 +405,11 @@ def spin_vibronic_coupling(ev, h_mo, singlet, triplet, singlet_paths=(),
     warned about and carried on; empty when clean), and
     with modes, masses and omega given, 'dv_dq' (nmode,) and 'dv_dq_vector'
     (nmode, 3), plus 'dv_dq_paths' {label: (nmode,)}.
+
+    below_gap: a path state closer to its state than COUPLING_GAP_MIN is
+    refused ('refuse'), or its coupling is NaN and flagged ('undefined',
+    `coupling_gap.gap_rule`), and so are the path's and the total
+    derivative built on it; 'undefined' {label: True} names those paths.
     """
     coupling = require(ev, 'coupling', 'spin_vibronic_coupling')
     nocc = occupied_count(ev.mf)
@@ -260,13 +419,13 @@ def spin_vibronic_coupling(ev, h_mo, singlet, triplet, singlet_paths=(),
     for key in triplet_paths:
         _, xn, yn, _ = _root(ev, key)
         v_t[key] = soc_vectors(h_mo, nocc, (xs, ys), (xn, yn))
-        d_t[key], diags = coupling(key, triplet)
+        d_t[key], diags = coupling(key, triplet, below_gap=below_gap)
         merge_scf_flags(scf, diags.get('scf_flags'))
         labels[key] = f'{key[0]}{key[1] + 1}'
     for key in singlet_paths:
         _, xm, ym, _ = _root(ev, key)
         v_s[key] = soc_vectors(h_mo, nocc, (xm, ym), (xt, yt))
-        d_s[key], diags = coupling(key, singlet)
+        d_s[key], diags = coupling(key, singlet, below_gap=below_gap)
         merge_scf_flags(scf, diags.get('scf_flags'))
         labels[key] = f'{key[0]}{key[1] + 1}'
     paths = {}
@@ -276,12 +435,29 @@ def spin_vibronic_coupling(ev, h_mo, singlet, triplet, singlet_paths=(),
     for key in v_s:
         paths[labels[key]] = second_order_derivative({key: v_s[key]}, {},
                                                      {key: d_s[key]}, {})
-    dv = second_order_derivative(v_s, v_t, d_s, d_t, direct)
+    extra = {}
+    if isinstance(direct, str):
+        if direct != 'complete':
+            raise ValueError(f"direct={direct!r}: an array D, None or 'complete'")
+        if complete is None:
+            if numerics is None:
+                raise ValueError("direct='complete' needs the run's numerics "
+                                 "(its operator and the operator's steps)")
+            complete = complete_derivatives(ev, ((singlet, triplet),), numerics)
+        got = complete[(singlet, triplet)]
+        dv = got['dv_cart']
+        extra = {'parts': got['parts'], 'operator_numerics': got['operator_numerics'],
+                 'response': got['response'], 'model': 'complete'}
+    else:
+        dv = second_order_derivative(v_s, v_t, d_s, d_t, direct)
+        extra = {'model': 'paths' if direct is None else 'paths + D'}
     out = {'v0': float(np.linalg.norm(v0)), 'v0_vector': v0, 'dv_cart': dv,
-           'paths': paths,
+           'paths': paths, **extra,
            'couplings': {labels[k]: v for k, v in {**d_s, **d_t}.items()},
            'soc': {labels[k]: v for k, v in {**v_s, **v_t}.items()},
-           'scf_flags': scf}
+           'scf_flags': scf,
+           'undefined': {labels[k]: True for k, v in {**d_s, **d_t}.items()
+                         if not np.isfinite(v).all()}}
     if modes is not None:
         out['dv_dq_vector'], out['dv_dq'] = mode_derivatives(
             dv, modes, masses, omega, rotation)

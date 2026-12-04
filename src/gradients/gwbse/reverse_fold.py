@@ -8,15 +8,19 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from src.Base.factorization.sliced_factors import GridTileRows
 from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
 from src.Base.utils.parallel.mpi_grid import current_comm
+from src.environments.environment import dresses_interaction
+from src.gradients.mean_field_response import SummedMultiplier
 from src.gradients.gwbse.bse_isdf import screening_backward
+from src.gradients.gwbse.bse_df import df_screening_backward
+from src.gradients.gwbse.qp_factors import is_density_fitted
 from src.gradients.gwbse.reaction_field_adjoint import (
     added_reaction_field_adjoint, offdiagonal_reaction_field_seeds,
     reaction_field_backward)
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint
 from src.gradients.rpa.space_time_adjoint import chi0_backward, chi0_backward_rows
+from src.Base.factorization.factor_storage import as_tiles, is_tiled
 
 
 @dataclass(eq=False)
@@ -38,6 +42,8 @@ class ReverseState:
     seed_set: np.ndarray
     pairs: tuple
     h_bar: object = None
+    seed_roots: np.ndarray = None
+    seed_outside: np.ndarray = None
     qp_out: dict = None
     split: object = None
     d_w: object = None
@@ -85,9 +91,7 @@ class ReversePass:
     def as_rows(a, block):
         """`a` as `GridTileRows` in tiles of `block`: a whole array cut to
         this rank's tiles, verbatim, and tiles handed back as they are."""
-        if isinstance(a, GridTileRows):
-            return a
-        return GridTileRows.from_whole(np.asarray(a), block, current_comm())
+        return as_tiles(a, block, current_comm())
 
     def fold_to_nuclei(self, shared, eqp_bar, x_bar, d_bar, w_bar,
                        release_tape=True, h_bar=None):
@@ -125,6 +129,19 @@ class ReversePass:
                           release_tape=True, h_bar=None):
         """The `ReverseState` of `fold_to_nuclei` at its integrals: the
         quasiparticle, screening and reaction-field stages folded."""
+        switched = None if shared.qp_h is None else shared.qp_h.switch
+        if switched is not None and switched.blend is not None:
+            # the inside-scissor members' shared shifts move with s
+            eqp_bar = (np.asarray(eqp_bar, float)
+                       + switched.blend.seeds(np.asarray(eqp_bar, float)))
+        if switched is not None and h_bar is not None:
+            # the switched elements are s times the window's: their adjoint
+            # is h_bar scaled, and s moves with the units' energies, a seed
+            # on a lone root's eps^QP and on a group's H (`qp_switch`)
+            h_bar, m = switched.seeds(h_bar)
+            eqp_bar = np.asarray(eqp_bar, float) + np.diag(m)
+            np.fill_diagonal(m, 0.0)
+            h_bar = h_bar + m
         st = self._fold_seeds(shared, eqp_bar, x_bar, d_bar, h_bar)
         self._fold_quasiparticle(shared, st, eqp_bar, release_tape)
         self._fold_screening(shared, st, w_bar)
@@ -157,16 +174,27 @@ class ReversePass:
         seed_set, eps_direct = self.chain.quasiparticles.block_seeds(eqp_bar)
         eps_bar += eps_direct
         pairs = ()
+        roots = outside = None
         if qp_h is not None:
             # a group's members are H's diagonal, not their own roots
-            grouped, eps_h, pairs, lam = self.chain.quasiparticles.qp_hamiltonian_backward(
-                qp_h, h_bar, eqp_bar, eps)
+            grouped, eps_h, pairs, lam, roots, outside = (
+                self.chain.quasiparticles.qp_hamiltonian_backward(
+                    qp_h, h_bar, eqp_bar, eps))
             seed_set[grouped] = 0.0
             eps_bar += eps_h
         return ReverseState(
             xc=xc, block=block, x_bar=x_bar, d_bar=d_bar, d_sigma=d_sigma,
             d_bar_bare=d_bar_bare, eps_bar=eps_bar, mask=mask, lam=lam,
-            qp_h=qp_h, seed_set=seed_set, pairs=pairs, h_bar=h_bar)
+            qp_h=qp_h, seed_set=seed_set, pairs=pairs, h_bar=h_bar,
+            seed_roots=roots, seed_outside=outside)
+
+    @staticmethod
+    def root_seeds(st):
+        """The seeds on the set's roots: the BSE diagonal's, and the
+        off-diagonal window's on the lone orbitals' roots (`seed_roots`),
+        which ride the root's Z but not the reaction field added after."""
+        return (st.seed_set if st.seed_roots is None
+                else st.seed_set + st.seed_roots)
 
     def _fold_quasiparticle(self, shared, st, eqp_bar, release_tape):
         """The set's proj(tau) sweep and the seed outside it, added into the
@@ -178,7 +206,7 @@ class ReversePass:
             if st.xc is None:
                 st.xc = self.chain.xc_correction(mf, self.chain.resolved.qp_set, shift)
             (_, e_qp, x_qp, d_qp), st.qp_out = self.chain.quasiparticles.qp_set_solve(
-                x_mo, st.d_sigma, eps, mu, st.xc, st.seed_set,
+                x_mo, st.d_sigma, eps, mu, st.xc, self.root_seeds(st),
                 tape=qp_tape, rows_block=st.block, pairs=st.pairs)
         # read once: its proj(tau) rows and slices are not held through
         # the rest of the reverse pass unless another reverse follows
@@ -190,13 +218,20 @@ class ReversePass:
         # Outside the set eps^QP_p is eps_p, or eps_p plus a FROZEN
         # tier scissor: a constant either way, so the seed passes straight
         # to the mean-field eigenvalue and the shift adds no term of its own.
-        st.eps_bar[st.mask] += eqp_bar[st.mask]
+        # The off-diagonal window's seed on the scissored energies rides
+        # with it (`seed_outside`), never with the reaction field.
+        outside = (eqp_bar if st.seed_outside is None
+                   else eqp_bar + st.seed_outside)
+        st.eps_bar[st.mask] += outside[st.mask]
         # a curve's Delta(eps_p) moves with eps_p: its slope rides too
         for idx, _, slope in self.chain.quasiparticles.curve_at(eps):
-            st.eps_bar[idx] += eqp_bar[idx] * slope
+            st.eps_bar[idx] += outside[idx] * slope
         st.x_bar += x_qp
-        # Sigma screened with the BARE factor, so its adjoint lands there
-        if d_bare is None:
+        # Sigma screened with the BARE factor, so its adjoint lands there;
+        # the density-fitted factor has no second one (d_qp None)
+        if d_qp is None:
+            pass
+        elif d_bare is None:
             st.d_bar += d_qp
         else:
             st.d_bar_bare += d_qp
@@ -225,6 +260,11 @@ class ReversePass:
             chi0_bar = screening_backward(w_aux, w_bar)
             if shift is not None:
                 st.chi0_bar = chi0_bar
+            elif is_density_fitted(x_mo):
+                e2, x2 = df_screening_backward(w_aux, w_bar, x_mo.B, eps,
+                                               self.chain.nocc,
+                                               self.chain.static_grid)
+                d2 = None
             elif st.block is None:
                 e2, x2, d2 = chi0_backward(chi0_bar[None, :, :], x_mo, d_w,
                                            eps, self.chain.nocc, self.chain.w_grid)
@@ -235,7 +275,8 @@ class ReversePass:
         if shift is None:
             st.eps_bar = st.eps_bar + e2
             st.x_bar += x2
-            d_bar_w += d2
+            if d2 is not None:
+                d_bar_w += d2
             del x2, d2
         st.split, st.d_w, st.d_bar_w, st.t_bar = split, d_w, d_bar_w, t_bar
 
@@ -249,7 +290,7 @@ class ReversePass:
         # Z PER STATE, as on the single-quasiparticle path: each orbital in
         # the set has its own pole strength and its own correction, so one
         # shared factor would be as wrong as none.
-        w_corr[self.chain.resolved.qp_set] = st.qp_out['z'] * st.seed_set
+        w_corr[self.chain.resolved.qp_set] = st.qp_out['z'] * self.root_seeds(st)
         if lam is not None:
             # inside a group the static term is e0's, at Lambda's weight
             for g in qp_h.groups:
@@ -289,6 +330,21 @@ class ReversePass:
                         bare_chi0_bar=seeds[1]))
         st.w_corr = w_corr
 
+    def _fock_partial(self, st):
+        """The adjoint on the Kohn-Sham Fock matrix: the orbital energies'
+        (st.eps_bar), and where the multiplier solve holds pairs
+        (`interstate_gradient_of`'s `held`) a held pair's off-diagonal one,
+        a group's Lambda there. A held pair takes no canonical rotation, so
+        its Fock element is not held at zero, and Lambda, the adjoint on the
+        group's e0 = F + Sigma_x - v_xc, is the adjoint on it; a canonical
+        pair's element stays zero and takes none."""
+        free = getattr(self.chain, '_multiplier_free', None)
+        if free is None or st.lam is None:
+            return st.eps_bar
+        held = ~np.asarray(free, bool)
+        np.fill_diagonal(held, False)
+        return np.diag(st.eps_bar) + np.where(held, st.lam, 0.0)
+
     def _fold_integrals(self, shared, st):
         """The integrals' and the fit's adjoint into the nuclei, with the
         gauge adjoints of a split continuum."""
@@ -313,12 +369,29 @@ class ReversePass:
             if lam is not None and self.chain.is_ks:
                 static = np.diag(st.w_corr) + lam - np.diag(np.diag(lam))
             y_xc, g_xc = self.chain.xc_chain(mf, static, pending=pending)
-            grad, diags = self.chain.nuclear_gradient(mol, mf, auxmol, crd, x_mo,
-                                                st.eps_bar, st.x_bar, d_bar,
-                                                y_extra=y_xc, g_extra=g_xc,
-                                                d_bar_bare=st.d_bar_bare,
-                                                root_bar=root_bar,
-                                                gauges=gauges)
+            fock, x_bar = self._fock_partial(st), st.x_bar
+            riding = getattr(self.chain, '_riding', None)
+            d_bar_bare = st.d_bar_bare
+            if riding is not None:
+                fock, x_bar, d_bar, d_bar_bare, y_xc = riding_sums(
+                    riding, x_mo, fock, x_bar, d_bar, d_bar_bare, y_xc,
+                    split, root_bar,
+                    dresses_interaction(self.chain.environment_at(mol),
+                                        auxmol))
+            held = getattr(self.chain, '_held_multiplier', None)
+            if (riding is not None and held is not None
+                    and riding.multiplier is not None):
+                # both relaxed densities solved their parts: their sum
+                # serves the summed right-hand side (`SummedMultiplier`)
+                self.chain._held_multiplier = SummedMultiplier(
+                    (held, riding.multiplier), self.chain.nocc)
+            try:
+                grad, diags = self.chain.nuclear_gradient(
+                    mol, mf, auxmol, crd, x_mo, fock, x_bar, d_bar,
+                    y_extra=y_xc, g_extra=g_xc, d_bar_bare=d_bar_bare,
+                    root_bar=root_bar, gauges=gauges)
+            finally:
+                self.chain._held_multiplier = held
         return grad, dict(diags, **self.chain.conventions.outside_record())
 
     def root_gradient(self, shared, solution, root, release_tape=True):
@@ -354,15 +427,92 @@ class ReversePass:
         return dict(diags, omega=float(solution.omega[root]), root=int(root))
 
     def interstate_gradient_of(self, shared, solution, m, n,
-                               release_tape=True):
+                               release_tape=True, held=None):
         """(d<m|H|n>/dR, diagnostics) off one forward and its Casida
-        solution."""
+        solution.
+
+        held: (norb, norb) booleans, the orbital pairs whose rotation the
+        multiplier solve holds at zero (a derivative coupling's degenerate
+        pairs, `orbital_coupling.coupling_degenerate_pairs`, which its
+        configuration term holds too); None solves every pair."""
         with self.chain.phase('t_bse_backward'):
             seeds = self.chain.follower.casida_seeds(shared, solution, n, m)
             h_bar = self.chain.quasiparticles.one_body_seed(shared, solution, n, m)
-        grad, diags = self.fold_to_nuclei(shared, *seeds,
-                                          release_tape=release_tape,
-                                          h_bar=h_bar)
+        if held is not None:
+            self.chain._multiplier_free = ~np.asarray(held, bool)
+        try:
+            grad, diags = self.fold_to_nuclei(shared, *seeds,
+                                              release_tape=release_tape,
+                                              h_bar=h_bar)
+        finally:
+            self.chain._multiplier_free = None
         om = solution.omega
         return grad, dict(diags, omega_m=float(om[m]), omega_n=float(om[n]),
                           gap=float(om[n] - om[m]))
+
+
+def summed_adjoint(a, b):
+    """a + b of two adjoints on one grid array, either whole or in an
+    adjoint's grid tiles (`GridTileRows`, which adds a whole array's rows or
+    another of its layout in place); b None is a."""
+    if b is None:
+        return a
+    if a is None:
+        return b
+    if is_tiled(a):
+        a += b
+        return a
+    if is_tiled(b):
+        b += a
+        return b
+    return np.asarray(a) + np.asarray(b)
+
+
+def negated_adjoint(a):
+    """-a of an adjoint, whole or in grid tiles (`GridTileRows`, turned over
+    in place); None stays None."""
+    if a is None:
+        return None
+    if is_tiled(a):
+        a.rows *= -1.0
+        return a
+    return -np.asarray(a)
+
+
+def riding_sums(riding, x_mo, fock, x_bar, d_bar, d_bar_bare, y_extra,
+                split, root_bar, dressed):
+    """(Fock partial, X_bar, D_bar, bare D_bar, Y_extra) of a force's nuclear
+    assembly with another target's adjoints (`riding`, a `GroundAdjoints`)
+    added: its orbital-energy adjoint onto the Fock partial's diagonal, its
+    X adjoint onto this force's, its D adjoint onto the bare gauge's (this
+    force's D where it dresses nothing, its `d_bar_bare` where it dresses
+    the interaction), its orbital-rotation gradient onto Y_extra.
+
+    Only where the riding D is on the bare factor of the same fit: no
+    dressed interaction or fold there, the same X_mo (one factorization, one
+    mean field). A split continuum here (`split`, `root_bar`) dresses two
+    gauges and keeps the bare one, which takes the riding D."""
+    if (split is not None or root_bar is not None) and not dressed:
+        raise ValueError('a split continuum dresses the interaction')
+    if riding.root_bar is not None or riding.kernel_bar is not None:
+        raise ValueError('the riding adjoints carry the fold\'s bars on a '
+                         'dressed metric this force does not read')
+    if dresses_interaction(riding.environment, riding.auxmol):
+        raise ValueError('the riding adjoints are on a dressed gauge of '
+                         'their own')
+    if riding.x_mo is not x_mo and np.shape(riding.x_mo) != np.shape(x_mo):
+        raise ValueError('the riding adjoints are on other factors')
+    eps_g = np.asarray(riding.eps_bar, float)
+    fock = np.asarray(fock, float)
+    if fock.ndim == eps_g.ndim:
+        fock = fock + eps_g
+    elif fock.ndim == 2:
+        fock = fock + np.diag(eps_g)
+    else:
+        fock = np.diag(fock) + eps_g
+    if dressed:
+        d_bar_bare = summed_adjoint(d_bar_bare, riding.d_bar)
+    else:
+        d_bar = summed_adjoint(d_bar, riding.d_bar)
+    return (fock, summed_adjoint(x_bar, riding.x_bar), d_bar, d_bar_bare,
+            summed_adjoint(y_extra, riding.y_extra))

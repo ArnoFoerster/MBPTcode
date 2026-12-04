@@ -187,7 +187,8 @@ def serial():
     for xc in ('pbe0', 'lrc-wpbeh'):
         with distributed(None):
             mf = fresh('isdf', xc)
-            mf.kernel()
+            # the code's serial SCF (its scaled DIIS), not pyscf's own kernel
+            distributed_mean_field(mf)
         out[xc] = (grid_state(mf), mf.e_tot,
                    np.asarray(mf.mo_coeff).tobytes())
     return out

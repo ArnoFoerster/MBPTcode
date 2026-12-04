@@ -13,7 +13,7 @@ NH3/sto-3g (5 occ / 3 vir): smallest system with t3_2 AND t4_2 genuinely nonzero
 (asserted), so the split really replaces nonzero tensors
 (LiH/H2O zero t3_aaaaaa -> vacuous).
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_mp4_t2_3_amplitude.py
+Run:  python -u tests/test_mp4_t2_3_amplitude.py
 """
 import os
 import sys

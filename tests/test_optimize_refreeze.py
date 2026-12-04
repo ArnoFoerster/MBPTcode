@@ -335,7 +335,7 @@ def test_a_walk_resumes_in_a_later_pass(n2, monkeypatch):
     want_mol, want = _run('internal', SettlingHarmonicSurface(n2), n2,
                           refreeze=1, checkpoint=states.append)
     assert [p['pass'] for p in want['refreeze_passes']] == [1, 2, 3]
-    held = next(st for st in states if st['pass'] == 2)
+    held = next(st for st in states if st['pass'] == 2 and not st.get('rebuild'))
     got_mol, got = _run('internal', SettlingHarmonicSurface(n2), n2,
                         refreeze=1, resume=held)
     assert_same(got_mol.atom_coords(), want_mol.atom_coords(), unit='1',

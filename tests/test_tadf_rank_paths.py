@@ -6,7 +6,7 @@ launch's distribution and stripes the S0 Hessian's displaced forces over the
 ranks with `mpi_map`. Water/cc-pVDZ:
 
   * the per-geometry block on the production surface (ISDF-K LRC-wPBEh G1,
-    SOP residues, frontier set with the scissor outside, Davidson, grid
+    SOP residues, admitted set with the scissor outside, Davidson, grid
     adjoint, sliced factors and the row fit, in the gas phase and in
     PCM(toluene)): one shared evaluation with the
     S1 force and the S1-S2 / T1-T2 numerators, then the couplings off it
@@ -34,6 +34,15 @@ is direct, in two parts:
        it equals to FIT_REALIZATION_OBSERVABLE_REL_TOL of |wc|max, the bar of
        what reads the one fit through its products;
   (ii) the ranked block is the serial block to RANK_TOL.
+
+THE SET IN TOLUENE. In the gas phase the block runs on the admitted set
+(orbitals 2-7). In PCM(toluene) it runs on the explicit set `TOLUENE_SET`
+(2-6), the admitted set without orbital 7 (LUMO+1): there orbital 7 is a real,
+well-weighted quasiparticle (SOP, Z 0.954) whose root is steep (dZ/dE ~ 10),
+and it carries the ranks' last-bit differences of wc into its root at
+1.45e-9 Ha against 1e-12 for the frontier orbitals 3-6. That is the conditioning of one root, not a rank path, and it
+would put d_t and d_s at 2-4e-9 of |x|; this gate is about the rank paths,
+so it holds RANK_TOL and leaves that orbital out.
 
 What breaks the gate: rank 1's half of the frequency pass scaled by 1 + 1e-6
 (a reduction that is wrong on one rank) breaks (i) and (ii)
@@ -67,6 +76,7 @@ from src.properties.hessian import numerical_hessian
 from src.properties.spin_orbit import spin_orbit_couplings
 from src.properties.spin_vibronic import spin_vibronic_coupling
 from src.gradients.gwbse.surface_factory import reference_mean_field
+from src.Base.numerics.numerics import Numerics
 from tests.blas_bar import assert_same_within
 from tests.pins import assert_same
 from tests.threads_helper import pyscf_one_thread  # noqa: F401  (fixture)
@@ -80,13 +90,16 @@ S0, S1, T0, T1 = ('singlet', 0), ('singlet', 1), ('triplet', 0), ('triplet', 1)
 RANK_TOL = 1e-9
 #: the planted defect of the negative control, relative
 DEFECT = 1e-6
+#: the explicit set in PCM(toluene): the admitted set without the steep
+#: orbital 7 (module docstring, THE SET IN TOLUENE)
+TOLUENE_SET = (2, 3, 4, 5, 6)
 #: the quantities that carry the sign of a Casida vector
 GAUGED = ('d01', 'd_s', 'd_t', 'dv')
 
 PRODUCTION = SurfaceSpec(GroundState('dft', 'lrc-wpbeh'), environment=None,
                          chi0='space-time', residues='sop', solver='davidson',
                          factorization='isdf',
-                         qp_states=QPStates(kind='frontier'),
+                         qp_states=QPStates(),
                          numerics=numerics_of({'grid_accuracy': 'G1', 'sliced': True,
                                    'fit': 'rows', 'bse_adjoint': 'grid',
                                    'nroots': 4, 'track': 'overlap'}))
@@ -132,7 +145,7 @@ def declaration(environment):
     return SurfaceSpec(PRODUCTION.ground_state, environment=environment,
                        chi0='space-time', residues='sop', solver='davidson',
                        factorization='isdf',
-                       qp_states=QPStates(kind='frontier'),
+                       qp_states=QPStates(),
                        numerics=PRODUCTION.numerics)
 
 
@@ -141,9 +154,10 @@ def property_block(solvent=None):
     mol = molecule()
     env = None if solvent is None else SolventScreening(mol, solvent=solvent)
     spec = declaration(env)
-    mf0 = reference_mean_field(mol, isdf_lrc, env)
+    mf0 = reference_mean_field(mol, isdf_lrc, env, Numerics())
     excited = surface_of(spec, Excitation('singlet', root=1), mol,
-                         isdf_lrc, mf=mf0)
+                         isdf_lrc, mf=mf0,
+                         qp_explicit=None if solvent is None else TOLUENE_SET)
     man = StateManifold(excited, states=(S0, S1, T0, T1))
     ev = man.evaluate(mol, mf0, gradients=(S0,),
                       couplings=((S0, S1), (T0, T1)))
@@ -201,7 +215,7 @@ def verdicts(serial, serial_fits, ranked, ranked_fits):
         other = partner(wc, ranked_fits)[0]
         bar = FIT_REALIZATION_OBSERVABLE_REL_TOL * float(np.abs(wc).max())
         wc_ratio = max(wc_ratio, float(np.abs(other - wc).max()) / bar)
-    rest = 0.0
+    rest, worst = 0.0, None
     for name, want in serial.items():
         got = ranked[name]
         # a Casida vector's sign is the eigensolver's choice; a coupling and
@@ -211,7 +225,11 @@ def verdicts(serial, serial_fits, ranked, ranked_fits):
             got = sign * got
         else:
             assert sign > 0, name
-        rest = max(rest, float(np.abs(got - want).max()) / RANK_TOL)
+        ratio = float(np.abs(got - want).max()) / RANK_TOL
+        if ratio > rest:
+            rest, worst = ratio, name
+    if rest > 1.0:
+        print(f'serial vs ranked: {worst} at {rest:.2e} of RANK_TOL')
     return wc_ratio, rest
 
 

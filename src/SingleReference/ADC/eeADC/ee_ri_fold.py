@@ -209,10 +209,8 @@ def bare_factors(mol, mf, frozen=0, auxbasis=None, chunk=EE_RI_AUX_CHUNK, comm=N
             raise ValueError('the folded route is density-fitted: give an '
                              'auxbasis, or a DF mean field')
     else:
-        # decided on this rank: the build only asks comm for its place, and a
-        # choice taken from the spectrum splits ranks only within round-off of
-        # the cut (the tiled force refuses factors of another row count)
-        with_df = correlation_df(mol, auxbasis, mf.max_memory)
+        # every rank the same tensor, on rank 0's metric factor and choices
+        with_df = correlation_df(mol, auxbasis, mf.max_memory, comm)
     nocc = mol.nelectron // 2
     C = np.asarray(mf.mo_coeff)
     eps = np.asarray(mf.mo_energy, float)

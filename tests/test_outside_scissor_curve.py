@@ -18,14 +18,21 @@ eigenvalue, where a C1 interpolant's curvature jump made the surface itself
 C1 (a central difference O(h) there, the production walk gate's miss).
 """
 import copy
+import pathlib
+import warnings
 
 import numpy as np
 import pytest
 
 from src.Base.numerics.numerics import Numerics
-from src.Base.numerics.constants import HARTREE_TO_EV
-from src.SingleReference.GW.qp_states import (CurveOvershoots, OutsideCurve,
-                                              curve_sides, fit_outside_curve)
+from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_CORE_HA,
+                                         OUTSIDE_CURVE_OVERSHOOT_EV,
+                                         OUTSIDE_CURVE_TAIL_EV)
+from src.Base.numerical_flags import collecting
+from src.SingleReference.GW import qp_states
+from src.SingleReference.GW.qp_states import (CurveCrossesGap, CurveOvershoots,
+                                              OutsideCurve, curve_sides,
+                                              fit_outside_curve)
 from src.gradients.gwbse import qp_set
 from src.gradients.evaluation import GeometryCache
 from src.gradients.gwbse.excited_state import ExcitedStateChain
@@ -55,14 +62,17 @@ def curved(water):
     chain = ExcitedStateChain(
         mol, scf_factory, mf=mf,
         numerics=g1_numerics(mol, Numerics(qp={'outside_scissor': 'curve'})))
-    shared, solution = chain.forward(mol, mf)
+    shared, solution = chain.follower.forward(mol, mf)
     return chain, solution, shared
 
 
 # ------------------------------------------------------------- the curve alone
-def test_the_curve_starts_on_the_anchor_and_continues_its_tangent():
+def test_the_curve_starts_on_the_anchor_and_holds_past_its_knots():
     """Delta(eps_edge) is the edge's own correction; beyond the knots the
-    curve is the end tangent, so value and slope are continuous there."""
+    curve is the bounded tail y_end + s_end L tanh(u / L): value and slope
+    continuous at the outermost knots (the curvature in
+    test_the_curve_is_c2_at_every_knot), the slope decaying to zero and the
+    value within |s_end| L of the end knot's."""
     eps = np.array([-20.0, -10.0, -5.0, -1.0, 0.5, 2.0, 4.0, 8.0])
     ac = {5: 0.1, 6: 0.3, 7: 0.2}
     z = {5: 0.9, 6: 0.8, 7: 0.95}
@@ -71,24 +81,92 @@ def test_the_curve_starts_on_the_anchor_and_continues_its_tangent():
     assert [k[0] for k in curve.knots] == sorted(k[0] for k in curve.knots)
     delta, slope = curve(np.array([0.5, 8.0]))
     assert delta[0] == -0.05 and delta[1] == pytest.approx(0.2)
+    f = lambda e: curve(np.array([e]))[0][0]
     h = 1e-7
     for e in (0.5, 8.0):
-        lo, _ = curve(np.array([e - h]))
-        hi, _ = curve(np.array([e + h]))
-        assert (hi - lo)[0] / (2 * h) == pytest.approx(curve(np.array([e]))[1][0],
-                                                       rel=1e-5, abs=1e-9)
+        d = curve(np.array([e]))[1][0]
+        assert (f(e + h) - f(e - h)) / (2 * h) == pytest.approx(
+            d, rel=1e-5, abs=1e-9)
+    length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+    for end, out in ((0.5, -1.0), (8.0, 1.0)):
+        y_end, s_end = f(end), curve(np.array([end]))[1][0]
+        far = end + out * np.array([1.0, 10.0, 1000.0])
+        delta, slope = curve(far)
+        assert np.all(np.abs(delta - y_end) <= abs(s_end) * length * (1 + 1e-12))
+        assert delta[-1] == pytest.approx(y_end + out * s_end * length,
+                                          rel=1e-12, abs=1e-15)
+        assert abs(slope[-1]) < 1e-12 * max(abs(s_end), 1.0)
+
+
+#: Knots (eps, Delta) eV of the virtual curve that crossed the gap with the
+#: linear tail: benzene-TCNE gas, cc-pVTZ, PBE0, DF mean field, G0W0 D,
+#: admitted set, SOP, as the run logged them; window edge orbital 53 at quasiparticle
+#: energy -3.102 eV. The last pair, one probe each, ends on slope -2.9.
+BENZENE_TCNE_KNOTS_EV = (
+    (-4.818, 1.716), (-1.108, 1.83), (-0.322, 1.874), (1.396, 1.448),
+    (2.839, 1.391), (4.087, 1.166), (5.896, 1.604), (7.046, 1.603),
+    (8.744, 1.566), (9.413, 1.515), (10.743, 1.559), (11.993, 1.649),
+    (13.279, 1.637), (14.566, 1.646), (15.62, 1.757), (16.581, 1.634),
+    (17.984, 1.941), (19.406, 1.896), (20.494, 1.967), (21.598, 1.937),
+    (22.771, 1.955), (24.048, 2.08), (25.814, 2.073), (26.935, 2.031),
+    (28.107, 1.984), (29.48, 2.082), (30.659, 2.322), (31.902, 2.212),
+    (33.143, 2.589), (34.281, 2.233), (35.181, 2.4), (36.902, 2.732),
+    (38.206, 2.547), (41.165, 2.527), (42.117, 2.638), (44.777, 2.82),
+    (50.424, 2.899), (54.379, 3.663), (56.231, 3.842), (57.839, 3.916),
+    (60.021, 3.417), (62.451, 4.226), (64.636, 3.919), (65.501, 4.79),
+    (67.91, 4.082), (71.135, 4.967), (73.34, 4.972), (75.004, 4.961),
+    (76.68, 4.98), (77.917, 5.274), (79.224, 5.262), (80.283, 5.206),
+    (81.493, 4.925), (83.491, 5.266), (85.559, 5.051), (86.953, 4.977),
+    (89.924, 5.154), (92.474, 5.191), (97.474, 5.366), (104.098, 5.453),
+    (106.708, 5.265), (107.874, 6.175), (111.364, 5.161), (113.721, 5.232),
+    (121.033, 5.493), (122.925, 4.035), (123.54, 2.229))
+
+
+def test_one_noisy_end_pair_does_not_carry_past_the_knots():
+    """The benzene-TCNE curve: its members past 123.54 eV read the bounded
+    tail, within |s_end| L of the end knot's 2.229 eV (-0.97 eV at 430.583
+    eV), and the curve is not refused.
+
+    FAILS on the linear tail it replaces: the end slope -3.2 carried to
+    orbital 563 (eps 430.583 eV) read Delta -981.026 eV, quasiparticle
+    -550.443 eV, and CurveCrossesGap refused the run."""
+    knots = tuple((e / HARTREE_TO_EV, d / HARTREE_TO_EV)
+                  for e, d in BENZENE_TCNE_KNOTS_EV)
+    past = np.array([124.0, 150.0, 250.0, 350.0, 430.583]) / HARTREE_TO_EV
+    eps = np.concatenate([[knots[0][0]], past])
+    members = tuple(range(1, len(eps)))
+    curve = OutsideCurve('virtual', members, 0, knots)
+    x, y, fit = curve._spline()
+    s_end = float(fit.derivative()(x[-1]))
+    # the end pair's secant is -2.94, the natural spline's end slope -3.20
+    assert (y[-1] - y[-2]) / (x[-1] - x[-2]) == pytest.approx(-2.94, abs=0.01)
+    assert s_end == pytest.approx(-3.20, abs=0.01)
+    # the knots are the run's, rounded to meV as logged: its linear tail
+    # reads -981.4 eV here against the logged -981.026 eV
+    linear = y[-1] + s_end * (past[-1] - x[-1])
+    assert linear * HARTREE_TO_EV == pytest.approx(-981.026, abs=0.5)
+    edge_qp = -3.102 / HARTREE_TO_EV
+    qp_states.refuse_gap_crossing(curve, eps, edge_qp)
+    delta, slope = curve(past)
+    length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+    assert np.all(np.abs(delta - y[-1]) <= abs(s_end) * length * (1 + 1e-12))
+    assert delta[-1] * HARTREE_TO_EV == pytest.approx(
+        (y[-1] + s_end * length) * HARTREE_TO_EV, abs=1e-9)
+    assert abs(slope[-1]) < 1e-12
 
 
 def test_the_curve_is_c2_at_every_knot():
     """The one-sided second differences meet at every knot and at both ends,
-    where the curve continues as its tangent.
+    where the curve continues as its bounded tail, whose curvature rises from
+    zero as -2 s_end u / L^2: h = 1e-6 Ha resolves it (1e-4 reads a jump of
+    O(h / L^2)).
 
     FAILS on the PCHIP interpolant the curve had: its curvature jumps at the
     inner knots by about its own size (-1.87 vs -0.85, 0.90 vs 4.16 here).
     """
     curve = OutsideCurve('virtual', (1, 2, 3), 0,
                          ((0.0, 0.0), (0.1, 0.01), (0.2, 0.012), (0.3, 0.03)))
-    h = 1e-4
+    h = 1e-6
     f = lambda e: curve(np.array([e]))[0][0]
     scale = 0.0
     jumps = []
@@ -100,23 +178,67 @@ def test_the_curve_is_c2_at_every_knot():
     assert max(jumps) < 1e-2 * scale, jumps
 
 
-def test_a_curve_that_overshoots_at_a_member_is_refused():
+def test_a_curve_that_overshoots_at_a_member_is_kept_warned_and_recorded():
     """A spline swinging past its two bracketing knots by more than
-    OUTSIDE_CURVE_OVERSHOOT_EV at a member's eigenvalue is refused at build
-    time: a C2 interpolant gives up the no-overshoot of a shape-preserving
-    one. Orbitals 2 and 6 are members between knots, where the spline reads
-    -2.4 and -3.8 Ha."""
+    OUTSIDE_CURVE_OVERSHOOT_EV at a member's eigenvalue is kept as fitted,
+    warned about (CurveOvershoots) and flagged 'outside_curve_overshoot': a
+    C2 interpolant gives up the no-overshoot of a shape-preserving one. The
+    curve's record says where it peaks: the overshoot, the member, how far
+    past the window edge, and the slope there. Orbitals 2 and 6 are members
+    between knots, where the spline reads 3.75 and 5.81 Ha past knots of 2
+    and 0 Ha; 6 is the peak. The swing is upward: one that took a member
+    below the window edge would be refused (`refuse_gap_crossing`)."""
     eps = np.array([-1.0, 0.0, 0.5, 1.0, 1.2, 1.4, 2.0, 3.0])
-    ac = {3: 0.0, 4: 2.0, 5: 0.0, 7: 2.0}
+    ac = {3: 2.0, 4: 0.0, 5: 2.0, 7: 0.0}
     z = {p: 0.9 for p in ac}
     members = (2, 3, 4, 5, 6, 7)
-    with pytest.raises(CurveOvershoots, match='overshoots its knot values'):
-        fit_outside_curve(eps, 'virtual', 1, 0.0, members, ac, z,
-                          bin_ev=0.1 * HARTREE_TO_EV)
-    # with no member in the swing the same knots are a curve
-    curve = fit_outside_curve(eps, 'virtual', 1, 0.0, (3, 4, 5, 7), ac, z,
-                              bin_ev=0.1 * HARTREE_TO_EV)
+    flags = []
+    with collecting(flags), pytest.warns(CurveOvershoots,
+                                         match='overshoots its knot values'):
+        curve = fit_outside_curve(eps, 'virtual', 1, 0.0, members, ac, z,
+                                  bin_ev=0.1 * HARTREE_TO_EV)
+    assert [f['flag'] for f in flags] == ['outside_curve_overshoot']
+    # the curve is the one fitted: its knots and values are unchanged
+    plain = OutsideCurve('virtual', members, 1, curve.knots)
+    e = np.linspace(-1.0, 4.0, 41)
+    assert np.array_equal(curve(e)[0], plain(e)[0])
+    over = curve.excursions(eps[list(members)])
+    peak = curve.as_record()['overshoot']
+    assert peak['orbital'] == 6
+    assert peak['overshoot_eV'] == pytest.approx(over.max() * HARTREE_TO_EV)
+    assert peak['overshoot_eV'] > 3.0 * HARTREE_TO_EV
+    assert peak['beyond_edge_eV'] == pytest.approx(2.0 * HARTREE_TO_EV)
+    assert peak['slope'] == pytest.approx(float(curve(eps[[6]])[1][0]))
+    assert '6' in flags[0]['message']
+    # with no member in the swing the same knots carry no warning
+    flags = []
+    with collecting(flags):
+        curve = fit_outside_curve(eps, 'virtual', 1, 0.0, (3, 4, 5, 7), ac,
+                                  z, bin_ev=0.1 * HARTREE_TO_EV)
+    assert flags == []
     assert curve.overshoot(eps[[3, 4, 5, 7]]) < 1e-12   # on its knots
+    assert curve.as_record()['overshoot']['overshoot_eV'] < 1e-9
+
+
+def test_an_overshoot_below_the_bar_is_recorded_without_a_warning():
+    """An excursion under OUTSIDE_CURVE_OVERSHOOT_EV is in the curve's
+    record and raises no flag; a curve with no member between knots
+    records none."""
+    eps = np.array([-1.0, 0.0, 0.5, 1.0, 1.2, 1.4, 2.0, 3.0])
+    ac = {3: 0.0, 4: 0.005, 5: 0.0, 7: 0.005}
+    z = {p: 0.9 for p in ac}
+    flags = []
+    with collecting(flags):
+        curve = fit_outside_curve(eps, 'virtual', 1, 0.0,
+                                  (2, 3, 4, 5, 6, 7), ac, z,
+                                  bin_ev=0.1 * HARTREE_TO_EV)
+    assert flags == []
+    peak = curve.peak
+    assert 0.0 < peak['overshoot_eV'] < OUTSIDE_CURVE_OVERSHOOT_EV
+    assert peak['orbital'] in (2, 6)
+    lone = fit_outside_curve(eps, 'virtual', 1, 0.0, (2,), {2: 0.3},
+                             {2: 0.9}, bin_ev=2.0 * HARTREE_TO_EV)
+    assert lone.as_record()['overshoot'] == {}
 
 
 def test_a_probe_the_continuation_cannot_judge_is_dropped():
@@ -140,6 +262,81 @@ def test_a_probe_the_continuation_cannot_judge_is_dropped():
     assert np.all(flat == 0.0) and np.all(slope == 0.0)
 
 
+#: The virtual curve's probes of thiophosgene/def2-TZVPP (BHLYP, ISDF, T1
+#: walk) at R0 ('r0') and at the T1 minimum where the walk refreezes
+#: ('refreeze'): eigenvalues, anchor and its shift, members, every probe's
+#: AC correction and Z (NaN for none), and the knots fitted before satellite
+#: probes were dropped.
+PROBES = pathlib.Path(__file__).resolve().parent / 'data' / \
+    'thiophosgene_outside_curve_probes.npz'
+
+
+def _thiophosgene_curve(tag):
+    with np.load(PROBES) as d:
+        c = {k[len(tag) + 1:]: d[k] for k in d.files if k.startswith(tag + '_')}
+    probes = [int(p) for p in c['probes']]
+    ac = {p: (None if np.isnan(a) else float(a))
+          for p, a in zip(probes, c['ac'])}
+    z = {p: (None if np.isnan(v) else float(v)) for p, v in zip(probes, c['z'])}
+    curve = fit_outside_curve(c['eps'], 'virtual', int(c['anchor']),
+                              float(c['anchor_shift']),
+                              tuple(int(p) for p in c['members']), ac, z,
+                              core=OUTSIDE_CURVE_CORE_HA)
+    return c, curve
+
+
+def test_a_satellite_probe_is_no_knot():
+    """At the T1 minimum probe 107 (eps 64.4 eV) continues to a root of Z
+    0.104 at +36.3 eV: a satellite, alone in its bin. Dropped below
+    QP_WINDOW_Z_MIN and counted in the curve's record, the curve stays within
+    1 eV of its knots and every member above the window edge. Kept (the
+    floor at 0, the code before), the spline swings 210 eV below its knots at
+    orbital 128 and the curve is refused, where it used to reach the BSE as
+    min eig(A-B) = -3.48 Ha."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', CurveOvershoots)
+        c, curve = _thiophosgene_curve('refreeze')
+    assert curve.probes[107]['dropped'].startswith('a satellite')
+    assert curve.as_record()['n_satellite_probes'] == 1
+    assert curve.peak['overshoot_eV'] < 1.0
+    e = c['eps'][c['members']]
+    assert np.all(e + curve(e)[0] > c['eps'][int(c['anchor'])]
+                  + float(c['anchor_shift']))
+
+
+def test_a_curve_built_on_a_satellite_is_refused(monkeypatch):
+    """The same probes with the satellite kept: refused, naming orbital 128."""
+    monkeypatch.setattr(qp_states, 'QP_WINDOW_Z_MIN', 0.0)
+    with warnings.catch_warnings(), \
+            pytest.raises(CurveCrossesGap, match='orbital 128 at eps 112.45'):
+        warnings.simplefilter('ignore', CurveOvershoots)
+        _thiophosgene_curve('refreeze')
+
+
+def test_a_curve_without_satellite_probes_keeps_its_knots():
+    """At R0 no used probe is a satellite (the weakest has Z 0.512): the
+    knots are the ones fitted before the floor, bit for bit."""
+    c, curve = _thiophosgene_curve('r0')
+    assert curve.knots == tuple(tuple(float(x) for x in k) for k in c['knots'])
+    assert curve.as_record()['n_satellite_probes'] == 0
+
+
+@pytest.mark.parametrize('side, knots, ok', [
+    ('virtual', ((0.0, 0.0), (1.0, -1.2)), ((0.0, 0.0), (1.0, -0.8))),
+    ('occupied', ((-1.0, 1.2), (0.0, 0.0)), ((-1.0, 0.8), (0.0, 0.0)))])
+def test_a_curve_across_the_window_edge_is_refused(side, knots, ok):
+    """A member whose quasiparticle energy the curve puts past the window
+    edge's (below it on the virtual side, above it on the occupied side) is
+    refused; the same member short of the edge is not."""
+    member, anchor = (2, 1) if side == 'virtual' else (0, 1)
+    eps = np.array([-1.0, 0.0, 1.0])
+    with pytest.raises(CurveCrossesGap, match=f'orbital {member} '):
+        qp_states.refuse_gap_crossing(
+            OutsideCurve(side, (member,), anchor, knots), eps, 0.0)
+    qp_states.refuse_gap_crossing(OutsideCurve(side, (member,), anchor, ok),
+                                  eps, 0.0)
+
+
 def test_the_sides():
     """Members lie beyond the outermost explicit orbital of their side."""
     eps = np.arange(10, dtype=float)
@@ -157,7 +354,7 @@ def test_the_curve_carries_the_members_and_meets_the_edge(water, curved):
     mol, mf = water
     chain, _, shared = curved
     tiers = ExcitedStateChain(mol, scf_factory, mf=mf, numerics=g1_numerics(mol))
-    shared_t = tiers.forward(mol, mf)[0]
+    shared_t = tiers.follower.forward(mol, mf)[0]
     eps, eps_qp, eps_qp_t = shared.eps, shared.eps_qp, shared_t.eps_qp
     explicit = [int(p) for p in chain.resolved.qp_set]
     # two chains solve the explicit roots apart: to a few ulp, not bitwise
@@ -292,3 +489,18 @@ def test_an_unused_curve_class_is_a_constant():
     curve = OutsideCurve('occupied', (0,), 1, ((-1.0, 0.25),))
     delta, slope = curve(np.array([-3.0, -2.0]))
     assert np.all(delta == 0.25) and np.all(slope == 0.0)
+
+
+def test_a_core_level_is_no_knot():
+    """A probe below curve_core is dropped as a core level; the core member
+    still carries the curve, read on the bounded tail past the valence
+    knots."""
+    eps = np.array([-10.0, -1.0, -0.8, -0.6, -0.4])
+    ac = {0: -0.9, 1: -0.05, 2: -0.04, 3: -0.03}
+    z = {p: 0.9 for p in ac}
+    curve = fit_outside_curve(eps, 'occupied', 4, -0.02, (0, 1, 2, 3), ac, z,
+                              core=-2.0)
+    assert curve.probes[0]['dropped'].startswith('core level')
+    assert min(k[0] for k in curve.knots) > -2.0
+    every = fit_outside_curve(eps, 'occupied', 4, -0.02, (0, 1, 2, 3), ac, z)
+    assert min(k[0] for k in every.knots) == pytest.approx(-10.0)

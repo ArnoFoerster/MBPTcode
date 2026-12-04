@@ -402,7 +402,7 @@ def check_ee_adc():
                 'without the keyword no descriptors are built')
     refused = []
     for case in (dict(return_fold=False), dict(level='adc1'), dict(fold=False)):
-        args = dict(kw, numerics=None, **case)
+        args = dict(kw, **case)
         if not args['fold']:
             args.pop('return_fold')
         try:

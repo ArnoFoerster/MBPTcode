@@ -67,7 +67,7 @@ def system(request):
 
 def lowest_roots(chain, mol, mf):
     """The chain's lowest NROOTS roots and its Y amplitudes."""
-    solution = chain.forward(mol, mf)[1]
+    solution = chain.follower.forward(mol, mf)[1]
     om = solution.omega
     order = np.argsort(om)[:NROOTS]
     return np.asarray(om)[order], solution.y[:, order]
@@ -201,12 +201,17 @@ def test_the_kernel_keyword_alone_reaches_the_matrix_free_tda():
     route's energy, above the full kernel's, and declares itself."""
     mol = gto.M(atom=MOLECULES['formaldehyde'], basis=BASIS, verbose=0)
     mf = scf_factory(mol)
+    # this test is about the Tamm-Dancoff route, not the explicit residues'
+    # memory check: it declares its own budget (the blocks are under 2 MB),
+    # where pyscf's 4000 MB default would be measured against everything the
+    # test process holds after the tests before it
+    mf.max_memory = 32000
 
     def surface(kernel, solver='davidson'):
         return potential_energy_surface(
             mol, scf_factory, ground_state=GroundState('dft', 'hf'),
             excitation=Excitation('singlet', root=1, kernel=kernel),
-            solver=solver, mf=mf)
+            solver=solver, mf=mf, numerics=Numerics())
 
     tda, full = surface('bse-tda'), surface('bse')
     assert tda.physics.excitation.kernel == 'bse-tda'
@@ -222,6 +227,11 @@ def test_the_tda_davidson_gives_the_dense_tda_force():
     matrix-free Tamm-Dancoff force is the dense one's."""
     mol = gto.M(atom=MOLECULES['water'], basis=BASIS, verbose=0)
     mf = scf_factory(mol)
+    # this test is about the Tamm-Dancoff route, not the explicit residues'
+    # memory check: it declares its own budget (the blocks are under 2 MB),
+    # where pyscf's 4000 MB default would be measured against everything the
+    # test process holds after the tests before it
+    mf.max_memory = 32000
     dense = ExcitedStateChain(
         mol, scf_factory, mf=mf, bse_tda=True,
         numerics=g1_numerics(mol, Numerics(bse={'solver': 'dense'})))

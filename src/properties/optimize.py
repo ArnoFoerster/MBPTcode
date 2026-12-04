@@ -25,6 +25,10 @@ convention set has no guarantee of converging, so the loop stops after
 REFREEZE_MAX_PASSES; a drift still above the tolerance is a numerical event
 (the policy: refuse inputs, warn numerics): warned about
 (RefreezeNotConverged), the last pass's geometry kept, the record flagged.
+A pass whose rebuild or walk raises a numerical failure (REBUILD_FAILURES)
+stops the loop the same way, with the minimum of the pass before kept. Each
+minimum is checkpointed before the rebuild that follows it
+(`minimum_state`), so a relaunch takes the loop up at the next pass.
 
 A CONVENTION EVENT IS NOT A STEP TOO LONG. A trial step refused because a
 frozen orbital group mixed with orbitals outside it (`ConventionsLost` naming
@@ -34,7 +38,10 @@ last accepted geometry with those orbitals absorbed into the group
 (`convention_refreeze`), evaluates there on the rebuilt surface and retries
 the step at the same radius (WALK_STEP_SHRINK times it when that retry is
 refused again before any step is accepted); `convention_refreezes` in the
-record lists each event. A rebuilt surface whose energy at the last accepted
+record lists each event. Factors on a default ISDF pivot count that miss an
+orbital density at a trial geometry (`PivotsShort`) are such an event too:
+the refreeze pivots a grown count at the last accepted geometry
+(`pivot_points` in the event). A rebuilt surface whose energy at the last accepted
 geometry moves by more than REFREEZE_TOL_MEV from the surface it was rebuilt
 from is a new surface, not the old one continued: the walk starts a new ROUND
 there, on the walk's starting radius and Hessian, the event recording the
@@ -43,11 +50,54 @@ is the last round's (`rounds` in the record counts them). At most
 WALK_CONVENTION_REFREEZES_MAX rounds: a jump past them
 (`RefreezeRoundsExhausted`), or a rebuilt surface that does not evaluate at
 the geometry it was rebuilt at (a `StepFailed` there, as a `ConventionsLost`
-of conventions that do not match their own geometry), ends the walk on every
+of conventions that do not match their own geometry), or one that matches the
+orbitals there into the very units that refused (`RefreezeReproducedRefusal`:
+the rebuild undid the absorption, flagged
+'convention_refreeze_reproduced_refusal'), ends the walk on every
 rank as a record, not converged, its status 'convention refreeze failed: ...',
 the event in `convention_refreezes` with `refrozen` False; the walk and its
 checkpoint stay on the surface of the last accepted step. Two orbitals that merely swapped order are matched to their new indices
 and raise nothing (`gradients.conventions`).
+
+A QUASIPARTICLE SWITCH IS A CONVENTION EVENT TOO. A trial geometry where a
+followed quasiparticle root lost its weight to another root, which the
+solve kept instead (the named flag 'qp_root_switched'), steps the surface
+there: a BFGS update or a line search across it is not one surface. The
+walk pins the new branches (`pin_qp_switches`: followed from there without
+a switch), refuses the trial (`QPRootSwitched`), evaluates the last
+accepted geometry on them and goes on exactly as after a convention
+refreeze: the same radius within REFREEZE_TOL_MEV, a new ROUND beyond it;
+the event is in `convention_refreezes` with its switches (`qp_switches`).
+A surface that pins nothing (one that follows no branch it can pin, the
+quasi-boson's) keeps the switched evaluation as it is, flagged, as does a
+walk's first evaluation, which has no accepted geometry to go back to.
+So does the evaluation of a rebuilt surface at the geometry it was rebuilt
+at, where its new root is a quasiparticle: the switch is made inside that
+evaluation (a scheme-B solvation loop moves its charges at fixed nuclei, and
+a branch frozen in its first cycle's charges can turn satellite by its
+last), the solve keeps the quasiparticle, and the walk follows it from
+there; the event's `qp_switches_at_refreeze` holds each (slot, roots and Z
+before and after, the move), flagged 'qp_root_switched_at_refreeze'. A new
+root there that is no quasiparticle ends the walk as a refreeze that does
+not evaluate, as before.
+A pin holds a weak quasiparticle, not a satellite: a pinned root at or
+below SOP_QP_REFIT_Z_MIN beside a quasiparticle is switched all the same,
+flagged, and the walk, which pinned that orbital already, keeps it.
+
+A QUASIPARTICLE LOST IS A CONVENTION EVENT TOO. A trial geometry where a
+followed branch has gone and no root of the orbital is a quasiparticle (the
+named flag 'qp_branch_lost_to_curve'), a pole of the frozen model having
+annihilated the root, is never walked on a satellite: the walk records the
+orbitals (`lose_qp_branches`), refuses the trial (`QPBranchLost`) and
+refreezes at the last accepted geometry, where each leaves the explicit set
+for the outside treatment, one way (`convention_refreeze`), and goes on as
+after any convention refreeze; the event is in `convention_refreezes` with
+the orbitals lost (`qp_lost`). At the walk's first evaluation, which has no
+accepted geometry to go back to, the root stands, flagged. A
+quasiparticle-Hamiltonian group that fails at a trial geometry (its Newton
+short of self-consistency, or an eigenvalue across the gap: the named flag
+'qp_group_unconverged_demoted'; an eigenvector without a quasiparticle:
+'qp_group_weak_demoted') is lost the same way, every member of it.
 
 ONE WALK, HOWEVER MANY RANKS. Inside `with distributed(comm):` every rank runs
 the walk below, and every evaluation goes through `surface.evaluate`, which
@@ -62,7 +112,6 @@ walk is bit for bit the serial one.
 import inspect
 import os
 import tempfile
-import warnings
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -77,8 +126,11 @@ try:  # optional: only `optimize_geometric` needs geomeTRIC
 except ImportError:
     HAVE_GEOMETRIC = False
 
+from src.Base import progress
 from src.Base.geometry.body_frame import aligned_displacement, centred, kabsch_rotation
+from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, GEOM_OPT_CONV,
+                                         HOLD_POINT_GROUP_TOL_BOHR,
                                          GEOMETRIC_START_TOL, HARTREE_TO_EV,
                                          HARTREE_TO_MEV, REFREEZE_MAX_PASSES,
                                          REFREEZE_TOL_MEV,
@@ -91,16 +143,23 @@ from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, GEOM_OPT_CONV,
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.geometry.geometry import molecule_at
 from src.Base.utils.record_io import record_class, record_hash
-from src.Base.factorization.isdf_jk import ISDFJK
+from src.Base.factorization.isdf_jk import interpolated_exchange
 from src.Base.numerics.numerics import (Numerics, require_same_identity,
-                                        surface_numerics)
-from src.Base.step_failed import StepFailed
+                                        required_numerics, surface_numerics)
+from src.Base.step_failed import StepFailed, convention_events_handled
 from src.Base.utils.parallel.mpi_grid import lockstep
+from src.Base.geometry.point_group import held, holding
 from src.gradients.mean_field_surface import MeanFieldSurface, mean_field_force
 from src.gradients.surface_identity import force_identity
-from src.gradients.surface import evaluate, lockstep_geometry
-from src.gradients.surface import commit, confirm, driven_chain, provides
+from src.gradients.surface import (adopt_admitted, admitted_of, evaluate,
+                                   lockstep_geometry)
+from src.gradients.surface import (commit, confirm, driven_chain, protocol_member,
+                                   provides, unwrapped)
 from src.gradients.gwbse.conventions import ConventionsLost
+from src.gradients.rpa.factor_chain import PivotsShort
+from src.Solvers.qp_equation import quasiparticle_weight
+from src.SingleReference.GW.qp_states import CurveCrossesGap
+from src.SingleReference.GW.real_screening import ResidueRefused
 
 
 class NonFiniteEvaluation(StepFailed):
@@ -109,6 +168,41 @@ class NonFiniteEvaluation(StepFailed):
     inside the walkers only, so the walk rejects the step and retries it
     shorter as for any StepFailed; the surface itself returns the NaN,
     flagged."""
+
+
+class QPRootSwitched(StepFailed):
+    """A trial geometry of a walk where a followed quasiparticle root lost
+    its weight to another root, which the solve kept (the named flag
+    'qp_root_switched'): the new branches are pinned and the walk evaluates
+    its last accepted geometry on them (module docstring). Raised by
+    `walk_evaluate`; `mol` the trial geometry, `messages` the flags',
+    `switches` the switches pinned (`pin_qp_switches`)."""
+
+    conventions = None
+
+    def __init__(self, mol, messages, switches):
+        self.mol, self.messages = mol, list(messages)
+        self.switches = list(switches)
+        super().__init__('a quasiparticle root switched at this geometry: '
+                         + '; '.join(self.messages))
+
+
+class QPBranchLost(StepFailed):
+    """A trial geometry of a walk where a followed quasiparticle branch has
+    gone with no quasiparticle left (the named flag
+    'qp_branch_lost_to_curve'): the orbitals are recorded and the walk
+    refreezes at its last accepted geometry with each outside the explicit
+    set (module docstring). Raised by `walk_evaluate`; `mol` the trial
+    geometry, `messages` the flags', `lost` the branches recorded
+    (`lose_qp_branches`)."""
+
+    conventions = None
+
+    def __init__(self, mol, messages, lost):
+        self.mol, self.messages = mol, list(messages)
+        self.lost = list(lost)
+        super().__init__('a quasiparticle branch was lost at this geometry: '
+                         + '; '.join(self.messages))
 
 
 class RefreezeRoundsExhausted(StepFailed):
@@ -129,6 +223,40 @@ class RefreezeRoundsExhausted(StepFailed):
             f'(WALK_CONVENTION_REFREEZES_MAX = {WALK_CONVENTION_REFREEZES_MAX})')
 
 
+class RefreezeReproducedRefusal(StepFailed):
+    """A convention refreeze for a `ConventionsLost` whose rebuilt surface
+    matches the orbitals at the last accepted geometry into exactly the
+    units that refused (`FrozenConventions.partition_at_keys`): the
+    absorption was undone where the surface was rebuilt, so every step past
+    the crossing refuses at the same edge again and only collapses the trust
+    radius. Raised by the convention refreeze inside the walkers only,
+    which end the walk on it, flagged 'convention_refreeze_reproduced_refusal'
+    (`refreeze_failed_status`)."""
+
+    def __init__(self, refused, e_after):
+        self.e_after = float(e_after)
+        super().__init__(
+            f'the conventions rebuilt at the last accepted geometry hold the '
+            f'units that refused ({refused})')
+
+
+def reproduces_refusal(exc, surface):
+    """Whether `surface`, rebuilt for the `ConventionsLost` `exc` and
+    evaluated at the geometry it was rebuilt at, matches the orbitals there
+    into the very units `exc.conventions` did: both keyed at that geometry,
+    compared as (kind, orbital indices) per unit. False for any other event,
+    or a surface whose driven half keeps no anchored conventions."""
+    if not isinstance(exc, ConventionsLost) or exc.conventions is None:
+        return False
+    old = exc.conventions
+    new = getattr(driven_chain(unwrapped(surface)), 'conventions', None)
+    if (new is None or new is old or not getattr(new, 'anchored', False)
+            or not hasattr(new, 'partition_at_keys')
+            or not hasattr(old, 'partition_at_keys')):
+        return False
+    return lockstep(bool(new.partition_at_keys() == old.partition_at_keys()))
+
+
 def refreeze_round(e_before, e_after, rounds):
     """The jump (meV) of a surface rebuilt at a geometry, its energy there
     `e_after` against `e_before` on the surface it was rebuilt from, when it
@@ -143,16 +271,65 @@ def refreeze_round(e_before, e_after, rounds):
     return jump
 
 
-def walk_evaluate(surface, mol):
+def walk_evaluate(surface, mol, trial=True, stood=None):
     """surface.evaluate for a walk: a non-finite energy or force is a
-    rejected step (NonFiniteEvaluation)."""
-    g, e, d = evaluate(surface, mol)
+    rejected step (NonFiniteEvaluation); a quasiparticle switch at a `trial`
+    geometry that the surface pins is a convention event (`QPRootSwitched`),
+    one it cannot pin, or at the walk's first geometry, stands, flagged; so
+    is a branch lost with no quasiparticle (`QPBranchLost`).
+    stood: a list, at the geometry a surface was rebuilt at
+    (`refreeze_walk`), the evaluation of the rebuilt surface there: a switch
+    whose every new root is a quasiparticle (`quasiparticle_weight`) stands
+    there, as at a walk's first geometry, since there is no accepted
+    geometry to go back to; its entries (`qp_switches_at`) are appended to
+    `stood` and flagged 'qp_root_switched_at_refreeze'. A new root that is
+    no quasiparticle, or a switch the surface cannot name, is refused as at
+    any trial; a branch lost is refused all the same.
+    In a walk held in a point group (`holding`) the force is its totally
+    symmetric part, so no step leaves the group."""
+    raised = []
+    # a trial step answers a convention event by a refreeze
+    # (`convention_refreeze`)
+    with collecting(raised), convention_events_handled(trial):
+        g, e, d = evaluate(surface, mol)
+    lost = [f['message'] for f in gathered(raised)
+            if f['flag'] in ('qp_branch_lost_to_curve',
+                             'qp_group_unconverged_demoted',
+                             'qp_group_weak_demoted')]
+    if lost and trial:
+        recorded = protocol_member(surface, 'lose_qp_branches')(mol)
+        if recorded:
+            raise QPBranchLost(mol, lost, recorded)
+    switched = [f['message'] for f in gathered(raised)
+                if f['flag'] == 'qp_root_switched']
+    if switched and trial and stood is not None:
+        entries = protocol_member(surface, 'qp_switches_at')(mol)
+        if entries and all(quasiparticle_weight(e['z']) for e in entries):
+            flag('qp_root_switched_at_refreeze',
+                 'the surface rebuilt at the last accepted geometry switched '
+                 'quasiparticle roots there, in its own evaluation; each new '
+                 'root is a quasiparticle, so the switch stands and is '
+                 'followed from here: ' + '; '.join(
+                     f"slot {e['orbital']}: {e['left_root']:.10f} Ha "
+                     f"(Z {e['left_z']:.4f}) -> {e['root']:.10f} Ha "
+                     f"(Z {e['z']:.4f}), {e['jump_meV']:+.1f} meV"
+                     for e in entries),
+                 RuntimeWarning)
+            stood.extend(entries)
+            switched = []
+    if switched and trial:
+        pinned = protocol_member(surface, 'pin_qp_switches')(mol)
+        if pinned:
+            raise QPRootSwitched(mol, switched, pinned)
     if not (np.isfinite(e) and np.isfinite(g).all()):
-        names = getattr(surface, 'flags_at', lambda m: [])(mol)
+        names = protocol_member(surface, 'flags_at')(mol)
         raise NonFiniteEvaluation(
             f'the surface returned energy {e} and a force with '
             f'{int((~np.isfinite(g)).sum())} non-finite entries'
             + (f' (flags {", ".join(names)})' if names else ''))
+    hold = held()
+    if hold is not None:
+        g = hold.project(g).reshape(np.shape(g))
     return g, e, d
 
 
@@ -324,7 +501,7 @@ def nudge_vector(coords, amplitude=START_NUDGE_BOHR, seed=START_NUDGE_SEED):
     return lockstep(d * (amplitude / largest))
 
 
-def start_nudge(surface, mol, nudge=None):
+def start_nudge(surface, mol, nudge=None, hold=None):
     """(the geometry a walk starts at, the record of how it was moved).
 
     An exactly rotation-invariant surface keeps the point group of the walk's
@@ -339,18 +516,42 @@ def start_nudge(surface, mol, nudge=None):
 
     The record keeps the amplitude, the seed, the displacement (natm, 3) in
     Bohr and its root-mean-square atomic displacement.
+
+    hold: a `HeldPointGroup` the walk is held in: `mol` is symmetrized onto
+        it and the nudge is its totally symmetric part, rescaled to the
+        amplitude, so the start keeps the group (none where that part
+        vanishes). The record names the group.
     """
     amplitude = (float(nudge) if nudge is not None
                  else START_NUDGE_BOHR if provides(surface, 'excitation') else 0.0)
+    if hold is not None:
+        mol = molecule_at(mol, hold.symmetrize(mol.atom_coords()))
     d = nudge_vector(mol.atom_coords(), amplitude)
+    if hold is not None and d.any():
+        d = symmetric_nudge(hold, mol.atom_coords(), d, amplitude)
     record = {'amplitude_bohr': amplitude, 'seed': START_NUDGE_SEED,
               'norm': 'largest atomic displacement',
               'displacement_bohr': d,
               'rms_bohr': float(np.sqrt((d ** 2).sum(axis=1).mean()))}
+    if hold is not None:
+        record['held_point_group'] = hold.record()
     if not d.any():
         record.update(amplitude_bohr=0.0, seed=None, displacement_bohr=None)
         return mol, record
     return molecule_at(mol, mol.atom_coords() + d), record
+
+
+def symmetric_nudge(hold, coords, d, amplitude):
+    """(natm, 3) Bohr: the totally symmetric part of the nudge `d` in `hold`,
+    rigid motion projected out, rescaled to `amplitude` on its largest atom;
+    zero where nothing of it is left."""
+    s = hold.project(d).ravel()
+    tr = translation_rotation_basis(np.asarray(coords, float))
+    s = (s - tr.T @ (tr @ s)).reshape(-1, 3)
+    largest = float(np.linalg.norm(s, axis=1).max())
+    if largest <= 1e-8 * np.sqrt(s.size):
+        return np.zeros_like(s)
+    return lockstep(s * (amplitude / largest))
 
 
 def saddle_test(hessian, coords, tol=SADDLE_CURVATURE_TOL):
@@ -451,7 +652,7 @@ def derived_walk(of, reason, **walk):
 
 def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
              verbose=True, nudge=None, checkpoint=None, resume=None,
-             numerics=None):
+             numerics=None, hold=None):
     """Relax `surface`'s state. Returns (mol, info).
 
     numerics: the walk's settings (`walk_numerics`: max_cycle, trust,
@@ -465,6 +666,12 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
         symmetric start can reach a symmetry-broken minimum; 0 starts
         exactly at `mol`. `info['start_nudge']` records it. The refreeze
         passes start at the previous minimum and are not nudged.
+
+    hold: a `HeldPointGroup` (`Base.geometry.point_group`) the walk is held in,
+        or None: the start is symmetrized onto it, the nudge and every force
+        are projected onto its totally symmetric displacements, the refreeze
+        passes included (`holding`), and `info['held_point_group']` records
+        the group and the largest asymmetry of the geometry the walk ends at.
 
     A trust-region quasi-Newton method: RFO step, BFGS Hessian, translations
     and rotations projected out, and steps that turn out badly -- or whose
@@ -543,44 +750,168 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
     trust_max, trust_min = walk.trust_max, walk.trust_min
     mol = surface.mol0 if mol is None else mol
     refreeze = refreeze_asked(refreeze)
-    start, nudged = start_nudge(surface, mol, nudge)
-    mol_opt, info = with_final_surface(surface, *_trust_region_walk(
-        surface, start, max_cycle, trust, trust_max, trust_min, hess_init,
-        conv, refreeze, verbose, checkpoint=checkpoint, resume=resume))
+    start, nudged = start_nudge(surface, mol, nudge, hold)
+    with holding(hold):
+        mol_opt, info = with_final_surface(surface, *_trust_region_walk(
+            surface, start, max_cycle, trust, trust_max, trust_min, hess_init,
+            conv, refreeze, verbose, checkpoint=checkpoint, resume=resume))
     info['start_nudge'] = nudged
+    held_record(info, hold, mol_opt)
     return mol_opt, info
+
+
+def held_coordinates(coords):
+    """(3 natm,) Bohr: `coords` symmetrized onto the group the walk in flight
+    is held in (`held`), or `coords` as they are in a walk held in none.
+
+    geomeTRIC steps in its own internal coordinates, whose back-transformation
+    does not keep a point group: a held walk handed only the totally
+    symmetric force still drifts off the group (formaldehyde in C2v, by
+    0.04 Bohr on a Hartree-Fock surface). Evaluated at the symmetrized point
+    P x, the walk minimizes E(P x), whose gradient P g(P x) is the projected
+    force it is handed, so every evaluated geometry, and the minimum, is in
+    the group."""
+    hold = held()
+    if hold is None:
+        return coords
+    return hold.symmetrize(coords).ravel()
+
+
+class HeldWalkLeftGroup(RuntimeWarning):
+    """A walk held in a point group ended further than
+    HOLD_POINT_GROUP_TOL_BOHR from it (flag 'held_walk_left_group')."""
+
+
+def held_record(info, hold, mol_opt):
+    """`info['held_point_group']`: the group a held walk was held in and the
+    largest asymmetry of its last geometry (Bohr); nothing for a walk held in
+    none. An asymmetry above HOLD_POINT_GROUP_TOL_BOHR is warned about
+    (`HeldWalkLeftGroup`) and named in `info['walk_flags']`
+    ('held_walk_left_group'): the walk ended outside the group it was held
+    in, and its geometry is not the group's stationary point."""
+    if hold is None:
+        return
+    asymmetry = hold.asymmetry(mol_opt.atom_coords())
+    info['held_point_group'] = dict(hold.record(), asymmetry_bohr=asymmetry)
+    if asymmetry > HOLD_POINT_GROUP_TOL_BOHR:
+        walk_flags = list(info.get('walk_flags') or [])
+        flag('held_walk_left_group',
+             f'a walk held in {hold.group} ended {asymmetry:.2e} Bohr off '
+             f'the group, above HOLD_POINT_GROUP_TOL_BOHR = '
+             f'{HOLD_POINT_GROUP_TOL_BOHR:.0e} Bohr: its geometry is not the '
+             f"group's stationary point", HeldWalkLeftGroup, into=walk_flags)
+        info['walk_flags'] = walk_flags
 
 
 def convention_refreeze(surface, mol, exc):
     """`surface` refrozen at the accepted geometry `mol` with the orbitals a
     `ConventionsLost` at a trial geometry names absorbed into their group
-    (`FrozenConventions.absorb`), or None: another failure, a refusal naming
-    no partner, or one whose absorption grows nothing, where the rebuild
-    would be the conventions that refused."""
+    (`FrozenConventions.absorb`), or on the grown pivot count a `PivotsShort`
+    asks for (`FrozenFactorization.ask_more_points`), or None: another
+    failure, a refusal naming no partner, or one whose absorption or growth
+    grows nothing, where the rebuild would be the conventions that
+    refused."""
+    if isinstance(exc, QPRootSwitched):
+        # the same surface, the switched branches pinned at the trial
+        return surface if exc.switches else None
+    if isinstance(exc, QPBranchLost):
+        # the lost orbitals leave the set at the accepted geometry
+        return surface.refreeze(mol) if exc.lost else None
+    if isinstance(exc, PivotsShort):
+        if not exc.factorization.ask_more_points(exc):
+            return None
+        return surface.refreeze(mol)
     if not isinstance(exc, ConventionsLost) or exc.conventions is None:
         return None
-    if not exc.mixing or not exc.conventions.absorb(exc.mixing):
+    if not exc.mixing or not exc.conventions.absorb(
+            exc.mixing, getattr(exc, 'links', ())):
         return None
     return surface.refreeze(mol)
 
 
+def start_refreeze(walk, exc):
+    """Before anything is accepted, `walk.surface` refrozen for a convention
+    event at the walk's start, its event recorded in
+    `walk.convention_refreezes` (no energy before it): True, and the start
+    is evaluated again; False for another failure, a refreeze that grows
+    nothing, or a walk past WALK_CONVENTION_REFREEZES_MAX events.
+
+    A `PivotsShort` is refrozen at the start `walk.mol` on the grown pivot
+    count it asks for. A `ConventionsLost` naming partners (a frozen group
+    mixed with orbitals outside it between the keys' geometry and a nudged
+    or displaced start) is refrozen where its keys are, with those orbitals
+    absorbed into the group: `absorbed` is in the keys' indices, and the
+    start is then matched against the group that holds them. A walk held
+    in a point group is not refrozen at keys further than
+    HOLD_POINT_GROUP_TOL_BOHR from it."""
+    if (not isinstance(exc, (PivotsShort, ConventionsLost))
+            or len(walk.convention_refreezes)
+            >= WALK_CONVENTION_REFREEZES_MAX):
+        return False
+    lost = isinstance(exc, ConventionsLost)
+    if lost and getattr(exc.conventions, 'key_mol', None) is None:
+        return False
+    at = exc.conventions.key_mol if lost else walk.mol
+    hold = held()
+    if hold is not None and hold.asymmetry(at.atom_coords()) > \
+            HOLD_POINT_GROUP_TOL_BOHR:
+        # a held walk is refrozen only where its group holds
+        return False
+    rebuilt = convention_refreeze(walk.surface, at, exc)
+    if rebuilt is None:
+        return False
+    walk.surface = rebuilt
+    walk.convention_refreezes.append(
+        convention_event(0, exc, None, None, None))
+    if getattr(walk, 'verbose', False):
+        how = ('with the orbitals it names absorbed at the keys\' geometry'
+               if lost else f'on {exc.factorization.pivot_request} pivoted '
+               f'points')
+        print(f'  [opt   0] {walk.convention_refreezes[-1]["status"]}: '
+              f'refrozen at the start {how}', flush=True)
+    return True
+
+
 def convention_event(cycle, exc, trust, e_before, e_after, failed=None,
-                     starts=None):
+                     starts=None, stood=()):
     """The record of one convention refreeze of a walk; `failed`, the
     `StepFailed` of a rebuilt surface that did not evaluate (e_after None) or
     whose jump ended the rounds (`RefreezeRoundsExhausted`, e_after its
     energy); `starts`, the round a jump started (`refreeze_round`), else
-    None."""
+    None; e_before None at the walk's start (`start_refreeze`)."""
     # a geomeTRIC round restarts on geomeTRIC's own radius: None
+    switches = getattr(exc, 'switches', None)
+    conventions = getattr(exc, 'conventions', None)
     out = {'cycle': int(cycle),
            'trust': None if trust is None else float(trust),
-           'absorbed': [list(g) for g in exc.conventions.absorbed],
-           'e_before': float(e_before),
+           'absorbed': ([] if conventions is None else
+                        [list(g) for g in conventions.absorbed]),
+           'e_before': None if e_before is None else float(e_before),
            'e_after': None if e_after is None else float(e_after),
-           'jump_meV': (None if e_after is None else
+           'jump_meV': (None if e_after is None or e_before is None else
                         (float(e_after) - float(e_before)) * HARTREE_TO_MEV),
            'round': starts,
            'status': f'{type(exc).__name__}: {exc}', 'refrozen': failed is None}
+    lost = getattr(exc, 'lost', None)
+    if lost is not None:
+        out['qp_lost'] = [{k: e.get(k) for k in ('orbital', 'root', 'z')}
+                          for e in lost]
+    if switches is not None:
+        out['qp_switches'] = [
+            {k: e.get(k) for k in ('orbital', 'left_root', 'left_z', 'root',
+                                   'z', 'jump_meV', 'surface')}
+            for e in switches]
+    if isinstance(exc, PivotsShort):
+        # the count the refreeze asked for, beside the one that refused
+        out['pivot_points'] = {'refused': int(exc.factorization.M),
+                               'asked': exc.factorization.pivot_request}
+    if stood:
+        # the switches the rebuilt surface made at the geometry it was
+        # rebuilt at, which stood there (`walk_evaluate`)
+        out['qp_switches_at_refreeze'] = [
+            {k: e.get(k) for k in ('orbital', 'left_root', 'left_z', 'root',
+                                   'z', 'jump_meV', 'surface')}
+            for e in stood]
     if failed is not None:
         out['failed'] = f'{type(failed).__name__}: {failed}'
     return out
@@ -593,9 +924,89 @@ def refreeze_failed_status(failed):
         return (f'convention refreeze failed: the rounds on the conventions '
                 f'refrozen at the last accepted geometry do not settle '
                 f'({type(failed).__name__}: {failed})')
+    if isinstance(failed, RefreezeReproducedRefusal):
+        return (f'convention refreeze failed: the conventions refrozen at the '
+                f'last accepted geometry are the ones that refused '
+                f'({type(failed).__name__}: {failed})')
     return (f'convention refreeze failed: the conventions refrozen at the last '
             f'accepted geometry do not evaluate there '
             f'({type(failed).__name__}: {failed})')
+
+
+def refreeze_walk(walk, exc, mol, e_before):
+    """The one convention refreeze of both walkers: after a trial refused by a
+    convention event `exc`, the walk on the conventions refrozen at the last
+    accepted geometry `mol` (`convention_refreeze`), evaluated there against
+    its energy `e_before` on the old surface.
+
+    The radius kept is the walker's (`refreeze_radius`: the one it had, or
+    shrunk when no step was accepted since the last refreeze); an energy that
+    jumps there starts a new round on the walk's starting radius and Hessian
+    (`refreeze_round`). False when `exc` is no such event or the walk has used
+    WALK_CONVENTION_REFREEZES_MAX of them: an ordinary rejected step. Else
+    True; a rebuilt surface that does not evaluate there, a jump past the
+    rounds, or one that holds the very units that refused
+    (`reproduces_refusal`), leaves the walk where it was on the old surface
+    with `refreeze_failure` the status that ends it (module docstring).
+
+    The walker provides `surface`, `rounds`, `refrozen_here`,
+    `convention_refreezes`, `refreeze_failure`, `save` and: `refreeze_radius()`;
+    `evaluate_refrozen(mol)` -> the energy at `mol` on the new surface;
+    `drop_refrozen()`, undoing that evaluation; `adopt_refrozen(mol, radius,
+    jump)` -> the radius it walks on from there (the round's start where
+    `jump` is not None); `event_cycle()`; `say(text)`.
+    """
+    if len(walk.convention_refreezes) >= WALK_CONVENTION_REFREEZES_MAX:
+        return False
+    rebuilt = convention_refreeze(walk.surface, mol, exc)
+    if rebuilt is None:
+        return False
+    radius = walk.refreeze_radius()
+    old, walk.surface = walk.surface, rebuilt
+    # the evaluation of the rebuilt surface at `mol` lets a switch to a
+    # quasiparticle stand there (`walk_evaluate`, stood)
+    walk.stood = stood = []
+    try:
+        try:
+            e_after = walk.evaluate_refrozen(mol)
+        finally:
+            walk.stood = None
+        if reproduces_refusal(exc, walk.surface):
+            refused = RefreezeReproducedRefusal(exc, e_after)
+            flag('convention_refreeze_reproduced_refusal',
+                 f'{refused}; the walk ends here, not converged, instead of '
+                 f'collapsing its trust radius at the same edge',
+                 RuntimeWarning, stacklevel=2)
+            raise refused
+        jump = refreeze_round(e_before, e_after, walk.rounds)
+    except StepFailed as failed:
+        # every rank raised it: the evaluation is locked to rank 0's; the
+        # walk stays where it was on the old surface
+        walk.surface = old
+        walk.drop_refrozen()
+        walk.convention_refreezes.append(convention_event(
+            walk.event_cycle(), exc, radius, e_before,
+            getattr(failed, 'e_after', None), failed))
+        walk.refreeze_failure = refreeze_failed_status(failed)
+        walk.say(walk.refreeze_failure)
+        return True
+    if jump is None:
+        walk.refrozen_here += 1
+    else:
+        walk.rounds += 1
+        walk.refrozen_here = 0
+    radius = walk.adopt_refrozen(mol, radius, jump)
+    walk.convention_refreezes.append(convention_event(
+        walk.event_cycle(), exc, radius, e_before, e_after,
+        starts=None if jump is None else walk.rounds, stood=stood))
+    how = (f'trust kept {radius:.3e} Bohr' if jump is None else
+           f'{jump:+.1f} meV: round {walk.rounds} from there, on the walk\'s '
+           f'starting trust and Hessian')
+    walk.say(f'conventions refrozen at the last accepted geometry, orbitals '
+             f'{walk.convention_refreezes[-1]["absorbed"]} absorbed; '
+             f'E {e_before:.10f} -> {e_after:.10f}, {how}')
+    walk.save()
+    return True
 
 
 def refrozen_walker(walk, **fixed):
@@ -635,7 +1046,7 @@ class CartesianWalk:
         n3 = 3 * mol.natm
         self.hess = (np.eye(n3) * 0.5 if hess_init is None
                      else np.asarray(hess_init, float).reshape(n3, n3).copy())
-        # the radius and Hessian a round starts on (`refreeze_conventions`)
+        # the radius and Hessian a round starts on (`refreeze_walk`)
         self.trust0, self.hess0 = trust, self.hess.copy()
         self.rounds = 1
         tr = translation_rotation_basis(mol.atom_coords())
@@ -643,13 +1054,17 @@ class CartesianWalk:
         self.history, self.converged, self.status = [], False, 'ok'
         self.rejected = 0
         self.convention_refreezes = []
-        # convention refreezes since the last accepted step
+        # convention refreezes since the last accepted step, and the status of
+        # a refreeze whose rebuilt surface did not evaluate (`refreeze_walk`)
         self.refrozen_here = 0
+        self.refreeze_failure = None
 
-    def at(self, xvec):
-        """(projected gradient, energy, diagnostics, molecule) at `xvec`."""
+    def at(self, xvec, trial=True):
+        """(projected gradient, energy, diagnostics, molecule) at `xvec`;
+        trial False for the walk's first geometry (`walk_evaluate`)."""
         m = molecule_at(self.mol, xvec)
-        g, e, d = walk_evaluate(self.surface, m)
+        g, e, d = walk_evaluate(self.surface, m, trial,
+                                stood=getattr(self, 'stood', None))
         return self.proj @ g.ravel(), e, d, m
 
     def save(self):
@@ -676,16 +1091,25 @@ class CartesianWalk:
             self.m_cur = molecule_at(self.mol, self.x)
             return None
         self.x = self.mol.atom_coords().ravel().copy()
-        try:
-            self.g, self.e, self.diags, self.m_cur = self.at(self.x)
-        except StepFailed as exc:
-            # a refrozen surface that does not evaluate at the minimum of the
-            # surface it was rebuilt from is broken, not a walk that went
-            # nowhere
-            if self.refrozen:
-                raise
-            return {'converged': False, 'cycles': 0, 'history': [],
-                    'status': f'{type(exc).__name__}: {exc}'}
+        while True:
+            try:
+                self.g, self.e, self.diags, self.m_cur = self.at(self.x,
+                                                                 False)
+                break
+            except StepFailed as exc:
+                # a default pivot count too small at the start: refrozen there
+                # on more points (`start_refreeze`)
+                if start_refreeze(self, exc):
+                    continue
+                # a refrozen surface that does not evaluate at the minimum of
+                # the surface it was rebuilt from is broken, not a walk that
+                # went nowhere
+                if self.refrozen:
+                    raise
+                return {'converged': False, 'cycles': 0, 'history': [],
+                        'status': f'{type(exc).__name__}: {exc}',
+                        'convention_refreezes':
+                            list(self.convention_refreezes)}
         commit(self.surface, self.m_cur)
         self.save()
         return None
@@ -733,59 +1157,34 @@ class CartesianWalk:
             (e_new - self.e) / pred if abs(pred) > 1e-14 else 0.0)
         return Trial(failed, error, g_new, e_new, d_new, m_new, pred, ratio)
 
-    def refreeze_conventions(self, trial, cycle, verbose):
-        """After a trial refused by a convention event, the walk on the
-        conventions refrozen at the last accepted geometry, evaluated there,
-        the radius kept, or shrunk when no step was accepted since the last
-        refreeze (`convention_refreeze`); a new round on the walk's starting
-        radius and Hessian when the energy there jumps (`refreeze_round`):
-        True when the walk goes on so, False when the refusal is an ordinary
-        rejected step. A rebuilt surface that does not evaluate there, or a
-        jump past the rounds, ends the walk (`status`, module docstring):
-        True, with `ended` set."""
-        if len(self.convention_refreezes) >= WALK_CONVENTION_REFREEZES_MAX:
-            return False
-        rebuilt = convention_refreeze(self.surface, self.m_cur, trial.exc)
-        if rebuilt is None:
-            return False
-        e_before = self.e
-        if self.refrozen_here:
-            self.trust = max(self.trust * WALK_STEP_SHRINK, self.trust_min)
-        old, self.surface = self.surface, rebuilt
-        try:
-            g, e, diags, m_cur = self.at(self.x)
-            jump = refreeze_round(e_before, e, self.rounds)
-        except StepFailed as failed:
-            # every rank raised it: the evaluation is locked to rank 0's
-            self.surface = old
-            self.convention_refreezes.append(convention_event(
-                cycle, trial.exc, self.trust, e_before,
-                getattr(failed, 'e_after', None), failed))
-            self.status = refreeze_failed_status(failed)
-            self.ended = True
-            if verbose:
-                print(f'  [opt {cycle:3d}] {self.status}', flush=True)
-            return True
-        self.g, self.e, self.diags, self.m_cur = g, e, diags, m_cur
+    # the walker's half of `refreeze_walk`
+    def refreeze_radius(self):
+        return (max(self.trust * WALK_STEP_SHRINK, self.trust_min)
+                if self.refrozen_here else self.trust)
+
+    def evaluate_refrozen(self, mol):
+        self.refrozen_point = self.at(self.x)
+        return self.refrozen_point[1]
+
+    def drop_refrozen(self):
+        self.refrozen_point = None
+
+    def adopt_refrozen(self, mol, radius, jump):
+        self.g, self.e, self.diags, self.m_cur = self.refrozen_point
+        self.refrozen_point = None
         if jump is None:
-            self.refrozen_here += 1
+            self.trust = radius
         else:
-            self.rounds += 1
             self.trust, self.hess = self.trust0, self.hess0.copy()
-            self.refrozen_here = 0
         commit(self.surface, self.m_cur)
-        self.convention_refreezes.append(convention_event(
-            cycle, trial.exc, self.trust, e_before, self.e,
-            starts=None if jump is None else self.rounds))
-        if verbose:
-            how = (f'trust kept {self.trust:.3f}' if jump is None else
-                   f'{jump:+.1f} meV: round {self.rounds} from here, trust '
-                   f'{self.trust:.3f} and the starting Hessian')
-            print(f'  [opt {cycle:3d}] conventions refrozen here, orbitals '
-                  f'{self.convention_refreezes[-1]["absorbed"]} absorbed; '
-                  f'E {e_before:.10f} -> {self.e:.10f}, {how}', flush=True)
-        self.save()
-        return True
+        return self.trust
+
+    def event_cycle(self):
+        return self.history[-1]['cycle']
+
+    def say(self, text):
+        if self.verbose:
+            print(f'  [opt {self.event_cycle():3d}] {text}', flush=True)
 
     def is_rejected(self, trial):
         """A failed evaluation, or an energy rise against a predicted fall."""
@@ -830,16 +1229,17 @@ class CartesianWalk:
     def descend(self, budget, conv, verbose):
         """Cycle until converged, the radius collapses, a convention
         refreeze fails or the budget ends."""
-        self.ended = False
+        self.verbose = verbose
         for cycle in range(len(self.history), budget):
             step = self.plan_step(cycle, verbose)
             if self.has_converged(conv):
                 self.converged = True
                 break
             trial = self.take_step(step)
-            if trial.failed and self.refreeze_conventions(trial, cycle,
-                                                          verbose):
-                if self.ended:
+            if trial.failed and refreeze_walk(self, trial.exc, self.m_cur,
+                                              self.e):
+                if self.refreeze_failure is not None:
+                    self.status = self.refreeze_failure
                     break
                 continue
             if self.is_rejected(trial):
@@ -937,10 +1337,11 @@ def _trust_region_walk(surface, mol, max_cycle, trust, trust_max, trust_min,
 def optimize_geometric(surface, mol=None, converge='GAU', coordsys='tric',
                        refreeze=0, verbose=True, workdir=None, hess_init=None,
                        nudge=None, checkpoint=None, resume=None, conv=None,
-                       numerics=None):
+                       numerics=None, hold=None):
     """Relax `surface`'s state through geomeTRIC. Returns (mol, info).
 
     nudge: the symmetry-breaking start, as in `optimize` (`start_nudge`).
+    hold: the point group the walk is held in, as in `optimize`.
 
     numerics: the walk's settings as in `optimize` (`walk_numerics`):
         geomeTRIC takes at most `max_cycle` steps and ends a walk whose
@@ -1031,12 +1432,14 @@ def optimize_geometric(surface, mol=None, converge='GAU', coordsys='tric',
     refreeze = refreeze_asked(refreeze)
     walk = walk_numerics(surface, numerics)
     criteria = geometric_criteria(converge, conv)
-    start, nudged = start_nudge(surface, mol, nudge)
-    mol_opt, info = with_final_surface(surface, *_geometric_walk(
-        surface, start, walk.max_cycle, criteria, coordsys, refreeze,
-        verbose, workdir, hess_init, checkpoint=checkpoint, resume=resume,
-        trust_min=walk.trust_min))
+    start, nudged = start_nudge(surface, mol, nudge, hold)
+    with holding(hold):
+        mol_opt, info = with_final_surface(surface, *_geometric_walk(
+            surface, start, walk.max_cycle, criteria, coordsys, refreeze,
+            verbose, workdir, hess_init, checkpoint=checkpoint, resume=resume,
+            trust_min=walk.trust_min))
     info['start_nudge'] = nudged
+    held_record(info, hold, mol_opt)
     return mol_opt, info
 
 
@@ -1096,7 +1499,7 @@ class GeometricWalk:
         self.failed_at = []
         # Bohr, the radius the current geomeTRIC run starts on (None: its own)
         self.radius = None if resume is None else resume.get('trust')
-        # ... and the radius a round starts on (`refreeze_conventions`); every
+        # ... and the radius a round starts on (`refreeze_walk`); every
         # restart starts on the walk's starting Hessian
         self.radius0, self.rounds = self.radius, 1
         self.rejected = 0 if resume is None else resume.get('rejected', 0)
@@ -1140,6 +1543,8 @@ class GeometricWalk:
                 coords = np.asarray(coords, float).ravel()
                 if np.abs(coords - self.start).max() < GEOMETRIC_START_TOL:
                     coords = self.start
+                else:
+                    coords = held_coordinates(coords)
                 return walk.evaluate_at(coords, coords is self.start)
 
         return _Surface
@@ -1165,7 +1570,8 @@ class GeometricWalk:
             self.accepted[:] = [m, e, g]
             return {'energy': float(e), 'gradient': g}
         try:
-            g, e, d = walk_evaluate(surface, m)
+            g, e, d = walk_evaluate(surface, m, trial=bool(self.visited),
+                                    stood=getattr(self, 'stood', None))
         except StepFailed:
             self.failed_at[:] = [coords]
             raise
@@ -1197,70 +1603,37 @@ class GeometricWalk:
         q = kabsch_rotation(base, trial)
         return float(np.linalg.norm(centred(trial) @ q.T - centred(base)))
 
-    def refreeze_conventions(self, exc):
-        """After a trial refused by a convention event, the conventions
-        refrozen at the last accepted geometry and evaluated there, and
-        geomeTRIC to be restarted from it at the length of the refused step,
-        WALK_STEP_SHRINK times it when no step was accepted since the last
-        refreeze (`convention_refreeze`), or as a new round on the walk's
-        starting radius when the energy there jumps (`refreeze_round`): True
-        then, False when the refusal is an ordinary rejected step. A rebuilt
-        surface that does not evaluate there, or a jump past the rounds, ends
-        the walk: False, `refreeze_failure` its status (module docstring)."""
-        if len(self.convention_refreezes) >= WALK_CONVENTION_REFREEZES_MAX:
-            return False
-        m, e_before = self.accepted[0], self.accepted[1]
-        rebuilt = convention_refreeze(self.surface, m, exc)
-        if rebuilt is None:
-            return False
-        radius = self.failed_step() * (WALK_STEP_SHRINK if self.refrozen_here
-                                       else 1.0)
-        old, self.surface = self.surface, rebuilt
-        traced, visited = len(self.trace), len(self.visited)
-        gradient = list(self.last_gradient)
-        try:
-            self.evaluate_at(np.asarray(m.atom_coords(), float).ravel(),
-                             False)
-            jump = refreeze_round(e_before, self.trace[-1]['e'], self.rounds)
-        except StepFailed as failed:
-            # every rank raised it: the evaluation is locked to rank 0's; the
-            # walk stays where it was on the old surface
-            self.surface = old
-            del self.trace[traced:], self.visited[visited:]
-            self.last_gradient[:] = gradient
-            self.convention_refreezes.append(convention_event(
-                len(self.trace), exc, radius, e_before,
-                getattr(failed, 'e_after', None), failed))
-            self.refreeze_failure = refreeze_failed_status(failed)
-            if self.verbose:
-                print(f'  [geomeTRIC] {self.refreeze_failure}', flush=True)
-            return False
-        if jump is None:
-            self.radius = radius
-            self.refrozen_here += 1
-        else:
-            self.rounds += 1
-            self.radius = self.radius0
-            self.refrozen_here = 0
+    # the walker's half of `refreeze_walk`
+    def refreeze_radius(self):
+        return self.failed_step() * (WALK_STEP_SHRINK if self.refrozen_here
+                                     else 1.0)
+
+    def evaluate_refrozen(self, mol):
+        self.refrozen_from = (len(self.trace), len(self.visited),
+                              list(self.last_gradient))
+        self.evaluate_at(np.asarray(mol.atom_coords(), float).ravel(), False)
+        return self.trace[-1]['e']
+
+    def drop_refrozen(self):
+        traced, visited, gradient = self.refrozen_from
+        del self.trace[traced:], self.visited[visited:]
+        self.last_gradient[:] = gradient
+
+    def adopt_refrozen(self, mol, radius, jump):
+        self.radius = radius if jump is None else self.radius0
         self.replay.clear()
-        self.visited[-1] = m
-        commit(self.surface, m)
-        self.accepted[:] = [m, self.trace[-1]['e'], self.last_gradient[0]]
+        self.visited[-1] = mol
+        commit(self.surface, mol)
+        self.accepted[:] = [mol, self.trace[-1]['e'], self.last_gradient[0]]
         self.replay[:] = [(self.accepted[1], self.accepted[2])]
-        self.convention_refreezes.append(convention_event(
-            len(self.trace), exc, self.radius,
-            e_before, self.accepted[1],
-            starts=None if jump is None else self.rounds))
+        return self.radius
+
+    def event_cycle(self):
+        return len(self.trace)
+
+    def say(self, text):
         if self.verbose:
-            how = (f'trust kept {self.radius:.3e} Bohr' if jump is None else
-                   f'{jump:+.1f} meV: round {self.rounds} from there, its '
-                   f'starting trust and Hessian')
-            print(f'  [geomeTRIC] conventions refrozen at the last accepted '
-                  f'geometry, orbitals '
-                  f'{self.convention_refreezes[-1]["absorbed"]} absorbed; '
-                  f'restarting there, {how}', flush=True)
-        self.save()
-        return True
+            print(f'  [geomeTRIC] {text}', flush=True)
 
     def reject_step(self, status):
         """Rejection of the trial step that raised `StepFailed`: geomeTRIC is
@@ -1324,14 +1697,16 @@ class GeometricWalk:
                 # a refrozen surface that does not evaluate at the minimum of
                 # the surface it was rebuilt from is broken, not a walk that
                 # went nowhere
+                if not self.accepted and start_refreeze(self, exc):
+                    continue
                 if self.refrozen and not self.trace:
                     raise
                 status = f'{type(exc).__name__}: {exc}'
                 if (self.failed_at and self.accepted
-                        and self.refreeze_conventions(exc)):
+                        and refreeze_walk(self, exc, *self.accepted[:2])):
+                    if self.refreeze_failure is not None:
+                        return False, self.refreeze_failure
                     continue
-                if self.refreeze_failure is not None:
-                    return False, self.refreeze_failure
                 if self.failed_at and self.accepted:
                     collapsed = self.reject_step(status)
                     if collapsed is None:
@@ -1348,6 +1723,7 @@ class GeometricWalk:
                 'hessian': None, 'rejected': self.rejected,
                 'retries': self.retries, 'refreeze_drift': None,
                 'refreeze_shift': None,
+                'convention_refreezes': list(self.convention_refreezes),
                 'refreeze': ('not measured' if not refreeze else
                              'not measured: the first pass did not '
                              'converge')}
@@ -1435,8 +1811,20 @@ WALK_FLAGS = ('converged', 'status', 'cycles', 'opt_grad_max', 'rejected',
 
 class RefreezeNotConverged(RuntimeWarning):
     """The conventions rebuilt at a minimum still move its energy by more
-    than REFREEZE_TOL_MEV after REFREEZE_MAX_PASSES, or a refrozen walk did
-    not converge: the geometry and record are kept, flagged (`refreeze_pass`)."""
+    than REFREEZE_TOL_MEV after REFREEZE_MAX_PASSES, a refrozen walk did
+    not converge, or a pass raised (REBUILD_FAILURES): the geometry and
+    record are kept, flagged (`refreeze_pass`)."""
+
+
+#: The numerical failures that end the refreeze loop as not converged when
+#: a pass's rebuild or walk raises one: a root or convention lost at the
+#: minimum, a singular solve, and the two refusals the geometry alone can
+#: bring on, an outside curve that crosses the gap at the minimum's
+#: eigenvalues (CurveCrossesGap) and a residue the backend cannot serve
+#: there (ResidueRefused). Anything else leaves the walk, a refused input (a
+#: ValueError such as PointGroupNotHeld, read once at the start) among them.
+REBUILD_FAILURES = (StepFailed, ArithmeticError, np.linalg.LinAlgError,
+                    CurveCrossesGap, ResidueRefused)
 
 
 def refreeze_asked(refreeze):
@@ -1454,8 +1842,7 @@ def refreeze_growth(surface):
     """What the refreeze that built `surface` did to an adaptive explicit
     set (the chain's `qp_growth`: the states carried from the surface before
     and the states added), or None for a surface without one."""
-    half = driven_chain(getattr(surface, 'driven', surface))
-    return getattr(half, 'qp_growth', None)
+    return protocol_member(driven_chain(unwrapped(surface)), 'qp_growth')
 
 
 def resolved_de(info):
@@ -1466,6 +1853,16 @@ def resolved_de(info):
 
 def refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
                   resume=None, rebuilt=None, npass=1):
+    """`_refreeze_pass`, its progress lines naming the pass
+    (`Base.progress`)."""
+    with progress.where(f'refreeze pass {npass}', key='refreeze'):
+        return _refreeze_pass(walk, surface, mol, info, verbose,
+                              checkpoint=checkpoint, resume=resume,
+                              rebuilt=rebuilt, npass=npass)
+
+
+def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
+                   resume=None, rebuilt=None, npass=1):
     """(geometry, record) after rebuilding the frozen conventions at the
     minimum `mol` and relaxing on the rebuilt surface
     (`walk(surface, mol, hessian)`, starting at `mol` unnudged, with
@@ -1486,6 +1883,8 @@ def refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
     `refreeze_converged`, ends the loop, and the drift is the minimum's error
     bar. Above it, a converged walk is refrozen again at its own minimum, the
     next pass; after REFREEZE_MAX_PASSES, or when the walk did not converge,
+    or when the pass raised one of REBUILD_FAILURES (then the minimum of the
+    pass before, its record, and `refreeze_failed` = {'pass', 'reason'}),
     the last pass's geometry and this record are returned with a warning
     (`RefreezeNotConverged`), `refreeze` = 'not converged' and the flag
     'refreeze_not_converged' in `walk_flags` ({'flag', 'message'} each; the
@@ -1512,16 +1911,32 @@ def refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
     rebuilt surface's, which is `final_surface`.
     """
     first_de = resolved_de(info)
-    if rebuilt is None:
-        rebuilt = surface.refreeze(mol)
     first = {k: v for k, v in info.items() if k != 'final_surface'}
+    if checkpoint is not None and resume is None:
+        checkpoint(minimum_state(surface, mol, first, npass))
     # a walk that is not checkpointed is called as `walk(surface, mol, h)`
     kw = {} if resume is None else {'resume': resume}
     if checkpoint is not None:
         kw['checkpoint'] = lambda state: checkpoint(dict(
             state, first_walk=first, minimum=np.array(mol.atom_coords()))
             | {'pass': npass})
-    moved, walked = walk(rebuilt, mol, info['hessian'], **kw)
+    try:
+        if rebuilt is None:
+            rebuilt = surface.refreeze(mol)
+        moved, walked = walk(rebuilt, mol, info['hessian'], **kw)
+    except REBUILD_FAILURES as exc:
+        # as an SCF that does not converge: the minimum of the pass before
+        # stands, on the surface it is a minimum of
+        reason = f'{type(exc).__name__}: {exc}'
+        info.setdefault('refreeze_drift', None)
+        info.setdefault('refreeze_drift_meV', None)
+        info.setdefault('refreeze_shift', None)
+        info.update(refreeze_converged=False, final_surface=surface,
+                    refreeze_failed={'pass': npass, 'reason': reason})
+        info.setdefault('first_walk_de_meV', first_de)
+        return mol, not_converged(info, (
+            f'pass {npass} of the refreeze loop raised ({reason}): the '
+            f'minimum of pass {npass - 1} is kept and flagged'))
     # the surface the refrozen walk ended on, which a convention event of
     # its own may have refrozen again
     rebuilt = walked.pop('final_surface', rebuilt)
@@ -1561,17 +1976,39 @@ def refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
     if walked.get('converged') and npass < REFREEZE_MAX_PASSES:
         return refreeze_pass(walk, rebuilt, moved, info, verbose,
                              checkpoint=checkpoint, npass=npass + 1)
-    info['refreeze'] = 'not converged'
     why = (f'after {npass} passes (REFREEZE_MAX_PASSES)'
            if walked.get('converged') else
            f'and the walk of pass {npass} did not converge')
-    text = (f'the conventions rebuilt at the minimum move its energy by '
-            f'{drift_mev:+.3f} meV, above REFREEZE_TOL_MEV = {REFREEZE_TOL_MEV} '
-            f'meV, {why}: the geometry of the last pass is kept and flagged')
-    warnings.warn(text, RefreezeNotConverged, stacklevel=2)
-    info['walk_flags'] = list(info.get('walk_flags') or []) + [
-        {'flag': 'refreeze_not_converged', 'message': text}]
-    return moved, info
+    return moved, not_converged(info, (
+        f'the conventions rebuilt at the minimum move its energy by '
+        f'{drift_mev:+.3f} meV, above REFREEZE_TOL_MEV = {REFREEZE_TOL_MEV} '
+        f'meV, {why}: the geometry of the last pass is kept and flagged'))
+
+
+def not_converged(info, text):
+    """`info` of a refreeze loop that stops unconverged: `refreeze` 'not
+    converged' and the flag 'refreeze_not_converged' saying `text` in its
+    `walk_flags`, warned about (RefreezeNotConverged)."""
+    info['refreeze'] = 'not converged'
+    walk_flags = list(info.get('walk_flags') or [])
+    flag('refreeze_not_converged', text, RefreezeNotConverged, into=walk_flags)
+    info['walk_flags'] = walk_flags
+    return info
+
+
+def minimum_state(surface, mol, record, npass):
+    """The checkpoint of the refreeze loop between two passes, written before
+    pass `npass` rebuilds the conventions: the minimum of the pass before
+    (`minimum`, also `coords`), its energy, Hessian and history, the record
+    so far (`first_walk`) and `surface`, the surface it is a minimum of
+    (`walk_state`'s record and identity); `rebuild` True marks it."""
+    coords = np.array(mol.atom_coords(), float)
+    return {'pass': npass, 'rebuild': True, 'engine': record.get('engine'),
+            'coords': coords, 'minimum': coords, 'energy': record['energy'],
+            'omega': record.get('omega'), 'hessian': record.get('hessian'),
+            'history': list(record.get('history') or []),
+            'first_walk': record, 'surface': surface_record(surface),
+            'identity': surface_identity(surface)}
 
 
 def resumed_refreeze(walk, rebuilt, mol, resume, verbose, checkpoint):
@@ -1579,9 +2016,16 @@ def resumed_refreeze(walk, rebuilt, mol, resume, verbose, checkpoint):
     walk's record and minimum from the state, the rebuilt surface from its
     record (`rebuilt`), and the refrozen walk from where it stood. A state
     with no surface record (a surface that writes none) rebuilds the
-    conventions at the minimum again."""
+    conventions at the minimum again. A state written between two passes
+    (`minimum_state`) starts its pass: `rebuilt` is then the surface of the
+    minimum, rebuilt at it, and nothing before is walked again."""
     minimum = molecule_at(mol, resume['minimum'])
     info = dict(resume['first_walk'])
+    if resume.get('rebuild'):
+        info['resume'] = {'pass': int(resume['pass']), 'at_minimum': True,
+                          'evaluations_reused': len(resume['history'])}
+        return refreeze_pass(walk, rebuilt, minimum, info, verbose,
+                             checkpoint=checkpoint, npass=int(resume['pass']))
     return refreeze_pass(walk, rebuilt, minimum, info, verbose,
                          checkpoint=checkpoint, resume=resume,
                          rebuilt=None if resume['surface'] is None else rebuilt,
@@ -1626,12 +2070,15 @@ def surface_record(surface):
     return surface.to_record()
 
 
-def surface_from_record(record, mol, scf_factory, environment=None, mf=None):
+def surface_from_record(record, mol, scf_factory, environment=None, mf=None,
+                        admitted=None):
     """The surface `surface_record` wrote, rebuilt by its class's
     `from_record` on `mol`'s basis with the declaration's factory and
-    environment."""
-    return record_class(record['class']).from_record(
-        record, mol, scf_factory, environment=environment, mf=mf)
+    environment. admitted: whether its quasiparticle set is an admitted one,
+    taken only where the record is older than the records that keep it
+    (`adopt_admitted`)."""
+    return adopt_admitted(record_class(record['class']).from_record(
+        record, mol, scf_factory, environment=environment, mf=mf), admitted)
 
 
 def restored_surface(surface, record, identity=None):
@@ -1648,7 +2095,8 @@ def restored_surface(surface, record, identity=None):
         return surface
     out = surface_from_record(
         record, surface.mol0, surface.scf_factory,
-        environment=getattr(driven_chain(surface), 'environment', None))
+        environment=getattr(driven_chain(surface), 'environment', None),
+        admitted=admitted_of(surface))
     if identity is not None and surface_identity(out) != identity:
         raise RuntimeError(
             'the surface rebuilt from the checkpoint is not the one the walk '
@@ -1714,10 +2162,11 @@ def relax_ground_state(mol, scf_factory, engine='auto', verbose=False,
                        converge=None, environment=None, numerics=None):
     """Relax the mean-field ground state. Returns (mol, mf).
 
-    numerics: the caller's `Numerics`; the relaxation takes at most
-    `walk.ground_max_cycle` steps, and the Cartesian trust region starts at
-    `walk.ground_trust` (a ground state carries no quasiparticle root, so its
-    first step may be as long as a ground-state optimizer takes).
+    numerics: the run's `Numerics`, which every SCF of the relaxation is
+    converged on; the relaxation takes at most `walk.ground_max_cycle` steps,
+    and the Cartesian trust region starts at `walk.ground_trust` (a ground
+    state carries no quasiparticle root, so its first step may be as long as
+    a ground-state optimizer takes).
 
     The vibronic quantities are defined about this geometry, not the input
     one: Huang-Rhys factors expand both surfaces in the ground state's normal
@@ -1739,13 +2188,15 @@ def relax_ground_state(mol, scf_factory, engine='auto', verbose=False,
     a warning (`UnconvergedRelaxation`); `mf.relaxation` is its record flag
     (`relaxation_flag`) on every route, converged or not.
     """
-    walk = (numerics or Numerics()).walk
+    numerics = required_numerics(numerics, 'relax_ground_state')
+    walk = numerics.walk
     maxsteps = walk.ground_max_cycle
     walk_on = derived_walk(numerics, 'a mean-field ground state relaxes at its '
                            'own step cap and trust radius', max_cycle=maxsteps,
                            trust=walk.ground_trust)
     if environment is not None:
-        surface = MeanFieldSurface(mol, scf_factory, environment=environment)
+        surface = MeanFieldSurface(mol, scf_factory, environment=environment,
+                                   numerics=numerics)
         opt, info, name = None, None, 'cartesian'
         if engine != 'cartesian':
             try:
@@ -1765,7 +2216,7 @@ def relax_ground_state(mol, scf_factory, engine='auto', verbose=False,
     mf = scf_factory(mol)
     # pyscf's scanner resets this mean field at each geometry, and its ISDF-K
     # fit then keeps the start's pair layout (`ISDFJK.reset`)
-    if isinstance(getattr(mf, 'with_df', None), ISDFJK):
+    if interpolated_exchange(mf):
         mf.with_df.pair_layout = scf_pair_layout(mf)
     tried = []
     for name, mod in (('geometric', 'geometric_solver'),
@@ -1794,7 +2245,7 @@ def relax_ground_state(mol, scf_factory, engine='auto', verbose=False,
     if verbose:
         print(f'no external optimizer ({"; ".join(tried)}); using the '
               f'Cartesian trust-region optimizer')
-    opt, info = optimize(MeanFieldSurface(mol, scf_factory), mol,
+    opt, info = optimize(MeanFieldSurface(mol, scf_factory, numerics=numerics), mol,
                          verbose=verbose, numerics=walk_on)
     final = scf_factory(opt)
     final.relaxation = relaxation_flag(info, 'cartesian')
@@ -1811,21 +2262,22 @@ def relaxation_flag(info, engine):
     """The record flag of a ground-state relaxation: relaxation_converged,
     opt_grad_max (max |dE/dR| where it stopped, Ha/Bohr), cycles, status and
     engine; warns (`UnconvergedRelaxation`) where it did not converge."""
-    flag = {'relaxation_converged': bool(info.get('converged')),
-            'opt_grad_max': info.get('opt_grad_max'),
-            'cycles': info.get('cycles'), 'status': info.get('status'),
-            'engine': engine}
-    if not flag['relaxation_converged']:
-        residual = flag['opt_grad_max']
-        warnings.warn(
+    record = {'relaxation_converged': bool(info.get('converged')),
+              'opt_grad_max': info.get('opt_grad_max'),
+              'cycles': info.get('cycles'), 'status': info.get('status'),
+              'engine': engine}
+    if not record['relaxation_converged']:
+        residual = record['opt_grad_max']
+        flag(
+            'relaxation_not_converged',
             f'the ground-state relaxation ({engine}) stopped without '
-            f'converging after {flag["cycles"]} cycles ({flag["status"]}; '
+            f'converging after {record["cycles"]} cycles ({record["status"]}; '
             f'max |dE/dR| = '
             f'{float("nan") if residual is None else residual:.2e} Ha/Bohr); '
             f'every vibronic quantity built on this geometry is about a '
             f'non-stationary point (flag relaxation_converged=False)',
             UnconvergedRelaxation, stacklevel=3)
-    return flag
+    return record
 
 
 def ground_state_residual_force(mf):

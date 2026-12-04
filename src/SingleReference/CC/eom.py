@@ -43,6 +43,7 @@ from . import solver as _lambda_solver
 from .integrals import build_spinorbital_integrals_from_mf, energy_denominators
 from .generated_eom import ip_sigma, ea_sigma, ee_sigma
 from .generated_eom import ee_density
+from src.Base.numerics.constants import EOM_IMAG_TOL
 
 _SIGMA_MODULE = {'ip': ip_sigma, 'ea': ea_sigma, 'ee': ee_sigma}
 _RANKS = (1, 2, 3)
@@ -465,10 +466,6 @@ class UnpairedEOMStates(RuntimeWarning):
     """EOM-EE states whose left eigenvector was not found, so they cannot be
     paired with their right one: their transition densities are zero and
     they are listed in `EOMResult.unpaired_states`."""
-
-
-#: |Im omega| above which an EOM eigenvalue is reported as complex.
-EOM_IMAG_TOL = 1e-6
 
 
 class EOMResult:

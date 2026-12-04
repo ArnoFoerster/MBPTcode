@@ -141,7 +141,7 @@ def test_nroots_above_the_channel_is_refused():
     mf = scf.RHF(gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
                  ).density_fit().run()
     with pytest.raises(ValueError, match='fewer than nroots'):
-        solve_ee_adc(mf, level='adc2', nroots=3, spin='singlet', fold=True)
+        solve_ee_adc(mf, level='adc2', nroots=3, spin='singlet', fold=True, numerics=Numerics())
 
 
 def _close_pair():
@@ -405,7 +405,7 @@ def test_equilibrium_without_eps_static_is_refused_before_the_solve(monkeypatch)
     with pytest.raises(ValueError, match='eps_static'):
         solve_ee_adc(mf, level='adc2', nroots=2, spin='singlet', fold=True,
                      environment=SolventScreening(mol, eps=2.4),
-                     state_specific='equilibrium')
+                     state_specific='equilibrium', numerics=Numerics())
 
 
 def test_loop_refuses_max_cycle_below_one():

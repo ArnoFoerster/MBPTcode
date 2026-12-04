@@ -29,7 +29,7 @@ after `fit_poles`, A = F^+ wc is a fixed LINEAR map of that data, which is what
 makes the adjoint of the whole route that map transposed
 (`gradients.gwbse.sum_over_poles_adjoint`).
 
-THE WALL. Eq. (27) of the pole paper: the denominators stay bounded away from
+THE WALL. The pole condition: the denominators stay bounded away from
 zero only while |eps_q - omega| < Om_1, the lowest true neutral excitation, for
 which the dRPA guarantees the particle-hole gap E_g as a lower bound. Inside
 it the self-energy sees the pole distribution of W through a smooth functional
@@ -54,10 +54,11 @@ from src.Base.numerics.constants import (QP_ROOT_TOL, QP_SUBSPACE_DENSE_MAX,
                                          QP_SUBSPACE_POLE_CHUNK,
                                          QP_SUBSPACE_MAX_ITER, QP_SUBSPACE_TOL,
                                          SOP_CLEARANCE_MIN, SOP_FIT_RCOND,
-                                         SOP_FIT_STRIDE, SOP_N_POLES,
-                                         SOP_POLE_MERGE_TOL)
+                                         SOP_FIT_STRIDE, SOP_GROUP_MERGE_STEP,
+                                         SOP_N_POLES, SOP_POLE_MERGE_TOL)
 from src.SingleReference.GW.real_screening import residue_set
 from src.Base.orbital_spaces import ov_energies
+from src.Base.numerics.numerics import numerics_or_default
 from src.Base.utils.linear_algebra.krylov import root_driven_solve
 from src.Base.utils.parallel.mpi_grid import (contiguous_block, current_comm,
                                               lockstep, reduce_sum)
@@ -288,8 +289,8 @@ def compressible(omega, eps, nocc, pair_energies=None):
 
 
 def pole_condition(omega, eps, nocc, limit):
-    """(ok, reach) of Eq. (27) at omega against Om_1 = limit: reach is the
-    worst pole the contour sweeps in units of limit, ok is reach < 1."""
+    """(ok, reach) of the pole condition at omega against Om_1 = limit: reach
+    is the worst pole the contour sweeps in units of limit, ok is reach < 1."""
     swept = residue_set(eps, nocc, omega)
     reach = max((abs(eps[q] - omega) for q, _ in swept), default=0.0) / limit
     return bool(reach < 1.0), float(reach)
@@ -317,7 +318,7 @@ def sigma_sop(omega, amplitudes, poles, eps, nocc, check=True, out=None):
                 out['compression_excluded'] = reach
             flag('sop_compression_excluded',
                 f'omega = {omega:.4f} sweeps a pole {reach:.2f} gaps '
-                f'away, so Eq. (27) excludes this state from '
+                f'away, so the pole condition excludes this state from '
                 f'the compression: the individual poles of W matter there and '
                 f'no number of them converges. Use the real-axis route.',
                 RuntimeWarning, stacklevel=2)
@@ -387,6 +388,55 @@ def sop_from_wc(wc, nu_points, eps, nocc, n_poles=SOP_N_POLES, relocate=True,
         poles = fit_poles(wc, nu_points, poles, stride=stride,
                           bounds=(gap, top), state=state)
     return poles, pole_amplitudes(wc, poles, nu_points)
+
+
+def pole_basis_condition(nu_points, poles):
+    """The condition number of `pole_basis`: how far the amplitudes' fit
+    F^+ amplifies its data's rounding."""
+    sv = np.linalg.svd(pole_basis(nu_points, poles), compute_uv=False)
+    return float(sv[0] / sv[-1])
+
+
+def group_poles(wcs, nu_points, eps, nocc, numerics=None):
+    """One set of poles for a group of orbitals, from every element of its
+    contraction, {(a, b): wc_ab (nfreq, norb)} for a <= b over the members.
+    numerics: the run's `Numerics`, whose `qp` section gives the start's
+    pole count (default where None).
+
+    THE FIT DOES NOT DEPEND ON HOW THE GROUP'S ORBITALS ROTATE INTO EACH
+    OTHER. Under a rotation U of the members W -> U W U^T, which maps the
+    elements wc_aa and sqrt(2) wc_ab (a < b) orthogonally into each other, so
+    one vector fit of those columns stacked (`fit_poles`, whose least squares
+    an orthogonal map of its columns leaves unchanged) has the same poles in
+    every basis; so do its start, the log-spaced `initial_poles` on the
+    particle-hole energies, and its bound. Every element is fitted, so a pole
+    one member's self-energy needs is kept, which a fit to the trace can
+    cancel against another member's. While the basis of the poles found is
+    worse conditioned than the start's (`pole_basis_condition`), the merge
+    tolerance grows by SOP_GROUP_MERGE_STEP and the coarser set is fitted
+    again: poles a few percent apart are not resolved on the frequency grid,
+    and on them the amplitudes' pseudoinverse truncates by rounding.
+
+    The members' diagonal elements alone, or a start or bound taken from
+    each member's own fit, are basis dependent: a group of near-degenerate
+    orbitals then gets other poles from every mean field that hands it over
+    in another rotation (benzaldehyde [18, 19, 20]: a Newton converged, or
+    not at all, by run; formaldehyde's crossing pair: 0.38 meV).
+    """
+    qp = numerics_or_default(numerics).qp
+    d = ov_energies(eps, nocc)
+    bounds = (float(d.min()), float(d.max()))
+    start = initial_poles(qp.n_poles, *bounds)
+    bar = pole_basis_condition(nu_points, start)
+    columns = np.hstack([np.asarray(w, float) * (1.0 if a == b else np.sqrt(2.0))
+                         for (a, b), w in sorted(wcs.items()) if a <= b])
+    poles = fit_poles(columns, nu_points, start, bounds=bounds)
+    tol = SOP_POLE_MERGE_TOL
+    while poles.size > 1 and pole_basis_condition(nu_points, poles) > bar:
+        tol *= SOP_GROUP_MERGE_STEP
+        poles = fit_poles(columns, nu_points, merge_poles(poles, tol),
+                          bounds=bounds)
+    return poles
 
 
 def pole_denominators(poles, eps, nocc):

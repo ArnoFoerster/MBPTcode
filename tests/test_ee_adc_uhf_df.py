@@ -24,6 +24,7 @@ from src.SingleReference.ADC.eeADC import ee_u_r_sigma_df as u
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 from src.Base.numerics.constants import HARTREE_TO_EV
 from tests.molecules import WATER_AT_ORIGIN_COARSE
+from src.Base.numerics.numerics import Numerics
 
 LEVELS = ('adc1', 'adc2', 'adc2x', 'adc3')
 
@@ -180,9 +181,9 @@ def test_en_matches_dense_spin_orbital(level, dress):
 def test_driver_route_matches_arbiter(level):
     mol, mf = _reference('oh')
     e_ref, _ = solve_ee_adc(mf, mol, level=level, nroots=4,
-                            route='spinorbital', df=False)
+                            route='spinorbital', df=False, numerics=Numerics())
     e_df, _ = solve_ee_adc(mf, mol, level=level, nroots=4,
-                           route='unrestricted', df=True, auxbasis='exact')
+                           route='unrestricted', df=True, auxbasis='exact', numerics=Numerics())
     err = np.abs(np.asarray(e_df) - np.asarray(e_ref)).max() * HARTREE_TO_EV
     assert err < 1e-8, f'{err:.2e} eV'
 
@@ -199,9 +200,9 @@ def test_closed_shell_through_the_unrestricted_route():
     rhf, uhf = scf.RHF(mol).run(), scf.UHF(mol).run()
     for level in ('adc2', 'adc3'):
         er, _ = solve_ee_adc(rhf, mol, level=level, nroots=8, df=True,
-                             auxbasis='exact')
+                             auxbasis='exact', numerics=Numerics())
         eu, _ = solve_ee_adc(uhf, mol, level=level, nroots=8,
-                             route='unrestricted', df=True, auxbasis='exact')
+                             route='unrestricted', df=True, auxbasis='exact', numerics=Numerics())
         d = np.abs(np.sort(np.asarray(er))[:6]
                    - np.sort(np.asarray(eu))[:6]).max() * HARTREE_TO_EV
         assert d < 1e-4, f'{level}: {d:.2e} eV'
@@ -212,11 +213,11 @@ def test_unrestricted_route_rejects_a_closed_shell_reference():
     mol = gto.M(atom=atom, basis=basis, verbose=0)
     mf = scf.RHF(mol).run()
     with pytest.raises(ValueError, match='UHF reference'):
-        solve_ee_adc(mf, mol, level='adc2', route='unrestricted', df=True)
+        solve_ee_adc(mf, mol, level='adc2', route='unrestricted', df=True, numerics=Numerics())
 
 
 def test_spinorbital_route_still_refuses_df():
     """The arbiter must stay dense: density fitting an oracle defeats it."""
     mol, mf = _reference('nh2')
     with pytest.raises(ValueError, match='unrestricted'):
-        solve_ee_adc(mf, mol, level='adc2', route='spinorbital', df=True)
+        solve_ee_adc(mf, mol, level='adc2', route='spinorbital', df=True, numerics=Numerics())

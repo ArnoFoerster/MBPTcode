@@ -1,8 +1,10 @@
 """Mean-field operators the quasiparticle methods and their gradients share.
 
 `xc_potential` is the exchange-correlation part of a mean field's own Fock
-build, and `mean_field_static_operator` is Sigma_x - v_xc at the mean field's
-own density, built once per mean field and kept beside it.
+build, `mean_field_static_operator` is Sigma_x - v_xc at the mean field's
+own density, built once per mean field and kept beside it, and
+`hartree_fock_operator` is h + J - K/2 of a density from the mean field's
+own J and K.
 """
 import hashlib
 import threading
@@ -72,3 +74,19 @@ def mean_field_static_operator(mf, mol=None):
     with _STATIC_OPERATORS_LOCK:
         _STATIC_OPERATORS[mf] = (key, op)
     return op
+
+
+def hartree_fock_operator(mf, mol=None, dm=None):
+    """F[D] = h + J[D] - K[D]/2 in the AO basis for a restricted density D
+    (the mean field's own by default), from the mean field's own core
+    Hamiltonian, J and K: exact integrals, its density fit or its ISDF-K,
+    whichever it was converged with, so on a converged Hartree-Fock mean
+    field F is its own Fock matrix and on a Kohn-Sham one it differs from
+    the Kohn-Sham operator by Sigma_x - v_xc alone."""
+    mol = mf.mol if mol is None else mol
+    dm = mf.make_rdm1() if dm is None else dm
+    # as in `mean_field_static_operator`: pyscf's own OpenMP under J and K
+    with distributed_fock(mf, build=False), blas_single_threaded():
+        j = mf.get_j(mol, dm)
+        k = mf.get_k(mol, dm)
+    return mf.get_hcore(mol) + j - 0.5 * k

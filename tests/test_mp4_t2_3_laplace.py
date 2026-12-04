@@ -16,7 +16,7 @@ fuse_nested_numerator (uniform order tag). NH3/sto-3g (5 occ / 3 vir) is the
 smallest system where t3_2 AND t4_2 are genuinely nonzero, so the split really
 replaces nonzero materialized tensors (LiH/H2O zero t3_aaaaaa -> vacuous).
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_mp4_t2_3_laplace.py
+Run:  python -u tests/test_mp4_t2_3_laplace.py
 """
 import inspect
 import os

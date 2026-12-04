@@ -184,6 +184,7 @@ from src.SingleReference.ADC.eeADC.ee_spin_blocks import SB
 from tests.adc_common import check, ee_numerics
 from tests.pins import same_bar
 from tests.molecules import WATER_AT_ORIGIN
+from src.Base.numerics.numerics import Numerics
 
 HARTREE_TO_EV = 27.211386245988
 WATER = WATER_AT_ORIGIN
@@ -512,16 +513,16 @@ def check_gf2_solves(mf, eps, B, no):
     for spin in ('singlet', 'triplet'):
         # with spin set the spin-orbital route projects its dense supermatrix
         e_sf, _ = solve_ee_adc(mf_s, level='gf2', nroots=3, spin=spin,
-                               matrix_free=False)
+                               matrix_free=False, numerics=Numerics())
         e_so, _ = solve_ee_adc(mf_s, level='gf2', nroots=3, spin=spin,
-                               route='spinorbital')
+                               route='spinorbital', numerics=Numerics())
         d = float(np.max(np.abs(np.sort(e_so) - np.sort(e_sf)))) * ev
         ok &= check(d < 1e-6, f'gf2 {spin}: the spin-orbital route equals the '
                     'spin-free one (STO-3G)', f'|d| {d:.1e} eV')
     # spin=None and dense_limit 0: the matrix-free ee_u_sigma_full by Davidson;
     # 10 roots end on whole levels (Ms = 0, +-1 triplets come in threes)
     e_d, _ = solve_ee_adc(mf_s, level='gf2', nroots=10, route='spinorbital',
-                          matrix_free=False)
+                          matrix_free=False, numerics=Numerics())
     e_m, _ = solve_ee_adc(mf_s, level='gf2', nroots=10, route='spinorbital',
                           numerics=ee_numerics(dense_limit=0, conv_tol=1e-10))
     d = float(np.max(np.abs(np.sort(e_m) - np.sort(e_d)))) * ev
@@ -542,7 +543,7 @@ def check_boundaries(mf, eps, B, no):
     except ValueError as exc:
         ok &= check('parity' in str(exc), 'pieces=True with parity raises ValueError')
     try:
-        solve_ee_adc(mf, level='gf2', nroots=1, df=True, en_dress=True)
+        solve_ee_adc(mf, level='gf2', nroots=1, df=True, en_dress=True, numerics=Numerics())
         ok &= check(False, 'en_dress at gf2 raises ValueError')
     except ValueError as exc:
         ok &= check('en_dress' in str(exc), 'en_dress at gf2 raises ValueError',

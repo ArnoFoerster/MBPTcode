@@ -54,7 +54,7 @@ SPIN-COMPONENT SCALING. SCS-ADC(2) (ee_ri_fold, `scaling` (c_os, c_ss))
 scales the MP1 amplitudes of M2 and the doubles' coupling by spin class.
 Phi keeps its form: tau = [(c_os + c_ss) I - c_ss I~] / D (both channels'
 x_oo, x_vv; the singlet's T), the triplet's T = [(c_ss - c_os) I - c_ss I~] / D,
-K bare, and the doubles weight R (_dense_doubles) and the doubles' Fock block
+K bare, and the doubles weight R (dense_doubles) and the doubles' Fock block
 (_dense_dd: c_os on the opposite-spin, c_ss on the same-spin part) scaled.
 Phi_D stays a symmetric quadratic form in H, so dPhi_D/dH is still 2 R; the
 amplitude adjoints are those of the scaled amplitudes. The triplet is the
@@ -134,16 +134,16 @@ def dense_inputs(op):
             np.ascontiguousarray(f.Boo), np.ascontiguousarray(Bvv))
 
 
-def _dense_doubles(L, Boo, Bvv, eo, ev, y, omega, singlet, scaling=None):
+def dense_doubles(L, Boo, Bvv, eo, ev, y, omega, singlet, scaling=None):
     """(R, H, w): H_kcld = sum_P Bt_kcP L_ldP, R the code's doubles weight
     (ee_ri_fold._doubles_tile), w = 1/(omega - D)."""
     Bt = np.einsum('kiP,ic->kcP', Boo, y) - np.einsum('ka,acP->kcP', y, Bvv)
     H = np.einsum('kcP,ldP->kcld', Bt, L)
     w = 1.0 / (omega - doubles_denominator(eo, ev))
-    return _doubles_weight(H, H.transpose(SWAP), w, singlet, scaling), H, w
+    return doubles_weight(H, H.transpose(SWAP), w, singlet, scaling), H, w
 
 
-def _doubles_weight(H, HT, w, singlet, scaling):
+def doubles_weight(H, HT, w, singlet, scaling):
     """R of the doubles' pair tensor H and its swap HT (H^T_kcld = H_ldkc):
     singlet w [(c_os + c_ss) G - c_ss G~], G = H + H^T; triplet
     w [(c_os + c_ss) H + (c_ss - c_os) H^T - c_ss S~], S = H + H^T, which is
@@ -183,9 +183,12 @@ def _dense_dd(H, w, singlet, scaling=None):
     return 2.0 * oo, 2.0 * vv
 
 
-def dense_pieces(inp, y, omega, spin, level='adc2', rf=None, scaling=None):
+def dense_pieces(inp, y, omega, spin, level='adc2', rf=None, scaling=None,
+                 doubles=True):
     """Pieces of dPhi (module docstring) from whole tensors; scaling (c_os,
-    c_ss) of SCS-ADC(2) or None, the operator's (RIFoldADC2.scs)."""
+    c_ss) of SCS-ADC(2) or None, the operator's (RIFoldADC2.scs).
+    doubles=False leaves Phi_D out: the singles block's part alone, which
+    does not depend on omega (ee_pair_density)."""
     eo, ev, L, Boo, Bvv = inp
     no, nv, naux = eo.size, ev.size, L.shape[2]
     y = np.asarray(y, float).reshape(no, nv)
@@ -232,8 +235,9 @@ def dense_pieces(inp, y, omega, spin, level='adc2', rf=None, scaling=None):
             o, v = amplitude_fock(lt, T)
             g_oo, g_vv = g_oo + o, g_vv + v
         GL += np.einsum('kcld,ldP->kcP', A + A.transpose(SWAP), L)
+    if level == 'adc2' and doubles:
         # Phi_D
-        R, H, w = _dense_doubles(L, Boo, Bvv, eo, ev, y, omega, singlet, scaling)
+        R, H, w = dense_doubles(L, Boo, Bvv, eo, ev, y, omega, singlet, scaling)
         Bt = np.einsum('kiP,ic->kcP', Boo, y) - np.einsum('ka,acP->kcP', y, Bvv)
         Gam = np.einsum('kcld,ldP->kcP', R, L)
         GL += 2.0 * np.einsum('kcld,kcP->ldP', R, Bt)
@@ -250,11 +254,12 @@ def dense_pieces(inp, y, omega, spin, level='adc2', rf=None, scaling=None):
 # the tiled route
 # ----------------------------------------------------------------------
 
-def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB):
+def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB, doubles=True):
     """Pieces of dPhi on the density-fitted tiles of `op` (ee_ri_fold.
     RIFoldADC2): the dense_pieces arithmetic with every doubles-shaped tensor
     one occupied tile at a time. A collective over op's ranks; the result is
-    the same bits on every rank and at every rank count.
+    the same bits on every rank and at every rank count. doubles=False
+    leaves Phi_D out (dense_pieces).
 
     Everything a tile contributes to rows it holds is exact under any sum;
     what it contributes to every row (the second factor of (kc|ld) and of the
@@ -304,8 +309,8 @@ def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB):
         Ty[k0:k1] = (T.reshape((k1 - k0) * nv, -1) @ y.ravel()).reshape(k1 - k0, nv)
     reduce_sum(Ty, comm)
     # the doubles' dressed factor, every rank
-    BtT = op.dressed(y.ravel())
-    BtR = np.ascontiguousarray(BtT.T)                         # (no nv, naux)
+    BtT = op.dressed(y.ravel()) if doubles else None
+    BtR = None if BtT is None else np.ascontiguousarray(BtT.T)  # (no nv, naux)
     # sums over the tiles, in tile order; rows of one tile each, any order
     fock = Pass(op, {'g_oo': (no, no), 'g_vv': (nv, nv)})
     rows = {'Goo': np.zeros((no, no, naux)), 'Xvv': np.zeros((no * nv, naux))}
@@ -320,7 +325,7 @@ def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB):
                 continue
             k0, k1 = tiles[t]
             terms[t - ids[0]], blk = _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky,
-                                                 roL, BtT, BtR, rows)
+                                                 roL, BtT, BtR, rows, doubles)
             fock.add(t, blk)
         running = ordered_chain_sum(terms, [t % ranks for t in ids], comm, running)
         del terms
@@ -335,10 +340,11 @@ def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB):
                   GL, Goo + rows['Goo'], Xvv + rows['Xvv'], y, lr, q)
 
 
-def _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky, roL, BtT, BtR, rows):
+def _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky, roL, BtT, BtR, rows,
+                doubles=True):
     """(term, blk) of one occupied tile of tiled_pieces: its GL term, reaching
     every row, and its share of the Fock blocks; its own rows of Goo and Xvv are
-    added to rows."""
+    added to rows; doubles=False stops before Phi_D."""
     f, no, nv, naux = op.f, op.no, op.nv, op.f.naux
     singlet = op.spin == 'singlet'
     L = f.L
@@ -385,10 +391,12 @@ def _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky, roL, BtT, BtR, rows):
     term[r0:r1] = A2 @ L
     term += A2.T @ L[r0:r1]
     del A, A2
+    if not doubles:
+        return term, blk
     # the doubles (ee_ri_fold._doubles_tile's R)
     H, HT = op.pair(BtT, k0, k1)
     w = 1.0 / (omega - D)
-    R = _doubles_weight(H, HT, w, singlet, scaling)
+    R = doubles_weight(H, HT, w, singlet, scaling)
     R2 = R.reshape(kt * nv, -1)
     Gam = R2 @ L                                          # rows of the tile
     term += 2.0 * (R2.T @ BtR[r0:r1])
@@ -422,13 +430,15 @@ def _tile_ints(op, k0, k1):
 # the orbital response
 # ----------------------------------------------------------------------
 
-def core_factors(mol, mf, frozen, auxbasis=None):
+def core_factors(mol, mf, frozen, auxbasis=None, comm=None):
     """B^P_cq (naux, frozen, nmo - frozen): the frozen core against every
-    active orbital, in the operator's fit (ee_ri_fold.bare_factors)."""
+    active orbital, in the operator's fit (ee_ri_fold.bare_factors); over the
+    ranks of comm on rank 0's metric factor, as the operator's
+    (`correlation_df`)."""
     if auxbasis is None:
         with_df = mf.with_df
     else:
-        with_df = correlation_df(mol, auxbasis, mf.max_memory)
+        with_df = correlation_df(mol, auxbasis, mf.max_memory, comm)
     C = np.asarray(mf.mo_coeff)
     Cc, Ca = C[:, :frozen], C[:, frozen:]
     out = []

@@ -27,6 +27,7 @@ from src.environments.pcm_derivatives import (LIBCINT_BLOCK_LIMIT, PYSCF_PCM_MAX
                                               solvation_gradient)
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
 from src.environments.solvent_screening import SolventScreening
+from src.Base.numerics.numerics import Numerics
 from tests.molecules import WATER_ROUNDED
 
 H2O = WATER_ROUNDED
@@ -137,7 +138,7 @@ def test_pyscf_own_pcm_routines_are_bounded_too():
     pass the limit at nao = 1028."""
     mol = water(max_memory=120000)
     env = SolventScreening(mol, solvent='toluene')
-    mf = env.mean_field(mol, lambda m: scf.RHF(m).run(conv_tol=1e-10))
+    mf = env.mean_field(mol, lambda m: scf.RHF(m).run(conv_tol=1e-10), Numerics())
     for pcm in (mf.with_solvent, env._pcm):
         assert pcm.max_memory <= PYSCF_PCM_MAX_MEMORY_MB
     nao = 1028

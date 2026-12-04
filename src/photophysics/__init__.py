@@ -26,12 +26,20 @@
                    Förster radius
     records        what every stage shares: state labels, the log line and
                    a walk's record
+    rank_memory    what a rank holds through the excited-state step,
+                   estimated and refused against max_memory before the
+                   first SCF
     uisc           the UISC protocol of Samanta et al.: the promoting-mode
                    derivative stage and its rate rows
     vertical_arms  the vertical spectrum of one geometry under three
                    quasiparticle treatments
     df_check       the ISDF-vs-DF acceptance check of a stage's geometry
     cli            the command line: arguments into a declaration
+    duschinsky_rates  ISC, RISC and k_IC on Duschinsky baths of declared
+                   excited-state Hessians, beside the rate table
+    two_stores     the S0 Hessian and the rate table of a run whose T1
+                   walked in a store of its own (`python -m src.photophysics
+                   rates`)
     launch         the thread environment, set before numpy loads
     solvated       gas and continuum absorption, emission and adiabatic
                    S1/T1 energies of one molecule, ADC(2) or GW-BSE, as one

@@ -31,6 +31,7 @@ from src.SingleReference.ADC.base import (ADCSolverRestricted,
 from src.SingleReference.EpsteinNesbet import (epstein_nesbet_shift,
                                                validate_en_dress)
 from tests.molecules import WATER_AT_ORIGIN
+from src.Base.numerics.numerics import Numerics
 
 ATOMS = ['H 0 0 0; F 0 0 0.917', 'Li 0 0 0; H 0 0 1.6',
          WATER_AT_ORIGIN]
@@ -179,13 +180,13 @@ def test_routes_agree_under_dressing(atom, dress, level):
 @pytest.mark.parametrize('atom', ATOMS[:2])
 def test_dressing_shifts_the_spectrum(atom):
     _, mf, _, _ = _system(atom)
-    plain = solve_ee_adc(mf, level='adc3', nroots=2, spin='singlet')[0]
+    plain = solve_ee_adc(mf, level='adc3', nroots=2, spin='singlet', numerics=Numerics())[0]
     en = solve_ee_adc(mf, level='adc3', nroots=2, spin='singlet',
-                      en_dress=True)[0]
+                      en_dress=True, numerics=Numerics())[0]
     assert np.abs(np.sort(plain) - np.sort(en)).max() > 1e-4
 
 
 def test_adc1_refuses_dressing():
     _, mf, _, _ = _system(ATOMS[0])
     with pytest.raises(ValueError):
-        solve_ee_adc(mf, level='adc1', nroots=1, en_dress=True)
+        solve_ee_adc(mf, level='adc1', nroots=1, en_dress=True, numerics=Numerics())

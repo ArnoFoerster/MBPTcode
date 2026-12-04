@@ -78,8 +78,8 @@ def test_radii_rows_are_keyed_on_the_substitution(names, monkeypatch):
     """Mg reads its cc-pvqz-ri row, H its genuine aug row; the plain name finds no Mg row."""
     basis, aux = 'aug-cc-pvdz', names['aug-cc-pvdz']
     row = {'radii': {'A1': [1.0] * 8}, 'fit_error': 1e-3, 'points': 148}
-    rows = {separable_ri._shipped_key('Mg', basis, 'cc-pvqz-ri', COUNTS): row,
-            separable_ri._shipped_key('H', basis, 'aug-cc-pvdz-ri', COUNTS): row}
+    rows = {separable_ri.shipped_key('Mg', basis, 'cc-pvqz-ri', COUNTS): row,
+            separable_ri.shipped_key('H', basis, 'aug-cc-pvdz-ri', COUNTS): row}
     monkeypatch.setattr(separable_ri, 'shipped_radii', lambda: rows)
     assert ri_fallback.element_auxbasis('Mg', basis, aux) == 'cc-pvqz-ri'
     assert ri_fallback.element_auxbasis('H', basis, aux) == 'aug-cc-pvdz-ri'

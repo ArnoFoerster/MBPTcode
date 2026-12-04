@@ -44,6 +44,7 @@ from src.environments.reaction_field import ContinuumField
 from src.environments.solvent_screening import SolventScreening
 from src.gradients.state_models import HFState, MP2State
 from src.gradients.adc.ee_state_model import ADC2State
+from src.Base.numerics.numerics import Numerics
 from tests.adc_common import (ADC_NUMERICS, AUX, SCF_TOL_TIGHT, SOLVATION_TIGHT, WATER_C2V, check,
                               df_rhf, five_point)
 
@@ -79,7 +80,7 @@ def models(mol, field, tight=False):
 
 def test_hf_is_pyscf_pcm_scf():
     mol, env, field = setup()
-    e_pcm = env.mean_field(mol, lambda m: make_scf(m).run()).e_tot
+    e_pcm = env.mean_field(mol, lambda m: make_scf(m).run(), Numerics()).e_tot
     r = sl.equilibrate(HFState(mol, make_scf), field, **SOLVATION_TIGHT)
     assert r.converged
     assert check(abs(r.energy - e_pcm) < 1e-10,

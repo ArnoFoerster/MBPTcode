@@ -8,15 +8,19 @@ built but not run is converged over the ranks (`converged_factory`).
 """
 import gc
 import time
-import warnings
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (EVALUATION_CACHE_SIZE, SCF_GRAD_TOL,
                                          SCF_OPTIMIZATION_GRAD_TOL)
 from src.Base.factorization.distributed_df import distributed_fock, distributed_mean_field
+from src.Base.numerics.numerics import required_numerics
+from src.Base.factorization.isdf_exchange_guard import guard_exchange
+from src.Base.pyscf.scf_convergence import SCFHistory
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout, frozen_span,
+                                            held_in_span, own_cut_span,
                                             reference_frames)
 from src.Base.utils.parallel.mpi_grid import lockstep_mean_field
 from src.gradients.evaluation import GeometryCache
@@ -26,8 +30,22 @@ class ReferenceMeanField:
     """The reference mean field `mf0` and the mean field at every geometry
     the chain is evaluated at, each converged once in the chain's
     environment and measured once (`mean_field`, `residual_of`). The class
-    using it sets `mol0`, `scf_factory`, `environment`, `nocc` and `phase`
-    and calls `_init_reference` from its constructor."""
+    using it sets `mol0`, `scf_factory`, `environment`, `nocc`, `phase` and
+    the run's `Numerics` (under `NUMERICS_ATTR`), and calls `_init_reference`
+    from its constructor."""
+
+    #: The attribute the class using this holds the run's `Numerics` under: a
+    #: chain's `settings`, which its setters replace
+    #: (`chain_settings.chain_setting`). Every SCF reads it there, so no copy
+    #: of it can go stale.
+    NUMERICS_ATTR = 'settings'
+
+    @property
+    def scf_numerics(self):
+        """The run's `Numerics`, which every SCF of the chain is converged on
+        (`converged_factory`, the environment's `mean_field`)."""
+        return required_numerics(getattr(self, self.NUMERICS_ATTR),
+                                 type(self).__name__)
 
     def _init_reference(self, mol, scf_factory, mf):
         """Converge the reference mean field once, lock it to rank 0's, and
@@ -37,14 +55,19 @@ class ReferenceMeanField:
         with self.phase('t_scf'):
             self.mf0 = self.environment.mean_field(
                 mol, converged_factory(
-                    scf_factory if mf is None else (lambda _mol: mf)))
+                    scf_factory if mf is None else (lambda _mol: mf),
+                    self.scf_numerics), self.scf_numerics)
         # One reference on every rank from the start: what the chain reads off
         # mf0 directly must be rank 0's, and a given `mf=` may have been
         # converged on each rank alone.
         lockstep_mean_field(self.mf0)
         # the reference's span, which every other geometry's SCF is solved in
-        # (`frozen_span`); None for a mean field in the full basis
+        # (`frozen_span`); None for a mean field in the full basis. A
+        # reference whose basis pyscf cut by itself is frozen the same way
+        # (`own_cut_span`), so the cut is taken here once, not at every SCF
         self.span_basis = getattr(self.mf0, 'span_basis', None)
+        if self.span_basis is None:
+            self.span_basis = own_cut_span(self.mf0)
         # the atomic frames the reference's ISDF-K points sit on, which every
         # other geometry's SCF places its points on turned with the molecule
         # (`isdf_jk.frozen_frames`): a covariant frame near a degenerate
@@ -108,16 +131,22 @@ class ReferenceMeanField:
                         frozen_span(self.span_basis), \
                         frozen_frames(self.scf_frames):
                     mf = self.environment.mean_field(
-                        mol, converged_factory(self.scf_factory))
+                        mol, converged_factory(self.scf_factory,
+                                               self.scf_numerics),
+                        self.scf_numerics)
+                if self.span_basis is not None and not (
+                        getattr(mf, 'span', None) or {}).get('frozen'):
+                    # the factory's SCF cut the basis by itself (or not at
+                    # all): solved again in the reference's span, so the
+                    # walk keeps one orbital space
+                    with self.phase('t_scf'):
+                        mf = held_in_span(
+                            mf, self.span_basis,
+                            getattr(self.mf0, 'span', None) or {})
+                mf = self.held_count(mf)
                 self._mean_fields.put(mol, mf)
-            if mf.mo_coeff.shape[-1] != self.mf0.mo_coeff.shape[-1]:
-                # a span of another dimension is another surface
-                raise RuntimeError(
-                    f'the mean field at this geometry carries '
-                    f'{mf.mo_coeff.shape[-1]} orbitals and the reference '
-                    f'{self.mf0.mo_coeff.shape[-1]}: its basis was cut to '
-                    f'another span (`span_confined` takes one count for '
-                    f'every geometry)')
+        else:
+            mf = self.held_count(mf, handed=True)
         # Rank 0's orbitals on every rank: the chain forms X_mo = X_ao C and
         # contracts the kernels' adjoints with this mean field's coefficients,
         # and another rank's SCF can differ from rank 0's by the phases and
@@ -135,6 +164,46 @@ class ReferenceMeanField:
         elif fresh:
             self.residual_of(mf)
         return mol, mf
+
+    def held_count(self, mf, handed=False):
+        """`mf` with the reference's count of orbitals: as it is where the
+        counts agree; else solved again, from its own density, in the span
+        the reference holds (`held_in_span`; the full basis for a reference
+        that kept every direction), whatever built it -- this chain's
+        factory, or a mean field handed in (a state model's, converged in
+        its own field). pyscf drops the overlap directions below its
+        threshold inside every SCF, and where an eigenvalue crosses it
+        between two geometries the count would change inside one chain; the
+        frozen conventions and the followed state read one count.
+
+        Warned about and flagged 'orbital_count_changed' wherever it acts.
+        `handed`: the mean field was handed in, and its builder's own energy
+        (a state model's reference) stays that of its cut basis, while this
+        chain's excitation and force stand on the held one; the message
+        says so. The two differ by the directions below the cut.
+        """
+        n0 = int(np.shape(self.mf0.mo_coeff)[-1])
+        n = int(np.shape(mf.mo_coeff)[-1])
+        if n == n0:
+            return mf
+        basis = self.span_basis
+        if basis is None:
+            basis = np.eye(mf.mol.nao_nr())
+        if basis.shape[1] != n0:
+            return mf
+        flag('orbital_count_changed',
+             f'the mean field at this geometry carries {n} orbitals and the '
+             f'chain\'s reference {n0}: its SCF cut another number of '
+             f'overlap directions here. It is solved again in the '
+             f'reference\'s {n0}.' + (
+                 ' It was handed in: the energy its builder reports (a state '
+                 'model\'s reference) stays that of its own cut basis, while '
+                 'the excitation and the force stand on the held one; the two '
+                 'differ by the directions below the cut.' if handed else ''),
+             RuntimeWarning, stacklevel=3)
+        with self.phase('t_scf'):
+            return held_in_span(mf, basis,
+                                getattr(self.mf0, 'span', None) or {})
 
     def residual_of(self, mf):
         """max |F_ia| of `mf` (`check_scf_quality`), measured once per mean
@@ -181,22 +250,35 @@ class ReferenceMeanField:
         self._scf_layout = {'layout': layout}
 
 
-def converged_factory(scf_factory):
+def converged_factory(scf_factory, numerics):
     """`scf_factory` completed by the chain when it returns a mean field that
-    has been built but not run.
+    has been built but not run, on the run's `numerics`.
 
     The completion is `distributed_mean_field`: inside a `distributed`
     context every rank runs pyscf's SCF driver against the reduced J/K and
     quadrature, each contributing its block of the auxiliary index and of the
     xc grid, and rank 0's spectrum and orbitals end on all of them. Outside
-    one it is `mf.kernel()`. Inside one the mean field must use pyscf's own DF
-    (the split is over the rows of `cderi`); `distributed_mean_field` refuses
-    any other.
+    one it is `mf.kernel()` with the scaled DIIS (`scaled_diis`). Inside one
+    the mean field must use pyscf's own DF (the split is over the rows of
+    `cderi`); `distributed_mean_field` refuses any other. The settings of the
+    run that act on the SCF (the layout's shared eigensolves) are read off
+    `numerics`. An ISDF-K mean field converged here is checked against
+    density-fitted exchange at its own density as the serial factory checks
+    its own (`isdf_exchange_guard.guard_exchange`).
     """
+    numerics = required_numerics(numerics, 'converged_factory')
+
     def build(mol):
         mf = scf_factory(mol)
         if getattr(mf, 'mo_coeff', None) is None:
-            distributed_mean_field(mf)
+            distributed_mean_field(mf, numerics=numerics)
+            # the exchange guard the serial factory runs after its own SCF
+            # (`isdf_exchange_guard`), on the SCF the ranks converged
+            history = getattr(mf, 'callback', None)
+            record = guard_exchange(
+                mf, first_dm=getattr(history, 'first_dm', None))
+            if isinstance(history, SCFHistory):
+                history.isdf_exchange = record
         return mf
 
     return build
@@ -229,7 +311,7 @@ def scf_quality_flags(flags, mf, residual, where, once=False, stacklevel=3):
     if residual > tol and not (flags if once else any(map(this_entry, flags))):
         flags.append({'where': where, 'residual': float(residual),
                       'tol': float(tol), 'coords': coords})
-        warnings.warn(
+        flag('scf_force_residual',
             f'{where}: the mean field carries |F_ia| = {residual:.2e}, above '
             f'the {tol:.0e} a force on it may carry (`scf_force_tol`); '
             f'the gradient Lagrangian assumes the block vanishes',

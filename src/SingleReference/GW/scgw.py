@@ -21,7 +21,8 @@ Galitskii-Migdal energy of the converged G and Sigma
 grids, the self-consistency cycle with its DIIS packing, saving and loading
 the .h5); the pieces it calls live in
     scgw_sigma.py      G -> Sigma (ISDF and RI)
-    scgw_dyson.py      F, Dyson equation, density matrix, mu search, GM energy
+    dyson.py           Dyson equation, density matrix, IR grid parameters
+    scgw_dyson.py      F, mu search, GM energy
     scgw_real_axis.py  G(omega) from the Pade fit of Sigma, A(omega)
     spectral_peaks.py  quasiparticle peaks of A(omega)
 """
@@ -33,12 +34,11 @@ from src.Solvers.diis import DIIS
 from src.Base.numerics.constants import SURFACE_GRID_ACCURACY
 from src.Base.pyscf.pyscf_interface import get_orbital_energies
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid)
-from src.Base.orbital_spaces import get_occ_virt_indices
 from src.SingleReference.GW.space_time import separable_factors
 from src.Base.utils.grids.analytic_continuation import (pade_fit_elementwise,
                                                         pade_eval_elementwise)
-from src.SingleReference.GW.scgw_dyson import (density_matrix_ir, galitskii_migdal_energy,
-                                               build_new_F, build_G_from_F, mu_cycle)
+from src.SingleReference.GW.dyson import build_G_from_F, density_matrix_ir, ir_grid_rule
+from src.SingleReference.GW.scgw_dyson import galitskii_migdal_energy, build_new_F, mu_cycle
 # calc_new_sigma is imported by name and looked up in this module's namespace
 # by the cycle, so tests can replace it with scgw.calc_new_sigma = ...
 from src.SingleReference.GW.scgw_sigma import build_B_ri, calc_new_sigma
@@ -151,38 +151,12 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     # --- Starting point: mean-field orbitals, mu in the middle of the gap ---
     eps = get_orbital_energies(mf, representation='spatial')
 
-    occ, virt = get_occ_virt_indices(eps, nocc)
     mu = 0.5 * (eps[nocc - 1] + eps[nocc])
     F_bare = np.diag(eps)
 
-    # --- IR grids: fermion for G/Sigma, boson for chi/W ---
-    # omega_max must cover G, W and Sigma = G*W at once, so it is the sum of
-    # the largest orbital energy (from mu) and the largest transition, padded.
-    dG = np.abs(eps - mu)
-    e_min = eps[virt].min() - eps[occ].max()
-    e_max = eps[virt].max() - eps[occ].min()
-    omega_max = kwargs.get('omega_max') or 3.0 * (dG.max() + e_max)
-
-    # beta must be large enough that the gap is effectively at T = 0, but
-    # not larger: Lambda = beta * omega_max also sets how well conditioned
-    # the omega -> tau transform is. Measured on Ne/cc-pVDZ, with the default
-    # Matsubara sampling: 100/dG.min() diverged within ~5 iterations,
-    # 25/dG.min() was stable.
-    beta = kwargs.get('beta') or 25.0 / dG.min()
-
-    # The default Matsubara sampling only reaches 1.1 - 1.4 x omega_max,
-    # which leaves the transform ill-conditioned near tau = 0 and beta, where
-    # the density is read off. n_matsubara_factor is chosen so the sampling
-    # reaches about `reach` x omega_max, from
-    #     omega_top / omega_max ~ 1 + factor * size * 2 pi / Lambda.
-    # size_guess overestimates the IR size, so the true reach is a bit lower.
-    # Measured on Ne/cc-pVDZ at Lambda = 1.7e4: reach 1.12 diverges, 5.4 is
-    # stable.
-    reach = 6.0
-    size_guess = 100
-    n_matsubara_factor = int(np.ceil(
-        (reach - 1.0) * beta * omega_max / (2 * np.pi * size_guess)))
-
+    # --- IR grids: fermion for G/Sigma, boson for chi/W (`ir_grid_rule`) ---
+    beta, omega_max, n_matsubara_factor = ir_grid_rule(
+        eps, nocc, beta=kwargs.get('beta'), omega_max=kwargs.get('omega_max'))
     grid_f = TimeFrequencyGrid.ir(beta, omega_max, statistics='fermion',
                                     n_matsubara_factor=n_matsubara_factor)
     

@@ -348,6 +348,40 @@ def test_the_isdf_factors_do_not_move_across_the_wrap(isdf_grid, streaming,
 
 
 @_needs_threadpoolctl
+@pytest.mark.skipif(threads.ThreadpoolController is None,
+                    reason='threadpoolctl < 3 has no controller to keep')
+def test_the_libraries_are_found_once_per_stage(monkeypatch):
+    """The loaded libraries are found at the outermost wrap and not again by
+    the `blas_full_pool` stages inside it, which set and read back the same
+    counts as before.
+
+    Finding them is a dl_iterate_phdr walk per call; the SCF's driver entered
+    `blas_full_pool` 824 times in one CzBN1 force, 2.8 s on every rank.
+    """
+    made = []
+
+    class Counting(threads.ThreadpoolController):
+        def __init__(self):
+            made.append(1)
+            super().__init__()
+
+    monkeypatch.setattr(threads, 'ThreadpoolController', Counting)
+    monkeypatch.setattr(threads, '_CONTROLLERS', {})
+    before = blas_threads()
+    made.clear()
+    with blas_single_threaded(min_threads=1):
+        assert len(made) == 1, 'the outermost wrap did not find them again'
+        assert blas_threads() == 1
+        for _ in range(5):
+            with threads.blas_full_pool() as count:
+                assert count == before
+                assert blas_threads() == before
+            assert blas_threads() == 1
+    assert blas_threads() == before
+    assert len(made) == 1, f'{len(made)} scans of the loaded libraries'
+
+
+@_needs_threadpoolctl
 @pytest.mark.skipif(AMBIENT_BLAS_THREADS in (None, 1),
                     reason='BLAS is already at one thread: nothing to widen')
 def test_a_wrap_widened_over_the_gram_would_move_the_fit(isdf_grid_threaded):

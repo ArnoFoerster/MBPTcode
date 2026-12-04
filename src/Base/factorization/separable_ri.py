@@ -111,6 +111,7 @@ from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB,
                                          FIT_TRANSPOSE_TILE, FRAME_TURNING_RATE_BAR,
                                          ISDF_DENSITY_RESIDUAL_TOL, ISDF_GRID_ACCURACY,
                                          ISDF_FITTED_DENSITY_ROWS, ISDF_GRID_N_START,
+                                         ISDF_HESSIAN_MIN_GRID,
                                          ISDF_ORBITAL_RESIDUAL_TOL,
                                          ISDF_REFUSED_ORBITALS_NAMED,
                                          ISDF_RADII_MATCH_TOL, ISDF_SPAN_OVERLAP_FLOOR,
@@ -121,14 +122,18 @@ from src.Base.basis.ri_fallback import (element_auxbasis, element_basis_name,
                                         missing_row_hint, paired_auxbasis,
                                         pure_element)
 from src.Base.factorization.shell_runs import shell_runs
-from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
+from src.Base.utils.linear_algebra.diagonalization import (elpa_eigh,
+                                                           lapack_safe_eigh,
+                                                           shares_eigensolves)
 from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (agreement, allgather_ranges, broadcast,
                                               broadcast_rows, contiguous_block, current_comm,
                                               cyclic_tiles_to_blocks, distributed, lockstep,
-                                              partition, reduce_max, reduce_sum)
+                                              on_root_with_node_cpus, partition, reduce_max,
+                                              reduce_sum)
 from src.Base.utils.parallel.threads import (blas_single_threaded, openmp_threads,
                                              row_map)
+from src.Base.factorization.factor_storage import is_sliced, is_tiled
 
 #: Emphasis on the low multipoles of the test co-densities (their Sec. II E).
 ANGULAR_WEIGHTS = {0: 4.0, 1: 2.0}
@@ -249,20 +254,28 @@ class RowFit:
         return self._contiguous({t: mt @ metric for t, mt in self.mt.items()},
                                 metric.shape[1])
 
-    def metric_root_rows(self, auxmol, environment=None):
+    def metric_root_rows(self, auxmol, environment=None, eigensystems=None,
+                         numerics=None):
         """D = M^T (V + vtilde)^1/2 on this rank's rows, the root on rank 0
         alone: formed there by `metric_root` and streamed to every rank one
         slab of `block` auxiliary rows at a time, one GEMM per owned tile and
         slab, so no other rank holds more of it than a slab and a tile's bits
-        do not depend on who owns it."""
+        do not depend on who owns it. eigensystems: a `MetricEigensystems`
+        that keeps the root and its eigensystem on rank 0 for the adjoint of
+        this fit (`metric_root`), None to keep nothing. Where the ranks share
+        eigensolves (`shares_eigensolves`) the root's decomposition is one
+        they solve together (numerics.layout.shared_eigensolve_min, None:
+        its default); the root is still rank 0's alone."""
         comm = self.comm
         naux = auxmol.nao_nr()
         root, failure = None, None
         self.held['metric_root'] = 0
-        if comm is None or comm.Get_rank() == 0:
+        shared = shares_eigensolves(comm)
+        if shared or comm is None or comm.Get_rank() == 0:
             try:
-                root, self.held['metric_root'] = metric_root(auxmol,
-                                                             environment)
+                root, self.held['metric_root'] = metric_root(
+                    auxmol, environment, eigensystems,
+                    comm if shared else None, numerics)
             except (RuntimeError, np.linalg.LinAlgError) as err:
                 failure = str(err)
         failure = broadcast(failure, comm)   # every rank raises, none waits
@@ -1244,7 +1257,7 @@ def rows_transpose_product(rows, r0, x_bar, block=None, comm=None):
     rank = 0 if comm is None else comm.Get_rank()
     nk, ncol = x_bar.shape
     nrow = rows.shape[1]
-    tiled = isinstance(x_bar, GridTileRows)
+    tiled = is_tiled(x_bar)
     if tiled and x_bar.block != block:
         raise ValueError(f'X_bar is held in tiles of {x_bar.block} points and '
                          f'the product runs in tiles of {block}')
@@ -1716,10 +1729,17 @@ def trsm(L, bt, side, trans_a):
 
 def root_slab(matrix, rows, cols, comm):
     """Rank 0's `matrix[rows, cols]` on every rank, C order: one broadcast,
-    `matrix` read on rank 0 alone."""
+    `matrix` read on rank 0 alone. A read-only `matrix` (a root
+    `MetricEigensystems` keeps) gives rank 0 a copy, since the broadcast
+    writes the rows it moved into rank 0's slab too (`broadcast_rows` over
+    several nodes)."""
     shape = (rows.stop - rows.start, cols.stop - cols.start)
-    slab = (np.ascontiguousarray(matrix[rows, cols])
-            if comm is None or comm.Get_rank() == 0 else np.empty(shape))
+    if comm is None or comm.Get_rank() == 0:
+        part = matrix[rows, cols]
+        slab = (np.ascontiguousarray(part) if part.flags.writeable
+                else np.array(part, order='C'))
+    else:
+        slab = np.empty(shape)
     return broadcast_rows(slab, 0, comm)
 
 def _balanced_gram(D, numerics):
@@ -1936,7 +1956,7 @@ _METRIC_ROOTS_LOCK = threading.Lock()
 
 
 def metric_eigensystem(M):
-    """{'w', 'v'} = `numpy.linalg.eigh` of the symmetric metric M (and
+    """{'w', 'v'} = `lapack_safe_eigh` of the symmetric metric M (and
     'root', once `aux_metric_sqrt` has formed it), read-only, kept by M's
     bytes: the same matrix gets the same arrays, so a repeat is the first
     call's bits without its eigendecomposition.
@@ -1954,7 +1974,7 @@ def metric_eigensystem(M):
         if entry is not None:
             _METRIC_ROOTS.move_to_end(key)
             return entry
-    w, v = np.linalg.eigh(M)
+    w, v = lapack_safe_eigh(M)
     for a in (w, v):
         a.setflags(write=False)
     entry = {'w': w, 'v': v, 'key': key}
@@ -1984,31 +2004,137 @@ def _trim_metric_roots():
         total -= size(_METRIC_ROOTS.popitem(last=False)[1])
 
 
-def metric_root(auxmol, environment=None):
-    """(V + vtilde)^1/2 in `aux_metric_sqrt`'s gauge, and the most bytes of
-    (naux, naux) arrays it held at once: two, where `numpy.linalg.eigh` and
-    that function's tail hold up to seven.
+def metric_eigenpairs(auxmol, environment=None, comm=None, numerics=None):
+    """(w, Z, dressed): the eigensystem of V + vtilde (V where `environment`
+    is None or dresses nothing) from LAPACK's dsyevr, which overwrites the
+    metric and returns the eigenvectors Z beside it with workspace linear in
+    naux. The one call `metric_root` and the root adjoints decompose an
+    auxiliary metric with.
 
-    LAPACK's dsyevr overwrites the metric and returns the eigenvectors Z
-    beside it with workspace linear in naux; Z is scaled in place to
-    B = Z w^1/4 over the kept spectrum and the root is B B^T. Another
-    eigensolver than `aux_metric_sqrt`'s, so the same root to rounding, not
-    its bits.
-    """
-    V = np.asfortranarray(auxmol.intor('int2c2e', aosym='s1'))
-    kernel = None if environment is None else environment.aux_kernel(auxmol)
-    dressed = kernel is not None
-    if dressed:
-        V += kernel
-        del kernel
+    comm: a communicator whose ranks share eigensolves
+    (`shares_eigensolves`) makes this a collective: the metric is formed on
+    rank 0 and solved by every rank together where `elpa_eigh` takes it
+    (numerics.layout.shared_eigensolve_min, None: its default; its gauge),
+    else by dsyevr on rank 0; the result is rank 0's, (None, None, False)
+    elsewhere, and a failure to form the metric raises on every rank."""
+    shared = shares_eigensolves(comm)
+    rank = comm.Get_rank() if shared else 0
+    V, dressed, failure = None, False, None
+    if rank == 0:
+        try:
+            V = np.asfortranarray(auxmol.intor('int2c2e', aosym='s1'))
+            kernel = (None if environment is None
+                      else environment.aux_kernel(auxmol))
+            dressed = kernel is not None
+            if dressed:
+                V += kernel
+                del kernel
+        except (RuntimeError, np.linalg.LinAlgError) as err:
+            if not shared:
+                raise
+            failure = str(err)
+    if shared:
+        failure = broadcast(failure, comm)
+        if failure is not None:
+            raise RuntimeError(failure)
+        solved = elpa_eigh(V, comm, numerics=numerics)
+        if rank != 0:
+            return None, None, False
+        if solved is not None:
+            return solved[0], solved[1], dressed
     w, Z = scipy.linalg.eigh(V, lower=True, overwrite_a=True,
                              check_finite=False, driver='evr')
-    held = V.nbytes + Z.nbytes
-    del V
+    return w, Z, dressed
+
+
+def metric_root(auxmol, environment=None, eigensystems=None, comm=None,
+                numerics=None):
+    """(V + vtilde)^1/2 in `aux_metric_sqrt`'s gauge, and the most bytes of
+    (naux, naux) arrays it held at once: two, where `numpy.linalg.eigh` and
+    that function's tail hold up to seven (three while it keeps Z).
+
+    The eigenvectors Z of `metric_eigenpairs` are scaled to B = Z w^1/4
+    over the kept spectrum and the root is B B^T. Another eigensolver than
+    `aux_metric_sqrt`'s, so the same root to rounding, not its bits.
+
+    eigensystems: a `MetricEigensystems` holding the root and its
+    eigensystem for later calls on the same metric (the fit's adjoint): a
+    root it holds is returned as it is, with the bytes it keeps of that
+    metric (Z and the root, two), one it lacks is formed and kept there, the
+    same bits either way. None forms the root and keeps nothing.
+
+    comm, numerics: `metric_eigenpairs`'. Over ranks that share eigensolves
+    this is a collective whose root and eigensystem are rank 0's (it reads
+    and keeps `eigensystems` there) and (None, 0) elsewhere.
+    """
+    shared = shares_eigensolves(comm)
+    first = not shared or comm.Get_rank() == 0
+    kept = (eigensystems.get(auxmol, environment)
+            if first and eigensystems is not None else None)
+    if broadcast(kept is not None, comm) if shared else kept is not None:
+        return ((kept[2], kept[1].nbytes + kept[2].nbytes) if first
+                else (None, 0))
+    w, Z, dressed = metric_eigenpairs(auxmol, environment,
+                                      comm if shared else None, numerics)
+    if Z is None:
+        return None, 0
+    held = 2 * Z.nbytes
     keep = metric_spectrum(w, dressed)
-    Z *= np.sqrt(np.sqrt(np.where(keep, w, 0.0)))[None, :]
-    root = Z @ Z.T
-    return root, max(held, Z.nbytes + root.nbytes)
+    B = Z if eigensystems is None else Z.copy(order='K')
+    B *= np.sqrt(np.sqrt(np.where(keep, w, 0.0)))[None, :]
+    root = B @ B.T
+    if eigensystems is None:
+        return root, max(held, B.nbytes + root.nbytes)
+    del B
+    eigensystems.put(auxmol, environment, w, Z, root)
+    return root, max(held, 3 * root.nbytes)
+
+
+class MetricEigensystems:
+    """The eigensystems (w, Z) of an auxiliary metric V and of each dressed
+    V + vtilde that `metric_root` formed a root from, with that root, on the
+    rank that formed them (rank 0 of a row fit; empty elsewhere), so that
+    the adjoint of the same fit reads them (`isdf_fit_adjoint`) instead of
+    decomposing the same matrix again: they are the output of the call it
+    would make, `metric_eigenpairs`, on the same matrix.
+
+    Keyed by the environment object that dresses the metric (None: bare) at
+    one auxiliary molecule; a molecule of other content is refused, since
+    the metric is a function of the geometry. The arrays are read-only.
+    """
+
+    def __init__(self):
+        self._molecule = None
+        self._held = []
+
+    def _check(self, auxmol):
+        key = content_key(auxmol)
+        if self._molecule is None:
+            self._molecule = key
+        elif key != self._molecule:
+            raise ValueError('these metric eigensystems belong to another '
+                             'auxiliary molecule (geometry or basis)')
+
+    def put(self, auxmol, environment, w, Z, root):
+        """Keep (w, Z) and the root of the metric dressed by `environment`."""
+        self._check(auxmol)
+        if self.get(auxmol, environment) is not None:
+            raise ValueError(f'the metric of {environment!r} is held already')
+        self._held.append((environment, _read_only(w), _read_only(Z),
+                           _read_only(root)))
+
+    def get(self, auxmol, environment):
+        """(w, Z, root) of the metric dressed by `environment`, or None."""
+        self._check(auxmol)
+        for env, w, Z, root in self._held:
+            if env is environment:
+                return w, Z, root
+        return None
+
+    def nbytes(self):
+        """The bytes this rank holds here."""
+        return sum(w.nbytes + Z.nbytes + root.nbytes
+                   for _, w, Z, root in self._held)
 
 
 def metric_spectrum(w, dressed):
@@ -2028,11 +2154,12 @@ def metric_spectrum(w, dressed):
     return w > AUX_METRIC_ROOT_FLOOR * w.max()
 
 
-def _ri_density_coefficients(mol, auxmol, orbitals, V, comm=None):
-    """V^-1 (P|pp) of the density |phi_p|^2 of each column of `orbitals`, the
+def _ri_density_projections(mol, auxmol, orbitals, comm=None):
+    """(P|pp) of the density |phi_p|^2 of each column of `orbitals`, the
     three-centre integrals streamed over auxiliary shell blocks; over the
     ranks of `comm` each rank takes every size-th block and the blocks are
-    summed (`reduce_sum`)."""
+    summed (`reduce_sum`). Each row is one rank's, the others add zeros, so
+    the sum is the same bits at any rank count."""
     nao, n = orbitals.shape
     offs = auxmol.ao_loc_nr()
     per_function = max(1, THREE_CENTER_BLOCK_BYTES // (8 * nao * nao))
@@ -2049,11 +2176,22 @@ def _ri_density_coefficients(mol, auxmol, orbitals, V, comm=None):
                                               g[:, :, q] @ orbitals)
     if many:
         reduce_sum(out, comm)
-    return scipy.linalg.solve(V, out, assume_a='pos')
+    return out
+
+
+def residual_solve_bytes(naux, norb, root_formed, dressed=False):
+    """Bytes the one rank that solves `orbital_density_residual`'s RI fit
+    allocates: the metric V, factorized in place, and with `root_formed` its
+    eigensystem, root and the root's copy (`aux_metric_sqrt`), naux^2 each,
+    and with `dressed` the environment's kernel and V + vtilde, two more;
+    the projections, solved in place, the RI factors and the fitted ones,
+    (naux, norb) each."""
+    squares = 1 + (3 if root_formed else 0) + (2 if dressed else 0)
+    return 8 * (squares * naux * naux + 3 * naux * norb)
 
 
 def orbital_density_residual(mol, auxmol, orbitals, X_ao, D, root=None,
-                             fitted=None, comm=None):
+                             fitted=None, comm=None, environment=None):
     """(relative, absolute) Coulomb-norm error of the separable-RI factors on
     the density |phi_p|^2 of each column of `orbitals` (AO coefficients):
 
@@ -2068,18 +2206,57 @@ def orbital_density_residual(mol, auxmol, orbitals, X_ao, D, root=None,
     w^-1/2, carries the fit's AO-pair error into the orbital density amplified
     by up to 1/w. root: the metric root D was formed with (the bare
     `aux_metric_sqrt` when None; a dressed one for D in a continuum).
+    environment: in place of root, the environment whose dressed root D was
+    formed with, `aux_metric_sqrt(auxmol, environment)` formed on the solving
+    rank alone (a caller over ranks then forms no root of its own); one of
+    root and environment, not both.
     fitted: B_p^ISDF already formed, (naux, norb), by a caller that holds the
     factors as grid rows and has summed them over the ranks
     (`refuse_unrepresented_factors`); X_ao and D are not read then.
-    comm: divides the three-centre pass of B_p^RI over its ranks.
+    comm: divides the three-centre pass of B_p^RI over its ranks. The fit
+    itself, V^-1 on the (naux, naux) metric, is solved once, on rank 0 with
+    its node's CPUs (`on_root_with_node_cpus`), and its residuals are rank
+    0's on every rank: the other ranks form no metric, and the result is the
+    serial one's bits at any rank count. root, environment and fitted are
+    read on rank 0 only. Before it allocates, that rank's working set
+    (`residual_solve_bytes`) is held against `mol.max_memory`; past it every
+    rank raises MemoryError, none dies in the allocation.
     """
-    V = auxmol.intor('int2c2e', aosym='s1')
-    root = aux_metric_sqrt(auxmol, V=V) if root is None else root
+    if root is not None and environment is not None:
+        raise ValueError('orbital_density_residual takes the metric root or '
+                         'the environment it is formed with, not both')
     orbitals = np.asarray(orbitals, float)
-    b_ri = root @ _ri_density_coefficients(mol, auxmol, orbitals, V, comm)
-    b_fit = D.T @ (X_ao @ orbitals) ** 2 if fitted is None else fitted
-    absolute = ((b_fit - b_ri) ** 2).sum(axis=0)
-    return absolute / (b_ri ** 2).sum(axis=0), absolute
+    out = _ri_density_projections(mol, auxmol, orbitals, comm)
+
+    def solve():
+        naux, norb = out.shape
+        need = residual_solve_bytes(naux, norb, root is None,
+                                    environment is not None)
+        if need / 1e6 > mol.max_memory:
+            return (f'the RI fit of the orbital-density check needs '
+                    f'{need / 1e6:.1f} MB on the one rank that solves it '
+                    f'(naux {naux}: the metric {8e-6 * naux * naux:.1f} MB'
+                    f'{", its eigensystem and root three more" if root is None else ""}'
+                    f'; {norb} orbitals: three (naux, norb) arrays), above '
+                    f'max_memory {mol.max_memory:.1f} MB. Give the job more '
+                    f'memory per rank (fewer ranks per node), or raise '
+                    f'max_memory where the node holds it.')
+        V = auxmol.intor('int2c2e', aosym='s1')
+        r = aux_metric_sqrt(auxmol, environment, V=V) if root is None \
+            else root
+        b_ri = r @ scipy.linalg.solve(V, out, assume_a='pos',
+                                      overwrite_a=True, overwrite_b=True)
+        del V
+        b_fit = D.T @ (X_ao @ orbitals) ** 2 if fitted is None else fitted
+        absolute = ((b_fit - b_ri) ** 2).sum(axis=0)
+        return absolute / (b_ri ** 2).sum(axis=0), absolute
+
+    many = comm is not None and comm.Get_size() > 1
+    result = broadcast(on_root_with_node_cpus(solve, comm), comm) if many \
+        else solve()
+    if isinstance(result, str):
+        raise MemoryError(result)
+    return result
 
 
 def represented_span(mol, auxmol, X_ao, D, root=None,
@@ -2115,7 +2292,7 @@ def represented_span(mol, auxmol, X_ao, D, root=None,
 
 def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
                                   tol=ISDF_ORBITAL_RESIDUAL_TOL, fitted=None,
-                                  nocc=None, comm=None):
+                                  nocc=None, comm=None, environment=None):
     """Refuse orbitals whose densities the separable-RI factors miss by more
     than `tol` (relative, `orbital_density_residual`); returns the residuals
     (relative, absolute) when every orbital passes.
@@ -2130,10 +2307,12 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
 
     The refusal (`UnrepresentedOrbitals`) names the refused orbitals, worst
     first (occupied or virtual where `nocc` is given), with each one's
-    residual and coefficient norm. fitted, comm: `orbital_density_residual`'s.
+    residual and coefficient norm. fitted, comm, environment:
+    `orbital_density_residual`'s.
     """
     rel, absolute = orbital_density_residual(mol, auxmol, mo_coeff, X_ao, D,
-                                             root, fitted=fitted, comm=comm)
+                                             root, fitted=fitted, comm=comm,
+                                             environment=environment)
     if comm is not None and comm.Get_size() > 1:
         # one verdict: rank 0's residuals on every rank
         rel, absolute = lockstep((rel, absolute), comm)
@@ -2169,7 +2348,7 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
 
 def refuse_unrepresented_factors(mol, auxmol, mo_coeff, x_mo, d, root=None,
                                  tol=ISDF_ORBITAL_RESIDUAL_TOL, nocc=None,
-                                 comm=None):
+                                 comm=None, environment=None):
     """`refuse_unrepresented_orbitals` on the factors as a chain or a front
     end holds them: X_mo = X_ao C of `mo_coeff` and D in the gauge of the
     metric root `root` (bare when None), whole (replicated over `comm`), or
@@ -2177,14 +2356,16 @@ def refuse_unrepresented_factors(mol, auxmol, mo_coeff, x_mo, d, root=None,
     The fitted densities D^T X_mo^2 are summed over the grid rows in tiles,
     and over the ranks where the factors are rows; the three-centre pass of
     the RI densities is divided over `comm` (the factors' own where they are
-    rows); the verdict is rank 0's on every rank.
+    rows); the verdict is rank 0's on every rank. environment: in place of
+    root, as `orbital_density_residual` takes it (the dressed root formed on
+    rank 0 alone).
     """
-    rows = isinstance(x_mo, SlicedFactors)
+    rows = is_sliced(x_mo)
     if rows:
         comm = x_mo.comm
         d = x_mo.D if d is None else d
         x_mo = x_mo.X_mo
-    if isinstance(d, SlicedFactors):
+    if is_sliced(d):
         d = d.D
     x_mo, d = np.asarray(x_mo), np.asarray(d)
     fitted = np.zeros((d.shape[1], x_mo.shape[1]))
@@ -2195,7 +2376,8 @@ def refuse_unrepresented_factors(mol, auxmol, mo_coeff, x_mo, d, root=None,
         reduce_sum(fitted, comm)
     return refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, None, None,
                                          root=root, tol=tol, fitted=fitted,
-                                         nocc=nocc, comm=comm)
+                                         nocc=nocc, comm=comm,
+                                         environment=environment)
 
 
 def fit_error_coulomb(mol, auxmol, coords, M=None, numerics=None):
@@ -2238,7 +2420,7 @@ def shell_tuple(per_shell):
     return tuple(int(per_shell[sh]) for sh in SHELL_ORDER)
 
 
-def _radii_from_flat(x, counts):
+def radii_from_flat(x, counts):
     out, i = {}, 0
     for name in SHELL_ORDER:
         n = counts.get(name, 0)
@@ -2248,7 +2430,7 @@ def _radii_from_flat(x, counts):
     return out
 
 
-def _flat_from_radii(radii):
+def flat_from_radii(radii):
     return np.concatenate([np.log(radii[n]) for n in SHELL_ORDER
                            if n in radii and len(np.atleast_1d(radii[n]))])
 
@@ -2269,7 +2451,7 @@ _START_SHAPES = ((2.0, 0.80, 1.00), (1.0, 0.80, 1.00), (4.0, 0.80, 1.00),
                  (6.0, 0.60, 1.45))
 
 
-def _start_radii(counts, r_min, r_max, k):
+def start_radii(counts, r_min, r_max, k):
     """Starting radii for descent `k`: a geometric ladder, warped.
 
     r_i = lo (hi/lo)^((i/(n-1))^p), so p > 1 crowds the samples inwards where
@@ -2379,7 +2561,7 @@ def validated_levels(basis):
             if all(t.get(level) == counts for t in tables[1:])}
 
 
-def _shipped_key(element, basis, auxbasis, counts):
+def shipped_key(element, basis, auxbasis, counts):
     """Table key: the physics, and nothing about how the grid was found."""
     return (f'{pure_element(element)}|{element_basis_name(basis, element)}|'
             f'{element_basis_name(auxbasis, element)}|') + \
@@ -2416,7 +2598,7 @@ def shipped_radii_lookup(element, basis, auxbasis, counts):
     reproducing a published number.
     """
     auxbasis = element_auxbasis(element, basis, auxbasis)
-    row = shipped_radii().get(_shipped_key(element, basis, auxbasis, counts))
+    row = shipped_radii().get(shipped_key(element, basis, auxbasis, counts))
     if row is None:
         return None
     return ({k: np.array(v) for k, v in row['radii'].items()},
@@ -2645,10 +2827,10 @@ def optimize_atomic_radii(element, basis, auxbasis, counts=None,
                  spin=gto.charge(element) % 2)
     auxatom = df.addons.make_auxmol(atom, auxbasis=element_auxbasis(element, basis, auxbasis))
 
-    decode = lambda x: _radii_from_flat(
+    decode = lambda x: radii_from_flat(
         np.clip(x, np.log(r_min), np.log(r_max)), counts)
     bounds = [(np.log(r_min), np.log(r_max))] * sum(counts.values())
-    starts = [_flat_from_radii(_start_radii(counts, r_min, r_max, k))
+    starts = [flat_from_radii(start_radii(counts, r_min, r_max, k))
               for k in range(max(1, n_start))]
 
     def objective(x):
@@ -2775,6 +2957,10 @@ def resolve_isdf_grid(grid, basis, elements=(), auxbasis=None,
             raise ValueError(
                 f'grid does not exist: no interpolation grid is validated at '
                 f'accuracy {grid!r} for {basis}. '
+                + (f'{ISDF_HESSIAN_MIN_GRID} is the grid a finite-difference '
+                   f'Hessian of an ISDF-K mean field was validated on, and no '
+                   f'Hessian grid is validated at {basis}. '
+                   if level == ISDF_HESSIAN_MIN_GRID else '')
                 + (f'Validated at {basis}: {", ".join(sorted(validated))}.'
                    if validated else
                    f'Nothing is validated at {basis} at any accuracy; bases '

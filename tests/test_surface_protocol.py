@@ -148,6 +148,10 @@ DISPATCHED = {
         rhf_tight, dict(ground_state=GroundState('rpa', 'hf'),
                   excitation=ChargedExcitation(4, -1), chi0='dense-qb',
                   factorization='four-index')),
+    'density-fitted BSE@GW': (
+        pbe0, dict(ground_state=GroundState('dft', 'pbe0'),
+                   excitation=Excitation('singlet', kernel='bse-tda'),
+                   chi0='imagfrequency', factorization='df')),
 }
 
 #: What `potential_energy_surface` attaches on top of the protocol.
@@ -157,7 +161,8 @@ DECLARED = ('physics', 'realization', 'numerics', 'describe')
 #: therefore built directly below as well as dispatched. Named rather than
 #: derived, so that a row whose class gained no declaration shows up as a
 #: missing case instead of as nothing at all.
-DIRECT_NAMES = ('DenseBSESurface', 'DenseRPASurface', 'ExcitedStateChain',
+DIRECT_NAMES = ('DenseBSESurface', 'DenseRPASurface', 'DFExcitedStateChain',
+                'ExcitedStateChain',
                 'MeanFieldQPSurface', 'MeanFieldSurface',
                 'QuasiparticleSurface', 'RPABSESurface',
                 'RPAGroundStateChain', 'RPAQPSurface')
@@ -167,7 +172,7 @@ DIRECT_NAMES = ('DenseBSESurface', 'DenseRPASurface', 'ExcitedStateChain',
 def dispatched():
     """Every row of DISPATCHED, built once."""
     mol = water()
-    return {name: potential_energy_surface(mol, factory, **kw)
+    return {name: potential_energy_surface(mol, factory, **kw, numerics=Numerics())
             for name, (factory, kw) in DISPATCHED.items()}
 
 
@@ -198,6 +203,7 @@ def direct_surfaces(mol, hf, ks):
     """
     from src.gradients.gwbse.dense_surfaces import (DenseBSESurface, DenseRPASurface,
                                               QuasiparticleSurface)
+    from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
     from src.gradients.gwbse.excited_state import ExcitedStateChain
     from src.gradients.gwbse.rpa_bse_surface import (MeanFieldQPSurface,
                                                RPABSESurface, RPAQPSurface)
@@ -208,7 +214,7 @@ def direct_surfaces(mol, hf, ks):
     homo = mol.nelectron // 2 - 1
     return {
         'MeanFieldSurface': (
-            MeanFieldSurface(mol, pbe0, mf=ks),
+            MeanFieldSurface(mol, pbe0, mf=ks, numerics=Numerics()),
             SurfacePhysics(ks_pbe0, None)),
         'MeanFieldQPSurface': (
             MeanFieldQPSurface(mol, pbe0, mf=ks, state=0, numerics=g1_numerics(mol)),
@@ -219,6 +225,11 @@ def direct_surfaces(mol, hf, ks):
         'ExcitedStateChain': (
             ExcitedStateChain(mol, pbe0, mf=ks, spin='triplet', state=1,
                               bse_tda=True, numerics=g1_numerics(mol)),
+            SurfacePhysics(ks_pbe0, Excitation('triplet', root=2,
+                                               kernel='bse-tda'))),
+        'DFExcitedStateChain': (
+            DFExcitedStateChain(mol, pbe0, mf=ks, spin='triplet', state=1,
+                                bse_tda=True, numerics=Numerics()),
             SurfacePhysics(ks_pbe0, Excitation('triplet', root=2,
                                                kernel='bse-tda'))),
         'RPABSESurface': (

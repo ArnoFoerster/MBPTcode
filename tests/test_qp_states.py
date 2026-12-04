@@ -2,29 +2,26 @@
 subsumes.
 
 `SingleReference/GW/qp_states.py` is where a `QPStates` declaration becomes the
-orbitals a surface solves explicitly. Two incompatible windows exist under the
-name `qp_window` -- an integer half-width around the Fermi level widened over
-degenerate blocks (`QuasiparticleSet.resolve_qp_set`) and the valence occupied plus
-ten virtuals of the dense route (`dense_surfaces.qp_window`) -- so the gates
+orbitals a surface solves explicitly. Two windows exist under the name
+`qp_window` -- the cubic chain's (`QuasiparticleSet.resolve_qp_set`: 'admitted',
+'all' or explicit indices; a half-width is the retired frontier set and
+refused) and the valence occupied plus ten virtuals of the dense route
+(`dense_surfaces.qp_window`) -- so the gates
 here are `array_equal` against those two functions, not tolerances: a surface
 whose quasiparticle set moved is a different surface and its energies are not
 differenceable against the other's.
 
-The reference for the two windows is a VERBATIM copy of the original code
-(`_old_qp_set`, `_old_qp_window`), because `dense_surfaces.qp_window` is an
+The reference for the valence window is a VERBATIM copy of the original code
+(`_old_qp_window`), because `dense_surfaces.qp_window` is an
 alias of the production function and comparing against it alone would gate
 nothing.
 
 What breaks each gate:
 
-  * the degeneracy widening dropped from production `frontier_qp_states` (both
-    while loops removed). On methane/cc-pVDZ, whose t2 orbitals are
-    degenerate to machine precision, half_width 1 goes from [2 3 4 5] to
-    [4 5] and half_width 2 from [2 3 4 5 6 7 8] to [3 4 5 6]: half of a
-    degenerate triple then carries a quasiparticle energy and half the mean
-    field, which differentiates across an arbitrary rotation. Water, whose
-    frontier is non-degenerate, does not move at all -- which is why the
-    methane case is in the file.
+  * the chain's window resolving 'admitted' on anything but `QPStates()`, or
+    an integer half-width (the retired frontier set) accepted by
+    `QPNumerics`; methane/cc-pVDZ's t2 triples, degenerate to machine
+    precision, are in or out of the admitted set whole.
   * the valence window shifted by one, `range(ncore + 1, nocc)` in production
     `valence_qp_states`. The window loses orbital 1 on both molecules -- the
     2s of oxygen and of carbon, the inner valence, which is exactly where a
@@ -58,6 +55,7 @@ from pyscf.data.elements import chemcore
 
 from src.Base.numerics.constants import QP_WINDOW_Z_MIN
 from src.Base.declaration import QPStates
+from src.Base.numerics.numerics import Numerics
 from src.SingleReference.GW import qp_states as prod
 from src.Base.orbital_spaces import particle_hole_window
 from src.SingleReference.GW.sum_over_poles import compressible
@@ -80,19 +78,6 @@ MOLS = {
 #: tests/test_scissor_tier.py calibrates on.
 EPS_TIER = np.array([-11.0, -1.35, -1.20, -0.62, -0.35, 0.18, 0.44])
 NOCC_TIER = 5
-
-
-def _old_qp_set(eps, nocc, window, tol):
-    """`ExcitedStateChain._qp_set` verbatim, as it stood before the move."""
-    if str(window).lower() == 'all':
-        return np.arange(len(eps))
-    w = int(window)
-    lo, hi = max(nocc - w, 0), min(nocc + w, len(eps))
-    while lo > 0 and eps[lo] - eps[lo - 1] < tol:
-        lo -= 1
-    while hi < len(eps) and eps[hi] - eps[hi - 1] < tol:
-        hi += 1
-    return np.arange(lo, hi)
 
 
 def _old_qp_window(mol, norb, nocc):
@@ -121,49 +106,51 @@ def spectra():
     return out
 
 
-# ------------------------------------------------------------------- frontier
+# ------------------------------------------------------- the chain's window
 
 @pytest.mark.parametrize('name', sorted(MOLS))
-@pytest.mark.parametrize('half_width', (1, 2, 3))
-def test_frontier_is_the_chains_window(spectra, name, half_width):
-    """The production function and the chain's staticmethod, index for index."""
+def test_the_chains_admitted_window_is_the_declared_set(spectra, name):
+    """`qp.window='admitted'` (the default) is `QPStates()` resolved on the
+    same spectrum, index for index."""
     _, eps, nocc = spectra[name]
-    got = prod.frontier_qp_states(eps, nocc, half_width, DEGENERACY_TOL)
-    assert np.array_equal(got, QuasiparticleSet.resolve_qp_set(eps, nocc, half_width,
-                                                        DEGENERACY_TOL))
-    assert np.array_equal(got, _old_qp_set(eps, nocc, half_width,
-                                           DEGENERACY_TOL))
+    want = prod.resolve_qp_states(QPStates(), eps, nocc,
+                                  degeneracy_tol=DEGENERACY_TOL).explicit
+    assert np.array_equal(QuasiparticleSet.resolve_qp_set(
+        eps, nocc, 'admitted', DEGENERACY_TOL), want)
 
 
-def test_frontier_widens_over_a_degenerate_block(spectra):
-    """Methane's t2 orbitals are degenerate to machine precision, so a
-    half-width that would cut one off has to take the whole triple."""
+def test_the_admitted_set_keeps_a_degenerate_block_whole(spectra):
+    """Methane's t2 orbitals are degenerate to machine precision; the pole
+    condition reads their one energy, so a triple is in or out as a whole."""
     _, eps, nocc = spectra['methane']
     assert eps[4] - eps[2] == pytest.approx(0.0, abs=1e-12), 'occupied t2'
     assert eps[8] - eps[6] == pytest.approx(0.0, abs=1e-12), 'virtual t2'
-    assert np.array_equal(prod.frontier_qp_states(eps, nocc, 1, DEGENERACY_TOL),
-                          [2, 3, 4, 5]), 'widened down over the occupied triple'
-    assert np.array_equal(prod.frontier_qp_states(eps, nocc, 2, DEGENERACY_TOL),
-                          [2, 3, 4, 5, 6, 7, 8]), 'and up over the virtual one'
+    got = set(QuasiparticleSet.resolve_qp_set(eps, nocc, 'admitted',
+                                              DEGENERACY_TOL))
+    for block in ({2, 3, 4}, {6, 7, 8}):
+        assert block <= got or not block & got
 
 
-def test_frontier_takes_all_when_asked(spectra):
+def test_the_chains_window_takes_all_or_indices(spectra):
     _, eps, nocc = spectra['water']
-    assert np.array_equal(prod.frontier_qp_states(eps, nocc, 'all',
-                                                  DEGENERACY_TOL),
-                          np.arange(len(eps)))
     assert np.array_equal(QuasiparticleSet.resolve_qp_set(eps, nocc, 'all',
-                                                    DEGENERACY_TOL),
+                                                          DEGENERACY_TOL),
                           np.arange(len(eps)))
+    assert np.array_equal(QuasiparticleSet.resolve_qp_set(eps, nocc, [5, 3, 4],
+                                                          DEGENERACY_TOL),
+                          [3, 4, 5])
 
 
-def test_resolve_frontier_matches_the_chain(spectra):
-    _, eps, nocc = spectra['methane']
-    spec = QPStates(kind='frontier', half_width=2)
-    got = prod.resolve_qp_states(spec, eps, nocc, degeneracy_tol=DEGENERACY_TOL)
-    assert np.array_equal(got.explicit,
-                          QuasiparticleSet.resolve_qp_set(eps, nocc, 2, DEGENERACY_TOL))
-    assert got.reach == {}, 'reach is the admitted criterion and nothing else'
+@pytest.mark.parametrize('window', (1, 2, 'frontier', 2.0))
+def test_a_half_width_window_is_refused(window):
+    """A half-width around the gap is the retired frontier set."""
+    with pytest.raises(ValueError, match='retired frontier|not in'):
+        Numerics(qp={'window': window})
+
+
+def test_a_frontier_declaration_is_refused():
+    with pytest.raises(ValueError, match='retired'):
+        QPStates(kind='frontier', half_width=2)
 
 
 # -------------------------------------------------------------------- valence
@@ -218,8 +205,8 @@ def test_valence_needs_the_molecule(spectra):
 # ------------------------------------------------------------------- admitted
 
 def test_admitted_is_exactly_what_compressible_admits(spectra):
-    """The admitted set is Eq. (27) read off the mean-field spectrum, with
-    omega_p = eps_p because the root is not known before the solve."""
+    """The admitted set is the pole condition read off the mean-field spectrum,
+    with omega_p = eps_p because the root is not known before the solve."""
     _, eps, nocc = spectra['water']
     resolved = prod.resolve_qp_states(QPStates(kind='admitted'), eps, nocc,
                                       degeneracy_tol=DEGENERACY_TOL)
@@ -234,7 +221,7 @@ def test_admitted_holds_the_frontier_and_excludes_the_oxygen_core(spectra):
     _, eps, nocc = spectra['water']
     resolved = prod.resolve_qp_states(QPStates(kind='admitted'), eps, nocc,
                                       degeneracy_tol=DEGENERACY_TOL)
-    frontier = QuasiparticleSet.resolve_qp_set(eps, nocc, 2, DEGENERACY_TOL)
+    frontier = range(nocc - 2, nocc + 2)  # HOMO-1..LUMO+1
     assert set(frontier) <= set(resolved.explicit)
     assert 0 in resolved.outside
     assert resolved.reach[0] > 1.0
@@ -300,7 +287,6 @@ def test_all_is_every_orbital(spectra):
 
 
 @pytest.mark.parametrize('spec', (QPStates(kind='admitted'),
-                                  QPStates(kind='frontier'),
                                   QPStates(kind='all')))
 def test_explicit_and_outside_partition_the_orbitals(spectra, spec):
     _, eps, nocc = spectra['water']

@@ -18,7 +18,7 @@ NH3/sto-3g (5 occ / 3 vir), the smallest with t3_2 AND t4_2 genuinely nonzero;
 the test ASSERTS they are nonzero before trusting the agreement, and asserts the
 low-rank provider structurally carries no rank>=3 key.
 
-Run:  ~/anaconda3/envs/py310/bin/python -u tests/test_sigma_c3_laplace.py
+Run:  python -u tests/test_sigma_c3_laplace.py
 """
 import os
 import sys

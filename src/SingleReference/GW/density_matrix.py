@@ -31,7 +31,8 @@ RELAXATIONS = ('none', 'dyson', 'zvector')
 
 def compute_gw_density_matrix(mf, mol=None, polarizability='RPA', df=True,
                                mode='casida', relaxation='zvector',
-                               numerics=None, auxbasis=None, screen_r_cut=None):
+                               numerics=None, auxbasis=None, screen_r_cut=None,
+                               vertex=False):
     """Build the total AO 1-particle density matrix gamma = gamma_mf + Delta_gamma^GW, restricted spin only.
 
     polarizability: 'RPA'/'TDHF'/'BSE' screening channel. df: use density
@@ -58,6 +59,9 @@ def compute_gw_density_matrix(mf, mol=None, polarizability='RPA', df=True,
     and the numerical modes' grids; required unless mode='casida' and
     relaxation='none'.
     auxbasis, screen_r_cut: the space-time mode's; refused with any other mode.
+    vertex: the GWGammaInf density instead of GW's (`casida_unrelaxed_blocks`);
+    mode='casida' only, refused on the numerical modes, whose self-energy
+    builders have no vertex.
     """
     mode = require_choice(mode, MODES, 'mode')
     relaxation = require_choice(relaxation, RELAXATIONS, 'relaxation')
@@ -78,10 +82,15 @@ def compute_gw_density_matrix(mf, mol=None, polarizability='RPA', df=True,
 
     if mode == 'casida':
         numerics = relaxation_numerics(relaxation != 'none', numerics, where)
-        blocks = casida_unrelaxed_blocks(mf, mol, eps, nocc, polarizability, df)
+        blocks = casida_unrelaxed_blocks(mf, mol, eps, nocc, polarizability, df,
+                                         vertex=vertex)
     else:
         numerics = required_numerics(numerics, where)
         _refuse_casida_only_options(where, polarizability, df)
+        if vertex:
+            raise NotImplementedError(
+                f"{where} has no vertex: its self-energy is GW@RPA; the "
+                "GWGammaInf density is mode='casida' only.")
         if mode == 'imagfrequency':
             blocks = imagfrequency_unrelaxed_blocks(mf, mol, eps, nocc, numerics)
         else:
@@ -107,17 +116,22 @@ def compute_gw_density_matrix(mf, mol=None, polarizability='RPA', df=True,
 # Shared by every mode.
 
 
-def static_ov_term_unrelaxed(mf, mol, eps, nocc):
+def static_ov_term_unrelaxed(mf, mol, eps, nocc, static_ov=None):
     """Per-channel static gKS ov term <i|Sigma_x - v_xc|a> / (e_i - e_a),
     (nocc, nvir), in closed form from `mean_field_static_operator` (the
     per-spin -K/2 - v_xc at mf's density); no spin factor. Zero on HF.
 
+    static_ov: the ov block of the static operator in mf's orbitals, in place
+    of <i|Sigma_x - v_xc|a>: the semicanonical reference's f_ov, which is the
+    same block less the SCF's residual Kohn-Sham gradient.
+
     The same for every mode: each mode's unrelaxed ov block is its own
     dynamic (Sigma_c) part plus this term, and a relaxation relaxes both."""
     occ, virt = get_occ_virt_indices(eps, nocc)
-    mo = mf.mo_coeff
-    sx_ia = (mo.T @ mean_field_static_operator(mf, mol) @ mo)[np.ix_(occ, virt)]
-    return sx_ia / (eps[occ][:, None] - eps[virt][None, :])
+    if static_ov is None:
+        mo = mf.mo_coeff
+        static_ov = (mo.T @ mean_field_static_operator(mf, mol) @ mo)[np.ix_(occ, virt)]
+    return static_ov / (eps[occ][:, None] - eps[virt][None, :])
 
 
 def relax_gw_density(mf, relaxation, nocc, dgamma_oo, dgamma_ov, dgamma_vv, numerics):
@@ -170,12 +184,19 @@ def screened_coulomb_residues(eps, nocc, X, Y, df_coeff=None, eri_chemist=None):
 
 
 def casida_unrelaxed_blocks(mf, mol, eps, nocc, polarizability='RPA', df=True,
-                            screening=None):
+                            screening=None, vertex=False):
     """Per-channel (oo, ov, vv) of the unrelaxed Delta gamma^GW from the
     Casida poles of `polarizability` screening, on the mean field's density
     fit (df) or on four-centre integrals; the spatial density is
     `get_spin_factor` times these. `screening`: a precomputed
     (omega, X, Y) of `casida_screening` on the same integrals, else solved here.
+
+    vertex: the linearized density of GWGammaInf instead of GW. Its
+    self-energy pairs the GW amplitude chi_a with chi_a - chi_b/2 (chi_b the
+    vertex amplitude, `get_chi_b_vertex`, contracted with the static RPA W,
+    the bare interaction under 'TDHF', as the self-energy's own vertex), and
+    every block takes the symmetrized product of the two; with vertex False
+    both are chi_a and the blocks are GW's, bit for bit.
 
     The ov block includes the static term (`static_ov_term_unrelaxed`), so on HF it is
     purely dynamic."""
@@ -188,29 +209,77 @@ def casida_unrelaxed_blocks(mf, mol, eps, nocc, polarizability='RPA', df=True,
     if screening is None:
         screening = casida_screening(eps, nocc, df_coeff, eri_chemist, polarizability)
     omega, X, Y = screening
+    w = screened_coulomb_residues(eps, nocc, X, Y, df_coeff, eri_chemist)
+    left = w
+    if vertex:
+        left = w - 0.5 * vertex_amplitudes(eps, nocc, X, Y, polarizability,
+                                           df_coeff, eri_chemist)
+    oo, ov, vv = casida_density_blocks(eps, nocc, omega, w, left)
+    return oo, ov + static_ov_term_unrelaxed(mf, mol, eps, nocc), vv
 
+
+def vertex_amplitudes(eps, nocc, X, Y, polarizability, df_coeff=None,
+                      eri_chemist=None):
+    """chi_b (nstate, nmo, nmo) of the restricted GWGammaInf vertex, axes
+    (state, internal r, external p) as the self-energy reads them: contracted
+    with the static RPA W of the integrals given (its auxiliary form under DF,
+    the four-index one otherwise), or with the bare interaction under 'TDHF',
+    as the Casida route's own vertex (`qp_energy._channel_terms`)."""
+    solver = SelfEnergySolver(eps, df_coeff=df_coeff, eri_chemist=eri_chemist,
+                              spin_mode='restricted')
+    eri_w = None
+    if str(polarizability).upper() != 'TDHF':
+        lr = LinearResponseSolver(eps, coeff_df=df_coeff, eri_chemist=eri_chemist,
+                                  spin_mode='restricted')
+        eri_w = (lr.static_screening_aux(nocc) if df_coeff is not None
+                 else lr.construct_4d_w_rpa(nocc)[0])
+    return solver.get_chi_b_vertex(nocc, X, Y, eri_w=eri_w)
+
+
+def _paired(spec, a_left, a, b_left, b):
+    """sum spec over a_left b and a b_left, halved; einsum(spec, a, b) when the
+    left factors are the right ones (GW), so that case keeps its bits."""
+    if a_left is a and b_left is b:
+        return np.einsum(spec, a, b)
+    return 0.5 * (np.einsum(spec, a_left, b) + np.einsum(spec, a, b_left))
+
+
+def casida_density_blocks(eps, nocc, omega, w, left):
+    """The dynamic (oo, ov, vv) per channel of the linearized density of a
+    Lehmann self-energy Sigma_pq(z) = P/2 sum_{S,r} [left_Srp w_Srq +
+    w_Srp left_Srq] / (z - eps_r + s_r Omega_S) (P the restricted spin factor,
+    s_r = +1 occupied r): the residues of G0 Sigma G0 below mu. w, left:
+    (nstate, nmo, nmo) amplitudes, axes (state, internal r, external p); left
+    is w itself for GW. The ov block is the dynamic part only (the caller adds
+    the static term)."""
     occ, virt = get_occ_virt_indices(eps, nocc)
     ei, ea = eps[occ], eps[virt]
-    w = screened_coulomb_residues(eps, nocc, X, Y, df_coeff, eri_chemist)
-    w_ic = w[:, occ, :][:, :, virt]
-    w_ak = w[:, virt, :][:, :, occ]
-    w_ik = w[:, occ, :][:, :, occ]
-    w_bc = w[:, virt, :][:, :, virt]
+    # (state, external, internal) blocks; w is symmetric in its orbitals
+    lt = left if left is w else left.transpose(0, 2, 1)
+    blocks = {}
+    for name, amp in (('w', w), ('l', lt)):
+        blocks[name] = (amp[:, occ, :][:, :, virt], amp[:, virt, :][:, :, occ],
+                        amp[:, occ, :][:, :, occ], amp[:, virt, :][:, :, virt])
+    if left is w:
+        blocks['l'] = blocks['w']
+    w_ic, w_ak, w_ik, w_bc = blocks['w']
+    l_ic, l_ak, l_ik, l_bc = blocks['l']
 
-    t_ic = w_ic / (ei[None, :, None] - ea[None, None, :] - omega[:, None, None])
-    t_ak = w_ak / (ea[None, :, None] - ei[None, None, :] + omega[:, None, None])
+    d_ic = ei[None, :, None] - ea[None, None, :] - omega[:, None, None]
+    d_ak = ea[None, :, None] - ei[None, None, :] + omega[:, None, None]
+    t_ic, t_ak = w_ic / d_ic, w_ak / d_ak
+    s_ic, s_ak = ((t_ic, t_ak) if left is w else (l_ic / d_ic, l_ak / d_ak))
 
     # w enters squared, so the restricted sqrt(2) is restored by the spin
     # factor, as in the restricted self-energy (SelfEnergySolver._spin). The
     # static term is already per channel and takes no such factor.
     spin_factor = get_spin_factor('restricted')
-    dgamma_oo = -spin_factor * np.einsum('sic,sjc->ij', t_ic, t_ic)
-    dgamma_vv = spin_factor * np.einsum('sak,sbk->ab', t_ak, t_ak)
-    dynamic_ov = (np.einsum('sik,sbk->ib', w_ik, t_ak)
-                  + np.einsum('sic,sbc->ib', t_ic, w_bc))
-    dgamma_ov = (spin_factor * dynamic_ov / (ei[:, None] - ea[None, :])
-                 + static_ov_term_unrelaxed(mf, mol, eps, nocc))
-    return dgamma_oo, dgamma_ov, dgamma_vv
+    dgamma_oo = -spin_factor * _paired('sic,sjc->ij', s_ic, t_ic, s_ic, t_ic)
+    dgamma_vv = spin_factor * _paired('sak,sbk->ab', s_ak, t_ak, s_ak, t_ak)
+    dynamic_ov = (_paired('sik,sbk->ib', l_ik, w_ik, s_ak, t_ak)
+                  + _paired('sic,sbc->ib', s_ic, t_ic, l_bc, w_bc))
+    return (dgamma_oo, spin_factor * dynamic_ov / (ei[:, None] - ea[None, :]),
+            dgamma_vv)
 
 
 # Shared by the numerical modes: the outer integral over the full Sigma_c,pq.
@@ -267,22 +336,23 @@ def dynamic_density_blocks(eps_mu, sigma, points, weights, nocc):
 # mode='imagfrequency'.
 
 
-def imagfrequency_unrelaxed_blocks(mf, mol, eps, nocc, numerics):
+def imagfrequency_unrelaxed_blocks(mf, mol, eps, nocc, numerics, static_ov=None):
     """Per-channel (oo, ov, vv) of the unrelaxed Delta gamma^GW on the
     imaginary axis: the dynamic blocks of the full Sigma_c,pq(mu + i w)
     (`self_energy_matrix_imaginary_axis`, already per spin, so no
-    w-normalization) on the outer grid, plus the closed-form static ov term."""
+    w-normalization) on the outer grid, plus the closed-form static ov term
+    (`static_ov_term_unrelaxed`, of `static_ov` where given)."""
     points, weights = outer_frequency_grid(eps, nocc, numerics)
     sigma, mu = self_energy_matrix_imaginary_axis(mf, mol, nocc, points, numerics)
     oo, ov, vv = dynamic_density_blocks(eps - mu, sigma, points, weights, nocc)
-    return oo, ov + static_ov_term_unrelaxed(mf, mol, eps, nocc), vv
+    return oo, ov + static_ov_term_unrelaxed(mf, mol, eps, nocc, static_ov), vv
 
 
 # mode='space-time'.
 
 
 def space_time_unrelaxed_blocks(mf, mol, eps, nocc, numerics, auxbasis=None,
-                                screen_r_cut=None):
+                                screen_r_cut=None, static_ov=None):
     """`imagfrequency_unrelaxed_blocks` on the space-time route's full
     Sigma_c,pq(mu + i w) (`self_energy_matrix_space_time`, per
     spin): separable factors on numerics.isdf's grid and the QP route's
@@ -292,4 +362,4 @@ def space_time_unrelaxed_blocks(mf, mol, eps, nocc, numerics, auxbasis=None,
         mf, mol, nocc, points, numerics, auxbasis=auxbasis,
         screen_r_cut=screen_r_cut)
     oo, ov, vv = dynamic_density_blocks(eps - mu, sigma, points, weights, nocc)
-    return oo, ov + static_ov_term_unrelaxed(mf, mol, eps, nocc), vv
+    return oo, ov + static_ov_term_unrelaxed(mf, mol, eps, nocc, static_ov), vv

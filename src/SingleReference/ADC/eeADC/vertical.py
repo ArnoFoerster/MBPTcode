@@ -58,22 +58,28 @@ import os
 import platform
 import resource
 import time
-import warnings
 
 import numpy as np
 from pyscf import df, gto, scf
 
 from src.Base.orbital_spaces import frozen_core
 from src.Base.numerics.constants import (ADC2_SPIN_SCALING, BYTES_PER_GB,
+                                         EE_ADC_VERTICAL_CONV_TOL,
+                                         EE_ADC_VERTICAL_MAX_MEMORY_MB,
+                                         EE_ADC_VERTICAL_SCF_CONV_TOL,
+                                         EE_ADC_VERTICAL_SCF_CONV_TOL_GRAD,
                                          EE_RI_AMPLITUDE_CACHE_GB, EE_RI_FOLD_TILE_ARRAYS,
-                                         EE_RI_TILE_GB, HARTREE_TO_EV, MB_PER_GB)
+                                         EE_RI_TILE_GB, HARTREE_TO_EV, MB_PER_GB,
+                                         SCF_MAX_CYCLE)
+from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import Numerics
 from src.Base.utils.record_io import code_id
 from src.environments.solvent_vocabulary import SS_DENSITIES, SS_DENSITY_DEFAULT
 from src.environments.medium import CAVITY_CONVENTIONS, describe, parse as parse_medium
 from src.Base.utils.parallel.mpi_grid import (broadcast, distributed, grid_comm,
                                               lockstep_mean_field)
-from src.Base.utils.parallel.threads import blas_threads, openmp_threads
+from src.Base.utils.parallel.threads import (blas_single_threaded, blas_threads,
+                                             openmp_threads)
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 
 # the record's words for the state-specific term's density and its mode
@@ -130,9 +136,10 @@ def estimate(mol, nfrozen, auxbasis, jk_auxbasis, tile_gb, ranks=1):
                 flop_singles_product=flop_m, flop_folded_product=4 * flop_m)
 
 
-def build_reference(mol, args, env, out_dir, root):
-    """DF-RHF on the JK fit, relaxed in the continuum's eps_static if any;
-    over ranks every rank converges it and takes rank 0's orbitals."""
+def build_reference(mol, args, env, out_dir, root, numerics):
+    """DF-RHF on the JK fit, relaxed in the continuum's eps_static if any,
+    on the run's `numerics`; over ranks every rank converges it and takes
+    rank 0's orbitals."""
     path = os.path.join(out_dir, 'scf.npz')
     dm0 = np.load(path)['dm'] if os.path.isfile(path) else None
 
@@ -140,18 +147,22 @@ def build_reference(mol, args, env, out_dir, root):
         mf = scf.RHF(m).density_fit(auxbasis=args.jk_auxbasis)
         mf.conv_tol = args.scf_conv_tol
         mf.conv_tol_grad = args.scf_conv_tol_grad
-        mf.max_cycle = 200
+        mf.max_cycle = SCF_MAX_CYCLE
         mf.max_memory = args.max_memory
-        mf.kernel(dm0=dm0)
+        # BLAS at one thread under pyscf's OpenMP Fock build
+        with blas_single_threaded():
+            mf.kernel(dm0=dm0)
         return mf
 
-    mf = factory(mol) if env is None else env.mean_field(mol, factory)
+    mf = (factory(mol) if env is None
+          else env.mean_field(mol, factory, numerics))
     if not mf.converged:
         # a numerical event: warned about, flagged in the record's 'scf'
         # (converged false) and the run carries on (inputs are refused,
         # numerical events are warned about)
-        warnings.warn('the SCF did not converge; every number of this run is '
-                      'flagged (record scf.converged)', RuntimeWarning)
+        flag('scf_not_converged',
+             'the SCF did not converge; every number of this run is '
+             'flagged (record scf.converged)', RuntimeWarning, stacklevel=1)
     lockstep_mean_field(mf)
     if root:
         np.savez(path, dm=mf.make_rdm1(), mo_energy=mf.mo_energy, e_tot=mf.e_tot)
@@ -197,11 +208,12 @@ def main(argv=None):
                         'ADC2_SPIN_SCALING')
     p.add_argument('--frozen', default='auto',
                    help="'auto' (core shells), or a number of orbitals")
-    p.add_argument('--conv-tol', type=float, default=1e-6,
+    p.add_argument('--conv-tol', type=float, default=EE_ADC_VERTICAL_CONV_TOL,
                    help='residual and frequency tolerance of the fold (Hartree)')
-    p.add_argument('--scf-conv-tol', type=float, default=1e-10)
-    p.add_argument('--scf-conv-tol-grad', type=float, default=1e-6)
-    p.add_argument('--max-memory', type=int, default=4000, help='MB')
+    p.add_argument('--scf-conv-tol', type=float, default=EE_ADC_VERTICAL_SCF_CONV_TOL)
+    p.add_argument('--scf-conv-tol-grad', type=float,
+                   default=EE_ADC_VERTICAL_SCF_CONV_TOL_GRAD)
+    p.add_argument('--max-memory', type=int, default=EE_ADC_VERTICAL_MAX_MEMORY_MB, help='MB')
     p.add_argument('--tile-gb', type=float, default=EE_RI_TILE_GB)
     p.add_argument('--device', default='cpu', choices=('cpu', 'gpu'),
                    help='gpu: the doubles kernel on each rank\'s GPU (CuPy)')
@@ -308,8 +320,12 @@ def run(args, comm):
                   host=platform.node(), threads=dict(blas=blas_threads(),
                                                      omp=openmp_threads()),
                   ranks=1 if comm is None else comm.Get_size())
+    # the run's one Numerics, which the reference and every channel read
+    numerics = Numerics(adc={'conv_tol': args.conv_tol},
+                        layout={'device': args.device,
+                                'tile_gb': args.tile_gb})
     t0 = time.time()
-    mf = build_reference(mol, args, env, args.out_dir, root)
+    mf = build_reference(mol, args, env, args.out_dir, root, numerics)
     record['scf'] = dict(e_tot=float(mf.e_tot), converged=bool(mf.converged),
                          wall_s=time.time() - t0,
                          homo_eV=float(mf.mo_energy[mol.nelectron // 2 - 1]
@@ -335,11 +351,7 @@ def run(args, comm):
         e, _, res = solve_ee_adc(mf, mol, level='adc2', spin=spin,
                                  nroots=args.nroots, fold=True, frozen=nfrozen,
                                  auxbasis=args.auxbasis, environment=env,
-                                 return_fold=True,
-                                 numerics=Numerics(
-                                     adc={'conv_tol': args.conv_tol},
-                                     layout={'device': args.device,
-                                             'tile_gb': args.tile_gb}),
+                                 return_fold=True, numerics=numerics,
                                  state_specific=args.state_specific,
                                  ss_density=args.ss_density,
                                  spin_scaling=(None if args.spin_scaling == 'none'

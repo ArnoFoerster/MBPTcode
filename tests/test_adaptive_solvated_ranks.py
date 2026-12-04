@@ -59,7 +59,7 @@ def selected(comm=None):
                                            bse={'solver': 'dense'},
                                            layout={'sliced': True})))
     omega = chain.excitation(mol, mf)
-    record = chain.selection_record()
+    record = chain.selection.selection_record()
     check = adaptive_check(chain, mol)
     return (record['ac']['shift_eV'], check['ac_shift_eV'],
             record['partition'], float(omega))

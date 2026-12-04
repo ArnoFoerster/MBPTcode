@@ -19,6 +19,7 @@ from src.photophysics.minimum import GroundModes
 from src.photophysics.stages import Run, ground_minimum
 from src.photophysics.store import Store
 from src.gradients.gwbse.surface_factory import reference_mean_field
+from src.Base.numerics.numerics import Numerics
 
 #: The formaldehyde geometry of the production gate, Angstrom.
 FORMALDEHYDE = ('C 0.0 0.0 -0.5296; O 0.0 0.0 0.6742; '
@@ -32,8 +33,47 @@ FORMALDEHYDE_TOY = 'C 0 0 0; O 0 0 1.2; H 0.94 0 -0.6; H -0.94 0 -0.6'
 REQUIRED = ['--temperature', '300', '--lambda-env', '0.05', '--nudge',
             '0.02', '--no-far-start', '--refreeze', '1', '--saddle-check',
             '0', '--df-check', '0', '--hessian', 'analytic-df',
+            # the tests' numbers are E_KS + Omega, whatever the default E_0
+            '--ground', 'dft',
             '--relaxed-solvation', 'equilibrium', '--span', 'full',
             '--manifold-gaps', 'stacked']
+#: The tests' runs name their own options and pin their numbers on them, so
+#: they opt out of the walk recipe a walking run takes by default
+#: (`photophysics.recipes`; `test_walk_recipe` is the recipe's own test).
+REQUIRED += ['--recipe', 'none']
+
+#: The evaluated scheme-B runs (tests/test_photophysics_scheme_b_*.py): in
+#: toluene, the DF SCF, TDA, G1 factors, the AO-product fit on 900 points,
+#: the admitted quasiparticle set.
+SCHEME_B_RUN = ('--environment', 'toluene', '--relaxed-solvation',
+                'equilibrium', '--solvent-scheme', 'scheme-b-eq', '--scf', 'df',
+                '--tda', '--grid-accuracy', 'G1', '--isdf-test-set',
+                'ao_products', '--pivot-points', '900', '--engine', 'auto',
+                '--qp-states', 'admitted')
+
+#: Water aug-cc-pVDZ on the AO-product fit's 600 points (it follows
+#: SCHEME_B_RUN on the command line, so its 600 wins).
+WATER_AUG = ('--system', 'water', '--atom',
+             'O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692',
+             '--basis', 'aug-cc-pvdz', '--pivot-points', '600')
+
+def scf_route(route, points):
+    """The command-line options of the scheme-B tests' mean field on `route`:
+    'df', the DF SCF of SCHEME_B_RUN, or 'isdf', ISDF-K on the AO-product
+    fit's `points` pivoted points from the G3 parent, each set of charges
+    converged on the frames of the surface's first geometry."""
+    if route == 'df':
+        return ()
+    return ('--scf', 'isdf', '--scf-grid', 'G3', '--scf-isdf-test-set',
+            'ao_products', '--scf-pivot-points', str(points))
+
+
+#: The scheme-B stage runs on formaldehyde/cc-pVDZ, with the outside scissor
+#: by tiers: the virtual outside curve overshoots its knots at some walk
+#: geometries (CurveOvershoots, warned about), and each scheme-B surface
+#: fits its own.
+FORMALDEHYDE_B = SCHEME_B_RUN + ('--hessian', 'analytic-df',
+                                 '--outside-scissor', 'tiers')
 
 
 def argv(*extra, out='unused', atom=FORMALDEHYDE):
@@ -76,7 +116,8 @@ def production(store_root, environment, solvation, *extra):
                  '--relaxed-solvation', solvation, *extra,
                  qp_states='admitted')
     mol0 = run.mol_in
-    mf0 = reference_mean_field(mol0, run.factory, run.relaxed_spec.environment)
+    mf0 = reference_mean_field(mol0, run.factory, run.relaxed_spec.environment,
+                               run.declaration.numerics)
     return run, run.excited_at(run.relaxed_spec, mol0, mf0)
 
 

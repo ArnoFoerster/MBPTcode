@@ -5,7 +5,8 @@ BSE@G0W0 on Hartree-Fock, cc-pVDZ, the space-time chain with a Davidson Casida,
 at a twisted, pyramidalized geometry with no symmetry, so every coupling is
 non-zero. Stretching C=O brings the 3(pi pi*) state down onto 3(n pi*): at
 r_CO = 1.45 A T2 sits 66 meV above T1, at 1.38 A 0.52 eV (G1, outside
-scissor).
+scissor, the explicit set `PINNED_SET` the gates' numbers were taken on: the
+gates are about the T2 truncation near a degeneracy, not about the set).
 
 The reference differences the SINGLE element <S1|H_SO|T1> along one fixed
 direction, both roots followed by their overlap with the reference and their
@@ -38,7 +39,7 @@ from src.gradients.gwbse.state_manifold import StateManifold
 from src.gradients.state_identity import mo_overlap, state_overlap
 from src.properties.spin_orbit import soc_operator_mo, soc_vectors
 from src.properties.spin_vibronic import spin_vibronic_coupling
-from tests.isdf_test_grid import g1_numerics
+from tests.isdf_test_grid import g1_numerics, g1_numerics_d
 
 # the exact SOMF with X2C, which the couplings here were recorded with
 EXACT = {'two_electron': 'somf', 'one_electron': 'x2c'}
@@ -109,11 +110,17 @@ def t2_partner(ev):
     return key
 
 
+#: The explicit quasiparticle set the numbers above were taken on: HOMO-1 to
+#: LUMO+1 of formaldehyde (nocc 8).
+PINNED_SET = (6, 7, 8, 9)
+
+
 @pytest.fixture(scope='module', params=(1.45, 1.38))
 def case(request):
     mol = gto.M(atom=twisted(request.param), basis=BASIS, verbose=0)
     chain = ExcitedStateChain(
-        mol, rhf, mf=rhf(mol), numerics=g1_numerics(mol, Numerics(bse={'solver': 'davidson', 'adjoint': 'grid', 'nroots': 3})))
+        mol, rhf, mf=rhf(mol), numerics=g1_numerics_d(mol, Numerics(bse={'solver': 'davidson', 'adjoint': 'grid', 'nroots': 3},
+                                                                qp={'window': PINNED_SET})))
     man = StateManifold(chain, states=(S1, S2, S3, T1, T2))
     ev = man.evaluate(couplings=((S2, S1), (S3, S1), (T2, T1)))
     out = spin_vibronic_coupling(ev, soc_operator_mo(ev.mf, ev.mol, **EXACT), S1, T1,

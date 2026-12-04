@@ -68,7 +68,7 @@ def table_on(monkeypatch, s_k):
     for name, fn in {
             'spin_vibronic_rate': lambda *a: (1.0, 1.0, 0.0),
             'radiative_rate': lambda *a: 1.0,
-            'internal_conversion_rate': lambda *a: (0.0, zeros),
+            'internal_conversion_rate': lambda *a, **k: (0.0, zeros),
             'photoluminescence': lambda *a, **k: dict.fromkeys(
                 ('k_prompt', 'phi_prompt', 'k_delayed', 'phi_delayed',
                  'phi_total'), 0.0)}.items():

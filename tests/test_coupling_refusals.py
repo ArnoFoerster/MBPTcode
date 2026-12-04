@@ -6,8 +6,13 @@
 - The amplitude term divides by Omega_n - Omega_m: two roots closer than
   COUPLING_GAP_MIN are refused, off an evaluation and off a chain.
 - The configuration term has no canonical rotation for a degenerate orbital
-  pair: gamma on such a pair is refused, as `multipliers` refuses its
-  right-hand side.
+  pair: gamma on such a pair moves with the symmetric-gauge part A^sym alone,
+  the term equal to the one without that density plus its A^sym contraction,
+  for an exactly degenerate pair and for a pair split inside a coupling's
+  COUPLING_DEGENERACY_TOL that `held` names. One that divides nowhere by
+  zero (no RuntimeWarning, the diagonal and a degenerate pair without
+  density included) gives the weights w_f and w_s bitwise as the masked
+  division did.
 - The configuration term's Z-vector is solved on the evaluation's own
   `Numerics`: one whose multiplier_max_iter stops it short warns
   CphfNotConverged and flags 'orbital_response_not_converged', and a
@@ -16,14 +21,20 @@
 Stub chains and evaluations for the first two (each refusal fires before any
 electronic structure), water/cc-pVDZ DF-RHF for the last two.
 """
+import warnings
+
 import numpy as np
 import pytest
 from pyscf import gto
 
 from src.Base import numerical_flags
-from src.Base.numerics.constants import COUPLING_GAP_MIN
+from src.Base.numerics.constants import (COUPLING_GAP_MIN,
+                                         EXCITED_SPIN_FACTOR,
+                                         ORBITAL_MULTIPLIER_DEGENERACY_TOL)
 from src.Base.numerics.numerics import Numerics
 from src.Base.pyscf.cphf import CphfNotConverged
+from src.gradients import orbital_coupling
+from src.gradients.orbital_coupling import coupling_degenerate_pairs
 from src.gradients.gwbse.state_following import CasidaSolution
 from src.gradients.gwbse.derivative_coupling import (analytic_coupling,
                                                      analytic_ground_coupling,
@@ -64,6 +75,11 @@ class StubChain:
     def forward(self, mol, mf):
         return None, CasidaSolution(np.zeros(2), np.zeros((4, 2)),
                                     np.zeros((4, 2)), {})
+
+    @property
+    def follower(self):
+        """The stub is its own follower (`ExcitedStateChain.follower`)."""
+        return self
 
     @property
     def reverse(self):
@@ -117,20 +133,78 @@ def water():
     return mol, rhf_df_jkfit(mol)
 
 
-def test_density_on_a_degenerate_orbital_pair_is_refused(water):
+@pytest.mark.parametrize('split, held', [(0.0, None), (1e-6, 'coupling')])
+def test_density_on_a_degenerate_orbital_pair_moves_with_the_symmetric_gauge(
+        water, split, held):
     mol, mf = water
     nocc = mol.nelectron // 2
-    nvir = len(mf.mo_energy) - nocc
+    norb = len(mf.mo_energy)
+    nvir = norb - nocc
+    kept = mf.mo_energy.copy()
+    try:
+        # the first two virtuals made degenerate, or split inside the
+        # coupling's tolerance
+        mf.mo_energy = kept.copy()
+        mf.mo_energy[nocc + 1] = mf.mo_energy[nocc] + split
+        mask = (None if held is None
+                else coupling_degenerate_pairs(mf.mo_energy))
+        rng = np.random.default_rng(5)
+        goo = rng.standard_normal((nocc, nocc))
+        gvv = rng.standard_normal((nvir, nvir))
+        without = gvv.copy()
+        without[0, 1] = without[1, 0] = 0.0
+        d = configuration_coupling(mol, mf, nocc, goo, gvv, Numerics(),
+                                   held=mask)
+        d0 = configuration_coupling(mol, mf, nocc, goo, without, Numerics(),
+                                    held=mask)
+        pair = np.zeros((norb, norb))
+        pair[nocc, nocc + 1], pair[nocc + 1, nocc] = gvv[0, 1], gvv[1, 0]
+        sym = orbital_coupling.sigma_contraction(
+            mol, mf.mo_coeff, EXCITED_SPIN_FACTOR * pair, True)
+        assert np.abs(sym).max() > 1e-3
+        assert np.allclose(d, d0 + sym, rtol=0, atol=1e-10)
+    finally:
+        mf.mo_energy = kept
+
+
+def test_the_configuration_term_divides_nowhere_by_zero(water, monkeypatch):
+    mol, mf = water
+    nocc = mol.nelectron // 2
+    norb = len(mf.mo_energy)
+    rng = np.random.default_rng(11)
+    goo = rng.standard_normal((nocc, nocc))
+    gvv = rng.standard_normal((norb - nocc, norb - nocc))
+    gvv[0, 1] = gvv[1, 0] = 0.0     # no density on the degenerate pair
+    weights = []
+
+    def kept(mol, mf, nocc, w_f, w_s, numerics):
+        weights.append((w_f, w_s))
+        return real(mol, mf, nocc, w_f, w_s, numerics)
+    real = orbital_coupling.z_vector_contraction
+    monkeypatch.setattr(orbital_coupling, 'z_vector_contraction', kept)
     held = mf.mo_energy.copy()
     try:
-        # the first two virtuals made degenerate
-        mf.mo_energy = held.copy()
-        mf.mo_energy[nocc + 1] = mf.mo_energy[nocc]
-        goo = np.zeros((nocc, nocc))
-        gvv = np.zeros((nvir, nvir))
-        gvv[0, 1] = gvv[1, 0] = 0.3
-        with pytest.raises(RuntimeError, match='degenerate orbital pair'):
-            configuration_coupling(mol, mf, nocc, goo, gvv, Numerics())
+        for eps in (held, np.r_[held[:nocc + 1], held[nocc], held[nocc + 2:]]):
+            mf.mo_energy = eps
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', RuntimeWarning)
+                d = configuration_coupling(mol, mf, nocc, goo, gvv, Numerics())
+            assert np.isfinite(d).all()
+            # the masked division the term took before, warnings silenced
+            gam = orbital_coupling._transition_weight(goo, gvv, nocc, norb)
+            de = eps[None, :] - eps[:, None]
+            block = np.zeros((norb, norb), bool)
+            block[:nocc, :nocc] = block[nocc:, nocc:] = True
+            np.fill_diagonal(block, False)
+            degenerate = block & (np.abs(de)
+                                  < ORBITAL_MULTIPLIER_DEGENERACY_TOL)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                g = np.where(block, gam / np.where(degenerate, np.inf, de),
+                             0.0)
+            w_s = np.where(block, -g * eps[None, :] + 0.5 * gam, 0.0)
+            w_f, w_s_new = weights.pop()
+            assert np.array_equal(w_f, 0.5 * (g + g.T))
+            assert np.array_equal(w_s_new, 0.5 * (w_s + w_s.T))
     finally:
         mf.mo_energy = held
 

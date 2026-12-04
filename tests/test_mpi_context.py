@@ -31,7 +31,11 @@ Gated:
   * a kernel inside `run_simulated` finds the comm with no `comm=`;
   * a SimulatedComm installs no hook and re-raises; a wire comm installs both
     hooks, aborts once with the traceback printed when an exception leaves
-    the outermost block, and not when one is handled inside it.
+    the outermost block, and not when one is handled inside it;
+  * after MPI_Abort the process ends itself with code 1 even where Abort
+    returns and a thread holds the exit open (a subprocess, its peers stood in
+    for by a waiting non-daemon thread), from the guard and from a failed
+    served ELPA solve.
 """
 import copy
 import os
@@ -616,6 +620,65 @@ def test_audit_is_inherited_and_can_be_switched_off():
 
 
 # ------------------------------------------------------------- abort guard
+@pytest.fixture(autouse=True)
+def ended(monkeypatch):
+    """The guard's own end of the process, recorded instead of taken: the
+    in-process tests go on after it (the subprocess ones take it)."""
+    codes = []
+    monkeypatch.setattr(mpi_grid, '_end_process', codes.append)
+    return codes
+
+
+#: A process whose peers never let go (a rank waiting in a collective, or
+#: MPI_Finalize waiting for them), an exception leaving its distributed
+#: region and an MPI_Abort that returns: the process must end, with code 1.
+_HELD_OPEN = """
+import sys, threading
+sys.path.insert(0, {root!r})
+held = threading.Event()
+threading.Thread(target=held.wait).start()      # not a daemon: holds the exit
+{body}
+"""
+
+_GUARD_BODY = """
+from src.Base.utils.parallel.mpi_grid import distributed
+class Comm:
+    def Get_rank(self): return 1
+    def Get_size(self): return 2
+    def Abort(self, code): pass                 # returns, as some launchers let it
+with distributed(Comm()):
+    raise RuntimeError('diverged')
+"""
+
+_SERVED_BODY = """
+from src.Base.utils.linear_algebra import diagonalization
+class World:
+    def Abort(self, code): pass
+diagonalization.MPI = type('MPI', (), {'COMM_WORLD': World()})
+diagonalization._abort(RuntimeError('served solve failed'))
+"""
+
+
+def _held_open(body):
+    import subprocess
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+    return subprocess.run([sys.executable, '-c',
+                           _HELD_OPEN.format(root=root, body=body)],
+                          capture_output=True, text=True, timeout=HANG_SECONDS)
+
+
+def test_the_guard_ends_its_process_when_abort_returns():
+    r = _held_open(_GUARD_BODY)
+    assert r.returncode == 1, r.stderr
+    assert 'rank 1 of 2' in r.stderr and 'RuntimeError: diverged' in r.stderr
+
+
+def test_a_failed_served_solve_ends_its_process_when_abort_returns():
+    r = _held_open(_SERVED_BODY)
+    assert r.returncode == 1, r.stderr
+    assert 'served solve failed' in r.stderr
+
+
 def test_a_simulated_comm_installs_nothing_and_reraises():
     hooks = _hooks()
     for comm in (simulated_world(2)[1], None):
@@ -636,7 +699,7 @@ def test_a_simulated_comm_installs_nothing_and_reraises():
     assert _hooks() == hooks
 
 
-def test_a_wire_comm_aborts_when_an_exception_leaves_the_region(capsys):
+def test_a_wire_comm_aborts_when_an_exception_leaves_the_region(capsys, ended):
     comm, hooks = _WireComm(), _hooks()
     with pytest.raises(RuntimeError, match='diverged'):
         with distributed(comm):
@@ -644,7 +707,7 @@ def test_a_wire_comm_aborts_when_an_exception_leaves_the_region(capsys):
             assert sys.excepthook is not hooks[0]
             assert threading.excepthook is not hooks[1]
             raise RuntimeError('diverged')
-    assert comm.aborted == [1]
+    assert comm.aborted == [1] and ended == [1]
     err = capsys.readouterr().err
     assert 'rank 1 of 2' in err and 'RuntimeError: diverged' in err
     assert _hooks() == hooks and current_comm() is None
@@ -671,7 +734,7 @@ def test_a_thread_dying_inside_the_region_aborts(capsys):
     assert 'ZeroDivisionError' in capsys.readouterr().err
 
 
-def test_an_exception_handled_inside_the_outermost_region_aborts_nothing():
+def test_an_exception_handled_inside_the_outermost_region_aborts_nothing(ended):
     comm = _WireComm()
     with distributed(comm):
         try:
@@ -680,7 +743,7 @@ def test_an_exception_handled_inside_the_outermost_region_aborts_nothing():
         except ValueError:
             pass
         assert current_comm() is comm
-    assert comm.aborted == []
+    assert comm.aborted == [] and ended == []
 
 
 def test_a_clean_exit_is_not_a_failure():

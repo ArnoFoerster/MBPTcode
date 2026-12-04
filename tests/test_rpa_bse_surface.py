@@ -22,7 +22,7 @@ from src.gradients.gwbse.rpa_bse_surface import RPABSESurface, RPAQPSurface
 from src.gradients.rpa.exchange_double_counting import exx_double_counting_Y, exx_double_counting_skeleton
 from src.SingleReference.LinearResponse.rpa_energy import exx_double_counting
 from src.gradients.rpa.ground_state import RPAGroundStateChain
-from tests.isdf_test_grid import g1, g1_numerics
+from tests.isdf_test_grid import g1, g1_numerics, g1_numerics_d
 from tests.molecules import WATER_ROUNDED
 
 BASIS = 'cc-pvdz'
@@ -204,13 +204,13 @@ def test_refreeze_rebuilds_one_shared_factorization(water, surface_cls):
 def test_the_ground_state_relaxes_in_the_static_field(water):
     """`mean_field` applies PCM(eps_static); the caller does not get a choice."""
     env = SolventScreening(water, eps=1.78, eps_static=78.39)
-    mf = env.mean_field(water, ks_factory)
+    mf = env.mean_field(water, ks_factory, Numerics())
     assert hasattr(mf, 'with_solvent'), 'the ground state came back bare'
     assert abs(mf.with_solvent.eps - 78.39) < 1e-12
     # the reaction field is a real stabilization, not a gauge shift
     assert mf.e_tot < ks_factory(water).e_tot - 1e-4
     # and it is applied ONCE: a mean field that already carries one is kept
-    assert env.mean_field(water, lambda m: mf) is mf
+    assert env.mean_field(water, lambda m: mf, Numerics()) is mf
 
 
 def test_solvated_gradient_matches_finite_difference(water):
@@ -260,7 +260,7 @@ def test_solvated_excited_surface_gradient_matches_finite_difference(water):
     the fit adjoint's own floor at every h.
     """
     env = SolventScreening(water, eps=1.78, eps_static=78.39)
-    s = RPABSESurface(water, ks_factory, environment=env, numerics=g1_numerics(water))
+    s = RPABSESurface(water, ks_factory, environment=env, numerics=g1_numerics_d(water))
     g, _, _ = s.total_gradient(water)
     x0 = water.atom_coords()
 
@@ -288,13 +288,13 @@ def test_the_cd_grid_is_never_resized(water):
     to 8.1e-4 Ha, 13 times the 64-point grid's first frequency; with the
     singular part in closed form both keep the chain's own quadrature.
     """
-    gas = RPABSESurface(water, ks_factory, numerics=g1_numerics(water))
+    gas = RPABSESurface(water, ks_factory, numerics=g1_numerics_d(water))
     gas.total_energy(water)
     assert gas.excited.conventions.cd_sized
     assert gas.excited.conventions.nfreq_cd == CD_NFREQ
 
     env = SolventScreening(water, eps=1.78, eps_static=78.39)
-    s = RPABSESurface(water, ks_factory, environment=env, numerics=g1_numerics(water))
+    s = RPABSESurface(water, ks_factory, environment=env, numerics=g1_numerics_d(water))
     s.total_energy(water)
     assert s.excited.conventions.nfreq_cd == CD_NFREQ
     assert s.excited.conventions.gw_grid.cosft_wt.shape[0] == CD_NFREQ

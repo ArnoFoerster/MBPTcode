@@ -12,7 +12,6 @@ import numpy as np
 
 from src.Base.orbital_spaces import ov_energies
 from src.Base.numerics.constants import BYTES_PER_GB, DAVIDSON_DIAGONAL_TILE, ISDF_TILE_GB, KAPPA
-from src.Base.factorization.sliced_factors import SlicedFactors
 from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (allgather_blocks, broadcast_rows,
                                               contiguous_block,
@@ -22,6 +21,7 @@ from src.Base.utils.parallel.mpi_grid import (allgather_blocks, broadcast_rows,
 from src.Base.utils.parallel.threads import openmp_threads, row_map
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.Base.factorization.sliced_factors import unpack_factors
+from src.Base.factorization.factor_storage import is_sliced, grid_size
 
 
 #: The collectives of a distributed block action, each timed apart as
@@ -297,8 +297,8 @@ def _screened_rows(D_mine, D, W_aux, comm=None):
             return D_mine @ D.T
         return D_mine @ (W_aux @ D.T)
     size, rank = comm.Get_size(), comm.Get_rank()
-    sliced = isinstance(D, SlicedFactors)
-    npts = D.npts if sliced else D.shape[0]
+    sliced = is_sliced(D)
+    npts = grid_size(D)
     # fresh copies on both layouts: a GEMM's bits follow its operands'
     # alignment, and a view into the whole D is not aligned as a copy is
     DW = np.array(D_mine) if W_aux is None else D_mine @ W_aux
@@ -481,7 +481,7 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
     if lr_solver.spin_mode == 'unrestricted':
         raise NotImplementedError("The ISDF Davidson route is restricted-spin only.")
     comm = current_comm() if comm is None else comm
-    sliced = isinstance(isdf_factors, SlicedFactors)
+    sliced = is_sliced(isdf_factors)
     if sliced:
         isdf_factors.require(comm)
         nmo, naux = isdf_factors.nmo, isdf_factors.naux

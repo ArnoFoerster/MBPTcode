@@ -29,8 +29,8 @@ from tests.pins import assert_same, assert_same_tree
 def test_a_second_forward_at_the_reference_is_the_first(case):
     chain = fresh(prototype(case, molecule()), ('singlet', 0))
     mol, mf = chain.mean_field()
-    first, sol1 = chain.forward(mol, mf)
-    second, sol2 = chain.forward(mol, mf)
+    first, sol1 = chain.follower.forward(mol, mf)
+    second, sol2 = chain.follower.forward(mol, mf)
     # two passes: a few ulp. The vectors are held
     # without sign alignment ('root'), so a flipped eigenvector still fails.
     assert_same(second.eps_qp, first.eps_qp, label='eps_QP')

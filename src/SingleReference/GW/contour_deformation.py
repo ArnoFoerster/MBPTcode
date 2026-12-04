@@ -102,7 +102,7 @@ from src.SingleReference.GW.sum_over_poles import (compressible,
                                                   qp_energy_sop, sop_from_wc)
 from src.SingleReference.LinearResponse.space_time import (
     ProjRows, frequency_blocks, laplace_representation_error,
-    owned_frequency_blocks,
+    owned_frequency_blocks, shared_with_helpers,
     polarizability_projected_sweep, spin_summed, static_screening_matrix,
     static_screening_matrix_unrestricted, three_index_ov, three_index_slice)
 from src.Solvers.qp_equation import qp_start, solve_qp_equation_scan
@@ -273,7 +273,8 @@ def cd_screening_contraction_multi(proj_tau, cosft_wt, Bps,
 
 
 def cd_pair_contraction_multi(proj_tau, cosft_wt, Bps, pairs,
-                              tile_gb=ISDF_TILE_GB, freq_indices=None):
+                              tile_gb=ISDF_TILE_GB, freq_indices=None,
+                              team=1):
     """wc_ij[k, q] = B_i[:,q]^T [W(i.nu_k) - I] B_j[:,q] for each (i, j) of
     `pairs` (positions into Bps): the off-diagonal partner of
     `cd_screening_contraction_multi`, on the same factorization per
@@ -283,7 +284,10 @@ def cd_pair_contraction_multi(proj_tau, cosft_wt, Bps, pairs,
     whose right member is j and is dropped before the next member's.
 
     Bps may be `OwnedSlices`, each slice on its owner alone
-    (`streamed_pair_contraction`)."""
+    (`streamed_pair_contraction`); there `team` > 1 has each frequency's
+    owner share it with the team - 1 ranks after it
+    (`space_time.team_frequencies`), which take their part of the slices'
+    solves. Every row of the output is computed on one rank either way."""
     nfreq, naux = cosft_wt.shape[0], proj_tau.shape[-1]
     if isinstance(Bps, OwnedSlices):
         if Bps.size > 1 and not isinstance(proj_tau, ProjRows):
@@ -292,9 +296,11 @@ def cd_pair_contraction_multi(proj_tau, cosft_wt, Bps, pairs,
         # a held frequency is its factor and the transient of its solve
         k0, k1 = frequency_blocks(nfreq, naux, tile_gb, live=2)[0]
         return streamed_pair_contraction(
-            owned_frequency_blocks(proj_tau, cosft_wt, tile_gb, freq_indices),
+            owned_frequency_blocks(proj_tau, cosft_wt, tile_gb, freq_indices,
+                                   team=team),
             k1 - k0, Bps.size > 1 and freq_indices is not None, Bps, pairs,
-            [np.zeros((nfreq, Bps.shape[1])) for _ in pairs])
+            [np.zeros((nfreq, Bps.shape[1])) for _ in pairs],
+            team=team)
     eye = np.eye(naux)
     out = [np.zeros((nfreq, Bps[i].shape[1])) for i, _ in pairs]
     members = sorted({j for _, j in pairs})
@@ -329,38 +335,57 @@ def frequency_groups(blocks, cap, rounds):
         yield group
 
 
-def streamed_pair_contraction(blocks, cap, rounds, Bps, pairs, out):
+def streamed_pair_contraction(blocks, cap, rounds, Bps, pairs, out, team=1):
     """`cd_pair_contraction_multi` on `OwnedSlices`, into out, the same
     numbers to the bit: a rank factorizes a group of at most `cap` of its
     frequencies (`frequency_groups` over `blocks`), then the slices pass by
     one at a time (`OwnedSlices.fetch`) and each takes its triangular solves
-    at the group's frequencies. A rank holds its own slices, one passing
-    slice with its pair partners, and the group's factors; no slice list is
-    whole on any rank. Over ranks the blocks are `ProjRows`', which every
-    rank walks in step, so the fetches are collective."""
+    at the group's frequencies. A rank holds its own slices, the passing
+    batch of slices with their pair partners, and the group's factors; no
+    slice list is whole on any rank. Over ranks the blocks are `ProjRows`',
+    which every rank walks in step, so the fetches are collective.
+
+    team > 1: a frequency's owner shares its chi0 with the team - 1 ranks
+    after it (`shared_with_helpers`), each of which factorizes it too, and the
+    slices pass in batches of `team` consecutive members: the m-th slice of
+    a batch is the m-th member's and goes to the m-th members alone
+    (`OwnedSlices.fetch_batch`), fetched with the rest of its batch so that
+    the members solve at the same time; a pair partner still reaches every
+    rank. Every (pair, frequency) entry is still computed by one rank, the
+    same solve on the same bits."""
     members = sorted({j for _, j in pairs})
+    comm = Bps.comm if isinstance(Bps, OwnedSlices) else None
+    rank = 0 if comm is None else comm.Get_rank()
+    member = rank % team
     partners = {j: sorted({i for i, jj in pairs if jj == j and i != j})
                 for j in members}
+    batches = [members[b:b + team] for b in range(0, len(members), team)]
     eye = None
     for group in frequency_groups(blocks, cap, rounds):
         solves = []
         for g, (ks, blk) in enumerate(group):
-            if eye is None:
+            ks, blk = shared_with_helpers(ks, blk, team, comm)
+            if eye is None and len(ks):
                 eye = np.eye(blk.shape[-1])
             solves += [(k, screening_solver(eye - blk[m]))
                        for m, k in enumerate(ks)]
             group[g] = blk = None
-        for j in members:
-            Bj = Bps.fetch(j)
-            Bi = {i: Bps.fetch(i) for i in partners[j]}
-            Bi[j] = Bj
-            for k, solve in solves:
-                wtb = solve(Bj) - Bj
-                for (i, jj), wc in zip(pairs, out):
-                    if jj == j:
-                        wc[k] = np.einsum('Pq,Pq->q', Bi[i], wtb)
-                wtb = None
-            Bj = Bi = None
+        for batch in batches:
+            slices = Bps.fetch_batch(batch, team)
+            fetched = [(j, Bj, {i: Bps.fetch(i) for i in partners[j]})
+                       for j, Bj in zip(batch, slices)]
+            slices = None
+            for m, (j, Bj, Bi) in enumerate(fetched):
+                if m != member:
+                    continue
+                Bi[j] = Bj
+                for k, solve in solves:
+                    wtb = solve(Bj) - Bj
+                    for (i, jj), wc in zip(pairs, out):
+                        if jj == j:
+                            wc[k] = np.einsum('Pq,Pq->q', Bi[i], wtb)
+                    wtb = None
+            fetched = Bj = Bi = None
         solves = None
     return out
 
@@ -580,8 +605,8 @@ def cd_frequency_grid(eps, nocc, ntau=CD_NTAU, nfreq_cd=CD_NFREQ, w0_cd=None,
 
 def qp_starts(eps, nocc, states):
     """The start point (`qp_start`) of each state of a fresh solve: eps_p
-    pushed QP_POLE_OFFSET toward the chemical potential, where Eq. (27) of
-    the pole model is read before any root is known. `gradients.gwbse.qp_space_time`
+    pushed QP_POLE_OFFSET toward the chemical potential, where the pole
+    condition is read before any root is known. `gradients.gwbse.qp_space_time`
     reads the same point for a state it has frozen nothing for."""
     return np.array([qp_start(eps, int(p), nocc)
                      for p in np.atleast_1d(states)])
@@ -699,7 +724,7 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
                 refused by name rather than served from the other backend.
       'sop'     W modelled by `n_poles` auxiliary poles, Sigma_c closed form,
                 no real-frequency screening at all; refuses the states
-                Eq. (27) excludes (`sum_over_poles.compressible`).
+                the pole condition excludes (`sum_over_poles.compressible`).
 
     Every root comes from the one bracket-and-refine finder of
     `Solvers.qp_equation`, the largest Z kept, and Z = 1/(1 - dSigma/domega)
@@ -770,9 +795,9 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
     states = np.atleast_1d(states).astype(int)
     mu = particle_hole_window(eps, nocc)[2]
 
-    # The start points, and the compression test taken on them. Eq. (27)
-    # needs the spectrum alone, so a state the pole model cannot carry is
-    # refused HERE -- discovering it after the tau sweep is the
+    # The start points, and the compression test taken on them. The pole
+    # condition needs the spectrum alone, so a state the pole model cannot
+    # carry is refused HERE -- discovering it after the tau sweep is the
     # whole route spent on a refusal.
     starts = qp_starts(eps, nocc, states)
     admission = [compressible(float(w), eps, nocc, pair_energies=pairs)
@@ -783,8 +808,8 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
                 raise ValueError(
                     f"continuation='sop' cannot serve orbital {int(p)}: its "
                     f'start point {start:.4f} Ha sweeps a pole '
-                    f'{reach:.3f} particle-hole gaps away, and Eq. (27) of the '
-                    f'pole paper admits only reach < 1. Beyond it one '
+                    f'{reach:.3f} particle-hole gaps away, and the pole '
+                    f'condition admits only reach < 1. Beyond it one '
                     f'excitation of W is resonant, the individual poles matter '
                     f'rather than their envelope and no number of them '
                     f"converges; use continuation='cd'.")

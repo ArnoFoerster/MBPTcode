@@ -1,3 +1,4 @@
+pytest test_absorbed_link_cut.py
 pytest test_ac_quasiparticle_shifts.py
 pytest test_active_space.py
 pytest test_active_space_cc.py
@@ -8,6 +9,10 @@ pytest test_adaptive_posteriori.py
 script test_adc2x_df.py
 script test_adc3_df_memory_fix.py
 pytest test_adc2_spectrum.py
+pytest test_adc2_derivative_coupling.py
+pytest test_adc2_ground_coupling.py
+pytest test_ic_reverse_coupling.py
+pytest test_adc2_spin_vibronic.py
 pytest test_ee_ri_transition.py
 pytest test_adc3_restricted.py
 pytest test_adc_lanczos_handwritten.py
@@ -24,7 +29,10 @@ pytest test_auxiliary_bosons.py
 pytest test_auxiliary_bosons_move.py
 script test_base.py
 pytest test_blas_single_threaded.py
+pytest test_blas_wrap_single_rank.py
+pytest test_launch_thread_environment.py
 pytest test_spread_over.py
+pytest test_interleaved_memory.py
 pytest test_block_action_trims.py
 script test_block_cyclic_transfer.py
 script test_bn_unrestricted_excitations.py
@@ -45,6 +53,8 @@ pytest test_cd_own_pole_resolution.py
 pytest test_cd_singular_part.py
 pytest test_chain_declares_physics.py
 pytest test_chain_distributed_scf.py
+pytest test_point_charges_over_ranks.py
+pytest test_qmmm_boundary.py
 pytest test_characters_irrep.py
 pytest test_composite_environment.py
 script test_constants_registry.py
@@ -52,6 +62,7 @@ script test_construct_4d_w_rpa.py
 pytest test_continuum_with_sites.py
 pytest test_contour_deformation_move.py
 pytest test_conventions.py
+pytest test_collects_without_pythonpath.py
 script test_cp2k_basis.py
 pytest test_cppe_interface.py
 script test_davidson_benzene_bse.py
@@ -65,6 +76,8 @@ pytest test_davidson_one_source.py
 script test_davidson_symmetric.py
 pytest test_davidson_triplet.py
 pytest test_declaration.py
+pytest test_distributed_diis.py
+pytest test_scaled_diis.py
 pytest test_gw_density_dyson.py
 pytest test_gw_density_imagfrequency.py
 pytest test_gw_density_keywords.py
@@ -98,6 +111,7 @@ pytest test_ee_adc_spinfree.py
 pytest test_ee_adc_spinorbital.py
 pytest test_ee_adc_spinorbital_sigma.py
 script test_ee_gw_fold.py
+pytest test_eigenvector_gauge.py
 pytest test_environment.py
 pytest test_environment_cache.py
 pytest test_environment_guards.py
@@ -109,8 +123,11 @@ pytest test_fitted_exchange_conditioning.py
 script test_exciton_descriptors.py
 pytest test_exciton_descriptors_tdm.py
 pytest test_faddeev_adc3.py
+pytest test_faddeev_barbieri.py
 pytest test_fit_adjoint_stability.py
+pytest test_finite_difference.py
 pytest test_followed_root_after_rejection.py
+pytest test_fock_packed_reduce.py
 pytest test_force_after_density.py
 pytest test_fragment_checkpoint_ranks.py
 script test_frame_sign_convention.py
@@ -132,6 +149,7 @@ pytest test_isdf_fit_timings.py
 pytest test_isdf_fit_two_realizations.py
 pytest test_isdf_force_hook.py
 pytest test_isdf_grid_keywords.py
+pytest test_level_pivot_floor.py
 pytest test_isdf_jk_gradient_guard.py
 pytest test_isdf_jk_memory_independent.py
 pytest test_isdf_one_grid_call.py
@@ -161,6 +179,9 @@ pytest test_numerical_hessian_quick.py
 script test_numroc.py
 pytest test_one_property_helper.py
 pytest test_one_rate_table.py
+pytest test_rate_table_entries.py
+pytest test_vertical_layer.py
+pytest test_duschinsky_rates.py
 pytest test_optimize_refreeze.py
 pytest test_orbital_response_distributed.py
 pytest test_ordered_reductions.py
@@ -179,11 +200,23 @@ pytest test_pbc_symmetry.py
 script test_pbc_w.py
 pytest test_pcm_cavity_blocks.py
 pytest test_pcm_cavity_tiles.py
+pytest test_rank_memory.py
 pytest test_photoluminescence.py
 pytest test_photophysics_ao_product_fit.py
 pytest test_photophysics_hessian_scf_tol.py
 pytest test_photophysics_package.py
 pytest test_photophysics_scheme_b.py
+pytest test_qp_set_carried.py
+pytest test_walk_recipe.py
+pytest test_t1_walk_from_r0.py
+pytest test_vert_root_symmetry.py
+pytest test_progress_lines.py
+pytest test_solvation_loop_stall.py
+pytest test_tied_loop_floor.py
+pytest test_solvation_carry_by_site.py
+pytest test_walk_budget_descending.py
+pytest test_hf_state_ranks.py
+pytest test_scf_grad_floor.py
 pytest test_photophysics_span.py
 pytest test_polarizable_sites.py
 pytest test_polarizable_sites_calibration.py
@@ -193,14 +226,18 @@ pytest test_pole_model_route_frozen.py
 script test_pole_sums_chunks.py
 pytest test_pp_rpa.py
 pytest test_proj_rows.py
+pytest test_broadcast_reused.py
 pytest test_qb_casida_gate.py
 pytest test_qdpt_perturbative.py
 pytest test_qp_energy_continuation.py
 pytest test_qp_energy_diagnostics.py
 pytest test_qp_numerics_warn_and_flag.py
+pytest test_qp_default_scheme.py
 pytest test_gw_flags_reach_record.py
 script test_qp_refine_root.py
 pytest test_qp_root_demotion.py
+pytest test_qp_low_weight_outside.py
+pytest test_qp_root_hidden_beside_a_pole.py
 pytest test_qp_route_eta_consistency.py
 pytest test_qp_routine.py
 script test_qp_scan_parallel.py
@@ -230,6 +267,7 @@ pytest test_row_fit_frozen_layout.py
 script test_rpa_correlation_energy.py
 pytest test_rpa_energy_unrestricted.py
 pytest test_rpa_qp_surface.py
+pytest test_rpa_reference_energy_ranks.py
 pytest test_run_tadf_resume.py
 pytest test_runtime_radii.py
 pytest test_scgw_hf_dft.py
@@ -262,9 +300,16 @@ pytest test_spin_orbit.py
 pytest test_spin_orbit_ranks.py
 pytest test_spin_orbit_ri.py
 pytest test_spin_vibronic_model.py
+pytest test_soc_complete_derivative.py
+pytest test_stage_announcements.py
 pytest test_state_manifold.py
 pytest test_state_model_ks_force.py
+pytest test_reference_energy_fields.py
+pytest test_composed_surface_walk_members.py
 pytest test_state_pair_saddle_check.py
+pytest test_state_overlap_count_change.py
+pytest test_scheme_b_span_held.py
+pytest test_chain_holds_orbital_count.py
 pytest test_static_correction_semicanonical_view.py
 pytest test_static_exchange_distributed.py
 pytest test_static_exchange_reuse.py
@@ -272,6 +317,8 @@ pytest test_static_screening_one_routine.py
 pytest test_static_sigma_distributed.py
 pytest test_sum_over_poles.py
 pytest test_sum_over_poles_move.py
+pytest test_sop_lost_quasiparticle.py
+pytest test_laplace_refuses_frequency_axis.py
 pytest test_surface_abc.py
 pytest test_fragment_surface_fixes.py
 pytest test_population_tensor_pyscf_modes.py
@@ -295,6 +342,8 @@ pytest test_uisc_vib_stage.py
 script test_unrestricted_neon.py
 pytest test_unrestricted_reaction_field.py
 pytest test_walk_nudge.py
+pytest test_walk_held_point_group.py
+pytest test_held_walk_geometric.py
 pytest test_ac_continuation_failures.py
 pytest test_adaptive_solvated_ranks.py
 pytest test_aug_radii_small_box.py
@@ -316,6 +365,11 @@ pytest test_isdf_grid_required.py
 pytest test_isdf_injected_grid_lagrangian.py
 pytest test_isdf_near_null_orbitals.py
 pytest test_isdf_refusal_wired.py
+pytest test_correlation_fit_over_ranks.py
+pytest test_density_residual_solve.py
+pytest test_isdf_pivot_growth.py
+pytest test_shared_slices_point_chain.py
+pytest test_isdf_pivot_growth_loop.py
 pytest test_library_threads_main_thread_only.py
 pytest test_minimax_points_refusal.py
 pytest test_one_contour_state_solve.py
@@ -339,10 +393,12 @@ pytest test_unrestricted_spin_flip_open_shell.py
 pytest test_vertex_solvent.py
 pytest test_vibronic_surface_mean_field.py
 pytest test_layering.py
+pytest test_factor_storage_protocol.py
 pytest test_surface_ingredients.py
 pytest test_drpa_equilibrium_solvation.py
 pytest test_walk_probe_default.py
 pytest test_df_force_metric_fallback.py
+pytest test_metric_mode_by_spectrum.py
 # Placed by the 60 s rule on full-suite wall times on a cluster node (2 threads per lane): under 60 s
 pytest test_archive_radii.py
 pytest test_bse_entry_points_read_numerics.py
@@ -368,6 +424,11 @@ pytest test_gca_refreeze_one_scf.py
 pytest test_gca_views_own_keys.py
 pytest test_geometric_step_failed_retry.py
 pytest test_walk_convention_events.py
+pytest test_walk_qp_root_switch.py
+pytest test_walk_switch_at_refreeze.py
+pytest test_qp_branch_lost_to_curve.py
+pytest test_qp_followed_satellite_lost.py
+pytest test_qp_group_failure_demoted.py
 pytest test_walk_refreeze_self_consistent.py
 pytest test_ground_reads_numerics.py
 pytest test_ground_state_residual_force.py
@@ -380,6 +441,7 @@ pytest test_numerical_flags.py
 pytest test_warnings_doc_complete.py
 pytest test_numerics.py
 pytest test_numerics_not_in_signatures.py
+pytest test_numerics_reach_scf.py
 pytest test_one_degeneracy_tolerance.py
 pytest test_one_evaluate_once.py
 pytest test_one_evaluation_per_geometry.py
@@ -393,19 +455,26 @@ pytest test_qb_reference_root_followed.py
 pytest test_qp_block_shared_correction.py
 pytest test_qp_hamiltonian_drops_non_pole_member.py
 pytest test_qp_hamiltonian_member_lost_inside_frozen_set.py
+pytest test_qp_hamiltonian_absorbed_member_diagonal.py
 pytest test_qp_hamiltonian_rotation_invariance.py
 pytest test_qp_pairs_reuse_solves.py
 pytest test_qp_pairs_by_subspace.py
 pytest test_qp_chain_batches.py
+pytest test_qp_frequency_helpers.py
+pytest test_work_to_the_data.py
+pytest test_skeleton_broadcast_cuts.py
+pytest test_fold_fixed_part.py
 pytest test_qp_selection_window_edge.py
 pytest test_qp_subspace_carried_member_not_explicit.py
 pytest test_rate_manifold.py
 pytest test_refreeze_carries_followed_state.py
 pytest test_refreeze_keeps_the_numerics.py
-pytest test_refreeze_start_fails_loudly.py
+pytest test_refreeze_failure_stops_the_loop.py
 pytest test_refrozen_walk_trust.py
 pytest test_relax_keywords.py
 pytest test_refused_qp_modes.py
+pytest test_root_following_anchor.py
+pytest test_root_following_band_rank.py
 pytest test_root_following_commit.py
 pytest test_root_following_displaced_core.py
 pytest test_root_following_refusal.py
@@ -415,6 +484,11 @@ pytest test_solvated_rpa_energy_move.py
 pytest test_state_manifold_auto_solver.py
 pytest test_walk_failures_propagate.py
 pytest test_solvation_refusals.py
+pytest test_solvation_loop_starts.py
+pytest test_solvation_loop_refreeze.py
+pytest test_vert_properties_rebuilt.py
+pytest test_end_point_not_evaluated.py
+pytest test_vert_derivatives_withheld.py
 # Placed by the 60 s rule on recorded wall times on a cluster node: under 60 s (test_cphf_residual 3.4 s on a workstation; test_archive_radii and test_ee_adc_state_specific are placed above)
 pytest test_cphf_residual.py
 pytest test_ee_adc_gradient.py
@@ -506,6 +580,10 @@ pytest test_sigma_restricted_operator.py
 pytest test_sigma_u4_df.py
 pytest test_u3_matrix_free_operator.py
 pytest test_u_isr_order_general.py
+pytest test_ucc_cache.py
+pytest test_ucc_spin_mirrors.py
+pytest test_ucc_spin_merge.py
+pytest test_ucc_pole_form.py
 pytest test_union_element_terms.py
 pytest test_generated_runtime_refusals.py
 pytest test_generated_runtime_flags.py
@@ -514,6 +592,8 @@ pytest test_solvation_loop_checkpoint.py
 pytest test_solvation_loop_tied.py
 # the solvated driver's walks tied to their gradient (--loop-tolerance): option, loop log, untied saddle check
 pytest test_solvated_walk_tied.py
+# the solvated driver's --walk-start: refusals, resume key, the walk starts at the given geometry
+pytest test_solvated_walk_start.py
 # the state solvers a solvation loop drives converge below its charge tolerance (rule, drivers, the stall it removes)
 pytest test_loop_solver_tolerance.py
 pytest test_adc_fold_refusals.py
@@ -521,10 +601,14 @@ pytest test_ao_collocation_linear_dependence.py
 pytest test_cd_root_beside_an_orbital_energy.py
 pytest test_chain_numerical_flags.py
 pytest test_coupling_refusals.py
+pytest test_coupling_degenerate_pairs.py
 pytest test_ee_ri_fold_gpu_kernels.py
 pytest test_numerical_flags_library.py
 pytest test_photophysics_e0.py
 pytest test_photophysics_numerical_flags.py
+pytest test_isdf_exchange_guard.py
+pytest test_isdfk_fit_auxbasis.py
+pytest test_isdfk_exchange_surface_smooth.py  # five aug-cc-pVDZ ISDF-K SCFs, about 30 s
 pytest test_provisional_results.py
 pytest test_qp_branch_frozen.py
 pytest test_qp_root_follows_its_branch.py
@@ -553,3 +637,23 @@ pytest test_duschinsky_soft_modes.py
 pytest test_duschinsky_cumulants.py
 pytest test_rate_ladder_refusals.py
 pytest test_herzberg_teller_curvilinear.py
+pytest test_src_frames.py
+pytest test_qp_window.py
+pytest test_dense_df_ground_row.py
+pytest test_casida_imaginary_root.py
+pytest test_lapack_safe_eigh.py
+pytest test_stored_warm_start.py
+pytest test_isdf_radii_search.py
+pytest test_realization_recipe.py
+pytest test_semicanonical_mean_field_jk.py
+pytest test_minimax_inverse_square.py
+pytest test_exponential_sum.py
+pytest test_gw_density_vertex.py
+pytest test_window_qp.py
+pytest test_fov_mode_casida.py
+pytest test_fov_mode_routes.py
+pytest test_dyson_ir.py
+pytest test_fov_mode_dyson.py
+pytest test_space_time_subspace.py
+pytest test_orbital_tangents.py
+pytest test_rpa_boson_density_tangent.py

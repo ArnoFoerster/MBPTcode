@@ -104,8 +104,9 @@ class QPqb:
         self.etU = self.qb.exp_t @ self.U                  # (I, nu)
         self.Wnu = np.sqrt(2.0) * np.einsum('pqI,In->pqn', self.Vbare, self.etU,
                                             optimize=True)
-        # each followed root the largest weight has left, kept on its branch
-        # (`solve_diag`): {orbital, w, z, w0, largest, labels}
+        # each followed root the largest weight has left, kept on its branch,
+        # or that lost the quasiparticle to the root kept instead
+        # (`solve_diag`): {orbital, w, z, w0, largest, labels[, switched]}
         self.branch_log = []
         # each root of largest weight kept with Z outside (0, 1]
         # (`quasiparticle_root`): {orbital, w, z}
@@ -131,15 +132,30 @@ class QPqb:
         poles labelled `labels` (`root_labels` at the reference) wherever they
         have moved, else between the poles bracketing w0 here. The labels
         keep the branch where a pole drifts across w0, which the interval
-        holding w0 would trade for a satellite. Z <= QP_WINDOW_Z_MIN is a lost QP. A
-        followed root the largest weight has left is kept on its branch,
-        warned about and logged in `branch_log` (refuse inputs, warn numerics)."""
+        holding w0 would trade for a satellite. A followed root at or below
+        QP_WINDOW_Z_MIN beside a quasiparticle has lost it through an avoided
+        crossing: the quasiparticle is kept (`find_qp_root`), warned about and
+        logged in `branch_log` with the root it left. Any other followed root
+        the largest weight has left is kept on its branch, warned about and
+        logged there (refuse inputs, warn numerics)."""
         if w0 is None:
             return self.quasiparticle_root(p)
         num, pol, a = self._all_poles(p)
         seen = {}
         w, z = bracketed_root(num, pol, a, w0, labels=labels, out=seen)
-        if seen.get('flipped'):
+        if seen.get('switched') is not None:
+            left = [float(x) for x in seen['switched']]
+            self.branch_log.append({
+                'orbital': int(p), 'w': w, 'z': z, 'w0': float(w0),
+                'largest': [w, z], 'labels': seen.get('labels'),
+                'switched': left})
+            flag('qp_root_switched',
+                f'quasi-boson orbital {p}: the root {left[0]:.10f} Ha followed '
+                f'from {float(w0):.10f} Ha has Z = {left[1]:.4f}, no '
+                f'quasiparticle; the quasiparticle {w:.10f} Ha (Z = {z:.4f}) '
+                f'is kept and logged in branch_log', RuntimeWarning,
+                stacklevel=2)
+        elif seen.get('flipped'):
             largest = seen.get('largest')
             self.branch_log.append({
                 'orbital': int(p), 'w': w, 'z': z, 'w0': float(w0),

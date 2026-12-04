@@ -7,6 +7,11 @@ the same equation w = eps_p + <Sigma_x - v_xc>_pp + Re Sigma_c(w):
                  only route carrying vertex corrections or a CC polarizability.
   imagfrequency  chi0(i.omega) by direct particle-hole summation.  O(N^4).
   space-time     chi0(i.tau) from a separable ISDF factorization.  O(N^3).
+                 With a vertex or as GW@BSE (`space_time_route`) the
+                 Casida problem in a grid subspace of space-time vectors
+                 instead (`LinearResponse.space_time_subspace`), N^4 build
+                 and M^3 solve, and the Casida route's self-energy on its
+                 spectrum, the poles summed exactly.
 
 `mode` is the chi0 realization; `continuation` is how that chi0 reaches the
 REAL axis, which is a separate approximation and the one a deep state is lost
@@ -27,8 +32,10 @@ import numpy as np
 from pyscf import scf
 
 from src.Base.numerics.constants import BYTES_PER_GB, DEFAULT_BROADENING_ETA, HARTREE_TO_EV
-from src.SingleReference.GW.self_energy import get_method_info
+from src.SingleReference.GW.self_energy import diagonal_poles, get_method_info
+from src.Base.numerics.numerics import required_numerics
 from src.Base.pyscf.pyscf_interface import (require_closed_shell_or_unrestricted,
+                                            require_gas_phase_ground_state,
                                             unrestricted_reference_diagnostics,
                                             get_orbital_energies,
                                             get_density_fitting_coefficients,
@@ -42,6 +49,8 @@ from src.SingleReference.GW.reaction_field import (
     shift_after_solve)
 from src.SingleReference.LinearResponse.casida import CasidaSolver, solver_choice
 from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
+from src.SingleReference.LinearResponse.space_time_subspace import subspace_solution
+from src.SingleReference.GW.space_time_vertex import VertexFactors, window_amplitudes
 from src.SingleReference.GW.self_energy import SelfEnergySolver
 from src.SingleReference.GW.cc_polarizability import GWCCSelfEnergy
 from src.SingleReference.GW.contour_deformation import solve_qp_energy_contour
@@ -50,7 +59,9 @@ from src.SingleReference.GW.qp_solve import static_exchange_mean_field_matrix
 from src.SingleReference.GW.space_time import solve_qp_energy_space_time
 from src.SingleReference.GW import evGW  # module import: evGW imports this file
 from src.SingleReference.GW import qsGW  # module import: qsGW imports this file
-from src.Solvers.qp_equation import solve_qp_equation_pole_strength
+from src.SingleReference.GW import fov_mode  # module import: it imports this file
+from src.Solvers.qp_equation import (solve_qp_equation_pole_strength,
+                                     solve_qp_equation_poles)
 
 IMAGINARY_AXIS_MODES = ('imagfrequency', 'imag-frequency', 'space-time')
 from src.Base.utils.parallel.threads import resolve_workers
@@ -103,9 +114,47 @@ NUMERICS_KEYWORDS = {'nfreq': 'imagfreq.nfreq', 'npade': 'quadrature.npade',
 ISDF_KEYWORDS = frozenset({'counts', 'radii', 'factors', 'auxbasis',
                           'grid_accuracy', 'sigma_x'})
 
+#: (selfenergy, polarizability), upper case, that mode='space-time' solves in
+#: the grid subspace (`space_time_route`): the vertex with RPA or BSE screening
+#: and the BSE-screened GW, 'GW@BSE'. Every other pair stays on the chi0(i.tau)
+#: route, GW@RPA among them; plain 'GW' keeps RPA screening on every route
+#: (`METHOD_REGISTRY`), so ('GW', 'BSE') is refused on mode='space-time'
+#: rather than solved as GW@RPA in the subspace.
+SPACE_TIME_SUBSPACE_PAIRS = frozenset({('GWGAMMAINF', 'RPA'), ('GWGAMMAINF', 'BSE'),
+                                       ('GW@BSE', 'BSE')})
+
 #: What `solver` accepts on the Casida route. 'auto' is resolved through
 #: `casida.solver_choice`, the repository's one eigensolver rule.
 CASIDA_SOLVERS = ('auto', 'dense', 'davidson')
+
+
+def space_time_route(selfenergy, polarizability):
+    """The route mode='space-time' takes for this pair: 'subspace' (the Casida
+    problem in the grid subspace, `SPACE_TIME_SUBSPACE_PAIRS`) or 'chi0' (the
+    chi0(i.tau) route of `GW.space_time`, which refuses what it does not
+    build)."""
+    if isinstance(selfenergy, list):
+        return 'chi0'
+    pair = (str(selfenergy).upper(), str(polarizability).upper())
+    return 'subspace' if pair in SPACE_TIME_SUBSPACE_PAIRS else 'chi0'
+
+
+def _refuse_space_time_pair(selfenergy, polarizability, equilibrium):
+    """What mode='space-time' refuses by the pair alone: ('GW', 'BSE'), whose GW
+    keeps RPA screening, and the equilibrium levels on the grid-subspace
+    route."""
+    if (not isinstance(selfenergy, list) and str(selfenergy).upper() == 'GW'
+            and str(polarizability).upper() == 'BSE'):
+        raise ValueError(
+            "mode='space-time' with selfenergy='GW', polarizability='BSE': plain "
+            "'GW' keeps RPA screening on every route, which is GW@RPA, the "
+            "chi0(i.tau) route's polarizability='RPA'. The BSE-screened GW is "
+            "selfenergy='GW@BSE'.")
+    if equilibrium and space_time_route(selfenergy, polarizability) == 'subspace':
+        raise NotImplementedError(
+            f"mode='space-time' with selfenergy={selfenergy!r}, polarizability="
+            f"{polarizability!r} (the grid-subspace route) is gas phase only; "
+            f"equilibrium levels are not built on it")
 
 
 def casida_pair_count(mf, mol):
@@ -247,7 +296,7 @@ def _qp_energy_evgw(mf, mol, mode_key, selfenergy, polarizability, state,
         eps_qp = eps_qp[spin_index(spin_channel)]
     else:
         nocc = mol.nelectron // 2
-    states = _resolve_states(state, nocc)
+    states = resolve_states(state, nocc)
     out = {p: {'GW': float(eps_qp[p]) * HARTREE_TO_EV} for p in states}
     out['evgw_info'] = info
     if not isinstance(state, list):
@@ -282,7 +331,7 @@ def _qp_energy_qsgw(mf, mol, mode_key, selfenergy, polarizability, state,
         eps_qp = eps_qp[spin_index(spin_channel)]
     else:
         nocc = mol.nelectron // 2
-    states = _resolve_states(state, nocc)
+    states = resolve_states(state, nocc)
     out = {p: {'GW': float(eps_qp[p]) * HARTREE_TO_EV} for p in states}
     out['qsgw_info'] = info
     if not isinstance(state, list):
@@ -307,16 +356,26 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
          takes the mode's default: 'spectral' on 'casida', 'pade' on the two
          imaginary-axis modes) must be one it pairs with; a route keyword only
          another continuation reads is a TypeError (`_continuation_of`).
+      1a. mode='space-time' with a pair of `SPACE_TIME_SUBSPACE_PAIRS` (a
+         vertex, or a BSE screening) is the grid-subspace route
+         (`_qp_energy_space_time_subspace`), which continues nothing:
+         `continuation` must stay None, and steps 4-5 do not apply; it
+         enters the window problem of step 3 itself.
       2. `solver` is checked (mode='casida': the dense-pair memory rule; any
          other mode: 'auto' only), and a non-default `eta` is refused on the
          imaginary-axis modes, which broaden nothing.
-      3. `self_consistency` picks the loop. A key of `EVGW_SCREENING` ('evGW',
+      3. `numerics.qp.f_ov` or `numerics.qp.static_update` set enters the
+         window problem (`GW.fov_mode`): the Dyson equation of F[D] +
+         Sigma_c(w) on a window of levels, on the route's own or the
+         semicanonical reference, D updated as numerics.qp says; G0W0 at
+         eta = 0 only, and what it does not run is refused by name there.
+      4. `self_consistency` picks the loop. A key of `EVGW_SCREENING` ('evGW',
          'evGW0') enters `evGW.evgw_eigenvalues` and runs only the mode's
          default continuation, so 'cd', 'laplace' and 'sop' are refused there;
          a key of `QSGW_SCREENING` ('qsGW', 'qsGW0') enters
          `qsGW.qsgw_eigenvalues`, mode='casida' only. Neither takes
          `eps_anchor`, and the loop's own keywords ride in **route_kwargs.
-      4. Anything else is G0W0: an imaginary-axis mode goes to its driver with
+      5. Anything else is G0W0: an imaginary-axis mode goes to its driver with
          the chosen continuation (the Pade drivers of `imaginary_axis` and
          `space_time`, or `contour_deformation` for 'cd', 'laplace' and
          'sop'), and mode='casida' solves the Lehmann sum over its spectrum
@@ -332,7 +391,21 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
                     Berkelbach), a separate spin-orbital path in cc_polarizability.py.
     mode:           how Sigma_c is built; see the module docstring. The two
                     imaginary-axis routes implement GW@RPA only and reject every
-                    other combination rather than silently downgrading it.
+                    other combination rather than silently downgrading it;
+                    mode='space-time' sends GWGammaInf with RPA or BSE
+                    screening and GW@BSE to its grid-subspace route instead
+                    (plain 'GW' with BSE screening is refused there: its GW
+                    keeps RPA screening) (`space_time_route`; its grid and subspace
+                    are numerics.isdf's), which receives in `out`
+                    'space_time_route' ('subspace', or 'chi0' on the chi0
+                    route) and 'space_time_subspace' (the vector counts, the
+                    screening, the lowest excitation and each state's Z; under
+                    static_update='dlin' the linearized density's nodes as
+                    'dlin'). Its route keywords: subspace_points, a path the
+                    subspace vectors are written to and read from by a later
+                    run; dlin_checkpoint, a path prefix the linearized
+                    density of static_update='dlin' saves its partial sums
+                    under and resumes from.
     continuation:   how that Sigma_c reaches the REAL axis, None taking each
                     mode's default. `MODE_CONTINUATIONS` is the table of pairs
                     that exist; a keyword another continuation reads is a
@@ -359,7 +432,7 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
                         and it reads the same keywords as 'cd'.
                     'sop'      W modelled by n_poles auxiliary poles and
                         Sigma_c closed form: no real-frequency screening at all,
-                        and a refusal for the states Eq. (27) of the pole paper
+                        and a refusal for the states the pole condition
                         excludes, named with their reach. mode='space-time'.
                         Its pole count and fit stride are `numerics.qp`, on top of the
                         CD grid, which is the grid the pole model is fitted on.
@@ -379,8 +452,10 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
                     record.
     return_z:       return (energy, Z) instead of the energy. The three
                     contour continuations take Z from their own Newton slope,
-                    the exact derivative of the equation they solved; the other
-                    two refuse it rather than return a differenced one.
+                    the exact derivative of the equation they solved, and the
+                    grid-subspace route of mode='space-time' from its exact
+                    pole sum; the other two refuse it rather than return a
+                    differenced one.
     solver:         the Casida eigensolver, mode='casida' only. 'auto'
                     (default) resolves through `casida.solver_choice`, the one
                     memory rule; 'dense' pays the (A, B) pair whatever its
@@ -434,6 +509,8 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
     # the self-consistent loops and the equilibrium levels call back with
     # what was given, so a route without a broadening refuses only a set one
     given_eta, eta = eta, DEFAULT_BROADENING_ETA if eta is None else eta
+    if str(mode).lower().replace('_', '-') == 'space-time':
+        _refuse_space_time_pair(selfenergy, polarizability, equilibrium)
     if equilibrium:
         return _equilibrium_levels(
             mf, dict(selfenergy=selfenergy, polarizability=polarizability,
@@ -450,10 +527,22 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
     if mode_key not in MODE_CONTINUATIONS:
         raise ValueError(
             f"mode='{mode}'; choose 'casida', 'imagfrequency' or 'space-time'.")
-    # THE TABLE IS ENFORCED FIRST. The alternative is a converged self-energy
-    # and then a refusal.
-    continuation = _continuation_of(mode_key, continuation, route_kwargs,
-                                    return_z)
+    subspace = (mode_key == 'space-time'
+                and space_time_route(selfenergy, polarizability) == 'subspace')
+    if subspace:
+        # the grid subspace sums the poles of its spectrum exactly: nothing
+        # is continued to the real axis
+        if continuation is not None:
+            raise ValueError(
+                f"mode='space-time' with selfenergy={selfenergy!r}, "
+                f"polarizability={polarizability!r} solves the Casida problem in "
+                f"the grid subspace and sums its poles exactly; "
+                f"continuation={continuation!r} has nothing to continue.")
+    else:
+        # THE TABLE IS ENFORCED FIRST. The alternative is a converged
+        # self-energy and then a refusal.
+        continuation = _continuation_of(mode_key, continuation, route_kwargs,
+                                        return_z)
     require_closed_shell_or_unrestricted(mf, 'calc_qp_energy', mol=mol)
     # named flags for the caller's record (refuse inputs, warn numerics)
     diagnostics = unrestricted_reference_diagnostics(mf, 'calc_qp_energy')
@@ -480,6 +569,24 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
             f"reaches the self-energy, so the number returned would be the "
             f"one at eta={DEFAULT_BROADENING_ETA!r} under another name. "
             f"mode='casida' is the only route eta acts on.")
+    numerics = route_kwargs.get('numerics')
+    if subspace:
+        return _qp_energy_space_time_subspace(
+            mf, mol, selfenergy, polarizability, df, state, tda, dm_correction,
+            self_consistency, eps_anchor, return_z, printSpectralFunction,
+            dict(spin_channel=spin_channel, nroots=nroots, n_workers=n_workers),
+            route_kwargs, out)
+    if fov_mode.active(numerics):
+        # the Dyson equation of F[D] + Sigma_c on a window: the reference and
+        # the static update of numerics.qp, on every route
+        fov_mode.refuse_unsupported(
+            mode_key, continuation, selfenergy, polarizability, df, tda, given_eta,
+            dm_correction, self_consistency, eps_anchor, return_z,
+            printSpectralFunction, route_kwargs, numerics)
+        if mode_key == 'space-time' and out is not None:
+            out['space_time_route'] = 'chi0'
+        return fov_mode.qp_energies(mf, mol, mode_key, selfenergy, polarizability,
+                                    df, state, tda, numerics, route_kwargs, out=out)
     consistency = str(self_consistency).lower()
     if eps_anchor is not None and consistency in {**EVGW_SCREENING, **QSGW_SCREENING}:
         # the loops anchor on the mean field's eigenvalues (evGW) or on none
@@ -527,6 +634,8 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
         # the anchor is a named argument here and a route keyword there
         if eps_anchor is not None:
             route_kwargs = dict(route_kwargs, eps_anchor=eps_anchor)
+        if mode_key == 'space-time' and out is not None:
+            out['space_time_route'] = 'chi0'
         return _qp_energy_imaginary_axis_route(
             mf, mol, mode_key, continuation, selfenergy, polarizability, df,
             state, spin_channel, dm_correction, tda, return_z,
@@ -540,7 +649,7 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
     is_uhf = isinstance(mf, scf.uhf.UHF)
     nocc = mf.nelec if is_uhf else mol.nelectron // 2
     nocc_spin = _channel(nocc, spin_channel, is_uhf)
-    states = _resolve_states(state, nocc_spin)
+    states = resolve_states(state, nocc_spin)
     shift, sigma_solvent = _reaction_field_terms(mf, mol, nocc_spin, spin_channel)
 
     if polarizability.upper() in ('CCSD', 'CCSDT'):
@@ -605,7 +714,7 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
     return results
 
 
-def _resolve_states(state, nocc_spin):
+def resolve_states(state, nocc_spin):
     """'homo', an index, or a list of them -> list of orbital indices."""
     if state == 'homo':
         return [nocc_spin - 1]
@@ -638,7 +747,7 @@ def _equilibrium_levels(mf, kwargs):
     state = kwargs['state']
     nocc = _channel(mf.nelec if is_uhf else mol.nelectron // 2, channel,
                     is_uhf)
-    states = _resolve_states(state, nocc)
+    states = resolve_states(state, nocc)
     z = None
     if kwargs['return_z'] and not isinstance(out, dict):
         out, z = out
@@ -743,18 +852,48 @@ def _channel_terms(mf, mol, setup, df, dm_correction, sigma_solvent, spin_channe
     state it costs a J/K and a grid build per orbital, which dominates a
     cycle that asks for every orbital.
     """
-    if bare_vertex:
-        eri_w_singlet = eri_w_triplet = None
-    elif df:
-        eri_w_singlet = eri_w_triplet = setup['w_aux']
-    elif not vertex:
-        eri_w_singlet = eri_w_triplet = None
-    else:
-        eri_w_singlet, eri_w_triplet = setup['lr_solver'].construct_4d_w_rpa(
-            nocc, spin_channel)
+    eri_w_singlet, eri_w_triplet = vertex_interaction(setup, df, nocc, spin_channel,
+                                                      vertex, bare_vertex)
     xc_diagonal = _static_correction(mf, mol, dm_correction, sigma_solvent,
                                      spin_channel, is_uhf)
     return eri_w_singlet, eri_w_triplet, xc_diagonal
+
+
+def vertex_interaction(setup, df, nocc, spin_channel, vertex=True, bare_vertex=False):
+    """(eri_w_singlet, eri_w_triplet) a vertex contracts against: the bare v
+    (None) where `bare_vertex` says so, else the static W of `setup`
+    (`_casida_setup`), the auxiliary form under DF and the explicit
+    four-index one otherwise, built only when `vertex` asks for it."""
+    if bare_vertex:
+        return None, None
+    if df:
+        return setup['w_aux'], setup['w_aux']
+    if not vertex:
+        return None, None
+    return setup['lr_solver'].construct_4d_w_rpa(nocc, spin_channel)
+
+
+def casida_amplitudes(mf, mol, nocc, method, polarizability, df, tda):
+    """(eps, omega, chi_a, chi_b, omega_t, chi_b_t) of one method on a
+    restricted mean field: its Casida spectrum and full amplitudes
+    (nstate, nmo, nmo), axes (state, internal r, external p), as this route
+    builds them (`_casida_setup`, `casida_spectrum`, `vertex_interaction`,
+    `_self_energy_amplitudes`); chi_b, omega_t, chi_b_t None where the method
+    has no vertex or no triplet sum."""
+    info = get_method_info(method)
+    pol = str(polarizability).upper()
+    screened_vertex = pol != 'TDHF' and df and info['needs_vertex']
+    setup = _casida_setup(mf, mol, df, DEFAULT_BROADENING_ETA, None, False, nocc,
+                          static_w=pol == 'BSE' or screened_vertex)
+    infos = {method: info}
+    spectrum = casida_spectrum(setup['lr_solver'], nocc, polarizability, setup['w_aux'],
+                               tda, infos, [method], False, df)
+    eri_w_s, eri_w_t = vertex_interaction(setup, df, nocc, 'alpha',
+                                          bare_vertex=pol == 'TDHF')
+    amplitudes = _self_energy_amplitudes(setup['se_solver'], nocc, spectrum, infos,
+                                         [method], 'alpha', None, eri_w_s, eri_w_t,
+                                         False, df)[method]
+    return (np.asarray(setup['eps'], float),) + tuple(amplitudes)
 
 
 def _move_poles(se_solver, eps):
@@ -1207,7 +1346,7 @@ def _qp_energy_imaginary_axis_route(mf, mol, mode_key, continuation, selfenergy,
 
     is_uhf = isinstance(mf, scf.uhf.UHF)
     nocc = tuple(int(n) for n in mf.nelec) if is_uhf else mol.nelectron // 2
-    states = _resolve_states(state, _channel(nocc, spin_channel, is_uhf))
+    states = resolve_states(state, _channel(nocc, spin_channel, is_uhf))
     if is_uhf:
         route_kwargs = dict(route_kwargs, spin_channel=spin_channel)
 
@@ -1240,3 +1379,125 @@ def _qp_energy_imaginary_axis_route(mf, mol, mode_key, continuation, selfenergy,
     if not isinstance(state, list):
         return (out[0], z[0]) if return_z else out[0]
     return (out, z) if return_z else out
+
+
+def subspace_screening(polarizability):
+    """'RPA' or 'BSE': the screening of the grid-subspace route's spectrum."""
+    return 'RPA' if str(polarizability).upper() == 'RPA' else 'BSE'
+
+
+def subspace_spectrum_setup(mf, mol, selfenergy, polarizability, numerics,
+                            points_file=None):
+    """(setup, spectrum, info) of a pair of `SPACE_TIME_SUBSPACE_PAIRS` on a
+    closed-shell restricted mean field: the Casida route's setup
+    (`_casida_setup`, its DF factors and static W) on the mean field's
+    orbitals, the `SubspaceSpectrum` of the screening the pair takes
+    (`subspace_solution`, its vectors read from or written to `points_file`)
+    and the method's registry entry."""
+    nocc = mol.nelectron // 2
+    info = get_method_info(selfenergy)
+    rpa = subspace_screening(polarizability) == 'RPA'
+    setup = _casida_setup(mf, mol, True, DEFAULT_BROADENING_ETA, None, False, nocc,
+                          static_w=True)
+    spectrum = subspace_solution(mol, mf.mo_coeff, setup['eps'], nocc, setup['df_coeff'],
+                                 None if rpa else setup['w_aux'], numerics,
+                                 points_file=points_file)
+    return setup, spectrum, info
+
+
+def _qp_energy_space_time_subspace(mf, mol, selfenergy, polarizability, df, state,
+                                   tda, dm_correction, self_consistency, eps_anchor,
+                                   return_z, printSpectralFunction, ignored,
+                                   route_kwargs, out):
+    """mode='space-time' for a pair of `SPACE_TIME_SUBSPACE_PAIRS`: the Casida
+    route's self-energy on the singlet spectrum of the grid subspace.
+
+    The Casida problem is solved in the span of the space-time vectors drawn
+    from the grid numerics.isdf names, by its `subspace` settings
+    (`subspace_spectrum_setup`; route keyword subspace_points: a points file
+    the vectors are read from or written to); the screening is the Casida
+    route's for the pair, the vertex closes with the static RPA W as there.
+    The amplitudes of the states asked for are formed in row form on the
+    vectors' coefficients (`GW.space_time_vertex.window_amplitudes`), never
+    expanded to the particle-hole space. The diagonal equation w = eps_p +
+    <Sigma_x - v_xc>_pp + Sigma_c,pp(w) is solved on the exact pole sum
+    (`diagonal_poles`, `solve_qp_equation_poles`): where the vectors span the
+    particle-hole space the energies are the Casida route's at eta = 0. With
+    numerics.qp f_ov or static_update set it is the window problem of
+    `fov_mode` on this route instead (route keyword dlin_checkpoint: the
+    restart prefix of its linearized density). A gas-phase closed-shell
+    restricted reference, G0W0, density fitting; the rest, and `ignored`
+    (spin_channel, nroots, n_workers) away from their defaults, is refused by
+    name before anything is built.
+    """
+    where = (f"mode='space-time' with selfenergy={selfenergy!r}, polarizability="
+             f"{polarizability!r} (the grid-subspace route)")
+    require_gas_phase_ground_state(mf, where, mol=mol)
+    if not df:
+        raise ValueError(f'{where} requires density fitting (df=True)')
+    if tda:
+        raise NotImplementedError(f'{where} solves the full Casida problem; tda is '
+                                  f'not built')
+    for name, value in (('dm_correction', dm_correction), ('eps_anchor', eps_anchor)):
+        if value is not None:
+            raise NotImplementedError(f'{where} takes the static term of the mean '
+                                      f'field; {name} is not built')
+    if str(self_consistency).lower() != 'g0w0':
+        raise NotImplementedError(f'{where} is G0W0; self_consistency='
+                                  f'{self_consistency!r} is not built')
+    if printSpectralFunction:
+        raise NotImplementedError(f'{where} prints no spectral function')
+    defaults = {'spin_channel': 'alpha', 'nroots': 8, 'n_workers': None}
+    for name, value in ignored.items():
+        if value != defaults[name]:
+            raise TypeError(f'{where} does not read {name}={value!r}: a restricted '
+                            f'reference, every root of the subspace, one serial '
+                            f'state loop')
+    extra = sorted(set(route_kwargs) - {'numerics'} - fov_mode.SUBSPACE_KEYWORDS)
+    if extra:
+        raise TypeError(f'{where} does not read {extra}: its grid and subspace are '
+                        f'numerics.isdf')
+    numerics = required_numerics(route_kwargs.get('numerics'), where)
+    if not numerics.isdf.grid_named():
+        raise ValueError(f'{where} draws its vectors from the interpolation grid '
+                         f'numerics.isdf names, and it names none (a level, counts '
+                         f'or radii)')
+    if fov_mode.active(numerics):
+        # the Dyson equation of F[D] + Sigma_c on a window, Sigma_c and D_lin
+        # of this route
+        fov_mode.refuse_unsupported('space-time', None, selfenergy, polarizability, df,
+                                    tda, None, dm_correction, self_consistency,
+                                    eps_anchor, return_z, printSpectralFunction,
+                                    route_kwargs, numerics)
+        return fov_mode.qp_energies(mf, mol, 'space-time', selfenergy, polarizability,
+                                    df, state, tda, numerics, route_kwargs, out)
+    if route_kwargs.get('dlin_checkpoint') is not None:
+        raise ValueError(f"{where}: dlin_checkpoint restarts the linearized density of "
+                         f"numerics.qp static_update='dlin', which is not set")
+    nocc = mol.nelectron // 2
+    states = resolve_states(state, nocc)
+    setup, spectrum, info = subspace_spectrum_setup(
+        mf, mol, selfenergy, polarizability, numerics, route_kwargs.get('subspace_points'))
+    eps, omega = setup['eps'], spectrum.omega
+    factors = VertexFactors(setup['df_coeff'], setup['w_aux'], nocc, spectrum, numerics)
+    chi_a, chi_b = window_amplitudes(factors, np.eye(len(eps))[:, states],
+                                     info['needs_vertex'])
+    del factors
+    xc = _static_correction(mf, mol, None, None, 'alpha', False)
+    energies, weights = [], []
+    for k, p in enumerate(states):
+        num, pol = diagonal_poles(info['vertex_mode'], eps, nocc, chi_a[:, :, k],
+                                  None if chi_b is None else chi_b[:, :, k], omega)
+        w, z = solve_qp_equation_poles(num, pol, eps[p] + xc[p],
+                                       label=f'orbital {p} ({selfenergy}, grid subspace)')
+        energies.append(w * HARTREE_TO_EV)
+        weights.append(z)
+    if out is not None:
+        out['space_time_route'] = 'subspace'
+        out['space_time_subspace'] = dict(
+            spectrum.record, screening=subspace_screening(polarizability),
+            roots=len(omega), omega1_eV=float(omega[0] * HARTREE_TO_EV),
+            z={int(p): float(z) for p, z in zip(states, weights)})
+    if not isinstance(state, list):
+        return (energies[0], weights[0]) if return_z else energies[0]
+    return (energies, weights) if return_z else energies

@@ -102,11 +102,12 @@ H2O = WATER_ROUNDED
 #: on its own, away from the reference's cached rows.
 H2O_DISPLACED = 'O 0 0 0.117; H 0 0.787 -0.468; H 0 -0.757 -0.468'
 #: What one composed force at a displaced geometry gathers, by name: the dRPA
-#: sweep X_mo + D and its assembly X_mo; the quasiparticle solve X_mo + D,
-#: the Davidson D + X_o, the BSE cache X_mo + D, its adjoint X_mo + D, the
-#: quasiparticle adjoint X_mo + D, the chi0 adjoint D + X_o + X_v and the
-#: excited assembly X_mo. The static W reads the grid tiles and gathers none.
-COMPOSED_GATHERS = {'X_mo': 7, 'D': 7, 'X_o': 2, 'X_v': 1}
+#: sweep X_mo + D; the Davidson D + X_o, the BSE cache X_mo + D, its adjoint
+#: X_mo + D and the ONE nuclear assembly's X_mo, which E_c's adjoints ride
+#: (`rpa_bse_surface.single_lagrangian_force`). The static W, its chi0
+#: adjoint, the quasiparticle solve and its adjoint read the grid tiles and
+#: gather none.
+COMPOSED_GATHERS = {'X_mo': 4, 'D': 4, 'X_o': 1}
 
 
 def chain_scf(mol):
@@ -256,7 +257,7 @@ def same_layout(a, b, label):
 def spectrum_and_vectors(surface):
     """(Omega, X, Y) of the excited half at its reference geometry."""
     ex = surface.excited
-    solution = ex.forward(ex.mol0, ex.mf0)[1]
+    solution = ex.follower.forward(ex.mol0, ex.mf0)[1]
     return solution.omega, solution.x, solution.y
 
 
@@ -437,8 +438,10 @@ def test_the_dispatcher_carries_the_layout():
         g, e, diags = evaluate(surface, own_water(H2O_DISPLACED))
         return diags['factor_gathers']
 
+    # the record carries the ledger; the quasiparticle set's solve reads X_mo
+    # and D by rows, so only the chain's own gathers of them remain
     for gathers in run_simulated(rank, 2):
-        assert set(gathers) == {'X_mo', 'D', 'X_o', 'X_v'}
+        assert set(gathers) == {'X_mo', 'D'}
     with pytest.raises(TypeError, match='sliced'):
         potential_energy_surface(own_water(), chain_scf, ground_state=ground,
                                  excitation=Excitation('singlet'),

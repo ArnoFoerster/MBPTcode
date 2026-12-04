@@ -3,14 +3,14 @@ about and flagged; it is neither refused nor demoted (it can happen,
 rarely, and is often harmless).
 
 The declaration `QPStates()` (kind='admitted', threshold='gap') names its
-orbitals from the mean-field spectrum by Eq. (27) before anything is solved,
-so it cannot know whether the root the solve converges on is a quasiparticle.
-On ethylene/cc-pVDZ, Hartree-Fock, the sum-over-poles route at M = 24 on the
-G3 grid and the 64-point contour grid, it admits orbitals 3..17. With the
-coalesced poles of an unmerged fit, the Newton from eps_17 climbs the falling
-flank of a negative-weight pole to 19.286 eV with Z = -0.012; the same model's
-quasiparticle is at 17.653 eV with Z = 0.947, where the explicit-residue route
-puts it (17.652 eV).
+orbitals from the mean-field spectrum by the pole condition before anything is
+solved, so it cannot know whether the root the solve converges on is a
+quasiparticle. On ethylene/cc-pVDZ, Hartree-Fock, the sum-over-poles route at M
+= 24 on the G3 grid and the 64-point contour grid, it admits orbitals 3..17.
+With the coalesced poles of an unmerged fit, the Newton from eps_17 climbs the
+falling flank of a negative-weight pole to 19.286 eV with Z = -0.012; the same
+model's quasiparticle is at 17.653 eV with Z = 0.947, where the
+explicit-residue route puts it (17.652 eV).
 
 NO FIT PRODUCES THE DEFECT. Coalesced poles are merged (`SOP_POLE_MERGE_TOL`)
 and the pole model's quasiparticle is the largest-weight root of the pole-sum
@@ -86,7 +86,10 @@ def ethylene_case():
                        residues='sop', factorization='isdf',
                        qp_states=QPStates(),
                        numerics=numerics_of({'grid_accuracy': 'G3', 'n_poles': N_POLES,
-                                 'nfreq_cd': NFREQ_CD}))
+                                 'nfreq_cd': NFREQ_CD,
+                                 # each member on its own root: the diagonal
+                                 # scheme D the demotion is recorded on
+                                 'qp_hamiltonian': False, 'qp_switch': None}))
     surface = surface_of(spec, Excitation('singlet', root=1), mol, factory)
     return mol, surface, driven_chain(surface)
 

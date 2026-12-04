@@ -72,7 +72,7 @@ from pyscf import gto
 
 from tests.pins import assert_same
 from src.Base.numerics.constants import HARTREE_TO_EV
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.declaration import (ChargedExcitation, Excitation, GroundState,
                                   PhysicsMismatch, QPStates)
 from src.properties.excitations import (SurfaceSpec, calc_adiabatic_excitation,
@@ -94,7 +94,8 @@ DENSE = SurfaceSpec(GroundState('rpa', 'hf'), chi0='dense-qb',
 #: The cubic production route on the same physics, with every orbital carrying
 #: an explicitly solved quasiparticle energy rather than the admitted set.
 ISDF = SurfaceSpec(GroundState('rpa', 'hf'), chi0='space-time',
-                   factorization='isdf', qp_states=QPStates('all'))
+                   factorization='isdf', qp_states=QPStates('all'),
+                   residues='explicit', numerics=Numerics(qp=QP_SCHEME_D))
 
 #: The mean field's own ground state -- a DIFFERENT functional, which is the
 #: whole point of the refusal it appears in.
@@ -112,9 +113,11 @@ MEAN_FIELD = SurfaceSpec(GroundState('dft', 'hf'))
 LOOSE = dict(engine='cartesian', verbose=False)
 
 
-def loose_walk(max_cycle):
-    """The walk at half the default trust radius, at most `max_cycle` steps."""
-    return Numerics(walk={'trust': 0.05, 'trust_max': 0.1, 'max_cycle': max_cycle})
+def loose_walk(max_cycle, **sections):
+    """The walk at half the default trust radius, at most `max_cycle` steps,
+    on the other `sections` of the numerics as given."""
+    return Numerics(walk={'trust': 0.05, 'trust_max': 0.1, 'max_cycle': max_cycle},
+                    **sections)
 
 
 def water():
@@ -164,7 +167,7 @@ def isdf_record(mol):
     both things about itself.
     """
     # the cubic surface walks on its own numerics, which carry the walk
-    spec = dataclasses.replace(ISDF, numerics=loose_walk(10))
+    spec = dataclasses.replace(ISDF, numerics=loose_walk(10, qp=QP_SCHEME_D))
     return calc_adiabatic_excitation(spec, SINGLET, mol, rhf_tight, refreeze=0,
                                      **LOOSE)
 
@@ -377,7 +380,7 @@ def test_a_charged_state_carries_its_pole_strength_and_its_route(mol):
         SurfaceSpec(GroundState('rpa', 'hf')), ChargedExcitation(4, -1), mol,
         rhf_tight)
     assert 0.5 < ionization['qp_z'] < 1.0
-    assert ionization['residue_route_taken'] == 'explicit'
+    assert ionization['residue_route_taken'] == 'sop'
     assert ionization['omega_eV'] > 0.0
 
 

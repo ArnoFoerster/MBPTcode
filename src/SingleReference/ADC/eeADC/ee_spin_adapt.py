@@ -25,9 +25,8 @@ the only one kept (it carries both S=0 and S=1).
 
 Configuration phase convention: |Psi_I> = C_I |Phi0> with
 C_I = c+_a c_i (singles) and c+_a c+_b c_i c_j, a<b, i<j (doubles) --
-the paper's Eq. (2), identical to the convention ee_u_dense_full's blocks
-were validated against (tests/test_ee_adc_spinorbital.py's exact
-Slater-Condon gate).
+the convention ee_u_dense_full's blocks were validated against
+(tests/test_ee_adc_spinorbital.py's exact Slater-Condon gate).
 """
 import numpy as np
 from scipy import sparse

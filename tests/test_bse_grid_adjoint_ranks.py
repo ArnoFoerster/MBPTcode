@@ -39,9 +39,10 @@ from src.gradients.gwbse.excited_state import ExcitedStateChain
 from tests.test_bse_grid_adjoint import ETHYLENE, grid_bound_ratios
 from tests.chain_stages import casida_args
 from tests.pins import RECORDING_BLAS, assert_same, bitwise_arrays, matches
+from tests.src_frames import in_src
 from tests.test_chain_sliced_factors import (BASIS, H2O, H2O_DISPLACED,
                                              chain_scf)
-from tests.isdf_test_grid import g1_numerics
+from tests.isdf_test_grid import g1_numerics, g1_numerics_d
 from tests.threads_helper import pyscf_one_thread  # noqa: F401  (fixture)
 
 SIZES = [2, 3, 8]
@@ -60,9 +61,7 @@ SHAPE_SKEW = 2.0 ** -30
 #: How far a tile-shape change moves the result under the stand-in at the
 #: least; a last-bit reassociation moves it ~1e-15.
 TILE_SHAPE_MOVES = 1e-10
-#: The frames the scan traces, and the one gather it allows.
-SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
-    __file__))), 'src') + os.sep
+#: The one gather the scan allows.
 BOUNDARY = 'adjoints_at_the_boundary'
 
 
@@ -114,7 +113,7 @@ class GridScan:
         return self.local
 
     def enter(self, frame, event, arg):
-        if not frame.f_code.co_filename.startswith(SRC):
+        if not in_src(frame.f_code):
             return None
         if frame.f_code.co_name == BOUNDARY:
             self.boundary_calls += 1
@@ -150,7 +149,7 @@ def inputs():
                 mol, chain_scf, mf=chain_scf(mol), spin=spin, bse_tda=tda,
                 numerics=g1_numerics(mol, Numerics(bse={'solver': solver})))
             x, d, eq, w, no, _, xn, yn = casida_args(
-                chain, *chain.forward(chain.mol0, chain.mf0))
+                chain, *chain.follower.forward(chain.mol0, chain.mf0))
             out[(name, spin, tda)] = (x, d, eq, w, no, xn, yn, spin, tda)
     return out
 
@@ -266,7 +265,7 @@ def grid_forces(comm, factory_of):
     mol = own_molecule('water')
     chain = ExcitedStateChain(
         mol, factory, mf=factory(mol),
-        numerics=g1_numerics(mol, Numerics(bse={'solver': 'davidson', 'adjoint': 'grid'},
+        numerics=g1_numerics_d(mol, Numerics(bse={'solver': 'davidson', 'adjoint': 'grid'},
                                            layout={'sliced': True})))
     here = gto.M(atom=H2O_DISPLACED, basis=BASIS, verbose=0)
     g_ex, d_ex = chain.excitation_gradient(here)
@@ -307,7 +306,7 @@ def traced_grid_forces(comm, factory_of):
     mol = own_molecule('water')
     chain = ExcitedStateChain(
         mol, factory, mf=factory(mol),
-        numerics=g1_numerics(mol, Numerics(bse={'solver': 'davidson', 'adjoint': 'grid'},
+        numerics=g1_numerics_d(mol, Numerics(bse={'solver': 'davidson', 'adjoint': 'grid'},
                                            layout={'sliced': True})))
     calls = []
     seeds_of, fold = chain.follower.casida_seeds, chain.reverse.fold_to_nuclei

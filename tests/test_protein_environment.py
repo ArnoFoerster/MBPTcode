@@ -163,9 +163,12 @@ def test_diabatic_gradient_in_charges_and_polarizable_sites(tmp_path):
     rng = np.random.default_rng(23)
     direction = rng.normal(size=(emb.mol.natm, 3))
     direction /= np.linalg.norm(direction)
+    # Richardson over (2.5e-4, 1.25e-4): on the admitted set (orbitals 6-32,
+    # Z > 0.91, no route change) the pair (5e-4, 2.5e-4) truncates at 5.5e-7
+    # against the 2.4e-7 bar, this pair at 1.9e-8 (falling as h^4)
     fd = [diabatic_derivative(method, emb.fragments, sites, direction, ct,
                               omega0=0.31, step=h)[0]['a_eff']
-          for h in (5e-4, 2.5e-4)]
+          for h in (2.5e-4, 1.25e-4)]
     fd = (4.0 * fd[1] - fd[0]) / 3.0
     scale = np.abs(fd).max()
     n = len(grad.partition.labels)

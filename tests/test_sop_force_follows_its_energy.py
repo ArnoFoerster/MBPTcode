@@ -10,7 +10,7 @@ water/cc-pVDZ/PBE0 that misses a finite difference by 2.6e-5 Ha/Bohr, on
 distorted formaldehyde by 1.5e-4.
 
 On the production flag set (space-time ISDF chain, row fit, sliced factors,
-grid adjoint, the frontier quasiparticle set with the outside scissor, S1):
+grid adjoint, the admitted quasiparticle set with the outside scissor, S1):
 
   (a) the pole set is fitted once at the reference, reused at every displaced
       geometry, and fitted afresh by `refreeze`;
@@ -109,7 +109,7 @@ def sop_chain(mol, xc, reference='df'):
     """The SOP-scissor S1 surface on the production flag set, on `mol`."""
     spec = SurfaceSpec(GroundState('dft', xc), environment=None,
                        chi0='space-time', residues='sop', solver='davidson',
-                       factorization='isdf', qp_states=QPStates(kind='frontier'),
+                       factorization='isdf', qp_states=QPStates(),
                        numerics=numerics_of({'sliced': True, 'fit': 'rows',
                                  'bse_adjoint': 'grid'}))
     return surface_of(spec, Excitation('singlet', root=1, kernel='bse'), mol,
@@ -154,7 +154,7 @@ def test_the_pole_set_is_fitted_once_and_held(water_pbe0, monkeypatch):
     no displaced energy fits another or changes the one on file."""
     mol, chain, _, _ = water_pbe0
     assert sorted(chain.resolved.sop_poles) == sorted(int(p) for p in chain.resolved.qp_set), \
-        'every frontier state is on the pole model at water'
+        'every admitted state is on the pole model at water'
     frozen = {p: v.copy() for p, v in chain.resolved.sop_poles.items()}
     fits = []
     real_fit = qp_space_time.sop_from_wc

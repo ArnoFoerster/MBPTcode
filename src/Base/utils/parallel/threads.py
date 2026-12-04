@@ -63,7 +63,9 @@ never the arithmetic pyscf does.
 """
 import contextlib
 import contextvars
+import ctypes
 import os
+import platform
 import sys
 import threading
 import warnings
@@ -76,12 +78,26 @@ try:
 except ImportError:                      # soft dependency: every routine no-ops
     threadpool_info = None
     threadpool_limits = None
+try:
+    from threadpoolctl import ThreadpoolController
+except ImportError:                      # threadpoolctl < 3: scan on every call
+    ThreadpoolController = None
 
 
 #: Per thread, the BLAS count each enclosing `blas_single_threaded` found on
 #: entry, innermost last: what `blas_full_pool` gives back. Only a thread
 #: that owns the pool (`pool_is_ours`) ever fills it.
 _TAKEN = threading.local()
+
+#: Per process, the threadpoolctl controller of the libraries it has loaded
+#: (`_controller`). Finding them is a dl_iterate_phdr walk with a Python
+#: callback per shared object, about 1.7 ms on a cluster rank and two of them
+#: per `blas_full_pool` (the limit and the count read back): the SCF's driver
+#: wraps entered it 824 times in one CzBN1 force, 2.8 s on every rank. The
+#: controller reads and sets the counts live, so only the list of libraries is
+#: kept, and it is found again at every outermost `blas_single_threaded`,
+#: which is where a stage begins.
+_CONTROLLERS = {}
 
 #: The process's executors (`pool`), one per (process, purpose, thread count),
 #: made on first use and kept: a pass calls them several times per block.
@@ -90,6 +106,16 @@ _POOLS_LOCK = threading.Lock()
 
 #: `openmp_threads`' count per process, read once by the main thread.
 _OPENMP_THREADS = {}
+
+#: Linux's (set_mempolicy, get_mempolicy) system call numbers per machine:
+#: `interleaved_memory` calls the kernel directly, so libnuma need not be there.
+_MEMPOLICY_CALLS = {'x86_64': (238, 239), 'aarch64': (237, 236)}
+
+#: The kernel's memory policy mode that deals pages round-robin over nodes.
+_MPOL_INTERLEAVE = 3
+
+#: Width in bits of the node masks passed to the kernel, its largest node count.
+_NODE_MASK_BITS = 1024
 
 
 class BlasLimit:
@@ -102,7 +128,11 @@ class BlasLimit:
         self._limits = None
 
     def __enter__(self):
-        self._limits = threadpool_limits(limits=self.limit, user_api='blas')
+        controller = _controller()
+        self._limits = (
+            threadpool_limits(limits=self.limit, user_api='blas')
+            if controller is None
+            else controller.limit(limits=self.limit, user_api='blas'))
         if self.taken is not None:
             _taken().append(self.taken)
         return self
@@ -154,6 +184,97 @@ def spread_over(cpus):
                 pass
 
 
+@contextlib.contextmanager
+def interleaved_memory():
+    """Context manager dealing the pages this thread touches first, and those
+    of any thread it starts, round-robin over every memory node this process
+    may use until exit, when the thread's own memory policy comes back, raise
+    or no raise.
+
+    Where the pages lie moves no arithmetic, so every result keeps its bits.
+    What moves is how many memory controllers serve a stage that streams large
+    matrices: the dense eigensolve of the X2C decoupling of a 2546-function
+    chromophore cluster ran on 16 threads in 2702 s with its pages where its
+    threads first touched them and in 1649 s with them interleaved over the 8
+    nodes of an AMD EPYC 7H12 machine, the same bits. A no-op where the
+    kernel has no memory policies (not Linux, a machine not listed in
+    `_MEMPOLICY_CALLS`, the call refused) or the process may use one node only;
+    it never raises.
+    """
+    saved = memory_policy()
+    nodes = _allowed_memory_nodes()
+    if (saved is None or len(nodes) < 2
+            or not _set_memory_policy(_MPOL_INTERLEAVE, nodes)):
+        yield
+        return
+    try:
+        yield
+    finally:
+        _set_memory_policy(*saved)
+
+
+def memory_policy():
+    """(mode, nodes) of this thread's memory policy -- the kernel's mode
+    number with its flags, the set of node ids -- or None where it cannot be
+    read (`interleaved_memory`)."""
+    call = _mempolicy_call(1)
+    if call is None:
+        return None
+    mode, mask = ctypes.c_int(), _node_mask(())
+    if call(ctypes.byref(mode), mask, ctypes.c_ulong(_NODE_MASK_BITS + 1),
+            ctypes.c_void_p(0), ctypes.c_ulong(0)) != 0:
+        return None
+    return mode.value, frozenset(
+        n for n in range(_NODE_MASK_BITS) if mask[n // 64] >> (n % 64) & 1)
+
+
+def _set_memory_policy(mode, nodes):
+    """Whether the kernel took `mode` over `nodes` as this thread's policy."""
+    call = _mempolicy_call(0)
+    return call is not None and call(
+        ctypes.c_int(mode), _node_mask(nodes),
+        ctypes.c_ulong(_NODE_MASK_BITS + 1)) == 0
+
+
+def _node_mask(nodes):
+    """A kernel node mask holding `nodes`, one word spare past its width."""
+    mask = (ctypes.c_ulong * (_NODE_MASK_BITS // 64 + 1))()
+    for n in nodes:
+        mask[n // 64] |= 1 << (n % 64)
+    return mask
+
+
+def _mempolicy_call(which):
+    """set_mempolicy (0) or get_mempolicy (1) as a function of its arguments,
+    or None where this kernel and machine have none to call."""
+    numbers = _MEMPOLICY_CALLS.get(platform.machine())
+    if numbers is None or not sys.platform.startswith('linux'):
+        return None
+    try:
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+    except (OSError, AttributeError):
+        return None
+    syscall.restype = ctypes.c_long
+    return lambda *args: syscall(ctypes.c_long(numbers[which]), *args)
+
+
+def _allowed_memory_nodes():
+    """The memory nodes this process may allocate on (its cpuset's
+    Mems_allowed_list), empty where the kernel does not say."""
+    try:
+        with open('/proc/self/status') as status:
+            line = next((l for l in status if l.startswith('Mems_allowed_list:')),
+                        '')
+    except OSError:
+        return set()
+    nodes = set()
+    for part in line.partition(':')[2].strip().split(','):
+        first, _, last = part.partition('-')
+        if first.isdigit() and (not last or last.isdigit()):
+            nodes.update(range(int(first), int(last or first) + 1))
+    return nodes
+
+
 def blas_single_threaded(min_threads=BLAS_WRAP_MIN_THREADS):
     """Context manager holding every BLAS pool at one thread, OpenMP untouched.
 
@@ -167,6 +288,8 @@ def blas_single_threaded(min_threads=BLAS_WRAP_MIN_THREADS):
     """
     if not pool_is_ours():
         return contextlib.nullcontext()
+    if not _taken():
+        _controller(refresh=True)        # a stage begins: libraries loaded since
     found = blas_threads() or 1
     if found < min_threads:
         return contextlib.nullcontext()
@@ -250,8 +373,33 @@ def _library_threads(user_api):
     if (threadpool_info is None
             or threading.current_thread() is not threading.main_thread()):
         return None
-    return [lib['num_threads'] for lib in threadpool_info()
+    return [lib['num_threads'] for lib in _library_info()
             if lib.get('user_api') == user_api and lib.get('num_threads')]
+
+
+def _library_info():
+    """threadpoolctl's description of every loaded library, counts read now;
+    through the process's controller where there is one. Main thread only
+    (`_library_threads`)."""
+    controller = _controller()
+    return threadpool_info() if controller is None else controller.info()
+
+
+def _controller(refresh=False):
+    """This process's `ThreadpoolController`, made on first use (or again with
+    `refresh`); None without threadpoolctl >= 3, or where `threadpool_info` or
+    `threadpool_limits` is not threadpoolctl's own (a test that removed one or
+    put a stand-in pool in its place), so the callers use those two as before.
+    Main thread only, like every reader here.
+    """
+    if (ThreadpoolController is None
+            or any(getattr(f, '__module__', '') != 'threadpoolctl'
+                   for f in (threadpool_info, threadpool_limits))):
+        return None
+    pid = os.getpid()
+    if refresh or pid not in _CONTROLLERS:
+        _CONTROLLERS[pid] = ThreadpoolController()
+    return _CONTROLLERS[pid]
 
 
 def blas_libraries():
@@ -262,7 +410,7 @@ def blas_libraries():
         return None
     return [{'api': lib.get('internal_api'), 'version': lib.get('version'),
              'threads': lib.get('num_threads')}
-            for lib in threadpool_info() if lib.get('user_api') == 'blas']
+            for lib in _library_info() if lib.get('user_api') == 'blas']
 
 
 def row_map(fn, n, threads):

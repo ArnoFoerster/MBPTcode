@@ -18,8 +18,9 @@ would cost a comparison that looks sound:
               against; `grad_max` in a walk's `conv` is refused as a name the
               walk does not hold.
 
-The qp_window default stays the frontier set, QPStates('frontier', 2), which
-this class solves; it is gated here.
+The qp_window default (Numerics qp.window) is 'admitted', the pole model's
+set on the reference spectrum, which this class solves without a
+declaration; it is gated here.
 
 What breaks each equivalence gate:
 
@@ -51,7 +52,7 @@ from pyscf import gto, scf
 
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import (GEOM_OPT_CONV, SCF_DIFFERENTIABLE_GRAD_TOL,
-                                         SCF_TIGHT_CONV_TOL)
+                                         QP_SWITCH, SCF_TIGHT_CONV_TOL)
 from src.SingleReference.LinearResponse.casida import solver_choice
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.gradients.gwbse.excited_state import ExcitedStateChain
@@ -101,16 +102,19 @@ def pair_count(mol, mf):
 def test_the_chain_defaults_are_the_production_ones(water):
     """What a chain built with nothing but defaults declares it will do.
 
-    `solver='auto'` is the memory rule; `residue_route='explicit'` takes the
-    real-axis residues as they stand rather than picking a backend per state;
-    `qp_window=2` is the frontier set this class solves, unchanged, and the
-    orbitals beyond it carry the frozen scissor, the only treatment there is.
+    `solver='auto'` is the memory rule; `residue_route='sop'` takes the
+    real-axis residues on the pole model, one backend for every state, the
+    scheme A_sw (`hamiltonian` on, `switch` QP_SWITCH);
+    `qp_window='admitted'` is the pole model's set on the reference
+    spectrum, and the orbitals beyond it carry the frozen scissor, the only
+    treatment there is.
     """
     mol, mf = water
     chain = ExcitedStateChain(mol, scf_factory, mf=mf, numerics=g1_numerics(mol))
     assert chain.solver == 'auto'
-    assert chain.residue_route == 'explicit'
-    assert chain.qp_window == 2
+    assert chain.residue_route == 'sop'
+    assert chain.qp_hamiltonian and chain.qp_switch == QP_SWITCH
+    assert chain.qp_window == 'admitted'
     assert chain.conventions.outside_record() == {'outside': 'scissor'}
 
 

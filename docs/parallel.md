@@ -22,7 +22,7 @@ T cores, bound by the launcher.
 The dense eigensolves of the Casida route (`CasidaSolver.solve`, behind the RPA,
 GW and dense BSE routes) and of ADC (`solve_dense`) can run on
 [ELPA](https://elpa.mpcdf.mpg.de/) over MPI ranks. They do so for a matrix of
-dimension 5000 or more (their `threshold` argument) whenever `mpi4py` and
+dimension `numerics.layout.eigh_distribute_min` or more (5000 by default) whenever `mpi4py` and
 ELPA's Python binding `pyelpa` both import, on one rank or on several.
 Otherwise, or with `MBPT_USE_ELPA=0`, they call `scipy.linalg.eigh`, as they do
 for every complex Hermitian matrix.
@@ -30,7 +30,7 @@ for every complex Hermitian matrix.
 A visible GPU takes such a solve first. With the run's
 `numerics.layout.eigh_device` at its default `auto` (or no `Numerics` passed to
 `diagonalize_matrix` / `eigh_symmetric`), rank 0 solves a matrix of dimension
-5000 or more on the GPU through CuPy when one is visible, and on the host when
+`eigh_distribute_min` or more on the GPU through CuPy when one is visible, and on the host when
 the device runs out of memory or cuSOLVER refuses the size; `cpu` never uses the
 GPU, `gpu` always does, at any size, and raises where it cannot. The served ranks
 stay idle through a GPU solve.
@@ -62,6 +62,42 @@ distributed solve, on any rank, aborts the job.
 Rank 0 still builds and holds each matrix and its eigenvectors, and runs
 everything outside the eigensolve on its own threads. ELPA spreads the
 eigensolver's work and workspace over the ranks, not the matrices' memory.
+
+A run whose ranks all work together (a mean field or a force divided over the
+ranks) shares its own eigensolves the same way, without parking any rank: the
+auxiliary metric's eigen-replacement in the density-fitted mean field, the
+decomposition of the ISDF metric root (whose adjoint reads the same
+eigensystem) and the mean field's generalized eigenproblem of every SCF cycle,
+when the run asks for it. Every rank of the run's communicator solves such a
+problem together through ELPA when `numerics.layout.shared_eigensolve_min` is
+set, the dimension is that or more, and `pyelpa` imports on every rank;
+otherwise rank 0, or for the SCF every rank, solves it with LAPACK as on one
+rank. The field is a separate one from `eigh_distribute_min`, and its default
+is None: off. With ELPA on, the DF metric's eigen-replacement moved the CzBN1
+aug-cc-pVDZ ground state by 1e-5 Ha for a gain of 27 s on 4 nodes and 2 s on 8.
+A run opts in on its own `Numerics`, the one object it hands down: the
+mean field and its environment take it (`converged_factory(factory,
+numerics)`, `environment.mean_field(mol, factory, numerics)`), and so does
+every surface, chain and property route that converges an SCF, whoever built
+the factory. The force's fitted metric factors (the Fock skeletons of the
+mean-field force and of the orbital-response Lagrangian, the correlation
+force's whitening) take it from the surface or chain that holds it; a call
+with no run behind it (pyscf's own `mf.Gradients()`) solves them at the
+defaults.
+The eigenvectors of a shared solve take a fixed gauge (`eigenvector_gauge`: a
+sign per vector, and a basis of each degenerate subspace taken from its
+projector), so the two solvers hand the same vectors on up to rounding. ELPA's
+results agree with LAPACK's to rounding, not to the bit, and change at rounding
+with the number of ranks. Import `pyelpa` before `mpi4py` at the top of such a
+script:
+
+```python
+import pyelpa                       # noqa: F401  (before mpi4py)
+from mpi4py import MPI
+```
+
+`tests/test_elpa_eigh_mpi.py` checks these solves against the serial ones
+under `mpirun`.
 
 R ranks of T threads each:
 
@@ -175,7 +211,15 @@ Inside one node the ranks share memory and none of this applies.
 A solvent continuum works the same way. `SolventScreening.mean_field`
 converges the solvated SCF through `distributed_mean_field`; the reaction
 field of the cavity is cheap, so every rank computes it from the shared
-density, and the code checks that it matches rank 0's. A gradient chain in a
+density, and the code checks that it matches rank 0's. The gas-phase SCF
+before it only supplies the starting density, so it is converged to the looser
+`numerics.scf.prelude_tol` (`Numerics(scf={'prelude_tol': (1e-6, 1e-3)})`, the
+default; `None` converges it fully): on a 71-atom emitter that cut the gas SCF
+from 43 cycles to 9, for one more cycle in the continuum. The thresholds are
+the run's, read off the `Numerics` the continuum is handed; they apply to a
+mean field its builder marked as a prelude (`distributed_df.mark_prelude`, as
+the production factory does), and a factory of your own converges fully
+unless it marks its mean field the same way. A gradient chain in a
 continuum also runs on sliced factors (`sliced=True`) and on the
 row-distributed fit (`fit='rows'`): every interaction it reads (the dressed
 one, the bare one the self-energy screens with, and the static one of a split

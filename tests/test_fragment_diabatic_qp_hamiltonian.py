@@ -82,7 +82,9 @@ def make_chain(mol, tda=True, hamiltonian=True, mf=None):
         mol, factory, bse_tda=tda, mf=mf,
         numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol),
                               'residue_route': 'sop',
-                              'qp_hamiltonian': hamiltonian}))
+                              'qp_hamiltonian': hamiltonian,
+                              # the groups alone (scheme A) or diagonal (D)
+                              'qp_switch': None}))
 
 
 @pytest.fixture(scope='module')

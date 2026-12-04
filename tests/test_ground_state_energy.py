@@ -105,7 +105,7 @@ def test_the_dft_ground_state_is_the_mean_fields_own_energy(water):
     mf = pbe0(water)
     declaration = GroundState('dft', 'pbe0')
     e0 = ground_state_energy(declaration, mf, water)
-    assert e0.total == MeanFieldSurface(water, pbe0).total_energy(water)
+    assert e0.total == MeanFieldSurface(water, pbe0, numerics=Numerics()).total_energy(water)
     assert e0.total == float(mf.e_tot)
     assert e0.terms == {'E_ref': float(mf.e_tot)}
     assert e0.declaration == declaration
