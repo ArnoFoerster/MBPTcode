@@ -22,7 +22,12 @@ surface's at its first geometry) call the model's `refreeze_here(exc)`:
 
 `GWBSEState.refreeze_here` absorbs the orbitals the refusal names into the
 frozen conventions, drops the chain for the next call to build afresh with
-them in one group, and answers None for any other exception.
+them in one group, and answers None for any other exception. A refusal it
+can absorb nothing from -- one naming no partner (a set with no
+quasiparticle-Hamiltonian groups, scheme D: acrolein and para-nitroaniline
+in water, whose emission loops stopped there) or one whose orbitals are
+already one group -- drops the chain all the same, the groups carried and
+none added ('grew' False).
 
 The toy: one site, q = -k d; one state of energy E0 + q d whose surface is
 frozen in the charges of the call that builds it and refuses any call whose
@@ -207,18 +212,24 @@ def test_the_gwbse_model_absorbs_and_drops_its_chain():
     exc = ConventionsLost('lost', mixing=[((4,), (2, 3))],
                           conventions=conventions)
     event = model.refreeze_here(exc)
-    assert event == {'refrozen': True, 'absorbed': [[2, 3, 4]]}
+    assert event == {'refrozen': True, 'grew': True, 'absorbed': [[2, 3, 4]]}
     assert conventions.absorbed == ((2, 3, 4),)
     assert model.chain is None and model._absorbed == ((2, 3, 4),)
     assert model._first is None and model._last is None and model.state == 1
     assert model._owns_chain
     assert model.freezes_on_first_call
-    # the same refusal again grows nothing: not rebuildable
+    # the same refusal again grows nothing: rebuilt all the same, the group
+    # carried and none added
     model.chain = chain
     again = model.refreeze_here(exc)
-    assert again['refrozen'] is False and 'grows no group' in again['reason']
+    assert again == {'refrozen': True, 'grew': False, 'absorbed': [[2, 3, 4]]}
+    assert model.chain is None and model._absorbed == ((2, 3, 4),)
+    # a refusal naming no partner (scheme D): rebuilt, nothing added
+    model.chain = chain
     bare = ConventionsLost('lost', mixing=(), conventions=conventions)
-    assert model.refreeze_here(bare)['refrozen'] is False
+    assert model.refreeze_here(bare) == {'refrozen': True, 'grew': False,
+                                         'absorbed': [[2, 3, 4]]}
+    assert model.chain is None
     # not a convention event, or no chain yet: not the model's to answer
     assert model.refreeze_here(Lost('x')) is None
     model.chain = None

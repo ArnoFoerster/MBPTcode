@@ -243,7 +243,7 @@ from src.Base.pyscf.scf_convergence import (WarmStart, restore_warm_start,
                                             warm_start_record)
 from src.Base.factorization.separable_ri import (frame_turning_record, resolve_isdf_grid,
                                                  shell_tuple)
-from src.Base.utils.record_compat import stamp_unless
+from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed,
                                               is_root, mpi_map, n_ranks)
 from src.SingleReference.GW.qp_selection import AdaptivePartition
@@ -291,7 +291,7 @@ from src.gradients.surface import lockstep_geometry
 from src.gradients.surface import driven_chain, followed_root, protocol_member
 from src.gradients.gwbse.surface_factory import (numerics_read_by,
                                                  reference_mean_field)
-from src.properties.vibronic import normal_modes
+from src.properties.vibronic import imaginary_modes, normal_modes
 
 #: The stages in the order they run ('vib' is the UISC model's alone).
 STAGE_ORDER = ('s0', 'hess', 'vert', 's1', 't1', 'vib', 'rate')
@@ -319,8 +319,9 @@ def scf_stamp(numerics):
 
 
 # the solvent fields of the loop's starts (SolventNumerics.loop_multi_start,
-# loop_start_spread): they move the scheme-B vertical alone (`Stamps`)
-LOOP_START_FIELDS = ('loop_multi_start', 'loop_start_spread')
+# loop_start_spread) and its density (loop_density, energy-only loops alone):
+# they move the scheme-B vertical alone (`Stamps`)
+LOOP_START_FIELDS = ('loop_multi_start', 'loop_start_spread', 'loop_density')
 
 
 def without_loop_starts(numerics):
@@ -365,7 +366,9 @@ class Stamps:
                       'loop': {k: v for k, v in n.to_record()['solvent'].items()
                                if k not in LOOP_START_FIELDS}}
                      if d.scheme_b else None)
-        hess = dict(ground, hessian=d.policies.hessian)
+        # every stage after s0 is computed from the S0 minimum the store holds
+        # (record_compat.S0_MINIMUM): a record of another minimum is refused
+        hess = dict(ground, hessian=d.policies.hessian, s0_minimum=S0_MINIMUM)
         if d.policies.hessian == 'external':
             hess['external_hessian'] = d.policies.external_hessian.sha256
         if d.policies.hessian == 'numerical':
@@ -384,7 +387,8 @@ class Stamps:
         # the walks and later stages inherit
         realization = getattr(d, 'realization', 'isdf')
         partial = stamp_unless(partial, 'realization', realization)
-        common = dict(ground, numerics=without_loop_starts(n).identity(),
+        common = dict(ground, s0_minimum=S0_MINIMUM,
+                      numerics=without_loop_starts(n).identity(),
                       **partial,
                       factors=(chain.grid_content(n.isdf.level, mol)
                                if realization == 'isdf' else None),
@@ -397,6 +401,7 @@ class Stamps:
                                    'spread': n.solvent.loop_start_spread}}))
         vert = stamp_unless(vert, 'vert_derivatives',
                             d.policies.vert_derivatives)
+        vert = stamp_unless(vert, 'loop_density', n.solvent.loop_density)
         p = d.policies
         walk = dict(common, solvation=d.solvation, nudge_bohr=p.nudge_bohr,
                     refreeze=p.refreeze, saddle_check=p.saddle_check,
@@ -1586,7 +1591,7 @@ def ground_modes(run):
         log('hess: the analytic Hessian of a density-fitted twin at R0')
         hess = run.analytic_df_hessian()
     omega, modes, masses, _ = normal_modes(None, run.mol0, hess=hess)
-    n_imag = int((omega < 0).sum())
+    n_imag = int(imaginary_modes(omega).size)
     # the saddle test the excited minima get, free here; R0 is not left
     saddle = saddle_test(hess, run.mol0.atom_coords())
     record = {'hess': np.asarray(hess), 'omega': omega, 'modes': modes,
@@ -1665,6 +1670,14 @@ def vertical(run, walks_next=False):
     return run.read('vert')
 
 
+def _followed_roots(r, keys):
+    """{'followed_root': {state: {loop: [asked, followed]}}} for the states
+    of `keys` whose loops follow a root, {} for none."""
+    got = {label(k): r[k[0]].get('followed_root') or {} for k in keys}
+    got = {k: v for k, v in got.items() if v}
+    return {'followed_root': got} if got else {}
+
+
 def scheme_b_vertical(run):
     """vert under scheme B (module docstring): the absorption of the singlet
     and the triplet followed, each on a chain built at R0, and every property
@@ -1695,18 +1708,25 @@ def scheme_b_vertical(run):
                       if at_r0 else None))
     # the ground state's equilibrium loop ended in S0's converged charges;
     # a singlet chain that cannot be read there is rebuilt there once
-    (man, ev), props_chain, props_event = \
+    # a singlet whose equilibrium loop broke takes its non-equilibrium
+    # loop's chain, or no properties (`properties_in_s0_charges`)
+    got, props_chain, props_event = \
         state_specific.properties_in_s0_charges(r['singlet'], run.mol0,
                                                 evaluated)
-    if props_event is not None:
+    man, ev = (None, None) if got is None else got
+    rebuilt = props_chain == state_specific.PROPS_REBUILT
+    if rebuilt:
         log("vert: the singlet's surface rebuilt once in S0's equilibrium "
             "charges for its properties (vert_properties_refrozen)")
+    elif props_event is not None:
+        log(f"vert: the singlet's equilibrium loop broke; its properties: "
+            f"{props_chain}")
     refreezes = {label(k): dict(r[k[0]]['refreezes'])
                  for k in (run.s_key, run.t_key)}
-    if props_event is not None:
+    if rebuilt:
         refreezes[label(run.s_key)]['props'] = [props_event]
     e0 = r['singlet']['G']['eq_ground']
-    props = free_energies(
+    props = None if ev is None else free_energies(
         geometry_properties(ev, run.s_key, run.t_key, d.n_states,
                             derivatives=at_r0,
                             spin_orbit=d.policies.properties == 'all',
@@ -1715,7 +1735,11 @@ def scheme_b_vertical(run):
          label(run.t_key): e0 + r['triplet']['absorption']}, e0)
     absorption_flags = {label(k): r[k[0]]['flags']
                         for k in (run.s_key, run.t_key)}
-    partition = man.driven.resolved.qp_partition
+    partition = None if man is None else man.driven.resolved.qp_partition
+    props_flag = {state_specific.PROPS_REBUILT: 'vert_properties_refrozen',
+                  state_specific.PROPS_ON_NEQ_STATE: 'vert_properties_on_neq_chain',
+                  state_specific.PROPS_NOT_EVALUATED:
+                  'vert_properties_not_evaluated'}.get(props_chain)
     record = {'props': props, 'seconds': time.time() - t0,
               **withheld_at_r0(d.policies.properties == 'all' and not at_r0),
               'solvent_scheme': d.solvent_scheme, 'solvation': d.solvation,
@@ -1731,27 +1755,34 @@ def scheme_b_vertical(run):
               # the chain the properties were evaluated on
               # (`state_specific.properties_in_s0_charges`)
               'props_chain': props_chain,
+              **({} if props_event is None or rebuilt else
+                 {'props_event': props_event}),
+              # each loop's [root asked for, root followed at its end]
+              # (`state_specific.vertical`), by state
+              **_followed_roots(r, (run.s_key, run.t_key)),
               **({} if r['triplet'].get('starts') is None else
                  {'loop_starts': {label(run.t_key):
                                   r['triplet']['starts']['eq_state']}}),
-              'qp_states': man.chain.realization.qp_states,
-              'qp_bookkeeping': qp_bookkeeping(man.chain, run.mol0),
+              'qp_states': (None if man is None
+                            else man.chain.realization.qp_states),
+              'qp_bookkeeping': (None if man is None
+                                 else qp_bookkeeping(man.chain, run.mol0)),
               'frame_turning': frame_turning_record(run.mol0),
               'qp_partition': (None if partition is None
                                else partition.as_record()),
-              'factor_layout': chain.factor_layout(man),
-              'root_symmetry': spectrum_symmetry(ev),
+              'factor_layout': None if man is None else chain.factor_layout(man),
+              'root_symmetry': None if ev is None else spectrum_symmetry(ev),
               'numerical_flags': merged_flags(*(
                   {name: [f'{where} {loop} loop'] for loop, names in
                    flags.items() for name in names}
                   for where, flags in absorption_flags.items()),
-                  *([{'vert_properties_refrozen':
-                      [f'{label(run.s_key)} properties']}]
-                    if props_event is not None else [])),
+                  *([{props_flag: [f'{label(run.s_key)} properties']}]
+                    if props_flag is not None else [])),
               'method': GW_BSE, 'kernel': d.kernel}
     run.write('vert', record)
-    report_properties('vert (R0, in S0\'s equilibrium charges)', props)
-    report_symmetry(record['root_symmetry'])
+    if props is not None:
+        report_properties('vert (R0, in S0\'s equilibrium charges)', props)
+        report_symmetry(record['root_symmetry'])
     log('vert: absorption ' + ', '.join(
         f'{k} {v:.4f} eV' for k, v in record['absorption_eV'].items()), t0)
     return run.read('vert')
@@ -2452,7 +2483,6 @@ def t1_of_store(run, t1_store, here=ONE_COMMIT_HERE):
             raise T1StoreRefused(f'rate: {where} holds no {name} record')
     try:
         s0_there = t1_store.read('s0', run.stamp('s0'))
-        t1 = t1_store.read('t1', run.stamp('t1'))
     except StoreRefused as exc:
         raise T1StoreRefused(f'rate: {where} is another declaration\'s: '
                              f'{exc}') from exc
@@ -2466,6 +2496,13 @@ def t1_of_store(run, t1_store, here=ONE_COMMIT_HERE):
                              f'{run.store.dir} (largest difference {moved} '
                              f'Bohr): its T1 walk did not start from this '
                              f'run\'s ground state')
+    # the T1 record is read once both stores hold one R0: a T1 walk of
+    # another S0 minimum than its own store holds is refused there
+    try:
+        t1 = t1_store.read('t1', run.stamp('t1'))
+    except StoreRefused as exc:
+        raise T1StoreRefused(f'rate: {where} is another declaration\'s: '
+                             f'{exc}') from exc
     commits = {f'{name} ({run.store.dir})':
                run.store.held(name)['provenance'].get('commit')
                for name in here}

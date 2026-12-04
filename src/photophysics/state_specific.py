@@ -31,8 +31,10 @@ linear-response term of the field's `transition_environment()` (unless
 surface, built and frozen there, so each vertical energy's model is a chain
 of its own geometry. Its result holds the medium (`field`) and the model of
 each loop (`models`: 'eq_ground', 'eq_state', 'neq_state', 'neq_ground'),
-whose mean field is the one converged in that loop's last charges; `ground`
-and `state` are the first two (the state's holds the chain).
+whose mean field is the one converged in that loop's last charges (None for
+'neq_ground' where the state broke in its equilibrium loop: the emission is
+NaN and flagged, the absorption stands); `ground` and `state` are the first
+two (the state's holds the chain).
 
 `in_slow_charges` takes another root's loop in the slow charges of a
 state's equilibrium (T2 and T3 at the T1 minimum, `src.photophysics.stages`).
@@ -45,6 +47,7 @@ bar.
 states.
 """
 from src.Base.numerical_flags import flag
+from src.Base.step_failed import StepFailed
 from src.Base.numerics.constants import (HARTREE_TO_MEV, REFREEZE_TOL_MEV,
                                          WALK_VERTICAL_G_FLAG_FACTOR)
 from src.environments import solvation_loop as sl
@@ -105,15 +108,21 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     return make_state
 
 
-def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None):
+def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None,
+             settle=True):
     """Vertical S0 -> kind energies of m in the slow charges of S0 (and the reverse).
     Both loops of the state stand on one surface: its second model is the first's moved
-    to the same nuclei (a GW-BSE chain is built and its conventions frozen once).
-    The result holds the medium and the first model of each (module docstring).
+    to the same nuclei (a GW-BSE chain is built and its conventions frozen once), unless
+    the equilibrium loop rebuilt that surface in the state's own charges (its model's
+    `rebuilds`): then the non-equilibrium loop takes a surface of its own, frozen in its
+    first charges, S0's equilibrium ones, where the equilibrium loop's first one was.
+    The result holds the medium and the first model of each (module docstring), and in
+    `followed_root` each state loop's [root asked for, root followed at its end]
+    (`_followed`).
     starts ({name: charges at m}) and partner (another kind, whose equilibrium
     loop at m gives a start where `starts` holds no 'partner'): the equilibrium
     loop's further starts where the Numerics asks for several
-    (`solvation_loop.vertical_energies`)."""
+    (`solvation_loop.vertical_energies`, as is settle)."""
     f = make_field(m)
     build = make_state(kind)
     held = {'ground': [], 'state': []}
@@ -124,22 +133,59 @@ def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None
 
     def state():
         held['state'].append(build(m, f))
+        if len(held['state']) == 1:
+            # the root asked for, before any loop moves the model's
+            held['root'] = getattr(held['state'][0], 'state', None)
         return held['state'][-1]
+    def neq_state():
+        # the equilibrium loop's model rebuilt the shared surface in the
+        # state's own charges (`GWBSEState.refreeze_here`): a model moved
+        # from it would start the non-equilibrium loop there; a surface of
+        # its own freezes in that loop's first charges, S0's, as the
+        # equilibrium loop's first surface did
+        eq = held['state'][0] if held['state'] else None
+        if getattr(eq, 'rebuilds', 0):
+            held['state'].append(make_state(kind)(m, f))
+            return held['state'][-1]
+        return state()
     make_partner = (None if partner is None
                     else (lambda: make_state(partner)(m, f)))
     r = sl.vertical_energies(ground, state, f, starts=starts,
-                             make_partner=make_partner, **loop_kw)
+                             make_partner=make_partner, settle=settle,
+                             make_neq_state=neq_state, **loop_kw)
     # the loops run in the order eq_ground, eq_state (one model per start),
-    # neq_state, neq_ground; the equilibrium's model is the start kept
+    # neq_state, neq_ground; the equilibrium's model is the start kept. A state
+    # that broke in its equilibrium loop has no emission: its ground loop in
+    # the state's slow charges never ran and has no model (None)
     eq = getattr(r['loops']['eq_state'], 'model', None) or held['state'][0]
     models = dict(eq_ground=held['ground'][0], eq_state=eq,
-                  neq_state=held['state'][-1], neq_ground=held['ground'][1])
+                  neq_state=held['state'][-1],
+                  neq_ground=held['ground'][1] if len(held['ground']) > 1 else None)
     return dict(r, field=f, models=models, ground=models['eq_ground'],
-                state=models['eq_state'])
+                state=models['eq_state'],
+                followed_root=_followed(held.get('root'), models))
+
+
+def _followed(root, models):
+    """{loop: [the root asked for, the root its model follows at the end]}
+    for the state's two loops whose model follows a root (`followed_index`),
+    zero-based: where a loop's charges reorder the roots, the state followed
+    by overlap ends at another index (a record only; the loop's energy is that
+    state's)."""
+    out = {}
+    for loop in ('eq_state', 'neq_state'):
+        at = getattr(models[loop], 'followed_index', None)
+        end = None if at is None or root is None else at()
+        if end is not None:
+            out[loop] = [int(root), int(end)]
+    return out
 
 
 #: `properties_in_s0_charges`: the chain the properties were evaluated on
 PROPS_ON_EQ_STATE, PROPS_REBUILT = 'eq_state', 'rebuilt_in_s0_charges'
+PROPS_ON_NEQ_STATE, PROPS_NOT_EVALUATED = 'neq_state', 'not_evaluated'
+#: the flags of an equilibrium loop that broke: its chain is not the state's
+EQ_LOOP_BROKE = ('solvation_loop_refreeze_failed', 'solvation_loop_state_failed')
 
 
 def properties_in_s0_charges(r, m, evaluate):
@@ -162,8 +208,25 @@ def properties_in_s0_charges(r, m, evaluate):
     as a loop's (`solvation_loop.equilibrate`'s refreeze), warned about and
     flagged 'vert_properties_refrozen'. A loss on the rebuilt chain raises,
     naming both. Nothing else is caught: without a loss the evaluation is the
-    one it was."""
+    one it was.
+
+    A BROKEN EQUILIBRIUM LOOP (its flags hold one of EQ_LOOP_BROKE, or its
+    model holds no chain: a rebuild that raised before it built one) leaves
+    a chain that is not the state's: the one its loop failed on, frozen in
+    charges the state never converged in, possibly half rebuilt. Its
+    properties are then evaluated on the non-equilibrium loop's chain at
+    S0's equilibrium mean field, a chain frozen in S0's charges (a surface of
+    its own where the equilibrium loop rebuilt the shared one, `vertical`),
+    which chain PROPS_ON_NEQ_STATE, warned about and flagged
+    'vert_properties_on_neq_chain'; where that raises too (a StepFailed,
+    ConventionsLost included), no properties: (None, PROPS_NOT_EVALUATED,
+    the event {'evaluated': False, 'refused'}), warned about and flagged
+    'vert_properties_not_evaluated', and the absorption stands."""
     model = r['state']
+    broke = (bool(set((r.get('flags') or {}).get('eq_state', ())) & set(EQ_LOOP_BROKE))
+             or getattr(model, 'chain', None) is None)
+    if broke:
+        return _properties_on_neq_chain(r, evaluate)
     try:
         return evaluate(model.chain, r['ground'].mf), PROPS_ON_EQ_STATE, None
     except ConventionsLost as exc:
@@ -200,6 +263,38 @@ def properties_in_s0_charges(r, m, evaluate):
     return ev, PROPS_REBUILT, event
 
 
+def _properties_on_neq_chain(r, evaluate):
+    """`properties_in_s0_charges` where the state's equilibrium loop broke
+    (its docstring): the non-equilibrium loop's chain at S0's equilibrium
+    mean field, else no properties."""
+    eq_flags = sorted((r.get('flags') or {}).get('eq_state', ()))
+    neq = (r.get('models') or {}).get('neq_state')
+    chain = getattr(neq, 'chain', None)
+    try:
+        if chain is None:
+            raise StepFailed('the non-equilibrium loop of the state holds no '
+                             'chain')
+        ev = evaluate(chain, r['ground'].mf)
+    except StepFailed as exc:
+        refused = f'{type(exc).__name__}: {exc}'
+        flag('vert_properties_not_evaluated',
+             "the state's equilibrium loop broke "
+             f"({', '.join(eq_flags) or 'no chain'}), and its "
+             "non-equilibrium loop's chain cannot be evaluated in S0's "
+             f'equilibrium mean field either ({refused}): no properties; the '
+             'absorption stands', RuntimeWarning, stacklevel=3)
+        return None, PROPS_NOT_EVALUATED, {'evaluated': False,
+                                           'refused': refused}
+    flag('vert_properties_on_neq_chain',
+         "the state's equilibrium loop broke "
+         f"({', '.join(eq_flags) or 'no chain'}): its chain is not the "
+         "state's, and the properties are those of the non-equilibrium "
+         "loop's chain, frozen in S0's charges, in S0's equilibrium mean "
+         'field', RuntimeWarning, stacklevel=3)
+    return ev, PROPS_ON_NEQ_STATE, {'on': PROPS_ON_NEQ_STATE,
+                                    'eq_flags': eq_flags}
+
+
 def walk_vs_vertical(kind, g_walk, g_vertical, refrozen, tol_energy):
     """(gap, flagged): G_eq of `kind` at a walk's minimum on the walk's
     surface minus the same on the vertical's; flagged and warned about above
@@ -227,6 +322,7 @@ def in_slow_charges(make_state, kind, m, field, slow, q0, loop_kw):
     and T3 at the T1 minimum. A surface the loop's charges make unreadable
     is rebuilt once at m (`equilibrate`'s refreeze, as the vertical's loops
     are); one that cannot be rebuilt ends the loop unconverged and flagged
-    'solvation_loop_refreeze_failed'."""
+    'solvation_loop_refreeze_failed'. Only its energy is taken, so it stops
+    once its G has settled (`equilibrate`'s settle)."""
     return sl.equilibrate(make_state(kind)(m, field), field, slow=slow, q0=q0,
-                          refreeze=True, **loop_kw)
+                          refreeze=True, settle=True, **loop_kw)

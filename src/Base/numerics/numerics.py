@@ -626,6 +626,11 @@ class BSENumerics:
                              f'{DAVIDSON_PRECONDITIONERS}')
 
 
+#: SolventNumerics.loop_density: the density a loop's excited state builds
+#: its charges on.
+LOOP_DENSITIES = ('relaxed', 'unrelaxed')
+
+
 @dataclass(frozen=True)
 class SolventNumerics:
     """How a continuum is computed: the cavity's scale and discretization,
@@ -642,7 +647,13 @@ class SolventNumerics:
     every start its caller has (the default charges and another state's
     converged ones, `solvation_loop.equilibrate_starts`) and keeps the lowest
     converged G; converged loops whose G spread more than loop_start_spread
-    (Ha) are warned about and flagged."""
+    (Ha) are warned about and flagged. loop_density: the density an excited
+    state's loop builds its charges on, 'relaxed' (dOmega/dh, the default) or
+    'unrelaxed' (the Casida amplitude density, no orbital relaxation and so
+    none through the quasiparticle equation); G is then not stationary in the
+    charges, so 'unrelaxed' serves energy-only loops (a vertical's) and is
+    refused by name for a loop whose force or charges seed a walk
+    (`solvation_loop.equilibrate`, `GWBSEState.force`)."""
     cavity_scale: Optional[float] = None
     discretization: Optional[object] = None
     reaction_field: Optional[object] = None
@@ -653,8 +664,12 @@ class SolventNumerics:
     loop_force_fraction: Optional[float] = None
     loop_multi_start: bool = False
     loop_start_spread: float = LOOP_START_SPREAD
+    loop_density: str = 'relaxed'
 
     def __post_init__(self):
+        if self.loop_density not in LOOP_DENSITIES:
+            raise ValueError(f'loop_density={self.loop_density!r}: one of '
+                             f'{LOOP_DENSITIES}')
         f = self.loop_force_fraction
         if f is not None and not 0.0 < f < 1.0:
             raise ValueError(f'loop_force_fraction={f}: a fraction of the gradient '

@@ -23,15 +23,22 @@ reads Hartree-Fock as all exchange, unscreened, and records a pure
 functional's exchange as none, with no overshoot.
 Over 2 simulated ranks (water, cc-pVDZ, PBE0, ISDF-K converged by
 `converged_factory` through `distributed_mean_field`): the guard runs on the
-ranks' SCF with the density-fitted K on rank 0, every rank holds rank 0's
-record, and a planted overestimated K in the distributed handle fails the SCF
-on every rank.
+ranks' SCF with the density-fitted trace divided over them, every rank
+holds rank 0's record, and a planted overestimated K in the distributed handle
+fails the SCF on every rank.
+The density-fitted side (`df_exchange_trace`, formaldehyde aug-cc-pVDZ,
+LRC-wPBEh): tr(D K_DF) is pyscf's DF K to round-off, on the -ri and -jkfit
+sets, full-range and erf-attenuated; over 1, 2 and 3 simulated ranks it is
+the same to round-off (every rank the same bits); and its working set is one integral block, the
+occupied block and the metric, where pyscf's DF K holds the dense
+(naux, nao, nao) tensor.
 """
+import tracemalloc
 import warnings
 
 import numpy as np
 import pytest
-from pyscf import gto
+from pyscf import df, dft, gto
 
 from src.Base.factorization import isdf_exchange_guard as guard
 from src.Base.factorization.isdf_jk import ISDFJK
@@ -203,7 +210,7 @@ def test_a_pure_functional_has_no_exchange_to_guard():
 def test_the_guard_runs_on_the_ranks_scf():
     out = over_ranks(2)
     assert out[0] == out[1], 'every rank holds rank 0\'s record'
-    assert out[0]['ranks'] == 2 and out[0]['df_on'] == 'rank 0'
+    assert out[0]['ranks'] == 2 and out[0]['df_on'] == 'every rank'
     assert abs(out[0]['dE_x']) < 0.1 * ISDF_EXCHANGE_OFFSET_WARN
 
 
@@ -211,3 +218,69 @@ def test_an_overestimated_k_over_ranks_fails_every_rank(monkeypatch):
     scaled_k(monkeypatch, 1.5, handle=DistributedISDFJK)
     with pytest.raises(guard.ISDFExchangeCollapse, match='unphysical state'):
         over_ranks(2)
+
+
+#: relative agreement of two sums of one trace in other orders
+TRACE_ROUND_OFF = 1e-13
+
+
+@pytest.fixture(scope='module')
+def formaldehyde_density():
+    mol = gto.M(atom='C 0 0 -0.6; O 0 0 0.6; H 0 0.93 -1.18; '
+                     'H 0 -0.93 -1.18', basis='aug-cc-pvdz', verbose=0)
+    mf = dft.RKS(mol, xc='lrc-wpbeh').density_fit()
+    mf.kernel()
+    return mol, mf.make_rdm1()
+
+
+def traced_peak(call):
+    """(result, peak bytes numpy allocated during `call`)."""
+    tracemalloc.start()
+    try:
+        out = call()
+        return out, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize('aux', ['aug-cc-pvdz-ri', 'aug-cc-pvdz-jkfit'])
+@pytest.mark.parametrize('omega', [None, 0.3])
+def test_the_density_fitted_trace_is_pyscfs(formaldehyde_density, aux, omega):
+    mol, dm = formaldehyde_density
+    k = df.DF(mol, auxbasis=aux).get_jk(dm, hermi=1, with_j=False,
+                                        omega=omega)[1]
+    want = float(np.einsum('ij,ji->', dm, k))
+    got = guard.df_exchange_trace(mol, aux, dm, omega=omega, block_gb=0.002)
+    assert abs(got - want) <= TRACE_ROUND_OFF * abs(want)
+
+
+def test_the_trace_over_ranks_is_the_serial_one(formaldehyde_density):
+    mol, dm = formaldehyde_density
+    serial = guard.df_exchange_trace(mol, 'aug-cc-pvdz-ri', dm, omega=0.3)
+    for size in (2, 3):
+        got = run_simulated(lambda comm: guard.df_exchange_trace(
+            mol, 'aug-cc-pvdz-ri', dm, omega=0.3, comm=comm), size)
+        assert all(g == got[0] for g in got)
+        assert abs(got[0] - serial) <= TRACE_ROUND_OFF * abs(serial)
+
+
+def test_its_working_set_is_one_block_and_the_occupied_block(
+        formaldehyde_density):
+    """The trace's numpy peak stays under the working set it is built from:
+    an integral block and its copies on the way to (P|ab) (three blocks),
+    the occupied block (naux, nocc, nocc) once (the metric's solve
+    overwrites it), the metric and its factor; pyscf's DF K, which the guard
+    used, does not (it holds the dense (naux, nao, nao))."""
+    mol, dm = formaldehyde_density
+    aux = 'aug-cc-pvdz-jkfit'
+    block_gb = 0.002
+    naux = df.make_auxmol(mol, aux).nao_nr()
+    nao, nocc = mol.nao_nr(), mol.nelectron // 2
+    bound = (3 * block_gb * 1e9 + 8 * naux * nocc * nocc
+             + 2 * 8 * naux * naux)
+    _, peak = traced_peak(lambda: guard.df_exchange_trace(
+        mol, aux, dm, block_gb=block_gb))
+    assert peak < bound, (peak, bound)
+    _, old = traced_peak(lambda: df.DF(mol, auxbasis=aux).get_jk(
+        dm, hermi=1, with_j=False)[1])
+    assert old > bound > 8 * naux * nocc * nocc

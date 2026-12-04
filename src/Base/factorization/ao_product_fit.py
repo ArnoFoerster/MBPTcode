@@ -164,6 +164,19 @@ def _made(key, build, comm=None):
     return value
 
 
+def release_geometries(keep):
+    """Drop the pivots and fits `_made` holds of every geometry but those of
+    the molecules `keep`, matched by content. A finite difference that never
+    asks a displaced geometry twice calls it between its points (through
+    `FactorChain.release_displaced`), so a point is built beside the
+    reference's alone; a geometry asked again is fitted again. Every rank
+    drops the same keys, so the agreement `_made` takes stays in step."""
+    kept = {content_key(m) for m in keep}
+    with _MADE_LOCK:
+        for key in [k for k in _MADE if k[2] not in kept]:
+            del _MADE[key]
+
+
 def _array_key(a):
     return (np.shape(a), np.ascontiguousarray(a, dtype=float).tobytes())
 

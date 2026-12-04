@@ -83,6 +83,8 @@ def test_every_choice_moves_the_identity(section, name):
         other = QPStates('adaptive')
     if (section, name) == ('solvent', 'loop_force_fraction'):
         other = 1.0 / 3.0
+    if (section, name) == ('solvent', 'loop_density'):
+        other = 'unrelaxed'
     if (section, name) == ('properties', 'soc_two_electron'):
         other = 'amfi'
     if (section, name) == ('properties', 'soc_auxbasis'):

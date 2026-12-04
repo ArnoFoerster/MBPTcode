@@ -37,6 +37,7 @@ pytest test_docs_property_examples.py
 pytest test_duschinsky.py
 pytest test_fitted_mean_field_force.py
 pytest test_fragment_diabatic_qp_hamiltonian.py  # about 14 minutes on a workstation
+pytest test_fd_point_memory.py  # a finite difference's - point costs what its + point did
 pytest test_isdfk_scf_numerics.py
 pytest test_nondyson_df_handwritten.py
 pytest test_nondyson_otf.py

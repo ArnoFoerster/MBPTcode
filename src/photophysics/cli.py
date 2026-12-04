@@ -548,6 +548,12 @@ def add_loop_options(ap):
                          'error is LOOP_FORCE_FRACTION of the walk\'s '
                          'gradient (the first gradient of each surface and '
                          'the converged one at the tolerances above)')
+    ap.add_argument('--loop-density', default=None,
+                    choices=('relaxed', 'unrelaxed'),
+                    help='the density an excited state\'s solvation loop builds '
+                         'its charges on: relaxed dOmega/dh (the default) or the '
+                         'unrelaxed amplitude density, for energy-only stages '
+                         '(vert) alone; a walk\'s or force\'s loop refuses it')
     ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
                     help='a vertical\'s equilibrium loop in a solvent from '
                          'S0\'s charges and the other spin\'s equilibrium '
@@ -646,7 +652,7 @@ def loop_numerics_of(args):
     --loop-starts single), else nothing:
     another scheme runs no loop, and a tolerance given to it is refused."""
     given = [o for o in ('loop_tol_q', 'loop_tol_energy', 'loop_tolerance',
-                         'loop_starts')
+                         'loop_starts', 'loop_density')
              if getattr(args, o) is not None]
     if args.solvent_scheme not in SCHEME_B:
         if given:
@@ -663,7 +669,8 @@ def loop_numerics_of(args):
         'loop_force_fraction': (LOOP_FORCE_FRACTION
                                 if args.loop_tolerance == 'gradient-tied'
                                 else None),
-        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single'}}
+        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single',
+        'loop_density': getattr(args, 'loop_density', None) or 'relaxed'}}
 
 
 def scf_conv_tol_of(args):

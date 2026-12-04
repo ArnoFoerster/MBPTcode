@@ -107,6 +107,7 @@ from pyscf.dft import gen_grid
 from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB,
                                          AUX_METRIC_INDEFINITE_TOL, SINGLE_DESCENT_R_MAX,
                                          AUX_METRIC_ROOT_FLOOR, FIT_CHOLESKY_BLOCK,
+                                         ISDF_RADII_MIN_GAP, ISDF_RADII_RESOLVABILITY_REF,
                                          METRIC_ROOT_CACHE_BYTES, FIT_ROW_CHUNK_BYTES,
                                          FIT_TRANSPOSE_TILE, FRAME_TURNING_RATE_BAR,
                                          ISDF_DENSITY_RESIDUAL_TOL, ISDF_GRID_ACCURACY,
@@ -2435,6 +2436,186 @@ def flat_from_radii(radii):
                            if n in radii and len(np.atleast_1d(radii[n]))])
 
 
+def collapsed_shells(shell_radii, floor=ISDF_RADII_MIN_GAP):
+    """[(sub-shell, r_lo, r_hi)] for every pair of neighbouring radii of one
+    sub-shell closer than `floor` (relative, r_hi / r_lo - 1): shells the fit
+    cannot tell apart (ISDF_RADII_MIN_GAP says why), empty for a sound grid.
+    A gap at the floor to 1e-9 relative is at the floor (`SeparatedRadii`
+    places gaps exactly there, to round-off)."""
+    out = []
+    for name, rs in shell_radii.items():
+        r = np.sort(np.atleast_1d(np.asarray(rs, float)))
+        for lo, hi in zip(r[:-1], r[1:]):
+            if hi < lo * (1.0 + floor) * (1.0 - 1e-9):
+                out.append((name, float(lo), float(hi)))
+    return out
+
+
+class ResolvabilityWarp:
+    """The coordinate t(ln r) in which `SeparatedRadii` keeps its floor:
+    dt/d ln r = min(1, sqrt(a(r) / ISDF_RADII_RESOLVABILITY_REF)), a(r) the
+    pair coefficient of ISDF_RADII_MIN_GAP (1 - c = a delta^2 for two points
+    on one ray at r and r(1 + delta)), measured on the isolated atom `atom`
+    with its fit set `auxatom` over [r_lo, r_hi] Bohr. A gap of
+    ln(1 + floor) in t is the floor where shells resolve as well as valence
+    shells and proportionally wider where they resolve worse (near the
+    nucleus, in a diffuse tail), never narrower. Identity where a >= ref.
+
+    a is measured at `n` log-spaced radii at delta = 1e-2 (the quadratic
+    regime: 1e-3 and 1e-2 agree to 3 % on carbon), log-interpolated
+    monotonically (PCHIP) and integrated; `fwd`, `inv` and `dinv` are PCHIP
+    maps of the integral and its inverse, so `inv` is smooth and its
+    derivative is the one `SeparatedRadii.chain` uses."""
+
+    DELTA = 1e-2
+
+    def __init__(self, atom, auxatom, r_lo, r_hi, n=61, numerics=None):
+        from scipy.interpolate import PchipInterpolator
+        x = np.linspace(np.log(r_lo), np.log(r_hi), n)
+        r = np.exp(x)
+        ray = np.array([1.0, 0.0, 0.0])
+        pts = np.concatenate([np.outer(r, ray), np.outer(r * (1 + self.DELTA), ray)])
+        D = np.asarray(build_D_F(atom, auxatom, pts, numerics=numerics)[0])
+        a_, b_ = D[:n], D[n:]
+        c = np.einsum('ij,ij->i', a_, b_) / (np.linalg.norm(a_, axis=1)
+                                             * np.linalg.norm(b_, axis=1))
+        a = np.maximum(1.0 - c, 1e-300) / self.DELTA ** 2
+        self.a = dict(zip(map(float, r), map(float, a)))
+        log_s = PchipInterpolator(x, np.minimum(
+            0.0, 0.5 * np.log(a / ISDF_RADII_RESOLVABILITY_REF)))
+        xf = np.linspace(x[0], x[-1], 20 * (n - 1) + 1)
+        sf = np.exp(log_s(xf))
+        tf = np.concatenate([[0.0], np.cumsum(0.5 * (sf[1:] + sf[:-1]) * np.diff(xf))])
+        tf = tf + x[0]              # t(ln r_lo) = ln r_lo
+        self._fwd = PchipInterpolator(xf, tf)
+        self._inv = PchipInterpolator(tf, xf)
+        self._dinv = self._inv.derivative()
+        self.x_lo, self.x_hi = float(x[0]), float(x[-1])
+
+    def _check(self, x):
+        if np.any(np.asarray(x) < self.x_lo - 1e-12) or np.any(np.asarray(x) > self.x_hi + 1e-12):
+            raise ValueError('a radius outside the range the warp was measured on')
+
+    def fwd(self, lnr):
+        self._check(lnr)
+        return self._fwd(lnr)
+
+    def inv(self, t):
+        return self._inv(t)
+
+    def dinv(self, t):
+        return self._dinv(t)
+
+
+class SeparatedRadii:
+    """The radii search's variables: per sub-shell, sorted radii in
+    [r_min, r_max] with neighbouring radii at least a factor 1 + floor apart,
+    as an unconstrained vector, so no descent can reach a collapsed grid.
+
+    For a sub-shell of n radii, with t = ln r (or `warp`'s t(ln r),
+    `ResolvabilityWarp`), L = t(r_max) - t(r_min), g = ln(1 + floor) and the
+    slack S = L - (n - 1) g shared out by a softmax over n + 1 bins (the last
+    one fixed at weight exp(0), the headroom under r_max):
+
+        t_j = t(r_min) + j g + S sum_{k <= j} p_k,   p = softmax(w, 0).
+
+    Every vector decodes to a grid inside the box with every gap >= floor in
+    t, so >= floor in r where the warp is the identity and wider where it is
+    not; `encode` maps a grid back (radii sorted, clipped into the box, gaps
+    below the floor widened), `chain` turns dF/d ln r into dF/dw.
+    """
+
+    #: bound on |w|: keeps exp(w) finite; exp(-40) of the slack is 0 to
+    #: double precision, so the bound is never what sets a radius
+    W_BOUND = 40.0
+
+    def __init__(self, shell_counts, r_min, r_max, floor=ISDF_RADII_MIN_GAP, warp=None):
+        self.counts = {n: int(shell_counts.get(n, 0)) for n in SHELL_ORDER
+                       if int(shell_counts.get(n, 0))}
+        self.warp = warp
+        self.lo = float(self._t(np.log(r_min)))
+        self.L = float(self._t(np.log(r_max))) - self.lo
+        self.g = np.log1p(floor)
+        for name, n in self.counts.items():
+            if (n - 1) * self.g >= self.L:
+                raise ValueError(
+                    f'{n} {name} radii cannot be {floor:g} apart (relative'
+                    + (', resolvability-weighted' if warp is not None else '')
+                    + f') in [{r_min:g}, {r_max:g}] Bohr: widen the box or ask '
+                    f'for fewer radii')
+        self.size = sum(self.counts.values())
+
+    def _t(self, lnr):
+        return lnr if self.warp is None else self.warp.fwd(lnr)
+
+    def _lnr(self, t):
+        return t if self.warp is None else self.warp.inv(t)
+
+    @property
+    def bounds(self):
+        return [(-self.W_BOUND, self.W_BOUND)] * self.size
+
+    def _split(self, x):
+        out, i = {}, 0
+        for name, n in self.counts.items():
+            out[name] = np.asarray(x[i:i + n], float)
+            i += n
+        return out
+
+    def _p(self, w):
+        z = np.append(w, 0.0)
+        e = np.exp(z - z.max())
+        return e / e.sum()
+
+    def _tj(self, w):
+        n = len(w)
+        p = self._p(w)
+        S = self.L - (n - 1) * self.g
+        # never past the box's end in t by round-off
+        return np.minimum(self.lo + np.arange(n) * self.g + S * np.cumsum(p[:n]),
+                          self.lo + self.L), p, S
+
+    def decode(self, x):
+        """{sub-shell: sorted radii} of the vector `x`."""
+        return {name: np.exp(self._lnr(self._tj(w)[0]))
+                for name, w in self._split(x).items()}
+
+    def encode(self, shell_radii):
+        """The vector of `shell_radii` ({sub-shell: radii}), sorted and
+        clipped into the box, gaps below the floor widened."""
+        x = []
+        eps = 1e-12
+        lo_r, hi_r = self._lnr(self.lo), self._lnr(self.lo + self.L)
+        for name, n in self.counts.items():
+            r = np.sort(np.atleast_1d(np.asarray(shell_radii[name], float)))
+            if len(r) != n:
+                raise ValueError(f'{name}: {len(r)} radii, {n} expected')
+            S = self.L - (n - 1) * self.g
+            lr = np.clip(self._t(np.clip(np.log(r), lo_r, hi_r)) - self.lo, 0.0, self.L)
+            q = np.empty(n + 1)
+            q[0] = lr[0]
+            q[1:n] = np.diff(lr) - self.g
+            q = np.maximum(q, eps * S)
+            q[n] = max(S - q[:n].sum(), eps * S)
+            p = q / q.sum()
+            x.append(np.log(p[:n]) - np.log(p[n]))
+        return np.concatenate(x) if x else np.zeros(0)
+
+    def chain(self, x, d_lnr):
+        """dF/dx from dF/d ln r ({sub-shell: per sorted radius})."""
+        out = []
+        for name, w in self._split(x).items():
+            t, p, S = self._tj(w)
+            gl = np.asarray(d_lnr[name], float)
+            if self.warp is not None:
+                gl = gl * self.warp.dinv(t)          # dF/dt = dF/d ln r d ln r/dt
+            # d t_j / d p_k = S for k <= j: dF/dp_k = S sum_{j >= k} gl_j
+            gp = np.append(S * np.cumsum(gl[::-1])[::-1], 0.0)
+            gz = p * (gp - p @ gp)          # softmax Jacobian
+            out.append(gz[:len(w)])
+        return np.concatenate(out) if out else np.zeros(0)
+
+
 #: Radial shapes for the multi-start search, as (lo, hi, curvature) triples.
 #: The objective is multi-modal and start diversity is what helps. One descent
 #: per shape, carbon/cc-pVDZ at 148 counts, the first six:
@@ -2682,7 +2863,8 @@ def _radii_settings(counts, r_min, r_max, l_max_second, regularization,
     """
     out = ({'n_start': int(n_start), 'origin': bool(origin)}
            if (n_start != 1 or origin) else {})
-    return {**out,
+    return {**out, 'min_gap': ISDF_RADII_MIN_GAP,
+            'resolvability_ref': ISDF_RADII_RESOLVABILITY_REF,
             'counts': sorted((counts or {}).items()), 'r_min': r_min,
             'r_max': r_max, 'l_max_second': l_max_second,
             'regularization': regularization, 'maxiter': maxiter, 'seed': seed,
@@ -2827,10 +3009,15 @@ def optimize_atomic_radii(element, basis, auxbasis, counts=None,
                  spin=gto.charge(element) % 2)
     auxatom = df.addons.make_auxmol(atom, auxbasis=element_auxbasis(element, basis, auxbasis))
 
-    decode = lambda x: radii_from_flat(
-        np.clip(x, np.log(r_min), np.log(r_max)), counts)
-    bounds = [(np.log(r_min), np.log(r_max))] * sum(counts.values())
-    starts = [flat_from_radii(start_radii(counts, r_min, r_max, k))
+    # sorted radii at least ISDF_RADII_MIN_GAP apart, wider where shells
+    # resolve worse: a collapsed grid is out of reach (`SeparatedRadii`,
+    # `ResolvabilityWarp`)
+    space = SeparatedRadii(counts, r_min, r_max,
+                           warp=ResolvabilityWarp(atom, auxatom, r_min, r_max,
+                                                  numerics=numerics))
+    decode = space.decode
+    bounds = space.bounds
+    starts = [space.encode(start_radii(counts, r_min, r_max, k))
               for k in range(max(1, n_start))]
 
     def objective(x):
