@@ -24,9 +24,18 @@ runs at the ambient count, which keeps a workstation's records bitwise
 (tests/test_blas_single_threaded.py). The library is not asked: every BLAS
 the wrap can limit is limited, as on the ranks.
 
+Each case runs in a fresh Python process whose BLAS pool is created at
+BLAS_WRAP_MIN_THREADS (the thread variables set before numpy loads), so the
+test only ever lowers a pool from its load-time size, as the wraps do. Raised
+above that size through threadpoolctl (a tier runner loads BLAS at two
+threads), the pthreads OpenBLAS bundled with numpy 1.26 crashes on its next
+threaded GEMM (pyscf's cholesky_eri, signal 11).
+
 FAILS without the wraps: each of the four ran its kernel at the pool's count.
 """
+import json
 import os
+import subprocess
 import sys
 import types
 
@@ -43,9 +52,14 @@ from src.Base.utils.parallel.threads import blas_threads
 
 threadpoolctl = pytest.importorskip('threadpoolctl')
 
+#: the thread variables a BLAS or OpenMP runtime reads when it loads
+THREAD_VARIABLES = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+                    'MKL_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
+                    'NUMEXPR_NUM_THREADS')
+CHILD_TIMEOUT_S = 600
 
-@pytest.fixture
-def h2o():
+
+def _h2o():
     return gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587',
                  basis='sto-3g', verbose=0)
 
@@ -54,31 +68,6 @@ def _make_scf(mol):
     mf = scf.RHF(mol).density_fit(auxbasis='weigend')
     mf.conv_tol, mf.conv_tol_grad = 1e-11, 1e-9
     return mf
-
-
-@pytest.fixture
-def kernel_counts(monkeypatch):
-    """Every pyscf SCF kernel call records the BLAS count it ran at."""
-    seen = []
-    original = hf.SCF.kernel
-
-    def recording(self, *a, **k):
-        seen.append(blas_threads())
-        return original(self, *a, **k)
-
-    monkeypatch.setattr(hf.SCF, 'kernel', recording)
-    return seen
-
-
-def _pool_at(count):
-    """The BLAS pool at `count` for the block, or a skip where the linked
-    library cannot be set to it."""
-    limits = threadpoolctl.threadpool_limits(limits=count, user_api='blas')
-    threads._controller(refresh=True)
-    if blas_threads() != count:
-        limits.restore_original_limits()
-        pytest.skip(f'the linked BLAS cannot be set to {count} threads')
-    return limits
 
 
 def _converged(mol):
@@ -115,33 +104,69 @@ PATHS = {'distributed_df world of one': lambda mol, tmp, seen: _converged(mol),
          'held_in_span': lambda mol, tmp, seen: _held_in_span(mol, seen)}
 
 
+def _child(path, count, tmp_path):
+    """In the fresh process: the pool lowered to `count` from its load-time
+    BLAS_WRAP_MIN_THREADS, `path` run with every SCF kernel call recording
+    the BLAS count it ran at; one JSON line out."""
+    seen = []
+    original = hf.SCF.kernel
+
+    def recording(self, *a, **k):
+        seen.append(blas_threads())
+        return original(self, *a, **k)
+
+    hf.SCF.kernel = recording
+    threads._controller(refresh=True)
+    loaded = blas_threads()
+    if loaded != BLAS_WRAP_MIN_THREADS:
+        return {'skip': f'the linked BLAS loaded at {loaded} threads, not '
+                        f'{BLAS_WRAP_MIN_THREADS}'}
+    limits = threadpoolctl.threadpool_limits(limits=count, user_api='blas')
+    threads._controller(refresh=True)
+    try:
+        if blas_threads() != count:
+            return {'skip': f'the linked BLAS cannot be set to {count} threads'}
+        PATHS[path](_h2o(), tmp_path, seen)
+        return {'kernel_counts': seen, 'after': blas_threads()}
+    finally:
+        limits.restore_original_limits()
+
+
+def _in_fresh_process(path, count, tmp_path):
+    """`_child` in a new interpreter whose BLAS and OpenMP pools are created
+    at BLAS_WRAP_MIN_THREADS; its result, or a skip it asked for."""
+    env = dict(os.environ, **{v: str(BLAS_WRAP_MIN_THREADS)
+                              for v in THREAD_VARIABLES})
+    run = subprocess.run([sys.executable, os.path.abspath(__file__), '--child',
+                          path, str(count), str(tmp_path)],
+                         env=env, capture_output=True, text=True,
+                         timeout=CHILD_TIMEOUT_S)
+    assert run.returncode == 0, (run.returncode, run.stderr[-3000:])
+    out = json.loads(run.stdout.strip().splitlines()[-1])
+    if 'skip' in out:
+        pytest.skip(out['skip'])
+    return out
+
+
 @pytest.mark.parametrize('path', sorted(PATHS))
-def test_the_single_rank_scf_runs_at_one_blas_thread(path, h2o, kernel_counts,
-                                                     tmp_path):
+def test_the_single_rank_scf_runs_at_one_blas_thread(path, tmp_path):
     """At the threshold count the kernel sees one BLAS thread, and the pool
     is back at the count after."""
-    limits = _pool_at(BLAS_WRAP_MIN_THREADS)
-    try:
-        PATHS[path](h2o, tmp_path, kernel_counts)
-        after = blas_threads()
-    finally:
-        limits.restore_original_limits()
-    assert kernel_counts and set(kernel_counts) == {1}, kernel_counts
-    assert after == BLAS_WRAP_MIN_THREADS
+    out = _in_fresh_process(path, BLAS_WRAP_MIN_THREADS, tmp_path)
+    assert out['kernel_counts'] and set(out['kernel_counts']) == {1}, out
+    assert out['after'] == BLAS_WRAP_MIN_THREADS
 
 
 @pytest.mark.parametrize('path', sorted(PATHS))
-def test_below_the_threshold_the_kernel_keeps_the_pool(path, h2o, kernel_counts,
-                                                       tmp_path):
+def test_below_the_threshold_the_kernel_keeps_the_pool(path, tmp_path):
     """Below BLAS_WRAP_MIN_THREADS nothing is limited."""
     count = BLAS_WRAP_MIN_THREADS - 1
-    limits = _pool_at(count)
-    try:
-        PATHS[path](h2o, tmp_path, kernel_counts)
-    finally:
-        limits.restore_original_limits()
-    assert kernel_counts and set(kernel_counts) == {count}, kernel_counts
+    out = _in_fresh_process(path, count, tmp_path)
+    assert out['kernel_counts'] and set(out['kernel_counts']) == {count}, out
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--child']:
+        print(json.dumps(_child(sys.argv[2], int(sys.argv[3]), sys.argv[4])))
+        sys.exit(0)
     sys.exit(pytest.main([__file__, '-q']))

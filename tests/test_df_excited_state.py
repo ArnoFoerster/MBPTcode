@@ -18,8 +18,10 @@ Gates:
     frequency; 'imagfrequency' on the separable factors is still refused;
   * the identity names the density-fitted factorization and its chi0 mode,
     so the two modes and the separable chain are three surfaces; a surface
-    written and read back (`to_record`, `from_record`) gives the same energy
-    bit for bit;
+    written and read back (`to_record`, `from_record`) has the same chi0
+    mode and, its SCF solved again, the same total energy to SAME_SURFACE_BAR
+    (two solves agree to rounding, not bitwise), while the other chi0 mode,
+    a real difference, lies beyond that bar;
   * the separable chain on the same mean field (G1) is within 2e-5 Ha of the
     time-grid surface's Omega, the ISDF fit's error on this state.
 """
@@ -37,6 +39,10 @@ from tests.molecules import WATER
 from tests.test_df_factorization import FORMALDEHYDE, STEP, molecule
 
 BAR = 2e-6
+#: A surface read back from its record solves its SCF again (conv_tol 1e-12,
+#: conv_tol_grad 1e-10): two solves agree to rounding (4e-12 Ha seen at 16
+#: threads), not bitwise, and to far less than any change of the surface.
+SAME_SURFACE_BAR = 1e-10
 QP = {'hamiltonian': True, 'switch': tuple(QP_SWITCH),
       'outside_scissor': 'curve'}
 
@@ -107,7 +113,13 @@ def test_identity_names_the_realization_and_a_record_reads_back():
     e0 = tau.total_energy(mol)
     back = DFExcitedStateChain.from_record(tau.to_record(), mol, factory)
     assert back.factorization.chi0 == 'time_grid'
-    assert back.total_energy(mol) == e0
+    # the read-back SCF is a second solve: the same surface to rounding, and
+    # the other chi0 mode, a real difference of the surface, beyond the bar
+    e_back, e_freq = back.total_energy(mol), freq.total_energy(mol)
+    print(f'\nread back {e_back - e0:+.2e} Ha, frequency chi0 '
+          f'{e_freq - e0:+.2e} Ha')
+    assert abs(e_back - e0) < SAME_SURFACE_BAR
+    assert abs(e_freq - e0) > SAME_SURFACE_BAR
     om_df, om_isdf = tau.excitation(mol), isdf.excitation(mol)
     print(f'\nOmega DF (time grid) {om_df:.8f}, ISDF G1 {om_isdf:.8f}: '
           f'{om_isdf - om_df:+.2e} Ha')
