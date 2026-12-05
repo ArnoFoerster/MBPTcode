@@ -205,6 +205,21 @@ class ReferenceMeanField:
             return held_in_span(mf, basis,
                                 getattr(self.mf0, 'span', None) or {})
 
+    def release_displaced(self):
+        """Drop what this chain holds of geometries other than its reference:
+        the mean fields of the last geometries evaluated (`mean_field`) and
+        their |F_ia|. A walk asks a geometry again and keeps them; a finite
+        difference never does, and calls this between its points, so each
+        point is built beside the reference alone and none carries the last
+        one's SCF with its factors. A geometry asked again afterwards is
+        solved again."""
+        self._mean_fields.clear()
+        self._mean_fields.put(self.mol0, self.mf0)
+        self._scf_residuals = [(mf, r) for mf, r in self._scf_residuals
+                               if mf is self.mf0]
+        # an abandoned mean field is a reference cycle (`mean_field`)
+        gc.collect()
+
     def residual_of(self, mf):
         """max |F_ia| of `mf` (`check_scf_quality`), measured once per mean
         field."""

@@ -130,6 +130,7 @@ pytest test_followed_root_after_rejection.py
 pytest test_fock_packed_reduce.py
 pytest test_force_after_density.py
 pytest test_fragment_checkpoint_ranks.py
+pytest test_partition_checkpoint_gauge.py
 script test_frame_sign_convention.py
 pytest test_frequency_rows_serial_shaped.py
 pytest test_frozen_factorization.py
@@ -212,6 +213,8 @@ pytest test_t1_walk_from_r0.py
 pytest test_vert_root_symmetry.py
 pytest test_progress_lines.py
 pytest test_solvation_loop_stall.py
+pytest test_solvation_loop_state_failed.py
+pytest test_solvation_loop_settled.py
 pytest test_tied_loop_floor.py
 pytest test_solvation_carry_by_site.py
 pytest test_walk_budget_descending.py
@@ -486,7 +489,12 @@ pytest test_walk_failures_propagate.py
 pytest test_solvation_refusals.py
 pytest test_solvation_loop_starts.py
 pytest test_solvation_loop_refreeze.py
+pytest test_vertical_neq_surface.py
+pytest test_vertical_followed_root.py
+pytest test_loop_density_contested_qp.py
 pytest test_vert_properties_rebuilt.py
+pytest test_vert_properties_broken_eq.py
+pytest test_loop_density_unrelaxed.py
 pytest test_end_point_not_evaluated.py
 pytest test_vert_derivatives_withheld.py
 # Placed by the 60 s rule on recorded wall times on a cluster node: under 60 s (test_cphf_residual 3.4 s on a workstation; test_archive_radii and test_ee_adc_state_specific are placed above)
@@ -643,6 +651,7 @@ pytest test_dense_df_ground_row.py
 pytest test_casida_imaginary_root.py
 pytest test_lapack_safe_eigh.py
 pytest test_stored_warm_start.py
+pytest test_store_s0_minimum.py
 pytest test_isdf_radii_search.py
 pytest test_realization_recipe.py
 pytest test_semicanonical_mean_field_jk.py
@@ -657,3 +666,4 @@ pytest test_fov_mode_dyson.py
 pytest test_space_time_subspace.py
 pytest test_orbital_tangents.py
 pytest test_rpa_boson_density_tangent.py
+pytest test_imaginary_mode_count.py

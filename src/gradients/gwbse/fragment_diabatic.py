@@ -96,6 +96,11 @@ class BSEFragmentMethod:
     def refreeze(self, mol, mf=None):
         return BSEFragmentMethod(self.chain.refreeze(mol, mf=mf))
 
+    def release_displaced(self):
+        """Drop what the chain holds of geometries other than its reference
+        (`FactorChain.release_displaced`)."""
+        self.chain.release_displaced()
+
 
 def refuse_diagonal_near_degeneracies(chain):
     """Raise ValueError if the chain's frozen set holds a near-degenerate

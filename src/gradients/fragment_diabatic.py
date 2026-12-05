@@ -86,6 +86,9 @@ method, and all it reads:
                                         nuclear gradient (a diabat surface)
     refreeze(mol, mf=None)              the method refrozen at another
                                         reference
+    release_displaced()                 drops what it holds of geometries
+                                        other than its reference (a finite
+                                        difference, between its points)
 
 and its `SinglesResponse`:
 

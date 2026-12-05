@@ -937,9 +937,13 @@ def _absorption(args, rec, R, X, kind, mS0, make_field, make_state, loop_kw,
         t = time.time()
         eq_q = {} if eq_q is None else eq_q
         other = eq_q.get(_partner(kind))
+        # under --loop-starts multi the state's walk may start from this
+        # vertical's equilibrium charges: its loops then run to the tolerances
+        multi = getattr(args, 'loop_starts', 'single') == 'multi'
         r = vertical(make_field, make_state, kind, mS0, loop_kw,
                      starts=None if other is None else {'partner': other},
-                     partner=_partner(kind) if args.method == 'adc2' else None)
+                     partner=_partner(kind) if args.method == 'adc2' else None,
+                     settle=not multi)
         eq = r['loops']['eq_state']
         eq_q[kind] = eq.q
         if getattr(eq, 'start', 'default') != 'default':

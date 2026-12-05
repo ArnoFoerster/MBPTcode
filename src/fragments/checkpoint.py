@@ -15,9 +15,21 @@ dense limit, the fragment labels of every orbital and, for the guard and the
 resolvent, Omega_0, the margin and a digest of the diabat vectors they were
 computed from. It also holds a FINGERPRINT of the arrays the discrete key
 cannot name: the operator's orbital energies (quasiparticle energies for
-GW-BSE), the local orbital rotations projected on fixed random vectors, and the
-operator's action on a fixed random block at FRAGMENT_CHECKPOINT_PROBE_ROWS
-fixed rows.
+GW-BSE), the partition's working orbitals over the mean field's orbitals
+(`partition.FragmentCanonical.mo_vectors`) projected on fixed random vectors,
+and the operator's action on a fixed random block at
+FRAGMENT_CHECKPOINT_PROBE_ROWS fixed rows.
+
+WHICH BASIS. Every saved array (block eigenvectors, the guard's diabats in the
+key's digest, the resolvent) is in that working basis, and the fingerprint
+names the basis, not the local orbitals. The localization fixes each
+fragment's subspace and leaves the orbitals inside it to a rotation the
+rounding chooses (another thread count, BLAS or node gives another one); the
+working basis is the Fock eigenbasis inside each fragment with a fixed sign,
+the same for every such rotation, so a file restores across them. Where a
+fragment has a degenerate pair of zeroth-order energies the basis inside that
+pair follows the local orbitals, the fingerprint moves with it, and the file
+misses: never restored into another basis.
 A different geometry, basis, mean field, kernel route, localization or screening
 moves the fingerprint far above FRAGMENT_CHECKPOINT_MATCH_TOL (a 5e-4 Bohr step
 moves it by ~1e-4); the same problem rerun on another node moves it by at most
@@ -47,7 +59,8 @@ import numpy as np
 from src.Base.numerics import constants
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, lockstep
 
-VERSION = 1
+#: 2: fingerprint and arrays in the signed working basis (1: local rotations)
+VERSION = 2
 
 _SOLVER_CONSTANTS = ('FRAGMENT_DAVIDSON_EXTRA_ROOTS',
                      'FRAGMENT_DAVIDSON_MAX_CYCLE', 'FRAGMENT_CG_MAX_ITER',
@@ -80,10 +93,11 @@ class PartitionCheckpoint:
         self.tag = json.dumps(tag, sort_keys=True, default=str)
         self.key = self.fingerprint = None
 
-    def bind(self, operator, orbitals, eps_qp, sites, ct, settings):
+    def bind(self, operator, orbitals, eps_qp, sites, ct, settings, work):
         """Fix the key and the fingerprint of this build (a collective: the
         operator acts once on the probe block). `settings`: the build's
-        `tol`, `margin` and `dense_max`, recorded in the key as given."""
+        `tol`, `margin` and `dense_max`, recorded in the key as given; `work`:
+        the build's working basis (`partition.FragmentCanonical`)."""
         probe_rng = np.random.default_rng(
             constants.FRAGMENT_CHECKPOINT_PROBE_SEED)
         dim = operator.dim
@@ -96,7 +110,8 @@ class PartitionCheckpoint:
         proj_v = probe_rng.standard_normal(orbitals.u_vir.shape[1])
         self.fingerprint = dict(
             eps_qp=np.asarray(eps_qp, float),
-            u_occ=orbitals.u_occ @ proj_o, u_vir=orbitals.u_vir @ proj_v,
+            work_occ=work.mo_vectors()[0] @ proj_o,
+            work_vir=work.mo_vectors()[1] @ proj_v,
             probe=y[rows])
         self.key = dict(
             version=VERSION, tag=self.tag, tda=bool(operator.tda),

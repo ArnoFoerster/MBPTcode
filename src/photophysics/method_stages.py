@@ -130,7 +130,7 @@ from src.properties.vibronic import displace_along_mode
 from src.photophysics.minimum import (SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY, GroundModes,
                                       StateMinimum, withheld_at_r0)
 from src.photophysics.store import commit as store_commit
-from src.Base.utils.record_compat import stamp_unless
+from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.record_io import record_hash
 from src.photophysics.records import StageRefused, log
 from src.photophysics.walks import (checked_minimum, progress_writer, restart_from,
@@ -139,7 +139,7 @@ from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import relaxation_fields, relaxation_flags
 from src.properties.hessian import surface_hessian, translation_residual
 from src.properties.optimize import relax, resolved_conv, saddle_test
-from src.properties.vibronic import normal_modes
+from src.properties.vibronic import imaginary_modes, normal_modes
 
 #: The stages in the order they run.
 STAGE_ORDER = ('s0', 'hess', 'vert', 's1', 't1', 'hess_s1', 'hess_t1', 'vib', 'rate')
@@ -337,7 +337,10 @@ class MethodRun:
                                        else asdict(self.rate_model))}}
         # a stage's own records (<stage>_walked, <stage>_progress) carry its stamp
         walk = stage if stage in own else stage.rsplit('_', 1)[0]
-        return dict(base, stage=walk, **own.get(walk, {}))
+        # every stage after s0 is computed from the S0 minimum the store holds
+        # (record_compat.S0_MINIMUM): a record of another minimum is refused
+        after = {} if walk == 's0' else {'s0_minimum': S0_MINIMUM}
+        return dict(base, stage=walk, **own.get(walk, {}), **after)
 
     def default_stages(self):
         """The stages a run takes when none are named."""
@@ -501,7 +504,7 @@ def ground_modes(run):
         flags['hess_ground_mismatch'] = msg
     hess = np.asarray(hess, float)
     omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
-    n_imag = int((omega < 0).sum())
+    n_imag = int(imaginary_modes(omega).size)
     saddle = saddle_test(hess, mol.atom_coords())
     record = {'hess': hess, 'omega': omega, 'modes': modes, 'masses': masses,
               'route': run.hessian, 'translation': translation_residual(hess),
@@ -523,7 +526,7 @@ def _hessian_record(mol, hess, info, flags):
             'coords_bohr': np.asarray(mol.atom_coords(), float),
             'translation': translation_residual(hess), 'info': info,
             'saddle': saddle_test(hess, mol.atom_coords()), 'numerical_flags': flags,
-            'imaginary': int((omega < 0).sum())}
+            'imaginary': int(imaginary_modes(omega).size)}
 
 
 def excited_hessian(run, stage):
@@ -672,8 +675,9 @@ def _triplets_above(run, mol, r, t_label):
     for k in (1, 2):
         if k >= run.n_states:
             break
+        # only its energy is taken: it stops once its G has settled
         res = sl.equilibrate(run.plugin.make_state('triplet', run.n_states, root=k)(mol, field),
-                             field, slow=slow, q0=q0, **run.loop_kw)
+                             field, slow=slow, q0=q0, settle=True, **run.loop_kw)
         name = f'T{k + 1}'
         out[name] = {'root': k + 1, 'G_neq': float(res.energy),
                      'vertical_eV': (res.energy - reference) * HARTREE_TO_EV,
@@ -898,8 +902,8 @@ def rates(run):
             {'S0': records['s0']['coords_bohr'], 'S1': held['S1']['coords_bohr'],
              'T1': held['T1']['coords_bohr']},
             f'{run.plugin.name} central differences of its forces',
-            {k: record_hash(run.stamp(n)) for k, n in (('S0', 'hess'), ('S1', 'hess_s1'),
-                                                        ('T1', 'hess_t1'))})
+            {k: record_hash(run.store.resolved(run.stamp(n)))
+             for k, n in (('S0', 'hess'), ('S1', 'hess_s1'), ('T1', 'hess_t1'))})
     minima = [StateMinimum(**records[n]['minimum']) for n in ('vert', 's1', 't1')]
     if run.rate_model is None:
         table = rate_models.tadf_rate_table(

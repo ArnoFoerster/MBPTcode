@@ -94,14 +94,15 @@ from src.Base.factorization.separable_ri import (UnrepresentedOrbitals,
                                                  resolve_isdf_grid, runtime_atomic_radii,
                                                  subshells, fit_test_set_layout,
                                                  MetricEigensystems)
-from src.Base.factorization.separable_ri import require_grid
+from src.Base.factorization.separable_ri import content_key, require_grid
 from src.Base.factorization.ao_product_fit import (ao_product_fit,
                                                    ao_product_fit_rows,
                                                    grown_pivot_count,
                                                    level_pivot_floor,
                                                    pivot_count, pivoted_points,
                                                    pivots_grown,
-                                                   refused_on_parent)
+                                                   refused_on_parent,
+                                                   release_geometries)
 from src.Base.step_failed import StepFailed
 from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
@@ -488,6 +489,17 @@ class FrozenFactorization:
         self._rows_cache = weakref.WeakKeyDictionary()
         self._kept = 0
         self._open_growth()
+
+    def release_displaced(self, mol0, mf0):
+        """Drop the fits and sliced rows of every geometry but `mol0`'s
+        (`mf0`'s rows). Both caches are weak on their molecule or mean field,
+        but a molecule can outlive its point (the conventions' last view
+        holds it), and with it its fit."""
+        ref = content_key(mol0)
+        for mol in [m for m in self._fit_cache.keys() if content_key(m) != ref]:
+            self._fit_cache.pop(mol, None)
+        for mf in [m for m in self._rows_cache.keys() if m is not mf0]:
+            self._rows_cache.pop(mf, None)
 
     def _open_growth(self):
         """No factors served yet (`served`), no larger count asked of the
@@ -1061,6 +1073,21 @@ class FactorChain(ReferenceMeanField):
             hit = self._environment_cache.put(
                 mol, self.environment.for_geometry(mol))
         return hit
+
+    def release_displaced(self):
+        """`ReferenceMeanField.release_displaced`, and the rest this chain and
+        the process hold per geometry, but the reference's: its environment
+        (`environment_at`), the factorization's fits and sliced rows
+        (`FrozenFactorization.release_displaced`) and `ao_product_fit`'s
+        pivots and fits. What stays is bounded and keyed by content, not by
+        geometry: the metric eigensystems (METRIC_ROOT_CACHE_BYTES)."""
+        held = self._environment_cache.get(self.mol0)
+        self._environment_cache.clear()
+        if held is not None:
+            self._environment_cache.put(self.mol0, held)
+        self.factorization.release_displaced(self.mol0, self.mf0)
+        release_geometries((self.mol0,))
+        super().release_displaced()
 
     def auxmol(self, mol):
         """The auxiliary molecule of the frozen auxiliary basis at `mol`."""

@@ -477,7 +477,7 @@ class DeclaredChain:
         loop = {k: getattr(SolventNumerics(), k)
                 for k in ('loop_tol_q', 'loop_tol_energy', 'loop_max_cycle',
                           'loop_force_fraction', 'loop_multi_start',
-                          'loop_start_spread')}
+                          'loop_start_spread', 'loop_density')}
         #: The chain's Numerics (class docstring).
         self.numerics = (n if all(getattr(n.solvent, k) == v
                                   for k, v in loop.items()) else

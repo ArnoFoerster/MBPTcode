@@ -409,12 +409,13 @@ def add_numerics(ap):
                      help='the broadening of those elements; omitted is '
                           'QP_OFFDIAGONAL_ETA (0.1 eV)')
     num.add_argument('--outside-scissor', default=TADF_OUTSIDE_SCISSOR)
-    num.add_argument('--qp-curve-core', type=float, default=None,
+    num.add_argument('--qp-curve-core', type=curve_core_arg, default=None,
                      metavar='HA',
                      help='with --outside-scissor curve, an orbital below this '
                           'energy (Ha) is a core level and no knot of the '
-                          'outside curve; omitted keeps every probe (the walk '
-                          'recipe sets OUTSIDE_CURVE_CORE_HA, -2 Ha)')
+                          'outside curve; omitted is OUTSIDE_CURVE_CORE_HA '
+                          "(-2 Ha) with the curve; 'none' keeps every probe "
+                          'a knot')
     num.add_argument('--qp-beyond-reach', default=None,
                      choices=QP_BEYOND_REACH_MODES,
                      help='where a member of the quasiparticle set the pole '
@@ -548,6 +549,12 @@ def add_loop_options(ap):
                          'error is LOOP_FORCE_FRACTION of the walk\'s '
                          'gradient (the first gradient of each surface and '
                          'the converged one at the tolerances above)')
+    ap.add_argument('--loop-density', default=None,
+                    choices=('relaxed', 'unrelaxed'),
+                    help='the density an excited state\'s solvation loop builds '
+                         'its charges on: relaxed dOmega/dh (the default) or the '
+                         'unrelaxed amplitude density, for energy-only stages '
+                         '(vert) alone; a walk\'s or force\'s loop refuses it')
     ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
                     help='a vertical\'s equilibrium loop in a solvent from '
                          'S0\'s charges and the other spin\'s equilibrium '
@@ -646,7 +653,7 @@ def loop_numerics_of(args):
     --loop-starts single), else nothing:
     another scheme runs no loop, and a tolerance given to it is refused."""
     given = [o for o in ('loop_tol_q', 'loop_tol_energy', 'loop_tolerance',
-                         'loop_starts')
+                         'loop_starts', 'loop_density')
              if getattr(args, o) is not None]
     if args.solvent_scheme not in SCHEME_B:
         if given:
@@ -663,7 +670,8 @@ def loop_numerics_of(args):
         'loop_force_fraction': (LOOP_FORCE_FRACTION
                                 if args.loop_tolerance == 'gradient-tied'
                                 else None),
-        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single'}}
+        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single',
+        'loop_density': getattr(args, 'loop_density', None) or 'relaxed'}}
 
 
 def scf_conv_tol_of(args):
@@ -739,6 +747,21 @@ def isdf_numerics_of(args):
     if args.pivot_points is not None:
         isdf['pivot_points'] = args.pivot_points
     return isdf
+
+
+def curve_core_arg(text):
+    """--qp-curve-core's value: an orbital energy (Ha) below zero, or 'none'
+    (every probe a knot of the outside curve)."""
+    if text.lower() == 'none':
+        return 'none'
+    try:
+        core = float(text)
+    except ValueError:
+        core = None
+    if core is None or not core < 0.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: an orbital energy (Ha) below zero, or 'none'")
+    return core
 
 
 def span_option(text):

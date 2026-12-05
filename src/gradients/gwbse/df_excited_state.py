@@ -77,6 +77,13 @@ class DFExcitedStateChain(ExcitedStateChain):
             held = self._df_factors[key]
         return held[1]
 
+    def release_displaced(self):
+        """`FactorChain.release_displaced`, and the factor held of a mean
+        field other than the reference's (`df_factors_at`)."""
+        self._df_factors = {k: v for k, v in self._df_factors.items()
+                            if v[0] is self.mf0}
+        super().release_displaced()
+
     def factors_for(self, mol, mf):
         """(handle, None, eps, mu, auxmol, None, None, None): the density-
         fitted factor as the passes read it, in `factors_for`'s shape."""

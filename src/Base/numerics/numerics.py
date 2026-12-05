@@ -67,6 +67,7 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          ISDF_FIT_PAIR_TOL, ISDF_FIT_REGULARIZATION,
                                          ISDF_DEFAULT_TEST_SET, ISDF_TEST_SETS,
                                          NUCLEAR_FD_STEP,
+                                         OUTSIDE_CURVE_CORE_HA,
                                          OUTSIDE_SCISSOR_MODES,
                                          QP_BEYOND_REACH_MODES,
                                          QP_DEGENERACY_TOL, QP_OFFDIAGONAL_CUT,
@@ -362,6 +363,11 @@ def qp_scheme_name(qp):
     return 'D (diagonal)'
 
 
+#: QPNumerics.curve_core omitted: decided from outside_scissor at construction
+#: (OUTSIDE_CURVE_CORE_HA with the curve, None with the tiers).
+CURVE_CORE_UNSET = 'unset'
+
+
 @dataclass(frozen=True)
 class QPNumerics:
     """Which quasiparticle energies are solved explicitly and how the rest
@@ -401,8 +407,12 @@ class QPNumerics:
     curve_core: an orbital energy (Ha), or None: with outside_scissor
         'curve', an orbital below it is a core level and no knot of the
         outside curve (a core level from a continuation route is not
-        reliable data); it still carries the curve. None (the default)
-        keeps every probe; the walk recipe sets OUTSIDE_CURVE_CORE_HA.
+        reliable data); it still carries the curve. Omitted, it is
+        OUTSIDE_CURVE_CORE_HA with the curve and None with the tiers, decided
+        here once from outside_scissor. None (or 'none') keeps every probe a
+        knot; a record that names none reads None (`record_compat`). Pass it
+        with outside_scissor when replacing that: a replace keeps the value
+        decided for the old scissor.
     hamiltonian: solve the set's near-degenerate groups as one
         quasiparticle Hamiltonian each.
     offdiagonal: None, True (the window QP_OFFDIAGONAL_CUT, 20 eV), or an
@@ -458,7 +468,7 @@ class QPNumerics:
     scissor: Optional[str] = None
     outside_scissor: str = 'tiers'
     beyond_reach: str = 'explicit'
-    curve_core: Optional[float] = None
+    curve_core: Optional[float] = CURVE_CORE_UNSET
     hamiltonian: bool = True
     offdiagonal: Optional[float] = None
     offdiagonal_eta: float = QP_OFFDIAGONAL_ETA
@@ -532,6 +542,17 @@ class QPNumerics:
                                  f'None; got '
                                  f'{self.offdiagonal!r}')
             object.__setattr__(self, 'offdiagonal', float(self.offdiagonal))
+        if isinstance(self.curve_core, str):
+            if self.curve_core == CURVE_CORE_UNSET:
+                core = (OUTSIDE_CURVE_CORE_HA if self.outside_scissor == 'curve'
+                        else None)
+            elif self.curve_core.lower() == 'none':
+                core = None
+            else:
+                raise ValueError(f"qp curve_core is an orbital energy (Ha) "
+                                 f"below zero, or None ('none'); got "
+                                 f"{self.curve_core!r}")
+            object.__setattr__(self, 'curve_core', core)
         if self.curve_core is not None:
             if not float(self.curve_core) < 0.0:
                 raise ValueError(f'qp curve_core is an orbital energy (Ha) '
@@ -626,6 +647,11 @@ class BSENumerics:
                              f'{DAVIDSON_PRECONDITIONERS}')
 
 
+#: SolventNumerics.loop_density: the density a loop's excited state builds
+#: its charges on.
+LOOP_DENSITIES = ('relaxed', 'unrelaxed')
+
+
 @dataclass(frozen=True)
 class SolventNumerics:
     """How a continuum is computed: the cavity's scale and discretization,
@@ -642,7 +668,13 @@ class SolventNumerics:
     every start its caller has (the default charges and another state's
     converged ones, `solvation_loop.equilibrate_starts`) and keeps the lowest
     converged G; converged loops whose G spread more than loop_start_spread
-    (Ha) are warned about and flagged."""
+    (Ha) are warned about and flagged. loop_density: the density an excited
+    state's loop builds its charges on, 'relaxed' (dOmega/dh, the default) or
+    'unrelaxed' (the Casida amplitude density, no orbital relaxation and so
+    none through the quasiparticle equation); G is then not stationary in the
+    charges, so 'unrelaxed' serves energy-only loops (a vertical's) and is
+    refused by name for a loop whose force or charges seed a walk
+    (`solvation_loop.equilibrate`, `GWBSEState.force`)."""
     cavity_scale: Optional[float] = None
     discretization: Optional[object] = None
     reaction_field: Optional[object] = None
@@ -653,8 +685,12 @@ class SolventNumerics:
     loop_force_fraction: Optional[float] = None
     loop_multi_start: bool = False
     loop_start_spread: float = LOOP_START_SPREAD
+    loop_density: str = 'relaxed'
 
     def __post_init__(self):
+        if self.loop_density not in LOOP_DENSITIES:
+            raise ValueError(f'loop_density={self.loop_density!r}: one of '
+                             f'{LOOP_DENSITIES}')
         f = self.loop_force_fraction
         if f is not None and not 0.0 < f < 1.0:
             raise ValueError(f'loop_force_fraction={f}: a fraction of the gradient '

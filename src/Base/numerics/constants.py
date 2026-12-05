@@ -2011,6 +2011,14 @@ ISDF_EXCHANGE_OFFSET_WARN = 2e-3
 # state 0.4%; its collapsed one +1000%.
 ISDF_EXCHANGE_OVERSHOOT_REFUSE = 0.05
 
+# The working set of the guard's density-fitted exchange
+# (`isdf_exchange_guard.df_exchange_trace`): one block of three-index
+# integrals (aux rows x nao x nao), GB. The guard needs tr(D K_DF) alone, which
+# it builds from the occupied block (naux, nocc_r, nocc) a rank holds, so the
+# dense (naux, nao, nao) tensor pyscf's DF K stores (21.7 GB at 902 AOs,
+# 178 GB at 1818) is never formed.
+EXCHANGE_GUARD_BLOCK_GB = 1.0
+
 # The second guard signal, on every ISDF-K SCF the guard sees: the largest population
 # of the density in an overlap eigenvector direction whose eigenvalue is below
 # ISDF_NULL_OVERLAP_CUT (s_u u^T D u, at most 2 for a closed shell). Measured on
@@ -2773,6 +2781,33 @@ ISDF_FIT_PAIR_TOL = 1e-6
 # grid, and compare.
 ISDF_FIT_REGULARIZATION = 4e-7
 
+# The smallest relative gap r_hi / r_lo - 1 between two radii of one Lebedev
+# sub-shell of an atomic ISDF grid (`separable_ri.collapsed_shells`; the radii
+# search cannot go below it, `separable_ri.SeparatedRadii`). Two such shells
+# put their points on the same rays; their balanced test rows (unit diagonal
+# in the fit's Gram matrix) have cosine c with 1 - c = a delta^2, so the pair's
+# difference direction has Gram eigenvalue 1 - c. Measured on isolated atoms
+# (def2-tzvpp C and H, aug-cc-pvtz Cl): a = 1-2 in the valence region,
+# 4e-3..1e-2 at r = 0.05 Bohr and in hydrogen's tail at 10 Bohr. At
+# delta = 0.03 every valence pair sits well above the Tikhonov shift
+# ISDF_FIT_REGULARIZATION (4e-7); below about 1e-3 the shift decides the pair,
+# i.e. the two shells are one shell with its points counted twice or three
+# times. A search on free log radii returns such shells: of the 875 rows of
+# the shipped table, 133 have a gap below 1e-4 (carbon def2-tzvpp/-ri
+# 40,25,15,5 has three A1 shells within 7e-4 Bohr of 2.2857 Bohr).
+ISDF_RADII_MIN_GAP = 0.03
+
+# The search's floor follows resolvability, never below ISDF_RADII_MIN_GAP
+# (`separable_ri.ResolvabilityWarp`): neighbouring radii are at least
+# ln(1 + ISDF_RADII_MIN_GAP) apart in t, dt/d ln r = min(1, sqrt(a(r) / ref))
+# with a(r) the pair coefficient above, measured on the atom. With ref = 1 the
+# floor is 3 % where a >= 1 (the valence region) and widens where shells
+# resolve worse: carbon def2-tzvpp/-ri gets 28 % at 0.05 Bohr (a = 9.6e-3),
+# 3.9 % at 0.2 Bohr and 11 % at 10 Bohr, so every pair keeps 1 - c >= ~9e-4.
+# Under a uniform 3 % floor the search packs about 15 carbon A1 shells below
+# 0.2 Bohr at the floor, pairs with 1 - c ~ 1e-5: near-duplicate shells.
+ISDF_RADII_RESOLVABILITY_REF = 1.0
+
 # Geometries whose evaluation a surface retains (`gradients.evaluation`): the
 # mean field, the forward pass, the roots and, once asked, the force. A walk
 # holds its accepted geometry and the trial step beside it, and every later
@@ -3120,6 +3155,19 @@ RATE_PROMOTING_MODES_SHOWN = 3
 # A larger one, or two, is not a minimum and refuses the file.
 HESSIAN_SOFT_IMAGINARY_MAX_CM = 50.0
 
+# A normal mode is imaginary (`vibronic.imaginary_modes`) when its eigenvalue
+# of the projected, mass-weighted Hessian, omega |omega|, lies below
+# -IMAGINARY_MODE_ZERO_REL times the largest eigenvalue's modulus. A smaller
+# one is a numerical zero: an internal motion with no restoring force at all
+# (a planar molecule's out-of-plane motion under stretching springs alone),
+# whose sign the eigensolver's rounding picks: formaldehyde under the tests'
+# spring Hessian has it at -1.2e-16 of the largest eigenvalue (-5.7e-5 cm^-1,
+# its internal curvature +2.6e-16 Ha/Bohr^2). The bar treats |omega| below
+# 1e-4 of the highest frequency (0.5 cm^-1 under a 5100 cm^-1 mode) as zero,
+# far under the noise of a finite-difference Hessian, whose soft modes stay
+# imaginary and refused.
+IMAGINARY_MODE_ZERO_REL = 1e-8
+
 # meV: how far the zero-point difference ZPE(S1) - ZPE(T1) of time-dependent
 # DFT Hessians at their own minima lay from GW-BSE's on DMABN, whose T1 low
 # modes disagree between the two; stated with every rate on such T1 modes.
@@ -3366,6 +3414,44 @@ LOOP_TIED_Q_FLOOR = 5e-5
 # density, whose error is linear in the roots' residual, so a looser solve
 # leaves the charges moving above loop_tol_q with G long converged.
 LOOP_SOLVER_TOL_FRACTION = 0.1
+# A solvation loop whose largest charge change grows on two consecutive cycles
+# above this (e) diverges under DIIS: it goes on with damped steps at once
+# (`solvation_loop.loop_diverging`). Nitropyridine N-oxide's S2 in water
+# (cc-pVTZ, GW-BSE) went 2.8e-4 -> 4.7e-4 -> 9.2e-4 under DIIS before its
+# state broke (an imaginary Casida root); on 170 converged loops of the same
+# solvation set and an emitter's walk, consecutive rises occur only below
+# 2e-6 (noise and soft directions), which this leaves alone.
+SOLVATION_LOOP_DIVERGENCE_Q = 1e-5
+# Hartree: the first cycles of a vertical's two loops of one state, its
+# equilibrium loop from S0's equilibrium charges and its non-equilibrium loop
+# (whose first cycle stands in the same charges), on the same surface agree to
+# the SCF's noise (para-nitroaniline S2 in water: 8e-11); a non-equilibrium
+# loop that starts on a surface the equilibrium loop rebuilt in the state's own
+# charges started 1.05e-2 lower. Above this the vertical warns
+# (`solvation_loop.vertical_energies`).
+VERTICAL_LOOPS_START_AGREE = 1e-6
+# The share of the followed exciton (sum of X^2 + Y^2 over an orbital's row or
+# column) at which a contested quasiparticle -- its branch flipped or lost at
+# the geometry -- makes the relaxed density of a solvation loop's state rest on
+# it (`gwbse.state_model.contested_density`): benzene-TCNE's bright CT state in
+# water (cc-pVDZ, G0W0-BSE) built its charges on QP 49/50 (Z 0.61, the largest
+# weight on another root) and dropped 0.94 eV in one cycle.
+LOOP_DENSITY_CONTESTED_QP_WEIGHT = 0.01
+# A solvation loop whose energy alone is taken (the vertical energies') and
+# whose G has settled stops there: |dG| below
+# max(loop_tol_energy, LOOP_SETTLED_SCF_FACTOR x the SCF's conv_tol) on two
+# consecutive cycles and max|dq| below LOOP_SETTLED_Q_FACTOR x loop_tol_q; a
+# loop whose force or density is taken runs to its tolerances.
+# G is stationary in the charges, so their last decade moves it at second
+# order; at loop_tol_q 1e-9 the state's own SCF (conv_tol 1e-10) leaves G
+# jittering by 1-3e-10 Ha and max|dq| creeping at 1-5e-9 for up to ten more
+# cycles. On 113 GW-BSE equilibrium loops of the Duchemin-Jacquemin-Blase
+# solvation set (acrolein, nitropyridine N-oxide, para-nitroaniline in water
+# and benzene, cc-pVDZ and cc-pVTZ) the rule ends 40 loops 1-11 cycles sooner
+# (111 of 720 cycles) with G at most 1.3e-10 Ha from the loop run to the
+# tolerances.
+LOOP_SETTLED_SCF_FACTOR = 3.0
+LOOP_SETTLED_Q_FACTOR = 10.0
 # Largest distance (Bohr) of an atom of an external Hessian file's geometry
 # from R0 (`photophysics.stages.ground_modes`): the file prints its
 # coordinates to 1e-6 Bohr

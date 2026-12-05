@@ -44,8 +44,10 @@ import pathlib
 import pickle
 import platform
 
+import numpy as np
+
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
-from src.Base.utils.record_compat import retired_dropped
+from src.Base.utils.record_compat import S0_MINIMUM, retired_dropped, s0_minimum_absent
 from src.Base.utils.record_io import git_commit, read_record, record_hash, write_record
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root, n_ranks
 from src.Base.utils.parallel.threads import blas_libraries
@@ -191,9 +193,42 @@ class Store:
                             if self.dir.is_dir() else [])
 
     # ----------------------------------------------------------- records
+    def s0_minimum(self):
+        """The identity of the S0 minimum this store holds: the hash of its s0
+        record's geometry (`coords_bohr`), what every later stage is computed
+        from; None before the s0 stage has written it."""
+        if not self.has('s0'):
+            return None
+        record = self.held('s0')['record']
+        if 'coords_bohr' not in record:
+            # an s0 record that keeps no geometry: the record itself
+            return record_hash(record)
+        return record_hash(np.asarray(record['coords_bohr'], float))
+
+    def resolved(self, stamp):
+        """`stamp` with every `s0_minimum` that names this store's S0 minimum
+        (`record_compat.S0_MINIMUM`) set to its identity (`s0_minimum`)."""
+        found = []
+
+        def walk(tree):
+            if not isinstance(tree, dict):
+                return tree
+            out = {}
+            for key, value in tree.items():
+                if key == 's0_minimum' and value == S0_MINIMUM:
+                    if not found:
+                        found.append(self.s0_minimum())
+                    out[key] = found[0]
+                else:
+                    out[key] = walk(value)
+            return out
+        return walk(stamp)
+
     def write(self, name, record, stamp):
         """`record` under `name`, stamped with `stamp` and the provenance;
         rank 0 writes, every rank waits for it."""
+        stamp = self.resolved(stamp)
+
         def act():
             write_record(self.path(name), {
                 'stamp': dict(stamp, identity=record_hash(stamp)),
@@ -209,11 +244,18 @@ class Store:
     def read(self, name, stamp):
         """The record `name` written under `stamp`; another stamp refuses."""
         held = self.held(name)
+        stamp = self.resolved(stamp)
         want = dict(stamp, identity=record_hash(stamp))
         try:
             was = stamp_as_read(held['stamp'])
         except StoreRefused as exc:
             raise StoreRefused(f'{self.path(name)}: {exc}') from exc
+        # a stamp written before stages named their S0 minimum reads as the
+        # store's own (record_compat.s0_minimum_absent)
+        bare = {k: v for k, v in was.items() if k != 'identity'}
+        filled = s0_minimum_absent(bare, stamp)
+        if filled != bare:
+            was = dict(filled, identity=record_hash(filled))
         if was != want:
             differ = sorted(k for k in set(was) | set(want)
                             if was.get(k) != want.get(k)

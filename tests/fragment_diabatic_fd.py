@@ -87,6 +87,10 @@ def _align(part, reference):
         setattr(part, name, getattr(part, name) * np.outer(s, s))
 
 
+#: what a point of `diabatic_derivative` keeps
+POINT_MATRICES = ('a_pp', 'sigma', 'dsigma')
+
+
 def diabatic_derivative(method, fragments, sites, direction, ct=None,
                         omega0=None, step=NUCLEAR_FD_STEP, scheme='lowdin',
                         reference=None, route='auto'):
@@ -102,13 +106,22 @@ def diabatic_derivative(method, fragments, sites, direction, ct=None,
     if reference is None:
         reference = diabatic_matrix(method, fragments, sites, ct, omega0,
                                     scheme=scheme, route=route)
-    plus, minus = (diabatic_matrix(method, fragments, sites, ct,
-                                   mol=displaced(mol0, s * step * direction),
-                                   scheme=scheme, reference=reference,
-                                   route=route)
-                   for s in (1.0, -1.0))
-    out = {name: (getattr(plus, name) - getattr(minus, name)) / (2.0 * step)
-           for name in ('a_pp', 'sigma', 'dsigma')}
+    # each point keeps its three matrices only: its partition (operator,
+    # orbitals) and what the method holds of its geometry go before the next
+    # point is built, so the - point costs what the + point did
+    points = []
+    for s in (1.0, -1.0):
+        part = diabatic_matrix(method, fragments, sites, ct,
+                               mol=displaced(mol0, s * step * direction),
+                               scheme=scheme, reference=reference,
+                               route=route)
+        points.append({name: np.array(getattr(part, name))
+                       for name in POINT_MATRICES})
+        del part
+        method.release_displaced()
+    plus, minus = points
+    out = {name: (plus[name] - minus[name]) / (2.0 * step)
+           for name in POINT_MATRICES}
     out['a_eff'] = out['a_pp'] + out['sigma']
     out['step'] = step
     out['labels'] = reference.labels

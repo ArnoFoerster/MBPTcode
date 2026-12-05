@@ -131,8 +131,11 @@ orbitals the refusal names are absorbed into their unit
 (`FrozenConventions.absorb`), and the next call builds a chain afresh on its
 own mean field at these nuclei with them in one group, the followed state
 handed over as `refrozen` does. Models moved here later with `at` share the
-rebuilt chain. A refusal naming no partner, or one whose absorption grows
-nothing, cannot be rebuilt.
+rebuilt chain; a vertical's non-equilibrium loop takes a surface of its own
+instead (`photophysics.state_specific.vertical`). A refusal naming no partner (a set with no
+quasiparticle-Hamiltonian groups, scheme D, takes none in), or one whose
+absorption grows nothing, is rebuilt all the same: a chain built afresh in
+that cycle's charges, with the groups carried and none added.
 
 Which chain. By default the model builds `ExcitedStateChain` on its
 Numerics. `build_chain(mol, mf, spin, state, bse_tda, environment)` builds it
@@ -159,6 +162,8 @@ ranks.
 """
 import numpy as np
 
+from src.Base.numerical_flags import flag
+from src.Base.numerics.constants import LOOP_DENSITY_CONTESTED_QP_WEIGHT
 from src.Base.numerics.numerics import numerics_of
 from src.environments.split_equilibrium import LinearResponseOnly
 from src.Base.utils.parallel.mpi_grid import lockstep
@@ -170,6 +175,7 @@ from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
+from src.gradients.evaluation import geometry_hash
 from src.gradients.surface import composed_force, followed_root
 from src.gradients.gwbse.rpa_bse_surface import drpa_state_force
 
@@ -196,6 +202,50 @@ def links_at_keys(conventions):
     return () if got is None else tuple(got())
 
 
+def contested_density(chain, mol, mf, flags):
+    """Flag 'loop_density_on_contested_qp' into `flags` (and warn) where the
+    followed state's relaxed density at `mol` rests on a contested
+    quasiparticle: an orbital whose branch the chain logged flipped or lost
+    at this geometry (`QuasiparticleSet._log_qp_branches`, the chain's
+    `qp_branch_log`) and that holds at least LOOP_DENSITY_CONTESTED_QP_WEIGHT
+    of the followed exciton (sum over its row or column of X^2 + Y^2). The
+    relaxed density dOmega/dh folds through the quasiparticle equation's
+    adjoint, so it carries Z dSigma/dh of that orbital, which is
+    ill-conditioned near a pole crossing; the loop's charges are built on
+    it. Returns the [(orbital, weight, z)] flagged."""
+    here = geometry_hash(mol)
+    log = [e for e in getattr(chain, 'qp_branch_log', None) or []
+           if e.get('geometry') == here and 'index' in e]
+    if not log:
+        return []
+    root, _, solution = chain.follower.tracked(mol, mf)
+    nocc = int(chain.nocc)
+    x = np.asarray(solution.x)[:, root]
+    y = (np.zeros_like(x) if getattr(solution, 'y', None) is None
+         else np.asarray(solution.y)[:, root])
+    w = (x ** 2 + y ** 2).reshape(nocc, -1)
+    by_occ, by_vir = w.sum(axis=1), w.sum(axis=0)
+    got = []
+    for e in log:
+        p = int(e['index'])
+        weight = float(by_occ[p] if p < nocc else by_vir[p - nocc]) \
+            if p - nocc < len(by_vir) else 0.0
+        if weight >= LOOP_DENSITY_CONTESTED_QP_WEIGHT:
+            got.append((p, weight, e.get('z')))
+    if got:
+        flag('loop_density_on_contested_qp',
+             'the relaxed density the solvation loop builds its charges on '
+             'rests on contested quasiparticles (orbital, exciton weight, '
+             'Z): ' + ', '.join(f'{p} {w:.3f} {z if z is None else round(z, 4)}'
+                                for p, w, z in got)
+             + f' (weight >= LOOP_DENSITY_CONTESTED_QP_WEIGHT '
+             f'{LOOP_DENSITY_CONTESTED_QP_WEIGHT}): their branch flipped or '
+             f'was lost here, and dOmega/dh carries their Z dSigma/dh, '
+             f'ill-conditioned near a pole crossing', RuntimeWarning,
+             into=flags)
+    return got
+
+
 class GWBSEState:
     """The reference (spin None) or one BSE root of a G0W0-BSE surface in an
     external field (module docstring).
@@ -216,7 +266,12 @@ class GWBSEState:
     rebuilt a surface with before (`refreeze_here`); ground: GROUND_STATES,
     E_0 under the state (module docstring, The ground state); ground_chain:
     the dRPA ground chain of the surface (None: built on the first call).
+    `rebuilds` counts the surfaces this model rebuilt in a loop
+    (`refreeze_here`): a model moved here before shares the chain it had.
     """
+
+    #: The surfaces this model rebuilt in a loop (`refreeze_here`).
+    rebuilds = 0
 
     def __init__(self, mol, make_scf, spin=None, state=0, bse_tda=False,
                  lr_environment=None, numerics=None, chain=None,
@@ -347,24 +402,34 @@ class GWBSEState:
         fresh._links = links_at_keys(chain.conventions)
         return fresh
 
+    def followed_index(self):
+        """The zero-based root this model's chain follows at its nuclei
+        (`surface.followed_root`: its constructor's root where it follows
+        nothing); None for the reference or before the first call."""
+        if self.spin is None or self.chain is None:
+            return None
+        return followed_root(self.chain, self.mol)
+
     def refreeze_here(self, exc):
         """The loop's answer to `exc` raised by a call at these nuclei
         (module docstring, Refreeze in the loop): None unless it is a
         `ConventionsLost` raised while this model has a chain; else {'refrozen': True,
-        'absorbed': the orbital groups the next chain takes in} with the
-        chain dropped for the next call to build afresh, or {'refrozen':
-        False, 'reason'} where nothing can be absorbed."""
+        'absorbed': the orbital groups the next chain takes in, 'grew':
+        whether this event added one} with the chain dropped for the next
+        call to build afresh. Where nothing can be absorbed -- a set with no
+        quasiparticle-Hamiltonian groups (scheme D), whose refusal names no
+        orbital to take in, or orbitals already in one group -- the chain is
+        built afresh all the same, in this cycle's charges at the same
+        nuclei, with the groups it carried and none added ('grew' False):
+        the loop's state then stands on a surface frozen in a field it has
+        reached, as the first cycle's did."""
         if self.chain is not None and isinstance(exc, PivotsShort):
             return self._grown_here(exc)
         if (self.chain is None or not isinstance(exc, ConventionsLost)
                 or exc.conventions is None):
             return None
-        if not exc.mixing or not exc.conventions.absorb(
-                exc.mixing, getattr(exc, 'links', ())):
-            return {'refrozen': False, 'reason': (
-                'the refusal names no orbital the unit mixed with'
-                if not exc.mixing else
-                'absorbing the orbitals it names grows no group')}
+        grew = bool(exc.mixing) and bool(exc.conventions.absorb(
+            exc.mixing, getattr(exc, 'links', ())))
         chain = self.chain
         following = chain.follower.following()
         if following is not None:
@@ -376,7 +441,8 @@ class GWBSEState:
         self.chain, self._owns_chain, self._first = None, True, None
         self._drop_ground_chain()
         self._last = None
-        return {'refrozen': True,
+        self.rebuilds += 1
+        return {'refrozen': True, 'grew': grew,
                 'absorbed': [[int(p) for p in g] for g in self._absorbed]}
 
     def _grown_here(self, exc):
@@ -403,6 +469,7 @@ class GWBSEState:
         self.chain, self._owns_chain, self._first = None, True, None
         self._drop_ground_chain()
         self._last = None
+        self.rebuilds += 1
         return {'refrozen': True,
                 'absorbed': [[int(p) for p in g] for g in self._absorbed],
                 'pivot_points': {'refused': int(factorization.M),
@@ -532,17 +599,37 @@ class GWBSEState:
         # the excited chain first: the ground chain reads its factorization
         e_0, d_0, info = self._ground_state(r, e)
         omega = float(lockstep(np.array([chain.excitation(self.mol, mf)]))[0])
-        drho = lockstep(chain.excitation_density(self.mol, mf, relaxed=True,
-                                                 frozen_field=True))
+        drho = lockstep(chain.excitation_density(
+            self.mol, mf, relaxed=self.loop_density == 'relaxed',
+            frozen_field=True))
         dip = dipole_change(self.mol, drho)
+        flags = list(r.info['flags'])
+        contested_density(chain, self.mol, mf, flags)
         return StateResult(e_0 + omega, d_0 + drho, dict(info, **{
             'omega': omega, 'delta_density': drho,
-            'delta_dipole': dip, 'flags': r.info['flags']}))
+            'delta_dipole': dip, 'flags': flags}))
+
+    @property
+    def loop_density(self):
+        """The density this model hands a loop: its Numerics'
+        solvent.loop_density for an excited state, 'relaxed' for the reference
+        (its SCF density is its own dE/dh)."""
+        if self.spin is None:
+            return 'relaxed'
+        solvent = getattr(getattr(self, 'numerics', None), 'solvent', None)
+        return getattr(solvent, 'loop_density', 'relaxed')
 
     def force(self, h, e):
         """(F, info) in the fixed charges (module docstring): the reference's
         force (`mean_field_force`) on the mean field this call handed the chain
-        (`HFState.force` would converge it once more), plus dOmega/dR."""
+        (`HFState.force` would converge it once more), plus dOmega/dR.
+        Refused under solvent.loop_density 'unrelaxed': the loop's G is then
+        not stationary in the charges, and this force assumes it is."""
+        if self.loop_density != 'relaxed':
+            raise ValueError(
+                f"solvent.loop_density={self.loop_density!r}: a force on a loop "
+                'built on the unrelaxed density is not dG/dR (G is not stationary '
+                "in the charges); 'unrelaxed' serves energy-only loops alone")
         r = self(h, e)
         if self.ground == 'rpa' and self.spin is not None:
             # E_0 + Omega in the charges held, as one Lagrangian where it is

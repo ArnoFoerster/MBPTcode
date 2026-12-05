@@ -26,6 +26,9 @@ would have written the same run.
                                 `without_retired`
       stamp_unless              a field stamped only away from the value its
                                 absence means (STAGE_STAMP_ABSENT)
+      S0_MINIMUM, s0_minimum_absent
+                                the S0 minimum a stage was computed from; a
+                                held stamp without it read as the store's own
     the frozen factorization (`factor_chain.FrozenFactorization.from_record`)
       FACTORIZATION_ABSENT
     the solvated driver's record (`solvated._start_record`)
@@ -87,6 +90,7 @@ IDENTITY_AT_DEFAULT_OMITTED = (('isdf', 'test_set'), ('isdf', 'pivot_points'),
                                ('solvent', 'loop_force_fraction'),
                                ('solvent', 'loop_multi_start'),
                                ('solvent', 'loop_start_spread'),
+                               ('solvent', 'loop_density'),
                                ('scf', 'test_set'), ('scf', 'pivot_points'),
                                ('qp', 'offdiagonal'), ('qp', 'offdiagonal_eta'),
                                ('qp', 'beyond_reach'),
@@ -147,12 +151,14 @@ def numerics_sections_as_read(record, sections):
 #: solvent_scheme: not scheme B (the environment tells gas and scheme A
 #: apart); an scf section's own fit (test_set, pivot_points): undeclared;
 #: vert_derivatives: the vertical stage withholds R0's derivatives (a vert
-#: record from before the policy holds them, which no rate reads).
+#: record from before the policy holds them, which no rate reads);
+#: loop_density: the scheme-B loop's relaxed density (SolventNumerics).
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
                       'ground_state': None, 't1_start': 's1',
                       'realization': 'isdf', 'hold_point_group': False,
-                      't1_far_start': None, 'vert_derivatives': False}
+                      't1_far_start': None, 'vert_derivatives': False,
+                      'loop_density': 'relaxed'}
 
 
 def stamp_unless(stamp, name, value):
@@ -163,6 +169,32 @@ def stamp_unless(stamp, name, value):
     else:
         stamp[name] = value
     return stamp
+
+
+#: The value a stage's stamp holds under `s0_minimum` where the stage is a
+#: function of the S0 minimum (the Hessian, the vertical, every walk from it,
+#: and every stage that reads those): the store resolves it to the identity of
+#: its own s0 record's geometry when it writes and reads
+#: (`store.Store.s0_minimum`), so a record computed from another minimum than
+#: the store holds is refused.
+S0_MINIMUM = 'the S0 minimum this store holds'
+
+
+def s0_minimum_absent(held, wanted):
+    """`held` (a stamp tree as it was written) with `s0_minimum` set to the
+    value `wanted` holds wherever `wanted` has it and `held` lacks it: a stamp
+    written before the field existed is read as the S0 minimum the store
+    holds, so no store refuses a record it read before; only a record that
+    names another minimum is refused."""
+    if not isinstance(held, dict) or not isinstance(wanted, dict):
+        return held
+    out = dict(held)
+    for key, value in wanted.items():
+        if key == 's0_minimum' and key not in out:
+            out[key] = value
+        elif key in out:
+            out[key] = s0_minimum_absent(out[key], value)
+    return out
 
 
 def retired_dropped(tree):

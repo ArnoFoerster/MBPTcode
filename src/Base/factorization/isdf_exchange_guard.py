@@ -31,16 +31,19 @@ past ISDF_NULL_POPULATION_FLOOR: a wrong state, not inaccurate numerics.
 import time
 
 import numpy as np
+import scipy.linalg
 from pyscf import df
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (ISDF_EXCHANGE_OFFSET_WARN,
+from src.Base.numerics.constants import (EXCHANGE_GUARD_BLOCK_GB,
+                                         ISDF_EXCHANGE_OFFSET_WARN,
                                          ISDF_EXCHANGE_OVERSHOOT_REFUSE,
                                          ISDF_NULL_OVERLAP_CUT,
                                          ISDF_NULL_POPULATION_FLOOR,
                                          ISDF_NULL_POPULATION_GROWTH)
 from src.Base.step_failed import StepFailed
-from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
+from src.Base.utils.parallel.mpi_grid import (current_comm, lockstep,
+                                              ordered_sum, partition)
 
 
 class ISDFExchangeOffset(RuntimeWarning):
@@ -62,11 +65,81 @@ def isdf_exchange(mf):
     return w if isinstance(w, ISDFJK) else None
 
 
+def df_exchange_trace(mol, auxbasis, dm, omega=None,
+                      block_gb=EXCHANGE_GUARD_BLOCK_GB, comm=None):
+    """tr(D K_DF[D]) of the symmetric density `dm`, K density-fitted on
+    `auxbasis` (erf-attenuated by `omega` where given), without the dense
+    (naux, nao, nao) tensor pyscf's DF K stores.
+
+    With dm = sum_a s_a u_a u_a^T (its eigenvectors of nonzero eigenvalue),
+    tr(D K[D]) = sum_ab s_a s_b (ab|ab)_DF = sum_ab s_a s_b |L^-1 (P|ab)|^2,
+    V = L L^T the auxiliary metric. The integrals come in blocks of
+    auxiliary shells of at most `block_gb` (rows x nao x nao), each
+    transformed at once to (P|ab) for this rank's a (`partition` over
+    `comm`'s ranks) and every b, so a rank holds one block, its
+    (naux, nocc_r, nocc) slab and the metric; the orbitals' sums are added
+    in orbital order (`ordered_sum`): every rank holds the same bits, and
+    another rank count differs by round-off alone (a rank's column block
+    sets the BLAS blocking).
+    The same quantity as pyscf's DF K to round-off: the metric's
+    Cholesky factor, else (a metric it refuses) its eigenvectors above
+    pyscf's linear-dependence cut."""
+    comm = current_comm() if comm is None else comm
+    rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
+    dm = np.asarray(dm, float)
+    s, u = np.linalg.eigh(0.5 * (dm + dm.T))
+    keep = np.abs(s) > 1e-12 * max(np.abs(s).max(), 1e-300)
+    s, u = s[keep], np.ascontiguousarray(u[:, keep])
+    mine = np.asarray(list(partition(len(s), rank, size)), dtype=int)
+    auxmol = df.addons.make_auxmol(mol, auxbasis)
+    nao, naux = mol.nao_nr(), auxmol.nao_nr()
+    om = 0.0 if omega is None else float(omega)
+    with mol.with_range_coulomb(om), auxmol.with_range_coulomb(om):
+        V = auxmol.intor('int2c2e', aosym='s1')
+        # Fortran order, so the metric's solve overwrites it in place
+        T = np.empty((naux, len(mine) * len(s)), order='F')
+        rows = max(1, int(block_gb * 1e9 / (8.0 * nao * nao)))
+        aux_loc = auxmol.ao_loc_nr()
+        k0 = 0
+        while k0 < auxmol.nbas and len(mine):
+            k1 = k0 + 1
+            while (k1 < auxmol.nbas
+                   and aux_loc[k1 + 1] - aux_loc[k0] <= rows):
+                k1 += 1
+            p0, p1 = aux_loc[k0], aux_loc[k1]
+            ints = df.incore.aux_e2(
+                mol, auxmol, 'int3c2e', aosym='s1',
+                shls_slice=(0, mol.nbas, 0, mol.nbas, k0, k1))
+            ints = ints.reshape(nao, nao, p1 - p0)
+            half = np.einsum('ma,mnP->anP', u[:, mine], ints, optimize=True)
+            ints = None
+            T[p0:p1] = np.einsum('anP,nb->Pab', half, u,
+                                 optimize=True).reshape(p1 - p0, -1)
+            half = None
+            k0 = k1
+    try:
+        low = scipy.linalg.cholesky(V, lower=True)
+        X = scipy.linalg.solve_triangular(low, T, lower=True,
+                                          overwrite_b=True)
+    except np.linalg.LinAlgError:
+        w, Z = scipy.linalg.eigh(V)
+        good = w > df.incore.LINEAR_DEP_THR
+        X = (Z[:, good] / np.sqrt(w[good])).T @ T
+    T = None
+    # each orbital a's sum over P and b, added in a's order at any rank count
+    cols = np.einsum('Pc,Pc->c', X, X).reshape(len(mine), len(s))
+    X = None
+    parts = [(int(a), np.array([s[a] * float(cols[i] @ s)]))
+             for i, a in enumerate(mine)]
+    return float(ordered_sum(parts, comm if size > 1 else None,
+                             shape=(1,))[0])
+
+
 def exchange_offset(mf, dm, reference=None):
     """{'dE_x', 'trDK_isdf', 'trDK_df', 'seconds', 'ranks', 'df_on'}:
     E_x(ISDF-K) - E_x(DF) of the closed-shell density `dm` (Ha), K
     density-fitted on the set the ISDF handle fits its exchange on
-    (`ISDFJK.fit_auxbasis`; `reference`: a
+    (`ISDFJK.fit_auxbasis`, by `df_exchange_trace`; `reference`: a
     pyscf DF object to use instead), with the hybrid and long-range exchange
     fractions of `mf`'s functional (all of it, unscreened, for Hartree-Fock,
     which has no functional; none for a pure functional, whose record is
@@ -74,9 +147,11 @@ def exchange_offset(mf, dm, reference=None):
 
     Under ranks (a mean field `distributed_mean_field` converged over them)
     the ISDF K is the distributed SCF's own, every rank taking part
-    (`distributed_fock`), and the density-fitted K is built on rank 0 alone,
-    whose record every rank then holds (`lockstep`): one decision on every
-    rank."""
+    (`distributed_fock`), and the density-fitted trace is divided over
+    them too (`df_exchange_trace`), the record then locked to rank 0's
+    (`lockstep`): one decision on every rank. Neither forms the dense
+    three-index tensor: a rank holds one block of integrals and its share
+    of the occupied block (naux, nocc_r, nocc)."""
     t0 = time.perf_counter()
     w = isdf_exchange(mf)
     mol = mf.mol
@@ -92,9 +167,6 @@ def exchange_offset(mf, dm, reference=None):
     else:
         def isdf_k(dm, om):
             return w.get_jk(dm, hermi=1, with_j=False, omega=om)[1]
-    if reference is None and root:
-        reference = df.DF(mol, auxbasis=w.fit_auxbasis)
-        reference.max_memory = getattr(mf, 'max_memory', reference.max_memory)
     if hasattr(mf, 'xc'):
         omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc,
                                                              spin=mol.spin)
@@ -106,16 +178,22 @@ def exchange_offset(mf, dm, reference=None):
         if weight == 0:
             continue
         t_isdf = float(np.einsum('ij,ji->', dm, isdf_k(dm, om)))
-        t_df = 0.0
-        if root:
-            k_df = reference.get_jk(dm, hermi=1, with_j=False, omega=om)[1]
-            t_df = float(np.einsum('ij,ji->', dm, k_df))
+        if reference is not None:
+            t_df = 0.0
+            if root:
+                k_df = reference.get_jk(dm, hermi=1, with_j=False,
+                                        omega=om)[1]
+                t_df = float(np.einsum('ij,ji->', dm, k_df))
+        else:
+            t_df = df_exchange_trace(mol, w.fit_auxbasis, dm, omega=om,
+                                     comm=comm if ranks > 1 else None)
         out['trDK_isdf'] += t_isdf
         out['trDK_df'] += t_df
         out['dE_x'] += -0.25 * weight * (t_isdf - t_df)
     out['seconds'] = time.perf_counter() - t0
     out['ranks'] = ranks
-    out['df_on'] = 'rank 0' if ranks > 1 else 'serial'
+    out['df_on'] = ('serial' if ranks == 1 else
+                    'rank 0' if reference is not None else 'every rank')
     return lockstep(out) if ranks > 1 else out
 
 

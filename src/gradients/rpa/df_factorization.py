@@ -219,6 +219,11 @@ class DFFactorization:
             raise ValueError(f'chi0={chi0!r}: one of {CHI0_MODES}')
         self.basis, self.auxbasis, self.chi0 = basis, auxbasis, chi0
 
+    def release_displaced(self, mol0, mf0):
+        """Nothing to drop: the density-fitted factors are formed per mean
+        field and held by the chain (`FrozenFactorization.release_displaced`
+        is the separable one's)."""
+
     @classmethod
     def of(cls, mol, numerics, chi0='frequency'):
         isdf = numerics.isdf

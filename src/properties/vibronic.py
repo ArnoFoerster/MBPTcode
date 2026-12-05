@@ -16,7 +16,8 @@ downfolded active-space root.
 import numpy as np
 
 from src.Base.geometry.body_frame import centred, kabsch_rotation
-from src.Base.numerics.constants import AMU_TO_ME, HARTREE_TO_CM, HARTREE_TO_EV
+from src.Base.numerics.constants import (AMU_TO_ME, HARTREE_TO_CM, HARTREE_TO_EV,
+                                         IMAGINARY_MODE_ZERO_REL)
 from src.Base.declaration import PhysicsMismatch
 from src.Base.geometry.geometry import molecule_at
 from src.environments.pcm_derivatives import require_pyscf_pcm_hessian_fits
@@ -81,6 +82,18 @@ def normal_modes(mf, mol=None, hess=None, project=True, isotope_avg=True):
     omega = np.sign(ev[keep]) * np.sqrt(np.abs(ev[keep]))
     order = np.argsort(omega)
     return omega[order], vec[:, keep][:, order], masses, h
+
+
+def imaginary_modes(omega):
+    """Indices of the imaginary modes among `normal_modes`' omega (Hartree,
+    imaginary negative): those whose eigenvalue omega |omega| lies below
+    -IMAGINARY_MODE_ZERO_REL times the largest |omega|^2. A smaller negative
+    one is a numerical zero of the Hessian, not a saddle."""
+    omega = np.asarray(omega, float)
+    if omega.size == 0:
+        return np.zeros(0, dtype=int)
+    ev = omega * np.abs(omega)
+    return np.flatnonzero(ev < -IMAGINARY_MODE_ZERO_REL * np.abs(ev).max())
 
 
 def huang_rhys_from_gradient(grad, omega, modes, masses):

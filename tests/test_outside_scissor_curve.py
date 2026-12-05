@@ -504,3 +504,53 @@ def test_a_core_level_is_no_knot():
     assert min(k[0] for k in curve.knots) > -2.0
     every = fit_outside_curve(eps, 'occupied', 4, -0.02, (0, 1, 2, 3), ac, z)
     assert min(k[0] for k in every.knots) == pytest.approx(-10.0)
+
+
+def test_the_curve_takes_the_core_cut_unless_told_otherwise():
+    """Omitted, curve_core is OUTSIDE_CURVE_CORE_HA with the curve and None
+    with the tiers; None or 'none' keeps every probe; a value is kept."""
+    assert Numerics(qp={'outside_scissor': 'curve'}).qp.curve_core == OUTSIDE_CURVE_CORE_HA
+    assert Numerics(qp={'outside_scissor': 'tiers'}).qp.curve_core is None
+    assert Numerics().qp.curve_core is None
+    for none in (None, 'none', 'None'):
+        assert Numerics(qp={'outside_scissor': 'curve',
+                            'curve_core': none}).qp.curve_core is None
+    assert Numerics(qp={'outside_scissor': 'curve',
+                        'curve_core': -3.0}).qp.curve_core == -3.0
+    with pytest.raises(ValueError, match='curve_core'):
+        Numerics(qp={'outside_scissor': 'curve', 'curve_core': 'core'})
+
+
+#: An occupied curve whose core probes swung it across the gap: (eps, Delta)
+#: eV of its probes, the window edge last (its own shift), PNA/water at
+#: cc-pVTZ, BSE@G0W0@PBE0. The two C 1s probes 1.1 eV apart read corrections
+#: 15.6 eV apart, one of them a continuation's bad root, and the N 1s probe
+#: between them and O 1s has Z outside (0, 1], so no knot holds the spline
+#: there: it read Delta +638 eV at N 1s, a quasiparticle above the edge.
+CORE_SWING = ((-523.906, -25.0), (-391.443, None), (-279.789, -10.828),
+              (-278.675, -26.4), (-34.551, -1.477), (-29.813, -1.523),
+              (-25.781, -1.352), (-24.41, -1.186), (-21.707, -1.409),
+              (-17.68, -2.206), (-16.338, -1.275), (-14.567, -1.616),
+              (-12.486, -1.895), (-11.542, -1.572), (-9.94, -2.071))
+
+
+def test_core_probes_cannot_swing_the_curve_across_the_gap():
+    """With every probe a knot the curve puts N 1s above the window edge and
+    is refused; with the core cut (the default with the curve) no core level
+    is a knot and every member stays below the edge."""
+    eps = np.array([e for e, _ in CORE_SWING]) / HARTREE_TO_EV
+    anchor = len(eps) - 1
+    shift = CORE_SWING[anchor][1] / HARTREE_TO_EV
+    members = tuple(range(anchor))
+    ac = {p: (0.0 if d is None else d / HARTREE_TO_EV)
+          for p, (_, d) in enumerate(CORE_SWING[:anchor])}
+    z = {p: (1.5 if d is None else 0.8)
+         for p, (_, d) in enumerate(CORE_SWING[:anchor])}
+    with pytest.raises(CurveCrossesGap):
+        fit_outside_curve(eps, 'occupied', anchor, shift, members, ac, z)
+    core = Numerics(qp={'outside_scissor': 'curve'}).qp.curve_core
+    curve = fit_outside_curve(eps, 'occupied', anchor, shift, members, ac, z,
+                              core=core)
+    assert min(k[0] for k in curve.knots) > core
+    delta, _ = curve(eps[list(members)])
+    assert np.all(eps[list(members)] + delta < eps[anchor] + shift)

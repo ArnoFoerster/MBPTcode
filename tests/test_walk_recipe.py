@@ -130,6 +130,7 @@ def test_the_recipe_sets_the_refreeze_and_nothing_else_does():
     (('--outside-scissor', 'tiers'), '--outside-scissor tiers'),
     (('--qp-beyond-reach', 'explicit'), '--qp-beyond-reach explicit'),
     (('--qp-curve-core', '-3.0'), '--qp-curve-core -3.0'),
+    (('--qp-curve-core', 'none'), '--qp-curve-core none'),
     (('--refreeze', '0'), '--refreeze 0'),
 ])
 def test_a_conflicting_option_is_refused_by_name(given, named):
@@ -156,7 +157,10 @@ def test_the_opt_out_takes_every_option_as_given():
     assert d.recipe == 'none'
     assert d.numerics.qp.beyond_reach == 'explicit'
     assert d.qp_states.kind == 'adaptive'
-    assert d.numerics.qp.curve_core is None
+    # the outside curve takes the core cut unless told otherwise
+    assert d.numerics.qp.outside_scissor == 'curve'
+    assert d.numerics.qp.curve_core == OUTSIDE_CURVE_CORE_HA
+    assert declared(argv('--qp-curve-core', 'none')).numerics.qp.curve_core is None
     # no scheme asked for: the default one, A_sw
     assert d.numerics.qp.hamiltonian is True
     assert tuple(d.numerics.qp.switch) == tuple(QP_SWITCH)
