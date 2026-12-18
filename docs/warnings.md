@@ -42,6 +42,9 @@ inside it, on any thread or MPI rank, into one list of
   `low.numerical_flags`, and `build_effective_hamiltonian` returns those
   together with its own in `numerical_flags` of the `DownfoldedHamiltonian`
   it returns.
+- the BSE(2) driver `second_order_bse` and its quasiparticle sequences
+  `qp_sequence`: their result's `numerical_flags` (the sequence's own are also
+  in `res['qp']['numerical_flags']`).
 
 A flag raised outside all of these, by a solver called on its own, is
 warned about and nothing more.
@@ -92,6 +95,10 @@ warned about and nothing more.
 | sum-over-poles self-energy (`GW.sum_over_poles.sigma_sop` with `check=True`) | omega sweeps a pole the compression excludes, or the pole model is resonant there; the value is returned | `RuntimeWarning` | named flags `'sop_compression_excluded'`, `'sop_resonant'`; `out['compression_excluded']`, `out['resonant']` |
 | imaginary-axis grids: the IR basis fit on Matsubara points, the minimax time-frequency transform | the fit is conditioned above its warning bar, or the transform's fit error is above its bar; the fit is used | `RuntimeWarning` | named flags `'matsubara_fit_ill_conditioned'` (also `IRBasis.last_fit`), `'minimax_fit_short'` |
 | the second-order linear-response kernel | a ladder denominator changes sign (energies not measured from the chemical potential) | `RuntimeWarning` | named flag `'ladder_denominator_sign_change'` |
+| BSE(2) dynamical correction (`BSE.second_order_bse.dynamical_correction`) | the renormalization zeta = 1/(1 - slope) of a root is not positive | `RuntimeWarning` | named flag `'second_order_bse_zeta_nonpositive'`; the root's row is returned |
+| BSE(2) quasiparticle sequences (`BSE.second_order_qp.quasiparticle_cycle`) | an orbital has no root of positive weight in AMS's one scan window; it keeps its HF energy, as AMS keeps it | `RuntimeWarning` | named flag `'qp_sequence_no_root'`; Z is NaN in the cycle's record |
+| BSE(2) quasiparticle sequences (`BSE.second_order_qp.quasiparticle_cycle`) | the root kept for an orbital has Z <= 0.5: no quasiparticle, kept as AMS keeps it | `RuntimeWarning` | named flag `'qp_sequence_low_weight'`; the root is kept |
+| BSE(2) quasiparticle sequences (`BSE.second_order_qp.quasiparticle_cycle`) | the root kept for an orbital has Z > 1: AMS's rule keeps the largest weight, one above 1 included | `RuntimeWarning` | named flag `'qp_sequence_weight_above_one'`; the root is kept |
 | MPn density matrix with `allow_rank_truncation=True` | amplitudes computed without their rank-5/6 ladder rungs | `UserWarning` | named flag `'mpn_rank_truncated'` |
 | unrestricted reference diagnostics (`pyscf_interface`; raised by `calc_qp_energy` and by the downfolding's `run_low_level`) | the UHF reference is spin-contaminated, or internally unstable. Computed and warned once per converged mean field; a later calculation on the same mean field gets the flags without a second warning | `RuntimeWarning` | named flags `'uhf_spin_contaminated'`, `'uhf_reference_unstable'`; `mf.reference_diagnostics` |
 | periodic G0W0 (`pbc_self_energy.qp_energy_g0w0`) | the root kept has Z outside (z_min, 1] | `RuntimeWarning` | named flag `'z_outside'`; `quasiparticle` False |

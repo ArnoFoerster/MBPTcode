@@ -132,10 +132,11 @@ src/SingleReference/
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA
                                correlation energies, the Casida problem in
                                a grid subspace of space-time vectors
-                               (space_time_subspace.py)
+                               (space_time_subspace.py), the BSE(2) kernel
     BSE/                       solve.py: the BSE drivers (solve_bse,
                                solve_bse_isdf, solve_bse_df); the dense
-                               quasi-boson BSE; the upfolded BSE
+                               quasi-boson BSE; the upfolded BSE; BSE(2) and
+                               its quasiparticle sequences
     Periodic/                  k-point RPA, BSE and GW (see
                                methods/periodic.md)
     common/                    pieces several methods share: MP1 amplitudes,
