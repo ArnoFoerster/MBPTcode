@@ -74,6 +74,7 @@ from src.gradients.rpa.space_time_adjoint import (polarizability_tau,
                                                   screened_interaction_tau_backward)
 from src.Base.utils.grids.time_frequency import sigma_transforms
 from tests.isdf_test_grid import g1
+from tests.threads_helper import one_blas_thread
 from tests.pins import RECORDING_BLAS, assert_same, matches
 from tests.molecules import WATER
 
@@ -213,12 +214,16 @@ def test_single_state_root_and_z(water, row_count_sensitive, size, route):
     args = (w['X'], w['D'], w['eps'], w['nocc'], w['grid'], w['nu'], w['wt'],
             w['nocc'] - 1)
     kw = dict(mu=w['mu'], residue_route=route)
-    serial = qp_gradient_space_time(*args, **kw)
-    for w_star, z, *adjoints in run_simulated(
-            lambda comm: qp_gradient_space_time(*args, comm=comm, **kw), size):
-        assert_same(w_star, serial[0], label='root')
-        assert_same(z, serial[1], unit='1', label='Z')
-        assert worst_rel(serial[2:], adjoints) <= REL
+    # the sop rows at one BLAS thread, serial and ranks alike: see
+    # `one_blas_thread` (2.54e-7 Ha on this root at two threads)
+    with one_blas_thread(route == 'sop'):
+        serial = qp_gradient_space_time(*args, **kw)
+        for w_star, z, *adjoints in run_simulated(
+                lambda comm: qp_gradient_space_time(*args, comm=comm, **kw),
+                size):
+            assert_same(w_star, serial[0], label='root')
+            assert_same(z, serial[1], unit='1', label='Z')
+            assert worst_rel(serial[2:], adjoints) <= REL
 
 
 @pytest.mark.parametrize('size', ROUTE_SIZES)

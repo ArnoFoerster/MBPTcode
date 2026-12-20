@@ -30,13 +30,10 @@ from pyscf import gto, scf, symm
 from src.Base.geometry.point_group import (held_point_group, holding,
                                            transition_characters)
 from src.Base.numerical_flags import collecting
-from src.Base.numerics.numerics import Numerics
-from src.gradients.evaluation import GeometryCache
-from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.state_following import (CasidaSolution,
                                                  IrrepChanged, StateFollower)
 from tests.molecules import WATER_AT_ORIGIN
+from tests.chain_standin import chain_standin
 
 NROOTS = 3
 
@@ -59,17 +56,8 @@ def basis(mean_field):
 
 
 def follower(mol, track):
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.settings = Numerics()
-    chain.conventions = FrozenConventions()
-    chain.track, chain.state, chain.nroots = track, 0, NROOTS
-    chain.nocc = mol.nelectron // 2
-    chain.followed = chain.anchor = None
-    chain.evaluations, chain.selection_owner = GeometryCache(), object()
-    chain.follow_log, chain.follow_coords = [], []
-    chain.anchor_follow = None
-    chain.timer = None
-    return chain
+    return chain_standin(track=track, state=0, nroots=NROOTS,
+                         nocc=mol.nelectron // 2)
 
 
 def turned(basis, degrees):

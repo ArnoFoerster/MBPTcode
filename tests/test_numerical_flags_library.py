@@ -29,8 +29,9 @@ import warnings
 
 import numpy as np
 import pytest
-from pyscf import gto, scf
+from pyscf import cc, gto, scf
 
+from src.Base.numerics.numerics import CCSDTIteration
 from src.Base.pyscf import pyscf_interface
 from src.Base.utils.grids import matsubara
 from src.Base.utils.grids.matsubara import IRBasis
@@ -39,7 +40,7 @@ from src.gradients import state_identity
 from src.Base.numerical_flags import collecting
 from src.fragments import partition
 from src.gradients import fragment_diabatic
-from src.SingleReference.CC import eom
+from src.SingleReference.CC.ccsdt.eom import eom
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.SingleReference.GW.sum_over_poles import sigma_sop
 from src.SingleReference.LinearResponse.davidson import _davidson_counters
@@ -129,10 +130,10 @@ def test_unconverged_eom_roots_warn_and_flag(monkeypatch):
 
 
 def test_cc_iterations_warn_and_flag_when_out_of_cycles():
-    from src.SingleReference.CC import amplitudes, solver as lambda_solver
-    from src.SingleReference.CC.fixed_point import CCNotConverged
-    from src.SingleReference.CC.integrals import (build_spinorbital_integrals_from_mf,
-                                                  energy_denominators)
+    from src.SingleReference.CC.ccsdt.ground import amplitudes
+    from src.SingleReference.CC.ccsdt.lambdas import solver as lambda_solver
+    from src.SingleReference.CC.ccsdt.ground.fixed_point import CCNotConverged
+    from src.SingleReference.CC.ccsdt.integrals import (build_spinorbital_integrals_from_mf, energy_denominators)
     ints = build_spinorbital_integrals_from_mf(scf.RHF(h2()).run())
     no, nv = ints['nocc'], ints['nvir']
     o, v = slice(None, no), slice(no, None)
@@ -141,17 +142,43 @@ def test_cc_iterations_warn_and_flag_when_out_of_cycles():
     out = {}
     with pytest.warns(CCNotConverged, match='CCSDT iterations did not converge'):
         t = amplitudes.kernel(*t, ints['fock'], ints['g'], o, v, *dens, ints['hf_energy'],
-                              max_iter=1, out=out)
+                              CCSDTIteration(tol=1e-8, max_cycle=1, diis_space=6, diis_start=2), out=out)
     assert out == {'converged': False, 'n_iter': 1}
     out = {}
     with pytest.warns(CCNotConverged, match='Lambda-CCSDT'):
         lambda_solver.solve_lambda_ccsdt(*t, ints['fock'], ints['g'], o, v, *dens,
-                                         max_iter=1, verbose=False, out=out)
+                                         CCSDTIteration(tol=1e-8, max_cycle=1, diis_space=15, diis_start=2),
+                                         verbose=False, out=out)
     assert out['converged'] is False
 
 
+def test_pyscf_ccsd_density_reads_its_lambda_convergence(monkeypatch):
+    """The CCSD / UCCSD 1-RDM warns and flags when pyscf's Lambda solve stops
+    unconverged (make_rdm1 alone would solve it and never say)."""
+    from src.SingleReference.CC.ccsdt.density import pipeline
+    from src.SingleReference.CC.ccsdt.ground.fixed_point import CCNotConverged
+    for scf_class, cc_class, compute in ((scf.RHF, cc.CCSD, pipeline.compute_ccsd_density_matrix),
+                                         (scf.UHF, cc.UCCSD, pipeline.compute_ccsd_density_matrix_uhf)):
+        mf = scf_class(h2()).run()
+        out = {}
+        dm = compute(mf, out=out)
+        assert out == {'converged': True, 'lambda_converged': True}
+
+        class OneLambdaCycle(cc_class.__mro__[0] if isinstance(cc_class, type) else type(cc_class(mf))):
+            def solve_lambda(self, *args, **kwargs):
+                self.max_cycle, self.conv_tol_normt = 1, 1e-14
+                return super().solve_lambda(*args, **kwargs)
+        monkeypatch.setattr(pipeline.cc, cc_class.__name__, lambda mean_field: OneLambdaCycle(mean_field))
+        out = {}
+        with pytest.warns(CCNotConverged, match='Lambda did not converge'):
+            compute(mf, out=out)
+        assert out == {'converged': True, 'lambda_converged': False}
+        monkeypatch.undo()
+        assert np.all(np.isfinite(np.asarray(dm)))
+
+
 def test_ccsdt_density_refuses_uhf_and_eom_refuses_ccsd():
-    from src.SingleReference.CC.pipeline import compute_ccsdt_density_matrix
+    from src.SingleReference.CC.ccsdt.density.pipeline import compute_ccsdt_density_matrix
     with pytest.raises(ValueError, match='no UHF path'):
         compute_ccsdt_density_matrix(scf.UHF(h2()).run())
     with pytest.raises(ValueError, match='pyscf'):

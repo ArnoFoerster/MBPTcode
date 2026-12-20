@@ -150,7 +150,8 @@ def test_difference_of_v_squared_is_exact_for_v_linear_in_q(staged,
     record = uisc.vib(run)
     picked = [int(k) for k in record['modes']]
     assert len(picked) == 2
-    assert len(calls) == 2 * (1 + 2 * len(picked))
+    # per crossing: the centre, +-dq on each picked mode, +-dq/2 on the dominant one
+    assert len(calls) == 2 * (1 + 2 * len(picked) + 2)
     for crossing in ('isc', 'risc'):
         assert record[f'v0_{crossing}'] == pytest.approx(
             block(t0[crossing]), rel=1e-12)

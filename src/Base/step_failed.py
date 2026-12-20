@@ -61,3 +61,22 @@ class DavidsonNotConverged(DavidsonRefusal):
         self.roots = [int(k) for k in roots]
         self.residuals = [float(r) for r in residuals]
         self.tol = float(tol)
+
+
+class QuasiparticleModelLost(StepFailed):
+    """A displaced geometry where a followed quasiparticle has no root of
+    weight in the frozen pole model: the root the solve would keep has pole
+    strength at or below qp.sop_refit_z_min and no root of the orbital has
+    more than QP_WINDOW_Z_MIN, so the model, fitted at its reference and
+    frozen, has lost the quasiparticle there (an exact G0W0 self-energy's
+    roots carry weights summing to one). `entries`: per orbital, the branch
+    log's record (`QuasiparticleSet._log_qp_branches`). A walk refreezes at
+    its last accepted geometry, where the pole model is fitted afresh
+    (`convention_refreeze`); a solvation loop rebuilds its state model at
+    these nuclei (`refreeze_here`); anything else refuses by this name."""
+
+    conventions = None
+
+    def __init__(self, message, entries=()):
+        super().__init__(message)
+        self.entries = [dict(e) for e in entries]

@@ -1,0 +1,19 @@
+{
+ "comment": "the lowest singlet and triplet excitation (Ha) of formaldehyde, aug-cc-pVDZ, LRC-wPBEh, BSE-TDA, the admitted set with the outside curve, off-diagonal elements at mid-gap (mode B): the window at the cut (F1) and the switched pairs (A_sw); test_qp_offdiagonal_mode_b_fd; recorded at 2 BLAS threads; re-recorded for the residues >= 0 fit (active sets per degenerate block) with the block-mean mid-gap, off-diagonal elements on every placed pole: moves of -1.5e-8 to -2.3e-9 Ha; A_sw re-recorded for the switch's blended energies of Kohn-Sham near-degenerate sets (formaldehyde has two virtual pairs inside the pair rule): moves of +1.4e-7 (singlet) and +4.8e-8 Ha (triplet)",
+ "blas": {
+  "numpy": "mkl 2021.4-Product (Intel(R) Streaming SIMD Extensions 4.2 (Intel(R) SSE4.2) enabled processors)",
+  "pyscf": "Accelerate",
+  "machine": "x86_64",
+  "os": "macOS 27.2"
+ },
+ "formaldehyde": {
+  "F1": {
+   "singlet": 0.14612673470387547,
+   "triplet": 0.11840545441916862
+  },
+  "A_sw": {
+   "singlet": 0.14122560416879013,
+   "triplet": 0.11252703856903118
+  }
+ }
+}

@@ -57,7 +57,7 @@ from src.gradients.state_models import SurfaceFrames
 
 
 def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
-                 lr=True, absorbed=None, ground='dft'):
+                 lr=True, absorbed=None, ground='dft', transitions=None):
     """make_state(kind) of GW-BSE (module docstring): each call is one
     surface, its first model built at the first geometry and moved to every
     later one. make_scf(mol): the reference's configured, unconverged mean
@@ -71,8 +71,12 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     rebuilt its surface with at the same geometry; ground: E_0 under every
     state (`state_model.GROUND_STATES`), on a dRPA ground state 'rpa' also
     the reference's surface its first model's ground chain, moved to every
-    later geometry."""
+    later geometry. transitions: {kind: a named-transition spec}
+    (`state_model.parse_transition`), the root of that kind chosen by its
+    character at the first evaluation instead of by `roots`
+    (`GWBSEState`'s transition)."""
     roots = dict({'singlet': 0, 'triplet': 0}, **(roots or {}))
+    transitions = dict(transitions or {})
     absorbed = dict(absorbed or {})
 
     def make_state(kind):
@@ -102,14 +106,15 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
                                     bse_tda=bse_tda, lr_environment=env,
                                     numerics=numerics, build_chain=build_chain,
                                     absorbed=absorbed.get(kind, ()),
-                                    ground=ground))
+                                    ground=ground,
+                                    transition=transitions.get(kind)))
             return first[0]
         return build
     return make_state
 
 
 def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None,
-             settle=True):
+             settle=True, checkpoint_of=None):
     """Vertical S0 -> kind energies of m in the slow charges of S0 (and the reverse).
     Both loops of the state stand on one surface: its second model is the first's moved
     to the same nuclei (a GW-BSE chain is built and its conventions frozen once), unless
@@ -122,7 +127,10 @@ def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None
     starts ({name: charges at m}) and partner (another kind, whose equilibrium
     loop at m gives a start where `starts` holds no 'partner'): the equilibrium
     loop's further starts where the Numerics asks for several
-    (`solvation_loop.vertical_energies`, as is settle)."""
+    (`solvation_loop.vertical_energies`, as is settle). checkpoint_of(name)
+    -> a path or None: each loop's checkpoint, named '<kind>.<loop>'
+    (`solvation_loop.VERTICAL_LOOPS`), so a relaunch resumes the loops
+    (`solvation_loop.vertical_energies`)."""
     f = make_field(m)
     build = make_state(kind)
     held = {'ground': [], 'state': []}
@@ -150,9 +158,11 @@ def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None
         return state()
     make_partner = (None if partner is None
                     else (lambda: make_state(partner)(m, f)))
+    kept = ({} if checkpoint_of is None else
+            {'checkpoint_of': lambda loop: checkpoint_of(f'{kind}.{loop}')})
     r = sl.vertical_energies(ground, state, f, starts=starts,
                              make_partner=make_partner, settle=settle,
-                             make_neq_state=neq_state, **loop_kw)
+                             make_neq_state=neq_state, **kept, **loop_kw)
     # the loops run in the order eq_ground, eq_state (one model per start),
     # neq_state, neq_ground; the equilibrium's model is the start kept. A state
     # that broke in its equilibrium loop has no emission: its ground loop in
@@ -173,6 +183,10 @@ def _followed(root, models):
     by overlap ends at another index (a record only; the loop's energy is that
     state's)."""
     out = {}
+    # a root chosen by its transition: the index it picked, not the one asked
+    picked = getattr(models.get('eq_state'), 'picked', None)
+    if picked is not None:
+        root = picked
     for loop in ('eq_state', 'neq_state'):
         at = getattr(models[loop], 'followed_index', None)
         end = None if at is None or root is None else at()
@@ -313,7 +327,8 @@ def walk_vs_vertical(kind, g_walk, g_vertical, refrozen, tol_energy):
     return gap, abs(gap) > bar
 
 
-def in_slow_charges(make_state, kind, m, field, slow, q0, loop_kw):
+def in_slow_charges(make_state, kind, m, field, slow, q0, loop_kw,
+                    checkpoint=None):
     """The loop of `kind` (a surface of `make_state`, its chain built at m)
     at m in the slow charges `slow` = (q_s, c_s) of another state's
     equilibrium there (`solvation_loop.slow_charges`), started from the
@@ -323,6 +338,9 @@ def in_slow_charges(make_state, kind, m, field, slow, q0, loop_kw):
     is rebuilt once at m (`equilibrate`'s refreeze, as the vertical's loops
     are); one that cannot be rebuilt ends the loop unconverged and flagged
     'solvation_loop_refreeze_failed'. Only its energy is taken, so it stops
-    once its G has settled (`equilibrate`'s settle)."""
+    once its G has settled (`equilibrate`'s settle). checkpoint: the loop's
+    (`equilibrate`'s), so a relaunch resumes it."""
     return sl.equilibrate(make_state(kind)(m, field), field, slow=slow, q0=q0,
-                          refreeze=True, settle=True, **loop_kw)
+                          refreeze=True, settle=True,
+                          **({} if checkpoint is None else
+                             {'checkpoint': checkpoint}), **loop_kw)

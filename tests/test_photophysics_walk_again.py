@@ -84,3 +84,24 @@ def test_run_tadf_walks_again_before_the_stages(tmp_path, monkeypatch):
     stages.run_tadf(run.declaration, run.store, max_memory=4000,
                     stages=('s0', 's1'))
     assert seen == {'s1': False}, 'the flagged s1 was reused'
+
+
+def test_a_refreeze_loop_that_did_not_converge_is_walked_again(tmp_path):
+    """A walk that converged on every pass while its refreeze loop ended
+    above REFREEZE_TOL_MEV (an oscillating drift, or a pass that raised) is
+    set aside as a walk that did not converge: a relaunch walks it again
+    instead of reading the stored record back."""
+    run = run_of(tmp_path)
+    stored(run, 's0', 'vert', 't1', 'rate')
+    run.write('s1', {'numerical_flags': {'refreeze_not_converged': -4.14},
+                     'coords_bohr': np.zeros((2, 3))})
+    run.write('t1_walked', {'info': {'numerical_flags': {
+        'refreeze_not_converged': 'pass 2 raised: ConventionsLost: ...'}}})
+    assert 'refreeze' in stages.unconverged_walk(run, 's1')
+    assert 'pass 2 raised' in stages.unconverged_walk(run, 't1')
+    out = stages.walk_again(run, ('s1', 't1', 'rate'))
+    # s1 takes t1 and rate along, as it does for a walk that did not converge
+    assert set(out) == {'s1'}
+    assert not run.store.has('s1') and not run.store.has('t1_walked')
+    assert not run.store.has('rate')
+    assert run.store.has('s0') and run.store.has('vert')

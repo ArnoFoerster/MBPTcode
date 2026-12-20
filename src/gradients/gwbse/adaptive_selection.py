@@ -93,7 +93,7 @@ class QuasiparticleSelection:
         (`barred`) stay holes: the edge rotates with the outside orbitals,
         whose shift it borrows, not with the group inside.
         """
-        if not self.chain.qp_hamiltonian or partition is None:
+        if not self.chain.qp_groups or partition is None:
             return partition
         explicit = set(partition.explicit)
         promoted = {}

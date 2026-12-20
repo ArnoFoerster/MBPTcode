@@ -265,16 +265,30 @@ def test_the_trace_over_ranks_is_the_serial_one(formaldehyde_density):
 
 
 def test_its_working_set_is_one_block_and_the_occupied_block(
-        formaldehyde_density):
+        formaldehyde_density, monkeypatch):
     """The trace's numpy peak stays under the working set it is built from:
     an integral block and its copies on the way to (P|ab) (three blocks),
     the occupied block (naux, nocc, nocc) once (the metric's solve
     overwrites it), the metric and its factor; pyscf's DF K, which the guard
-    used, does not (it holds the dense (naux, nao, nao))."""
+    used, does not (it holds the dense (naux, nao, nao)).
+
+    The auxiliary molecule is built before the traced window and handed to
+    both calls: pyscf parses the basis file each time it builds one, a fixed
+    transient of the file (16.9 MB for -jkfit on Python 3.11, against the
+    bound's 7 MB) that does not grow with the system and is not the working
+    set measured here."""
     mol, dm = formaldehyde_density
     aux = 'aug-cc-pvdz-jkfit'
     block_gb = 0.002
-    naux = df.make_auxmol(mol, aux).nao_nr()
+    auxmol = df.make_auxmol(mol, aux)
+    build = df.addons.make_auxmol
+
+    def prebuilt(m, auxbasis=None, *a, **kw):
+        if m is mol and auxbasis == aux and not a and not kw:
+            return auxmol
+        return build(m, auxbasis, *a, **kw)
+    monkeypatch.setattr(df.addons, 'make_auxmol', prebuilt)
+    naux = auxmol.nao_nr()
     nao, nocc = mol.nao_nr(), mol.nelectron // 2
     bound = (3 * block_gb * 1e9 + 8 * naux * nocc * nocc
              + 2 * 8 * naux * naux)

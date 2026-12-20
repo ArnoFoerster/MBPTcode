@@ -32,8 +32,18 @@ from src.SingleReference.GW.space_time import separable_factors
 import src.gradients.gwbse.qp_space_time as qp_space_time
 from src.gradients.gwbse.qp_space_time import qp_set_gradient
 from tests.isdf_test_grid import g1
+from tests.threads_helper import one_blas_thread
 from tests.pins import assert_same
 from tests.molecules import WATER
+
+
+@pytest.fixture(autouse=True)
+def _one_blas_thread():
+    """Serial and ranks at one BLAS thread in every test here: see
+    `one_blas_thread` (the roots 9.1e-5 Ha apart where a rank placed its
+    poles at two threads)."""
+    with one_blas_thread():
+        yield
 
 
 def same(got, want, label, unit='Ha', quantity='root'):

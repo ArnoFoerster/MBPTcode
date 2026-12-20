@@ -115,7 +115,7 @@ def test_qp_arrays_are_read_only():
 
 # both sides solve the same QP equation with the same root finder, but the
 # roots agree only to its convergence: 6e-9 Ha (2e-7 eV) on the highest
-# virtual with ADA's Linux BLAS, 0 on macOS Accelerate
+# virtual with a Linux OpenBLAS build, 0 on macOS Accelerate
 IMAG_AXIS_TOL_EV = 1e-6
 
 def _fitted_water():

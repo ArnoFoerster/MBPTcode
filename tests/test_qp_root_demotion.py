@@ -45,9 +45,9 @@ from src.SingleReference.GW import contour_deformation, sum_over_poles
 from src.SingleReference.GW.qp_states import (is_quasiparticle_root,
                                               resolve_qp_states)
 from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.properties.excitations import SurfaceSpec, driven_chain, surface_of
+from tests.chain_standin import chain_standin
 
 #: Ethylene, in Bohr.
 ETHYLENE = [('C', (0.0, 0.0, 1.2604473250848962)),
@@ -189,9 +189,7 @@ def test_a_root_outside_the_bounds_after_settling_is_not_refused(ethylene):
 
 def bare_chain(states):
     """An unsettled chain with only what `_flag_z_outside` reads."""
-    chain = object.__new__(ExcitedStateChain)
-    chain.conventions = FrozenConventions(qp_set=np.asarray(states))
-    return chain
+    return chain_standin(conventions=FrozenConventions(qp_set=np.asarray(states)))
 
 
 def flag_on_rank(comm, states, z_by_rank):

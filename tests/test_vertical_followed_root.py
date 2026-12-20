@@ -97,7 +97,7 @@ def vertical(followed=FOLLOWED):
 
 
 def test_roots_that_cross_in_the_loop_are_recorded():
-    """Before the fix the vertical's result held no such entry."""
+    """The vertical's result holds an entry for the crossing."""
     r = vertical()
     # root 1 in S0's charges, root 0 in the state's own
     assert r['models']['eq_state'].seen[0] == 1

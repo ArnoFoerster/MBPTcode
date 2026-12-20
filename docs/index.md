@@ -23,6 +23,8 @@
   from O(N⁶) to O(N³), Casida/RPA, RPA correlation energies, static screening
 - [BSE](methods/bse.md) — the Davidson Bethe-Salpeter equation on ISDF or
   density-fitted factors
+- [Second-order BSE kernels](methods/second-order-bse.md) — BSE(2)@HF,
+  BSE(2)@GW and BSE(1)@GF2 with the dBSE(2) dynamical correction
 - [Low-scaling factorization](methods/isdf-low-scaling.md) — the separable RI
   (ISDF) behind the O(N³) routes and ISDF-J/K for the SCF
 - [Environments](methods/environments.md) — polarizable-continuum screening,

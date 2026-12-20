@@ -131,6 +131,36 @@ Hamiltonian, which state-specific solvation reads
 ([Environments](environments.md)). It stops at the orbital response and does
 not assemble the force it does not need.
 
+### A cut basis (`--span`)
+
+With `--span 1e-4` every SCF is solved in the span of the overlap
+eigenvectors above the cut, their number counted once at the input geometry.
+An excited-state chain freezes its reference's span (the AO coefficients) at
+every other geometry, so the span moves only with the atomic functions and the
+ordinary force is exact. The ground-state surface instead cuts again at each
+geometry, so its span turns with the overlap matrix S. The force then adds
+that turning (`span_response_force` in `src/gradients/mean_field_surface.py`):
+
+    2 sum_spin sum_{d,k} (U_d^T F P U_k)_dk (U_d^T dS/dR U_k)_dk / (s_k - s_d)
+
+Here U_d and U_k are the dropped and kept eigenvectors of S, s_d and s_k their
+eigenvalues, F the Fock matrix and P the density of each spin. The term is
+absent without a cut. It is refused (`SpanGapTooSmall`) where the gap at the
+cut is below 5% of the smallest kept eigenvalue
+(`SPAN_RESPONSE_GAP_MIN`). There a step of a few hundredths of a Bohr can
+close the gap, so the slope says nothing about the next geometry. The span
+record carries the gap ('gap', 'relative_gap').
+
+A run that declares no cut takes the one pyscf 2.13 and later would take
+inside every SCF (overlap eigenvalues below 1e-6, `OVERLAP_NULL_CUT`), with
+every pyscf version, so the numbers do not depend on it. It counts the cut
+once, at the input geometry, and holds that count along every walk; where
+nothing lies below it the run is in the full basis. MBPTcode's own SCFs never take pyscf's cut, so none drops a direction
+by itself; pyscf's setting is untouched outside them, and any other pyscf SCF
+in the same process keeps pyscf's behaviour.
+A geometry where a fresh cut would keep another number of directions is
+flagged `orbital_count_changed`; the run carries on with the held count.
+
 ## Interchangeable surfaces
 
 Every surface derives from one abstract class,

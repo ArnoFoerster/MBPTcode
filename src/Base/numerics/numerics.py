@@ -33,6 +33,7 @@ The fields:
     properties  the spin-orbit operator of the properties pass
     downfolding the static environment self-energy of the RPA downfolding
     ucc         the unitary coupled-cluster ground state and cation roots
+    cc3         the density-fitted EE-CC3 ground states and frozen natural virtuals
 
 The excited-state chain and the composed surfaces hold one and read every
 setting from it (`chain_settings.chain_setting`); the drivers build it
@@ -41,6 +42,7 @@ its fields, `Numerics(bse={'solver': 'dense'})`, which the constructor turns
 into the section's record.
 """
 import math
+import numbers
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from numbers import Integral
 from typing import Optional, Tuple
@@ -66,12 +68,13 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          FIT_REALIZATIONS, ISDF_FIT_L_MAX_SECOND,
                                          ISDF_FIT_PAIR_TOL, ISDF_FIT_REGULARIZATION,
                                          ISDF_DEFAULT_TEST_SET, ISDF_TEST_SETS,
-                                         NUCLEAR_FD_STEP,
+                                         HT_FD_STEP, NUCLEAR_FD_STEP,
                                          OUTSIDE_CURVE_CORE_HA,
                                          OUTSIDE_SCISSOR_MODES,
                                          QP_BEYOND_REACH_MODES,
                                          QP_DEGENERACY_TOL, QP_OFFDIAGONAL_CUT,
                                          QP_OFFDIAGONAL_ETA, QP_SWITCH,
+                                         QP_KS_BLOCK_SWITCH,
                                          CONTINUATION_ROUTE,
                                          ROOT_FOLLOWING,
                                          RPA_ENERGY_NFREQ, RPA_ENERGY_NFREQ_MINIMAX,
@@ -89,11 +92,43 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          WALK_TRUST_MAX_BOHR, WALK_TRUST_MIN_BOHR,
                                          XC_GRID_LEVEL)
 from src.Base.numerics.constants import (WALK_GROUND_MAX_CYCLE, WALK_GROUND_TRUST_BOHR)
+from src.Base.numerics.constants import (ISDF_AO_PRODUCTS, ISDF_GRID_PIVOTS_PER_ATOM,
+                                         ISDF_PIVOT_FRACTION, ISDF_PIVOT_PARENT_FACTOR,
+                                         ISDF_PIVOT_POINTS_PER_ATOM)
 from src.Base.numerics.constants import EE_ADC_CONV_TOL, LOOP_SOLVER_TOL_FRACTION
+from src.Base.numerics.constants import (RCCSDT_DEVICE_DIIS_SPACE, RCCSDT_DEVICE_ENERGY_TOL, RCCSDT_DEVICE_MAX_CYCLE,
+                                         RCCSDT_DEVICE_NORMT_TOL, RCCSDT_DEVICE_T3_DTYPES, CCSDT_DEVICES)
+from src.Base.numerics.constants import QP_MODE_A_RESUMED, QP_OFFDIAGONAL_AT
+from src.Base.numerics.constants import (CC2_MULTIPLIER_TOL, CC2_ROOT_RESIDUAL, CC2_ROUTES, CC3_TRIPLES_MOMENTS,
+                                         DF_CC_CONV_TOL, DF_CC_DIIS_SPACE, DF_CC_MAX_CYCLE, EE_CC3_RES_TOL,
+                                         EE_CC3_SOLVER_HOST_GB, EE_CC3_T3_HOST_CACHE_GB, MLCC3_CUT_CCSD, MLCC3_CUT_T3)
 from src.Base.numerics.constants import (UCC_CONV_TOL, UCC_DENSE_LIMIT, UCC_DIIS_SPACE, UCC_DYSON_ROW_LIMIT,
                                          UCC_FOLD_MAX_STEPS, UCC_FOLD_ROOT_TOL, UCC_FOLD_SIGMA_TOL,
-                                         UCC_FOLD_WEIGHT_MIN, UCC_LOWDIN_FLOOR, UCC_MAX_CYCLE, UCC_ROOT_EIG_TOL,
-                                         UCC_ROOT_MAX_CYCLE, UCC_ROOT_MAX_SUBSPACE, UCC_ROOT_RESIDUAL_TOL)
+                                         UCC_FOLD_WEIGHT_MIN, UCC_HARMONIC_GAP_PROBE_CYCLES,
+                                         UCC_HARMONIC_GAP_PROBE_SEEDS, UCC_HARMONIC_KEEP_PER_ROOT,
+                                         UCC_HARMONIC_SPACE_PER_ROOT, UCC_LOWDIN_FLOOR, UCC_MAX_CYCLE, UCC_ROOT_EIG_TOL,
+                                         UCC_ROOT_MAX_CYCLE, UCC_ROOT_MAX_SUBSPACE, UCC_ROOT_RESIDUAL_TOL,
+                                         UCC_SATELLITE_BUFFER, UCC_SATELLITE_DENSE_LIMIT, UCC_SATELLITE_EIG_TOL,
+                                         UCC_SATELLITE_MAX_CYCLE,
+                                         UCC_SATELLITE_MAX_SUBSPACE, UCC_SATELLITE_RESIDUAL_TOL,
+                                         UCC_SATELLITE_START_EXTRA)
+from src.Base.numerics.constants import (CC2_FOLDED_INNER_FRACTION, CC2_FORCE_OMEGA_MATCH, CC2_GMRES_RESTART,
+                                         CC2_GROUND_TOL, CC2_MULTIPLIER_MAX_CYCLE, CC2_ROOT_MAX_STEPS,
+                                         EE_CC3_CHECK_RES_TOL, EE_CC3_DEGENERACY_HA, EE_CC3_FOLD_ORDERS,
+                                         EE_CC3_GROUND_START_TOL, EE_CC3_MAX_CYCLE, EE_CC3_MAX_SPACE,
+                                         EE_CC3_OMEGA_MAX_ITER, EE_CC3_OMEGA_TOL, EE_CC3_ROOT_BUFFER,
+                                         FOLDED_NODES, FOLDED_POLE_MARGIN, FOLDED_RANGE_LOW,
+                                         FOLDED_SUBSPACE_OMEGA_TOL, MM_EXCITED_INNER, MM_GROUND_INNER,
+                                         MM_INNER_FLOOR, MM_INNER_MAX_CYCLE, MM_INNER_MAX_SPACE)
+from src.Base.numerics.constants import (CCSDT_DENSITY_LAMBDA_TOL, CCSDT_DENSITY_MAX_CYCLE, CCSDT_DENSITY_REF_TOL,
+                                         CCSDT_EOM_MAX_CYCLE, CCSDT_EOM_MAX_SPACE, CCSDT_EOM_TOL,
+                                         CCSDT_LAMBDA_DIIS_SPACE, CCSDT_LAMBDA_MAX_CYCLE, CCSDT_LAMBDA_TOL,
+                                         CCSDT_REF_DIIS_SPACE, CCSDT_REF_DIIS_START, CCSDT_REF_RESTRICTED_DIIS_SPACE,
+                                         CCSDT_REF_TOL, EOM_GROUND_MAX_ITER, EOM_RESTRICTED_EIG_TOL,
+                                         EOM_RESTRICTED_EXTRA_ROOTS, EOM_RESTRICTED_MAX_CYCLE,
+                                         EOM_RESTRICTED_MAX_SPACE, EOM_RESTRICTED_RES_TOL)
+from src.Base.numerics.constants import (UCC_FOLD_CHECK_EVERY, UCC_FOLD_CHECK_NU_HA, UCC_FOLD_DEFLATION_TOL,
+                                         UCC_SATELLITE_CERTIFY_TOL, UCC_SATELLITE_DAVIDSON_SPACE_PER_ROOT)
 from src.Base.numerics.constants import SOC_ONE_ELECTRON_TERMS, SOC_TWO_ELECTRON_TERMS
 from src.Base.numerics.constants import (SOC_OPERATOR_RICHARDSON_STEP,
                                          SOC_OPERATOR_RICHARDSON_STEP_X2C)
@@ -110,12 +145,52 @@ from src.Base.utils.record_compat import (IDENTITY_AT_DEFAULT_OMITTED, IDENTITY_
                                          NUMERICS_RETIRED, numerics_sections_as_read)
 
 
-def _check_fit_points(test_set, pivot_points, section):
+def _check_fit_points(test_set, pivot_points, section, per_atom=None,
+                      threshold=None):
     """Refuse an ISDF fit's test_set outside ISDF_TEST_SETS, a pivot_points
     that is not a positive count, and pivoted points for the
     'duchemin_blase' fit, which on pivoted points binds the same spurious BSE
-    root as on the tabulated grid on augmented bases. `section` prefixes the
-    setting names in the message."""
+    root as on the tabulated grid on augmented bases. per_atom
+    (`pivot_points_per_atom`) must be a positive integer, and is refused
+    beside an explicit pivot_points (one or the other) and beside
+    'duchemin_blase'. threshold (`pivot_threshold`) must lie in (0, 1) and
+    is refused beside pivot_points or per_atom (a count or a threshold, one
+    of them) and beside 'duchemin_blase'. `section` prefixes the setting
+    names in the message."""
+    if threshold is not None:
+        if (isinstance(threshold, bool)
+                or not isinstance(threshold, numbers.Real)
+                or not 0.0 < threshold < 1.0):
+            raise ValueError(f'{section}pivot_threshold={threshold!r}: a '
+                             'number in (0, 1), relative to the largest '
+                             'diagonal of the AO-product Gram matrix')
+        if pivot_points is not None or per_atom is not None:
+            given = ', '.join(f'{section}{n}={v!r}' for n, v in
+                              (('pivot_points', pivot_points),
+                               ('pivot_points_per_atom', per_atom))
+                              if v is not None)
+            raise ValueError(
+                f'{section}pivot_threshold={threshold!r} beside {given}: the '
+                'pivot count is chosen by a threshold or given as a count '
+                '(total or per atom), not both')
+        if test_set == 'duchemin_blase':
+            raise ValueError(f"{section}pivot_threshold selects the points "
+                             "of test_set='ao_products', not "
+                             "'duchemin_blase'")
+    if per_atom is not None:
+        if (isinstance(per_atom, bool) or int(per_atom) != per_atom
+                or per_atom < 1):
+            raise ValueError(f'{section}pivot_points_per_atom={per_atom!r}: a '
+                             'positive integer')
+        if pivot_points is not None:
+            raise ValueError(
+                f'{section}pivot_points={pivot_points!r} beside '
+                f'{section}pivot_points_per_atom={per_atom!r}: an explicit '
+                'total count has no per-atom count; give one or the other')
+        if test_set == 'duchemin_blase':
+            raise ValueError(f"{section}pivot_points_per_atom counts the "
+                             "points of test_set='ao_products', not "
+                             "'duchemin_blase'")
     if test_set is not None and test_set not in ISDF_TEST_SETS:
         raise ValueError(f'{section}test_set={test_set!r} not in '
                          f'{ISDF_TEST_SETS}')
@@ -225,10 +300,28 @@ class IsdfNumerics:
         None takes `ao_product_fit.pivot_count` of the molecule and its
         parent, raised to the pivots per atom a named level carries
         (`ao_product_fit.level_pivot_floor`; explicit counts carry none).
-        Refused beside test_set='duchemin_blase'. The identity
+        Refused beside test_set='duchemin_blase'.
+    pivot_points_per_atom: the per-atom count of the default rule
+        (`ao_product_fit.pivot_count`, the levels' floors where an atom
+        carries none); None takes ISDF_PIVOT_POINTS_PER_ATOM. 200 halves
+        the points of the fit (pivot-tie noise of a few meV). Refused
+        wherever no default count is resolved (an explicit
+        pivot_points, 'duchemin_blase', no grid named). The identity writes it
+        into the default rule (`default_pivot_rule`).
+        The identity
         leaves out test_set at 'duchemin_blase' (and with no grid named)
         and pivot_points at None: an identity without them is one at those
         values.
+    pivot_threshold: the other way to choose the count: the pivoted Cholesky
+        stops where the largest residual diagonal falls below this fraction
+        of the largest diagonal of the Gram matrix, and the points it kept
+        are the count. Exactly one of this, pivot_points and
+        pivot_points_per_atom is given (None for all three is the default
+        per-atom rule); refused beside either, beside 'duchemin_blase' and
+        where no grid is named. A walk decides the count at its reference
+        geometry and at each refreeze, and keeps it between. The identity
+        writes it into the rule (`default_pivot_rule`); the named levels'
+        floors apply to the per-atom rule alone.
     runtime_radii: True declares a grid the shipped radii table holds no
         row for, re-optimized at run time (`runtime_atomic_radii`); False
         refuses one (`UntabulatedISDFGrid`). Not part of `identity`: where a
@@ -252,6 +345,8 @@ class IsdfNumerics:
     runtime_radii: bool = False
     test_set: Optional[str] = None
     pivot_points: Optional[int] = None
+    pivot_points_per_atom: Optional[int] = None
+    pivot_threshold: Optional[float] = None
     subspace: IsdfSubspaceNumerics = field(default_factory=IsdfSubspaceNumerics)
 
     def __post_init__(self):
@@ -262,7 +357,20 @@ class IsdfNumerics:
                             f'its fields, not {type(self.subspace).__name__}')
         if self.fit is not None and self.fit not in FIT_REALIZATIONS:
             raise ValueError(f'fit={self.fit!r} not in {FIT_REALIZATIONS}')
-        _check_fit_points(self.test_set, self.pivot_points, '')
+        _check_fit_points(self.test_set, self.pivot_points, '',
+                          self.pivot_points_per_atom, self.pivot_threshold)
+        if (self.pivot_points_per_atom is not None and self.test_set is None
+                and not self.grid_named()):
+            raise ValueError(
+                'pivot_points_per_atom counts the points of the AO-product '
+                'fit, and no grid (level, counts, radii) or test_set is named '
+                'here, so no default pivot count is resolved')
+        if (self.pivot_threshold is not None and self.test_set is None
+                and not self.grid_named()):
+            raise ValueError(
+                'pivot_threshold selects the points of the AO-product fit, '
+                'and no grid (level, counts, radii) or test_set is named '
+                'here, so no pivoted points are resolved')
 
     def grid_named(self):
         """Whether this section names an interpolation grid: a level,
@@ -311,10 +419,12 @@ class ScfNumerics:
     multiplier_residual_tol: float = ORBITAL_MULTIPLIER_RESIDUAL_TOL
     test_set: Optional[str] = None
     pivot_points: Optional[int] = None
+    pivot_points_per_atom: Optional[int] = None
     prelude_tol: Optional[Tuple[float, float]] = SCF_PRELUDE_TOL
 
     def __post_init__(self):
-        _check_fit_points(self.test_set, self.pivot_points, 'scf ')
+        _check_fit_points(self.test_set, self.pivot_points, 'scf ',
+                          self.pivot_points_per_atom)
         if self.prelude_tol is not None:
             tol = tuple(float(t) for t in self.prelude_tol)
             if len(tol) != 2 or min(tol) <= 0:
@@ -322,9 +432,11 @@ class ScfNumerics:
                                  f'conv_tol_grad), both positive; got '
                                  f'{self.prelude_tol!r}')
             object.__setattr__(self, 'prelude_tol', tol)
-        if (self.test_set, self.pivot_points) != (None, None) and \
+        if (self.test_set, self.pivot_points,
+                self.pivot_points_per_atom) != (None, None, None) and \
                 self.route not in (None, 'isdf'):
-            raise ValueError(f'scf test_set and pivot_points are the ISDF-K '
+            raise ValueError(f'scf test_set, pivot_points and '
+                             f'pivot_points_per_atom are the ISDF-K '
                              f'fit\'s; route {self.route!r} has none')
 
 
@@ -345,6 +457,11 @@ QP_WINDOWS = ('admitted', 'all')
 #: The default `QPNumerics` is A_sw; D runs only where it is named.
 QP_SCHEME_D = {'hamiltonian': False, 'switch': None}
 
+#: Where the off-diagonal quasiparticle elements take Sigma^c
+#: (`QPNumerics.offdiagonal_at`): 'mu' (mode B), or QP_MODE_A_RESUMED, the
+#: retired mode A, which only a record written in it carries.
+QP_OFFDIAGONAL_POINTS = (QP_OFFDIAGONAL_AT, QP_MODE_A_RESUMED)
+
 
 def qp_scheme_name(qp):
     """The quasiparticle scheme a `QPNumerics` runs, in words, for a log
@@ -352,6 +469,9 @@ def qp_scheme_name(qp):
     window, or the continuation, which solves every member itself."""
     if qp.residue_route == CONTINUATION_ROUTE:
         return 'the continuation (every member of the set by its own Pade)'
+    if qp.places_offdiagonal and qp.offdiagonal_at == QP_MODE_A_RESUMED:
+        return qp_scheme_name(replace(qp, offdiagonal_at=QP_OFFDIAGONAL_AT)) + \
+            ', off-diagonal elements at the roots (mode A, resumed from its record)'
     if qp.offdiagonal is not None:
         return (f'the off-diagonal window of {qp.offdiagonal:g} Ha'
                 + (' with the groups' if qp.hamiltonian else ''))
@@ -434,6 +554,34 @@ class QPNumerics:
         keeps its root (or its group's Hamiltonian) on the diagonal, and a
         pair with s > 0 is matched as one unit along a walk. Residues 'sop'
         only, not with `offdiagonal`.
+    offdiagonal_at: where the off-diagonal elements of `offdiagonal` and
+        `switch` take Sigma^c: 'mu' (QP_OFFDIAGONAL_AT, mode B of Kotani,
+        van Schilfgaarde and Faleev, Phys. Rev. B 76, 165106 (2007)),
+
+            H_pq = <p|Sigma_x - v_xc|q>
+                   + (1 - delta_pq) 1/2 [Sigma^c_pq(mu) + Sigma^c_qp(mu)]
+                   + delta_pq Sigma^c_pp(eps_p),
+
+        mu the mean field's mid-gap (unbroadened, between the poles of
+        Sigma^c, where the pole model converges) and eps_p the orbital's
+        solved quasiparticle root, not its Kohn-Sham eigenvalue; inside a
+        Kohn-Sham near-degenerate pair, `ks_block`. The elements at each
+        unit's own roots (mode A) are retired and 'roots' is refused; a
+        record written in mode A resumes in it (QP_MODE_A_RESUMED). Without
+        off-diagonal elements (`places_offdiagonal` False) the choice is moot
+        and the identity leaves it out.
+    ks_block: None, or (Delta1, Delta2) in Ha (QP_KS_BLOCK_SWITCH): in mode
+        B, two orbitals the scheme couples whose Kohn-Sham gap is below
+        Delta2 take every element of their pair at one energy, the mean ebar
+        of their roots, Z-renormalized and solved once,
+
+            K = ebar + Z^1/2 (H(ebar) - ebar) Z^1/2,
+            Z = (1 - Sigma^c'(ebar))^-1 on the pair,
+
+        blended in by a smoothstep of the gap, 1 below Delta1 (`qp_ks_block`):
+        mode B alone follows how the two Kohn-Sham orbitals mix where they
+        cross. None in mode A (its groups) and without off-diagonal elements;
+        a record that names none resumes without it.
     degeneracy_tol: orbitals closer than this are one block, of the frontier
         set and of the explicit set, where a block whose own corrections
         agree within the bar QP_BLOCK_CORRECTION_TOL shares one correction.
@@ -472,7 +620,9 @@ class QPNumerics:
     hamiltonian: bool = True
     offdiagonal: Optional[float] = None
     offdiagonal_eta: float = QP_OFFDIAGONAL_ETA
+    offdiagonal_at: str = QP_OFFDIAGONAL_AT
     switch: Optional[Tuple[float, float]] = QP_SWITCH
+    ks_block: Optional[Tuple[float, float]] = QP_KS_BLOCK_SWITCH
     degeneracy_tol: float = QP_DEGENERACY_TOL
     n_poles: int = SOP_N_POLES
     sop_stride: Optional[int] = None
@@ -481,6 +631,14 @@ class QPNumerics:
     static_update: str = 'none'
     matrix_levels: int = FOV_WINDOW_LEVELS
     matrix_valence: float = FOV_VALENCE_WINDOW_HA
+
+    @property
+    def places_offdiagonal(self):
+        """Whether this scheme places off-diagonal elements between units:
+        the window (`offdiagonal`) or the switched pairs (`switch` with the
+        quasiparticle Hamiltonian); `offdiagonal_at` says where."""
+        return self.offdiagonal is not None or (self.hamiltonian and
+                                                self.switch is not None)
 
     def __post_init__(self):
         window = self.window
@@ -542,6 +700,22 @@ class QPNumerics:
                                  f'None; got '
                                  f'{self.offdiagonal!r}')
             object.__setattr__(self, 'offdiagonal', float(self.offdiagonal))
+        if self.offdiagonal_at == 'roots':
+            raise ValueError(
+                "qp offdiagonal_at='roots' (mode A) is retired: off-diagonal "
+                "elements at each unit's quasiparticle roots sit near the "
+                'poles of Sigma^c, where the pole fit does not converge (the '
+                "lowest singlet moves by up to 0.1 eV with the pole count); "
+                "take 'mu' (mode B, the default). A record written in mode A "
+                'still resumes in it.')
+        if self.offdiagonal_at not in QP_OFFDIAGONAL_POINTS:
+            raise ValueError(f'qp offdiagonal_at={self.offdiagonal_at!r} not '
+                             f'in {QP_OFFDIAGONAL_POINTS}')
+        if (self.offdiagonal_at == QP_MODE_A_RESUMED and not self.hamiltonian
+                and self.offdiagonal is None):
+            # a diagonal record has no off-diagonal element to place: the
+            # mode is moot, so it reads as the default
+            object.__setattr__(self, 'offdiagonal_at', QP_OFFDIAGONAL_AT)
         if isinstance(self.curve_core, str):
             if self.curve_core == CURVE_CORE_UNSET:
                 core = (OUTSIDE_CURVE_CORE_HA if self.outside_scissor == 'curve'
@@ -570,6 +744,17 @@ class QPNumerics:
                                  f'0 < Delta1 < Delta2, or None; got '
                                  f'{self.switch!r}')
             object.__setattr__(self, 'switch', d)
+        if self.ks_block is not None:
+            d = tuple(float(x) for x in self.ks_block)
+            if len(d) != 2 or not 0.0 < d[0] < d[1]:
+                raise ValueError(f'qp ks_block is (Delta1, Delta2) in Ha with '
+                                 f'0 < Delta1 < Delta2, or None; got '
+                                 f'{self.ks_block!r}')
+            object.__setattr__(self, 'ks_block', d)
+        if self.offdiagonal_at == QP_MODE_A_RESUMED or not self.places_offdiagonal:
+            # mode A solves its groups, and without off-diagonal elements
+            # there is no pair to take at one energy: the rule is moot
+            object.__setattr__(self, 'ks_block', None)
 
 
 @dataclass(frozen=True)
@@ -872,6 +1057,31 @@ class ADCNumerics:
     dense_limit: Optional[int] = None
 
 
+def _require_tolerances(section, names, unit='Hartree'):
+    """Refuse a field of `names` that is not a positive finite number."""
+    for name in names:
+        value = getattr(section, name)
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                and value > 0):
+            raise ValueError(f'{name}={value!r}: a positive tolerance, {unit}')
+
+
+def _require_counts(section, names, least=1):
+    """Refuse a field of `names` that is not a count of at least `least`."""
+    for name in names:
+        value = getattr(section, name)
+        if not (isinstance(value, Integral) and not isinstance(value, bool) and value >= least):
+            raise ValueError(f'{name}={value!r}: a count, {least} or more')
+
+
+def _require_fractions(section, names):
+    """Refuse a field of `names` outside (0, 1]."""
+    for name in names:
+        value = getattr(section, name)
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0 < value <= 1.0):
+            raise ValueError(f'{name}={value!r}: a fraction above 0 and at most 1')
+
+
 @dataclass(frozen=True)
 class UCCNumerics:
     """The unitary coupled-cluster self-energy (`SingleReference.CC.ucc`):
@@ -890,7 +1100,24 @@ class UCCNumerics:
     would hold more than dyson_row_limit elements. The folded self-energy
     runs at most fold_max_steps Lanczos blocks and stops when its roots of
     weight above fold_weight_min move less than fold_root_tol and H_eff(i nu)
-    less than fold_sigma_tol, Hartree."""
+    less than fold_sigma_tol, Hartree. Satellite roots per irrep
+    (`ucc.satellites`) converge at residual norm satellite_residual_tol and
+    eigenvalue change satellite_eig_tol, Hartree, within satellite_max_cycle
+    iterations on at least satellite_max_subspace vectors (the harmonic
+    Davidson of the Dyson form: harmonic_space_per_root per root, keeping
+    harmonic_keep_per_root per root at a restart); an irrep is solved for
+    satellite_buffer roots beyond the 1h+2h1p rank of its labelled states,
+    started from satellite_start_extra more 1h+2h1p roots. A converged
+    harmonic set is checked for a missed root by a probe of
+    harmonic_gap_probe_cycles iterations (0: no probe) from
+    harmonic_gap_probe_seeds diagonal seeds, and densely when its irrep has
+    at most satellite_dense_limit packed elements (0: never). The folded
+    self-energy checks its convergence every fold_check_every Lanczos blocks
+    on the imaginary frequencies fold_check_nu (first, last, count; Ha,
+    log-spaced) and deflates a block direction of norm below
+    fold_deflation_tol; a satellite root is certified against its dense or
+    probe partner within satellite_certify_tol (Ha), and the satellite
+    Davidson keeps satellite_space_per_root trial vectors per root."""
     conv_tol: float = UCC_CONV_TOL
     max_cycle: int = UCC_MAX_CYCLE
     diis_space: int = UCC_DIIS_SPACE
@@ -905,24 +1132,330 @@ class UCCNumerics:
     fold_root_tol: float = UCC_FOLD_ROOT_TOL
     fold_sigma_tol: float = UCC_FOLD_SIGMA_TOL
     fold_weight_min: float = UCC_FOLD_WEIGHT_MIN
+    satellite_residual_tol: float = UCC_SATELLITE_RESIDUAL_TOL
+    satellite_eig_tol: float = UCC_SATELLITE_EIG_TOL
+    satellite_max_cycle: int = UCC_SATELLITE_MAX_CYCLE
+    satellite_max_subspace: int = UCC_SATELLITE_MAX_SUBSPACE
+    harmonic_space_per_root: int = UCC_HARMONIC_SPACE_PER_ROOT
+    harmonic_keep_per_root: int = UCC_HARMONIC_KEEP_PER_ROOT
+    satellite_buffer: int = UCC_SATELLITE_BUFFER
+    satellite_start_extra: int = UCC_SATELLITE_START_EXTRA
+    harmonic_gap_probe_cycles: int = UCC_HARMONIC_GAP_PROBE_CYCLES
+    harmonic_gap_probe_seeds: int = UCC_HARMONIC_GAP_PROBE_SEEDS
+    satellite_dense_limit: int = UCC_SATELLITE_DENSE_LIMIT
+    fold_check_every: int = UCC_FOLD_CHECK_EVERY
+    fold_check_nu: Tuple[float, float, int] = UCC_FOLD_CHECK_NU_HA
+    fold_deflation_tol: float = UCC_FOLD_DEFLATION_TOL
+    satellite_certify_tol: float = UCC_SATELLITE_CERTIFY_TOL
+    satellite_space_per_root: int = UCC_SATELLITE_DAVIDSON_SPACE_PER_ROOT
 
     def __post_init__(self):
-        for name in ('conv_tol', 'root_residual_tol', 'root_eig_tol', 'fold_root_tol', 'fold_sigma_tol'):
+        # a record read back from JSON holds a list: the same grid
+        object.__setattr__(self, 'fold_check_nu', tuple(self.fold_check_nu))
+        nu = self.fold_check_nu
+        if not (len(nu) == 3 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in nu[:2])
+                and 0 < nu[0] < nu[1] and isinstance(nu[2], Integral) and not isinstance(nu[2], bool)
+                and nu[2] >= 2):
+            raise ValueError(f'fold_check_nu={nu!r}: (first, last, count) in Ha, 0 < first < last, count 2 or more')
+        _require_tolerances(self, ('fold_deflation_tol', 'satellite_certify_tol'))
+        _require_counts(self, ('fold_check_every', 'satellite_space_per_root'))
+        for name in ('conv_tol', 'root_residual_tol', 'root_eig_tol', 'fold_root_tol', 'fold_sigma_tol',
+                     'satellite_residual_tol', 'satellite_eig_tol'):
             value = getattr(self, name)
             if not (isinstance(value, (int, float)) and math.isfinite(value) and value > 0):
                 raise ValueError(f'{name}={value!r}: a positive tolerance, Hartree')
         for name in ('max_cycle', 'diis_space', 'root_max_cycle', 'root_max_subspace', 'fold_max_steps',
-                     'dyson_row_limit'):
+                     'dyson_row_limit', 'satellite_max_cycle', 'satellite_max_subspace', 'harmonic_space_per_root',
+                     'harmonic_keep_per_root', 'harmonic_gap_probe_seeds'):
             value = getattr(self, name)
             if not (isinstance(value, Integral) and not isinstance(value, bool) and value > 0):
                 raise ValueError(f'{name}={value!r}: a positive count')
         if not (isinstance(self.dense_limit, Integral) and not isinstance(self.dense_limit, bool)
                 and self.dense_limit >= 0):
             raise ValueError(f'dense_limit={self.dense_limit!r}: a count, 0 or more')
+        for name in ('satellite_buffer', 'satellite_start_extra', 'harmonic_gap_probe_cycles', 'satellite_dense_limit'):
+            value = getattr(self, name)
+            if not (isinstance(value, Integral) and not isinstance(value, bool) and value >= 0):
+                raise ValueError(f'{name}={value!r}: a count, 0 or more')
         for name in ('lowdin_floor', 'fold_weight_min'):
             value = getattr(self, name)
             if not (isinstance(value, (int, float)) and 0.0 < value < 1.0):
                 raise ValueError(f'{name}={value!r}: a fraction between 0 and 1')
+
+
+@dataclass(frozen=True)
+class CC3Numerics:
+    """The density-fitted closed-shell EE-CC3 family (`SingleReference.CC.drivers.ee`): the CC2, CCSD and CC3 ground
+    states converge to max |residual| below ground_conv_tol, Hartree, by Jacobi steps with a DIIS space of
+    diis_space vectors within ground_max_cycle iterations; an EOM-CCSD or CC3 root is accepted at residual norm
+    root_residual_tol (default EE_CC3_RES_TOL; the looser EE_CC3_ROOT_RES_TOL saves about a quarter of the CC3
+    triples passes and moves the roots by up to about 1e-7 Ha: an approximation to opt into). An approximation,
+    off by default: everything beyond CC2 is taken in frozen natural virtuals when fno_threshold (keep the
+    natural virtuals with occupation above it) or fno_fraction (keep that fraction of the virtuals) is set, as an
+    increment on the full-space CC2 energies; both None: the full space. triples_moments: the Taylor moments of
+    the triples fold in a triples correction (the series converges like (|w - w0| / triples gap)^n). Layout,
+    recorded and not in the identity (IDENTITY_EXCLUDED): vir_block, the virtual block of the ladder terms,
+    occ_block, the occupied block of a triples batch (None: sized from DF_CC_BLOCK_ELEMENTS), and device, where the
+    triples passes, the CCSD ground state, EOM-CCSD and the CCSD-form rows run ('cpu', or 'gpu': CuPy on a CUDA
+    device, equal to the CPU path to rounding; CC2 and the SCF stay on the host; refused when CuPy or a device is
+    missing), and device_doubles, where a device pass keeps the doubles ('device'; 'host': page-locked host memory,
+    the slices each triple reads copied to the device; 'auto': the host when they would not fit,
+    dfbase.device.host_doubles), and t3_host_cache_gb, the most GB of page-locked host memory the T3 batches that do not
+    fit the device cache may take (0: none; the same numbers either way; never taken from the last
+    EE_CC3_T3_HOST_RESERVE_GB of the job's host memory), and cc2_on_device, where with device='gpu' the CC2
+    products (the folded doubles of every CC2 Davidson step, the T1 dressing of the factors) run too (True; False keeps
+    them on the host, which needs less device memory: the dressed (vir, vir) factors and M_s). cc2_nroots: the CC2 roots of one spin that the CC2 forces and state models solve
+    (`gradients.cc2`); None: the force solves root + 1 and a state model max(CC2_STATE_NROOTS, root + 1). Not in the
+    identity (IDENTITY_EXCLUDED): each root converges to the same tolerance whatever the count. mlcc3_cut_ccsd,
+    mlcc3_cut_t3: the two cuts of the multilevel CC3 spaces (`mlcc.multilevel.multilevel_spaces`): the CCSD space
+    keeps the CC2 natural orbitals holding 1 - mlcc3_cut_ccsd of their density's trace, the triples space the
+    virtuals of the T(CC2) triples density holding 1 - mlcc3_cut_t3 of its trace inside the CCSD space (and every
+    occupied orbital of the CCSD space); None: every orbital (the exact CC3 limit). mlcc3_counts: the virtual counts
+    (k_S, k_T) of the re-selected multilevel spaces of the ML-CC3 forces (`gradients.cc3.mlcc3_space_response`), held
+    fixed at every geometry (0 <= k_T <= k_S); None: the gap-seeking counts of mlcc3_cut_ccsd and mlcc3_cut_t3.
+    cc2_route: what the CC2 roots of cc2.model.CC2.roots keep (CC2_ROUTES): 'dense' the doubles vectors whole,
+    'folded' omega, r1 and l1 only, l1 normalized with the doubles' part of <L|R> summed per tile; the same numbers,
+    so not in the identity. The CC2 forces and properties (gradients.cc2) always take 'folded'.
+    cc2_root_residual: the right and left residual norm every CC2 root of the forces is polished to
+    (gradients.cc2.folded_roots.polish), and cc2_multiplier_tol the residual norm of the CC2
+    multiplier equations (t-bar, the excited-state z); left out of the identity at their defaults
+    (CC2_ROOT_RESIDUAL, CC2_MULTIPLIER_TOL), the values every CC2 force had before the fields existed.
+    diis_dir: the directory of the ground-state DIIS history when it does not fit the host memory the job has free
+    (Solvers.diis.make_diis; None: $TMPDIR, then PYSCF_TMPDIR); layout, not in the identity.
+
+    The root solvers (`cc2.model`, `ccsd.model`, `cc3.model`, `Solvers.folded_davidson`): a frequency-dependent
+    Jacobian is folded to fold_orders Taylor orders about the expansion point; a root's frequency is a fixed point
+    reached within omega_max_iter steps to omega_tol (Ha), and inside a subspace to subspace_omega_tol (Ha); a root
+    Davidson runs at most max_cycle cycles on at most max_space trial vectors. The CC2 model roots are polished to
+    the residual norm cc2_residual_tol; the CC2 Davidsons solve root_buffer roots beyond the requested ones, start
+    from an interpolated folded model on folded_nodes Chebyshev nodes between folded_range_low x the lowest gap and
+    folded_pole_margin x the lowest pole, converged to folded_res_tol, and pair left and right roots within
+    degeneracy (Ha). The CCSD start of CC3 converges to at most ground_start_tol (Ha). The CCSD-form inner solves of
+    the CC3 multimodel solver: at most inner_max_space vectors and inner_max_cycle cycles, the ground state's GMRES
+    to the relative residual ground_inner, an excited root's inner solve to max(excited_inner x its residual,
+    inner_floor x the root tolerance). Every one of these is left out of the identity at its default.
+    solver_host_gb: the host memory, in GB, the CC3 root solver's subspaces are sized against (`cc3.model.solver_spaces`:
+    the full max_space and inner_max_space while they fit, else smaller ones). A setting of the run, not of the node:
+    the sizes follow it whatever memory the job has free, so a run's iterations do not depend on the node; the roots
+    are the same at any value to the root tolerance (only the passes and products taken change). Where the job has
+    less than this free, the subspaces go to a mapped file (Solvers.rows), which a run on nodes without a local disk
+    refuses: set it below what the job has free. The ground state's GMRES takes inner_max_cycle cycles, fewer when
+    their Krylov vectors and the DIIS history pass solver_host_gb (Solvers.gmres.gmres_cycles), placed by the same rule.
+
+    The CC2 forces (`gradients.cc2`): the CC2 ground state to cc2_ground_tol (Ha), the folded roots' secant to at
+    most cc2_root_max_steps steps, each inner solve to cc2_inner_fraction of the root residual; the multiplier
+    GMRES restarts every cc2_gmres_restart vectors within cc2_multiplier_max_cycle cycles; a state model's root is
+    the force's when their frequencies agree to cc2_omega_match (Ha)."""
+    ground_conv_tol: float = DF_CC_CONV_TOL
+    ground_max_cycle: int = DF_CC_MAX_CYCLE
+    diis_space: int = DF_CC_DIIS_SPACE
+    fno_threshold: Optional[float] = None
+    fno_fraction: Optional[float] = None
+    root_residual_tol: float = EE_CC3_RES_TOL
+    triples_moments: int = CC3_TRIPLES_MOMENTS
+    vir_block: Optional[int] = None
+    occ_block: Optional[int] = None
+    cc2_nroots: Optional[int] = None
+    device: str = 'cpu'
+    device_doubles: str = 'auto'
+    t3_host_cache_gb: float = EE_CC3_T3_HOST_CACHE_GB
+    cc2_on_device: bool = True
+    mlcc3_cut_ccsd: Optional[float] = MLCC3_CUT_CCSD
+    mlcc3_cut_t3: Optional[float] = MLCC3_CUT_T3
+    mlcc3_counts: Optional[Tuple[int, int]] = None
+    cc2_route: str = 'dense'
+    diis_dir: Optional[str] = None
+    cc2_root_residual: float = CC2_ROOT_RESIDUAL
+    cc2_multiplier_tol: float = CC2_MULTIPLIER_TOL
+    fold_orders: int = EE_CC3_FOLD_ORDERS
+    max_space: int = EE_CC3_MAX_SPACE
+    max_cycle: int = EE_CC3_MAX_CYCLE
+    omega_tol: float = EE_CC3_OMEGA_TOL
+    omega_max_iter: int = EE_CC3_OMEGA_MAX_ITER
+    subspace_omega_tol: float = FOLDED_SUBSPACE_OMEGA_TOL
+    cc2_residual_tol: float = EE_CC3_RES_TOL
+    root_buffer: int = EE_CC3_ROOT_BUFFER
+    degeneracy: float = EE_CC3_DEGENERACY_HA
+    ground_start_tol: float = EE_CC3_GROUND_START_TOL
+    folded_res_tol: float = EE_CC3_CHECK_RES_TOL
+    folded_nodes: int = FOLDED_NODES
+    folded_range_low: float = FOLDED_RANGE_LOW
+    folded_pole_margin: float = FOLDED_POLE_MARGIN
+    inner_max_space: int = MM_INNER_MAX_SPACE
+    inner_max_cycle: int = MM_INNER_MAX_CYCLE
+    ground_inner: float = MM_GROUND_INNER
+    excited_inner: float = MM_EXCITED_INNER
+    inner_floor: float = MM_INNER_FLOOR
+    cc2_ground_tol: float = CC2_GROUND_TOL
+    cc2_root_max_steps: int = CC2_ROOT_MAX_STEPS
+    cc2_inner_fraction: float = CC2_FOLDED_INNER_FRACTION
+    cc2_gmres_restart: int = CC2_GMRES_RESTART
+    cc2_multiplier_max_cycle: int = CC2_MULTIPLIER_MAX_CYCLE
+    cc2_omega_match: float = CC2_FORCE_OMEGA_MATCH
+    solver_host_gb: float = EE_CC3_SOLVER_HOST_GB
+
+    def __post_init__(self):
+        _require_tolerances(self, ('omega_tol', 'subspace_omega_tol', 'cc2_residual_tol', 'degeneracy',
+                                   'ground_start_tol', 'folded_res_tol', 'cc2_ground_tol', 'cc2_omega_match'))
+        _require_counts(self, ('fold_orders', 'max_space', 'max_cycle', 'omega_max_iter', 'folded_nodes',
+                               'inner_max_space', 'inner_max_cycle', 'cc2_root_max_steps', 'cc2_gmres_restart',
+                               'cc2_multiplier_max_cycle'))
+        _require_counts(self, ('root_buffer',), least=0)
+        _require_fractions(self, ('folded_range_low', 'folded_pole_margin', 'ground_inner', 'excited_inner',
+                                  'inner_floor', 'cc2_inner_fraction'))
+        if self.diis_dir is not None and not (isinstance(self.diis_dir, str) and self.diis_dir):
+            raise ValueError(f'diis_dir={self.diis_dir!r}: a directory name, or None')
+        if self.device not in ('cpu', 'gpu'):
+            raise ValueError(f"device={self.device!r}: 'cpu' or 'gpu'")
+        if self.device_doubles not in ('auto', 'device', 'host'):
+            raise ValueError(f"device_doubles={self.device_doubles!r}: 'auto', 'device' or 'host'")
+        if not (isinstance(self.t3_host_cache_gb, (int, float)) and math.isfinite(self.t3_host_cache_gb)
+                and self.t3_host_cache_gb >= 0):
+            raise ValueError(f't3_host_cache_gb={self.t3_host_cache_gb!r}: a size in GB, 0 or more')
+        if not (isinstance(self.solver_host_gb, (int, float)) and math.isfinite(self.solver_host_gb)
+                and self.solver_host_gb > 0):
+            raise ValueError(f'solver_host_gb={self.solver_host_gb!r}: a size in GB, above 0')
+        for name in ('vir_block', 'occ_block', 'cc2_nroots'):
+            value = getattr(self, name)
+            if value is not None and not (isinstance(value, Integral) and not isinstance(value, bool) and value > 0):
+                raise ValueError(f'{name}={value!r}: a positive count, or None')
+        for name in ('root_residual_tol', 'cc2_root_residual', 'cc2_multiplier_tol'):
+            value = getattr(self, name)
+            if not (isinstance(value, (int, float)) and math.isfinite(value) and value > 0):
+                raise ValueError(f'{name}={value!r}: a positive residual norm')
+        if not (isinstance(self.ground_conv_tol, (int, float)) and math.isfinite(self.ground_conv_tol)
+                and self.ground_conv_tol > 0):
+            raise ValueError(f'ground_conv_tol={self.ground_conv_tol!r}: a positive tolerance, Hartree')
+        for name in ('ground_max_cycle', 'diis_space', 'triples_moments'):
+            value = getattr(self, name)
+            if not (isinstance(value, Integral) and not isinstance(value, bool) and value > 0):
+                raise ValueError(f'{name}={value!r}: a positive count')
+        if self.cc2_route not in CC2_ROUTES:
+            raise ValueError(f'cc2_route={self.cc2_route!r}: one of {CC2_ROUTES}')
+        if self.fno_threshold is not None and self.fno_fraction is not None:
+            raise ValueError('fno_threshold and fno_fraction both set: the virtuals are kept by one of them')
+        if self.fno_threshold is not None and not (isinstance(self.fno_threshold, (int, float))
+                                                   and 0.0 < self.fno_threshold < 1.0):
+            raise ValueError(f'fno_threshold={self.fno_threshold!r}: a natural occupation between 0 and 1')
+        if self.fno_fraction is not None and not (isinstance(self.fno_fraction, (int, float))
+                                                  and 0.0 < self.fno_fraction <= 1.0):
+            raise ValueError(f'fno_fraction={self.fno_fraction!r}: a fraction of the virtuals, above 0 and at most 1')
+        for name in ('mlcc3_cut_ccsd', 'mlcc3_cut_t3'):
+            value = getattr(self, name)
+            if value is not None and not (isinstance(value, (int, float)) and not isinstance(value, bool)
+                                          and 0.0 < value < 1.0):
+                raise ValueError(f'{name}={value!r}: a fraction of a density trace between 0 and 1, or None')
+        if self.mlcc3_counts is not None:
+            counts = tuple(self.mlcc3_counts)
+            if not (len(counts) == 2 and all(isinstance(k, Integral) and not isinstance(k, bool) for k in counts)
+                    and 0 <= counts[1] <= counts[0]):
+                raise ValueError(f'mlcc3_counts={self.mlcc3_counts!r}: two virtual counts (k_S, k_T) with '
+                                 f'0 <= k_T <= k_S, or None')
+            object.__setattr__(self, 'mlcc3_counts', tuple(int(k) for k in counts))
+
+
+@dataclass(frozen=True)
+class CCSDTIteration:
+    """One iteration of the CCSDT reference family, as `CCSDTNumerics.iteration` reads it off the section: converged
+    when the largest residual is below tol (Ha), within max_cycle cycles, with DIIS over diis_space vectors (0: plain
+    fixed point) from cycle diis_start on. A test that drives an iteration directly builds one itself."""
+    tol: float
+    max_cycle: int
+    diis_space: int
+    diis_start: int
+
+    def __post_init__(self):
+        _require_tolerances(self, ('tol',))
+        _require_counts(self, ('max_cycle',))
+        _require_counts(self, ('diis_space', 'diis_start'), least=0)
+
+
+@dataclass(frozen=True)
+class CCSDTNumerics:
+    """The closed-shell CCSDT ground state on an array module (`SingleReference.CC.ccsdt.ground.device`, pyscf's
+    RCCSDT): converged when the energy change is below energy_tol, Hartree, and the norm of the amplitude update
+    below normt_tol, within max_cycle iterations; DIIS over diis_space vectors, the T3 part of its history in float32
+    when fp32_t3_diis (an approximation, off by default: flagged); blksize, pyscf's occupied block size for every
+    loop nest (None: pyscf's choice on one rank, RCCSDT_DEVICE_SPLIT_BLKSIZE with the T3 rows split over ranks);
+    t3_dtype, the storage of the packed T3 and R3, 'float64' or 'float32' (an approximation, off by default: flagged;
+    read into float64 blocks, accumulated in float64 and rounded once per write; the T3 DIIS history is float32 too,
+    and the update norm stalls near 6e-8 |T3|, so a normt_tol below that floor does not converge: use about 1e-8);
+    diis_t3, T3 in the DIIS extrapolation (False: DIIS on T1 and T2 only, T3 by the plain update, no T3 history).
+    device, where the IP/EA driver (`SingleReference.CC.drivers.ip_ea`, method 'eom_ccsdt') runs: 'cpu' the restricted
+    ground state and sectors of ccsdt.eom.ip_ea_restricted, 'gpu' this device ground state and the device sectors on
+    CuPy; ea_sliced, its EA sector with the 3p2h block sliced over the ranks (ccsdt.eom.ea_sliced) instead of whole
+    (device 'gpu' only). Neither is chosen from the free memory, so the bits do not depend on the machine: a whole EA
+    sector that does not fit the device is refused with a message that names ea_sliced.
+
+    The reference family (`ccsdt.ground.amplitudes`, `ccsdt.ground.restricted`, `ccsdt.lambdas`, `ccsdt.eom`):
+    each iteration converges when its largest residual is below its tolerance (Ha), within its cycle cap, with DIIS
+    over its space from cycle ref_diis_start on (`iteration` names the record of each role). The ground state of
+    EOMCC and of the restricted IP/EA sectors: ref_tol, ref_max_cycle, DIIS over ref_diis_space (spin-orbital) or
+    ref_restricted_diis_space (restricted) vectors; Lambda: lambda_tol, lambda_max_cycle, lambda_diis_space; the
+    one-particle density pipelines: density_ref_tol and density_lambda_tol within density_max_cycle. EOMCC's
+    Davidson converges the eigenvalues to eom_tol (Ha) within eom_max_cycle iterations on eom_max_space vectors,
+    and its restricted lowest-roots solve carries eom_extra_roots roots more than asked for. The restricted IP/EA
+    sectors (`ccsdt.eom.ip_ea_restricted`): a root's residual norm below sector_residual_tol, the principal root's
+    eigenvalue change below sector_eig_tol (Ha), within sector_max_cycle iterations on sector_max_space vectors.
+    Every one of these is left out of the identity at its default."""
+    energy_tol: float = RCCSDT_DEVICE_ENERGY_TOL
+    normt_tol: float = RCCSDT_DEVICE_NORMT_TOL
+    max_cycle: int = RCCSDT_DEVICE_MAX_CYCLE
+    diis_space: int = RCCSDT_DEVICE_DIIS_SPACE
+    fp32_t3_diis: bool = False
+    blksize: Optional[int] = None
+    t3_dtype: str = 'float64'
+    diis_t3: bool = True
+    device: str = 'cpu'
+    ea_sliced: bool = False
+    ref_tol: float = CCSDT_REF_TOL
+    ref_max_cycle: int = EOM_GROUND_MAX_ITER
+    ref_diis_space: int = CCSDT_REF_DIIS_SPACE
+    ref_restricted_diis_space: int = CCSDT_REF_RESTRICTED_DIIS_SPACE
+    ref_diis_start: int = CCSDT_REF_DIIS_START
+    lambda_tol: float = CCSDT_LAMBDA_TOL
+    lambda_max_cycle: int = CCSDT_LAMBDA_MAX_CYCLE
+    lambda_diis_space: int = CCSDT_LAMBDA_DIIS_SPACE
+    density_ref_tol: float = CCSDT_DENSITY_REF_TOL
+    density_lambda_tol: float = CCSDT_DENSITY_LAMBDA_TOL
+    density_max_cycle: int = CCSDT_DENSITY_MAX_CYCLE
+    eom_tol: float = CCSDT_EOM_TOL
+    eom_max_cycle: int = CCSDT_EOM_MAX_CYCLE
+    eom_max_space: int = CCSDT_EOM_MAX_SPACE
+    eom_extra_roots: int = EOM_RESTRICTED_EXTRA_ROOTS
+    sector_residual_tol: float = EOM_RESTRICTED_RES_TOL
+    sector_eig_tol: float = EOM_RESTRICTED_EIG_TOL
+    sector_max_cycle: int = EOM_RESTRICTED_MAX_CYCLE
+    sector_max_space: int = EOM_RESTRICTED_MAX_SPACE
+
+    def iteration(self, role):
+        """The `CCSDTIteration` of one role of the reference family: 'ground' (EOMCC's spin-orbital ground state),
+        'restricted_ground' (the restricted sectors'), 'lambda', 'density_ground', 'density_restricted_ground' and
+        'density_lambda' (the one-particle density pipelines)."""
+        roles = {'ground': (self.ref_tol, self.ref_max_cycle, self.ref_diis_space),
+                 'restricted_ground': (self.ref_tol, self.ref_max_cycle, self.ref_restricted_diis_space),
+                 'lambda': (self.lambda_tol, self.lambda_max_cycle, self.lambda_diis_space),
+                 'density_ground': (self.density_ref_tol, self.density_max_cycle, self.ref_diis_space),
+                 'density_restricted_ground': (self.density_ref_tol, self.density_max_cycle,
+                                               self.ref_restricted_diis_space),
+                 'density_lambda': (self.density_lambda_tol, self.density_max_cycle, self.lambda_diis_space)}
+        if role not in roles:
+            raise ValueError(f'role={role!r}: one of {sorted(roles)}')
+        return CCSDTIteration(*roles[role], self.ref_diis_start)
+
+    def __post_init__(self):
+        _require_tolerances(self, ('ref_tol', 'lambda_tol', 'density_ref_tol', 'density_lambda_tol', 'eom_tol',
+                                   'sector_residual_tol', 'sector_eig_tol'))
+        _require_counts(self, ('ref_max_cycle', 'lambda_max_cycle', 'density_max_cycle', 'eom_max_cycle',
+                               'eom_max_space', 'sector_max_cycle', 'sector_max_space'))
+        _require_counts(self, ('ref_diis_space', 'ref_restricted_diis_space', 'lambda_diis_space',
+                               'ref_diis_start', 'eom_extra_roots'), least=0)
+        if self.t3_dtype not in RCCSDT_DEVICE_T3_DTYPES:
+            raise ValueError(f'ccsdt.t3_dtype must be one of {RCCSDT_DEVICE_T3_DTYPES}, not {self.t3_dtype!r}')
+        if self.device not in CCSDT_DEVICES:
+            raise ValueError(f'ccsdt.device must be one of {CCSDT_DEVICES}, not {self.device!r}')
+        if self.ea_sliced and self.device != 'gpu':
+            raise ValueError("ccsdt.ea_sliced slices the EA sector of the device route: set ccsdt.device='gpu'")
 
 
 @dataclass(frozen=True)
@@ -946,18 +1479,28 @@ class PropertiesNumerics:
     two-electron, Breit-Pauli and Koseki terms on the first, the X2C
     one-electron term on the second (constants SOC_OPERATOR_RICHARDSON_STEP*,
     where their floors were measured). Fixed numerics, not a choice of the
-    run: another step is taken only where it is named here."""
+    run: another step is taken only where it is named here.
+
+    ht_step: the dimensionless step Q_k of the Herzberg-Teller dipole
+    derivative along each normal mode (`herzberg_teller.dipole_derivative`),
+    in units of 1/sqrt(omega_k); the nuclear step in Bohr of every other
+    finite difference is `walk.fd_step`."""
     soc_two_electron: str = 'ri-somf'
     soc_auxbasis: Optional[str] = None
     soc_one_electron: str = 'x2c'
     soc_operator_step: float = SOC_OPERATOR_RICHARDSON_STEP
     soc_operator_step_x2c: float = SOC_OPERATOR_RICHARDSON_STEP_X2C
+    ht_step: float = HT_FD_STEP
 
     def __post_init__(self):
         for name in ('soc_operator_step', 'soc_operator_step_x2c'):
             h = getattr(self, name)
             if not (isinstance(h, (int, float)) and math.isfinite(h) and 0.0 < h < 0.5):
                 raise ValueError(f'{name}={h!r}: a Bohr step in (0, 0.5)')
+        if not (isinstance(self.ht_step, (int, float))
+                and math.isfinite(self.ht_step) and 0.0 < self.ht_step < 1.0):
+            raise ValueError(f'ht_step={self.ht_step!r}: a dimensionless '
+                             'step in (0, 1)')
         if self.soc_one_electron not in SOC_ONE_ELECTRON_TERMS:
             raise ValueError(f'soc_one_electron={self.soc_one_electron!r}: '
                              f'one of {SOC_ONE_ELECTRON_TERMS}')
@@ -980,7 +1523,8 @@ SECTIONS = {'isdf': IsdfNumerics, 'scf': ScfNumerics, 'span': SpanNumerics,
             'imagfreq': ImagFreqNumerics,
             'gwdensity': GWDensityNumerics, 'adc': ADCNumerics,
             'properties': PropertiesNumerics,
-            'downfolding': DownfoldingNumerics, 'ucc': UCCNumerics}
+            'downfolding': DownfoldingNumerics, 'ucc': UCCNumerics,
+            'cc3': CC3Numerics, 'ccsdt': CCSDTNumerics}
 
 #: The chain's flat setting names (the keywords a `SurfaceSpec` row and the
 #: chain's attributes use) and the field of `Numerics` each one is.
@@ -989,6 +1533,8 @@ FLAT_FIELDS = {
     'counts': 'isdf.counts', 'n_start': 'isdf.n_start',
     'radii': 'isdf.radii', 'fit': 'isdf.fit',
     'test_set': 'isdf.test_set', 'pivot_points': 'isdf.pivot_points',
+    'pivot_points_per_atom': 'isdf.pivot_points_per_atom',
+    'pivot_threshold': 'isdf.pivot_threshold',
     'sliced': 'layout.sliced', 'fit_block': 'layout.fit_block',
     'tile_gb': 'layout.tile_gb',
     'ntau_gw': 'quadrature.ntau_gw', 'ntau_w': 'quadrature.ntau_w',
@@ -1001,7 +1547,9 @@ FLAT_FIELDS = {
     'qp_hamiltonian': 'qp.hamiltonian',
     'qp_offdiagonal': 'qp.offdiagonal',
     'qp_offdiagonal_eta': 'qp.offdiagonal_eta',
+    'qp_offdiagonal_at': 'qp.offdiagonal_at',
     'qp_switch': 'qp.switch',
+    'qp_ks_block': 'qp.ks_block',
     'degeneracy_tol': 'qp.degeneracy_tol', 'n_poles': 'qp.n_poles',
     'sop_stride': 'qp.sop_stride', 'sop_refit_z_min': 'qp.sop_refit_z_min',
     'solver': 'bse.solver', 'nroots': 'bse.nroots',
@@ -1212,7 +1760,38 @@ IDENTITY_FIELDS = tuple(name for name in SECTIONS
                         if name not in ('layout', 'properties'))
 # declarations that permit a calculation without changing any (the reason is
 # at each field)
-IDENTITY_EXCLUDED = (('isdf', 'runtime_radii'),)
+IDENTITY_EXCLUDED = (('isdf', 'runtime_radii'),
+                     # the EE-CC3 blocking: memory layout, the same numbers at any block size
+                     ('cc3', 'vir_block'), ('cc3', 'occ_block'), ('cc3', 'device'),
+                     ('cc3', 'device_doubles'), ('cc3', 'diis_dir'), ('cc3', 't3_host_cache_gb'), ('cc3', 'cc2_on_device'),
+                     # how many CC2 roots are solved: each converges to the same tolerance at any count
+                     ('cc3', 'cc2_nroots'),
+                     # dense or folded CC2 Lagrangian: the same numbers to the multiplier tolerance
+                     ('cc3', 'cc2_route'))
+
+
+def default_pivot_rule(per_atom=None, threshold=None):
+    """The rule a default pivot count (an AO-product fit with pivot_points
+    None) is resolved by, as `identity` writes it: the per-atom count and the
+    fraction of `ao_product_fit.pivot_count`, the parent's density and the
+    named levels' floors (`level_pivot_floor`). Written into the identity in
+    place of None, so a change of these constants is a different calculation
+    and a record written under another rule is refused. per_atom: the
+    per-atom count the section asks for (`pivot_points_per_atom`), None the
+    constant's; 200 writes the rule of the earlier default. threshold: the
+    relative threshold that stops the pivot instead (`pivot_threshold`); the
+    rule is then named by it, with the parent's density, and carries neither
+    the per-atom count, the fraction nor the levels' floors."""
+    if threshold is not None:
+        return (f'threshold {float(threshold)!r} of the largest diagonal, '
+                f'parent x{ISDF_PIVOT_PARENT_FACTOR}')
+    if per_atom is None:
+        per_atom = ISDF_PIVOT_POINTS_PER_ATOM
+    floors = ','.join(f'{basis}:{level}={n}'
+                      for basis in sorted(ISDF_GRID_PIVOTS_PER_ATOM)
+                      for level, n in sorted(ISDF_GRID_PIVOTS_PER_ATOM[basis].items()))
+    return (f'default {int(per_atom)}/atom, fraction {ISDF_PIVOT_FRACTION!r}, '
+            f'parent x{ISDF_PIVOT_PARENT_FACTOR}, floors {floors}')
 def _plain(value):
     """A field's value as a record holds it: a section of fields as its dict."""
     return asdict(value) if is_dataclass(value) else value
@@ -1244,6 +1823,8 @@ class Numerics:
     properties: PropertiesNumerics = field(default_factory=PropertiesNumerics)
     downfolding: DownfoldingNumerics = field(default_factory=DownfoldingNumerics)
     ucc: UCCNumerics = field(default_factory=UCCNumerics)
+    cc3: CC3Numerics = field(default_factory=CC3Numerics)
+    ccsdt: CCSDTNumerics = field(default_factory=CCSDTNumerics)
     parent: Optional[str] = None
     change: tuple = ()
     reason: Optional[str] = None
@@ -1286,12 +1867,26 @@ class Numerics:
             values[section].pop(name)
         # a named grid without a test set is the AO-product fit, written so
         values['isdf']['test_set'] = self.isdf.test_set_named()
+        # a default count on the AO-product fit is the rule that resolves it
+        # (`default_pivot_rule`), named, so 1x and 2x records never match
+        for section in ('isdf', 'scf'):
+            per_atom = values[section].pop('pivot_points_per_atom')
+            threshold = values[section].pop('pivot_threshold', None)
+            if (values[section]['test_set'] == ISDF_AO_PRODUCTS
+                    and values[section]['pivot_points'] is None):
+                values[section]['pivot_points'] = default_pivot_rule(
+                    per_atom, threshold)
+            elif per_atom is not None:
+                values[section]['pivot_points_per_atom'] = per_atom
         for section, name, value in IDENTITY_OMITTED_AT:
             if values[section][name] == value:
                 values[section][name] = None
         for section, name, value in IDENTITY_DROPPED_AT:
             if values[section][name] == value:
                 values[section].pop(name)
+        if not self.qp.places_offdiagonal:
+            values['qp'].pop('offdiagonal_at', None)
+            values['qp'].pop('ks_block', None)
         for section, name in IDENTITY_AT_DEFAULT_OMITTED:
             default = getattr(SECTIONS[section](), name)
             if is_dataclass(default):
@@ -1300,9 +1895,12 @@ class Numerics:
                 values[section].pop(name)
         for section, name, held in NUMERICS_RETIRED:
             values[section][name] = held
+        defaults = {name: asdict(SECTIONS[name]()) for name in NUMERICS_LATER_SECTIONS}
+        for section, name in IDENTITY_EXCLUDED + IDENTITY_AT_DEFAULT_OMITTED:
+            defaults.get(section, {}).pop(name, None)
         return record_hash({name: values[name] for name in IDENTITY_FIELDS
                             if name not in NUMERICS_LATER_SECTIONS
-                            or values[name] != asdict(SECTIONS[name]())})
+                            or values[name] != defaults[name]})
 
     def solved_for_the_loop(self, solver):
         """This Numerics with the state solver a solvation loop drives --

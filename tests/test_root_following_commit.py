@@ -16,7 +16,7 @@ are columns of one orthogonal matrix at one geometry, so every overlap is a
 number set by hand. A rejected trial mixes the followed state with its
 neighbour by ANGLE; the next evaluation holds the state pure. Matched
 against the committed anchor it overlaps 1; matched against the rejected
-trial, as the code before the fix did, cos(ANGLE).
+trial, it would overlap cos(ANGLE).
 """
 import copy
 
@@ -24,14 +24,11 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.Base.numerics.numerics import Numerics
-from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.evaluation import GeometryCache
-from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.state_following import CasidaSolution
 from src.properties.optimize import (HAVE_GEOMETRIC, optimize,
                                      optimize_geometric)
 from tests.molecules import WATER_AT_ORIGIN
+from tests.chain_standin import chain_standin
 
 #: Roots planted per geometry.
 NROOTS = 3
@@ -62,16 +59,8 @@ def roots(mean_field):
 
 def follower():
     """An overlap-following chain with nothing built but what following reads."""
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.settings = Numerics()
-    chain.conventions = FrozenConventions()
-    chain.track, chain.state, chain.nroots = 'overlap', 0, NROOTS
-    chain.nocc = 5
-    chain.followed = chain.anchor = None
-    chain.evaluations, chain.selection_owner = GeometryCache(), object()
-    chain.follow_log, chain.follow_coords = [], []
-    chain.timer = None
-    return chain
+    return chain_standin(track='overlap', state=0, nroots=NROOTS,
+                         nocc=5)
 
 
 def solution(x):
@@ -138,8 +127,8 @@ def test_a_commit_elsewhere_is_refused_and_moves_nothing(mean_field, roots):
 def test_a_trial_step_is_adopted_after_an_evaluation_elsewhere(mean_field,
                                                               roots):
     """The match is held with the geometry, not in one slot: an energy read
-    at another geometry between a trial step and its acceptance used to
-    leave `commit` matching against the wrong geometry, and say False."""
+    at another geometry between a trial step and its acceptance does not
+    leave `commit` matching against the wrong geometry."""
     mol, mf = mean_field
     chain = follower()
     match(chain, mol, mf, roots[:, :NROOTS])

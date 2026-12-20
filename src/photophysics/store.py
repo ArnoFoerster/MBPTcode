@@ -47,7 +47,9 @@ import platform
 import numpy as np
 
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
-from src.Base.utils.record_compat import S0_MINIMUM, retired_dropped, s0_minimum_absent
+from src.Base.utils.record_compat import (S0_MINIMUM, retired_dropped, s0_minimum_absent,
+                                          saddle_check_dropped,
+                                          span_by_pyscf)
 from src.Base.utils.record_io import git_commit, read_record, record_hash, write_record
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root, n_ranks
 from src.Base.utils.parallel.threads import blas_libraries
@@ -74,12 +76,14 @@ def provenance():
 
 def stamp_as_read(stamp):
     """The held `stamp` as the current code writes it: the retired fields
-    (`record_compat.NUMERICS_RETIRED`) at the values they always held left out
-    and its identity hashed again; a retired field at another value refuses.
-    A stamp that names no retired field is returned as it is."""
+    (`record_compat.NUMERICS_RETIRED`) at the values they always held left out,
+    a span counted at pyscf's own cut read as MBPTcode's
+    (`record_compat.span_by_pyscf`), and its identity hashed again; a retired
+    field at another value refuses. A stamp that names neither is returned as
+    it is."""
     bare = {k: v for k, v in stamp.items() if k != 'identity'}
     try:
-        now = retired_dropped(bare)
+        now = span_by_pyscf(retired_dropped(bare))
     except ValueError as exc:
         raise StoreRefused(str(exc)) from exc
     if now == bare:
@@ -251,9 +255,11 @@ class Store:
         except StoreRefused as exc:
             raise StoreRefused(f'{self.path(name)}: {exc}') from exc
         # a stamp written before stages named their S0 minimum reads as the
-        # store's own (record_compat.s0_minimum_absent)
+        # store's own (record_compat.s0_minimum_absent); an S1 walk record
+        # stamped with the saddle check reads without it
+        # (record_compat.saddle_check_dropped)
         bare = {k: v for k, v in was.items() if k != 'identity'}
-        filled = s0_minimum_absent(bare, stamp)
+        filled = saddle_check_dropped(s0_minimum_absent(bare, stamp), stamp)
         if filled != bare:
             was = dict(filled, identity=record_hash(filled))
         if was != want:
@@ -313,6 +319,20 @@ class Store:
                     os.replace(self.dir / n, target / n)
                 _sync(self.dir)
             return moved
+        return self.on_root(act)
+
+    def drop(self, names):
+        """Remove the files `names` of the run's directory (rank 0, every
+        rank waits): working files a record replaced, such as the
+        checkpoints of a stage's loops once its record is written
+        (`stages.Run.loop_checkpoints`). Returns the names removed."""
+        def act():
+            gone = [n for n in names if (self.dir / n).is_file()]
+            for n in gone:
+                (self.dir / n).unlink()
+            if gone:
+                _sync(self.dir)
+            return gone
         return self.on_root(act)
 
     def workdir(self, name):

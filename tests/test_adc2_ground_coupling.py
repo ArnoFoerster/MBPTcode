@@ -34,7 +34,7 @@ Checks:
      from `from_adc2_spectrum` carries d_ground at its S1 geometry, and
      `tadf_rate_table` computes k_ic from it (NH3, 6-31G, R0 the DF-MP2
      minimum, S1 and T1 small displacements: the Franck-Condon guard holds),
-     no longer refusing 'd_ground' (nor the T2 channel's derivative
+     accepting 'd_ground' (nor the T2 channel's derivative
      soc_dv_up_cart, which `from_adc2_spectrum` now carries); k_ic scales as
      |d_ground|^2.
 

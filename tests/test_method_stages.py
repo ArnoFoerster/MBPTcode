@@ -32,7 +32,7 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      |V| ~4e-9 Ha, and X2C's ~1e-12 Ha decoupling noise is as large in V^2 as
      the slope; under X2C the dominant mode scattered 1.34-1.48e-9 Ha between
      runs); the stage's own dq/2 noise check of the dominant mode records
-     both crossings unflagged. `vib_noise_check` alone: flagged near X2C's
+     both crossings unflagged. `uisc.vib_noise_check` alone: flagged near X2C's
      noise floor and for a Richardson spread above the bar. the default stages take
      vib; at both minima every displaced root is the centre's (overlap above
      0.9); the Richardson error estimate of the dominant mode's |dV/dq| at
@@ -73,6 +73,12 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      run's bit for bit (`record_hash`); a second redo does nothing; a
      continuum refuses the policy.
 
+  12. A store seeded without the saddle check, launched with it (a production
+     store on the ADC/CC route): the S1 walk is taken up and checked where it
+     ended, nothing walked again (its coordinates and cycles the held
+     walk's, its record now carrying the check); t1 and rate are set aside
+     into saddle_check/ and walk again; s0, hess and vert stay. The walk's
+     progress is stamped without the check.
 Run: python -m pytest tests/test_method_stages.py
 """
 import numpy as np
@@ -80,7 +86,7 @@ import pytest
 from pyscf import gto
 
 from src.Base.numerics.constants import HARTREE_TO_EV
-from src.photophysics import method_stages as ms
+from src.photophysics import method_stages as ms, uisc
 from src.photophysics.method_cli import run_numerics
 from src.photophysics.method_plugins import ADC2Plugin
 from src.photophysics.records import StageRefused
@@ -330,16 +336,16 @@ def test_scheme_b_parity(done, tmp_path):
 
 
 def test_vib_noise_check():
-    """The vib stage's numerics warning (`method_stages.vib_noise_check`): a
+    """The vib stage's numerics warning (`uisc.vib_noise_check`): a
     Condon |V| within VIB_SOC_NOISE_FACTOR of X2C's element noise is flagged,
     the same |V| on Breit-Pauli is not; a dominant slope whose dq/dq/2
     Richardson estimate exceeds the bar is flagged; a clean one is not."""
-    info, why = ms.vib_noise_check(4e-11, 1.4e-9, 1.4e-9, 'x2c')
+    info, why = uisc.vib_noise_check(4e-11, 1.4e-9, 1.4e-9, 'x2c')
     assert why is not None and 'x2c' in why
-    assert ms.vib_noise_check(4e-11, 1.4e-9, 1.4e-9, 'breit-pauli')[1] is None
-    info, why = ms.vib_noise_check(1e-5, 1.48e-9, 1.34e-9, 'breit-pauli')
+    assert uisc.vib_noise_check(4e-11, 1.4e-9, 1.4e-9, 'breit-pauli')[1] is None
+    info, why = uisc.vib_noise_check(1e-5, 1.48e-9, 1.34e-9, 'breit-pauli')
     assert why is not None and 'Richardson' in why and info['richardson_rel'] > 1e-2
-    assert ms.vib_noise_check(1e-5, 1.401e-9, 1.400e-9, 'x2c')[1] is None
+    assert uisc.vib_noise_check(1e-5, 1.401e-9, 1.400e-9, 'x2c')[1] is None
 
 
 def test_r0_derivatives_are_withheld_unless_declared(done, tmp_path):
@@ -438,3 +444,31 @@ def test_single_step_soc_is_redone(done, tmp_path):
     assert ms.redo_soc_derivatives(new_run(copy, p, redo_soc_derivatives=True), ('s1', 't1')) == []
     with pytest.raises(StageRefused, match='continuum'):
         new_run(tmp_path / 'medium', environment='eps=1.0,n2=1.0', redo_soc_derivatives=True)
+
+
+def test_a_store_seeded_without_the_check_is_checked_from_its_walk(done, tmp_path,
+                                                                   monkeypatch):
+    d, _, out = done
+    import shutil
+    copy = tmp_path / 'seeded'
+    shutil.copytree(d, copy)
+    run = new_run(copy, saddle_check=True)
+    assert 'saddle_check' not in run.stamp('s1_progress')
+    assert run.stamp('s1_walked')['saddle_check'] is True
+
+    def walked_again(*args, **kwargs):
+        raise AssertionError('the seeded S1 walk was walked again')
+    monkeypatch.setattr(ms.MethodRun, 'walk', walked_again)
+    aside = run.rechecked(('s1',))
+    names = {n.split('.')[0] for n in run.store.names()}
+    assert {'s0', 'hess', 'vert'} <= names
+    assert not ({'s1', 's1_walked', 't1', 't1_walked', 'rate'} & names)
+    assert set(aside) == {'s1'} and any((copy / 'saddle_check').iterdir())
+    s1 = ms.flagged(run, 's1', ms.STAGES['s1'])
+    held = out['s1']['walk']
+    assert np.array_equal(np.asarray(s1['walk']['coords_bohr']),
+                          np.asarray(held['coords_bohr']))
+    assert s1['walk']['cycles'] == held['cycles']
+    assert s1['walk']['saddle_check']['status'] is not None
+    assert s1['walk']['rechecked_from'] is False
+    assert run.read('s1_walked')['walk']['saddle_check'] == s1['walk']['saddle_check']

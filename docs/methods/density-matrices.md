@@ -101,8 +101,8 @@ A missing `numerics` where it is required (see above) raises `TypeError`. UHF/UK
   `'none'`, `relax=True` is `'zvector'`, and `relax_kernel='tdhf'` is
   `'dyson'`. There is no compatibility shim.
 - On a Kohn-Sham or generalized-KS reference the static occupied-virtual term
-  used to be counted twice. It is now counted once, so results on such
-  references change with the default `'zvector'`; HF is unaffected.
+  is counted once; results on such references differ from releases that
+  counted it twice (default `'zvector'`); HF is unaffected.
 - `'dyson'` now relaxes on the mean field's own J/K backend, where before it
   used exact four-center integrals on a density-fitted or ISDF mean field.
 

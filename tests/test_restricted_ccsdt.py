@@ -1,5 +1,5 @@
 """Regression tests for the restricted (spin-blocked) CCSDT pipeline
-(src/SingleReference/CC/restricted_solver.py).
+(src/SingleReference/CC/ccsdt/ground/restricted.py).
 
 Scope: T1/T2/T3 (full CCSDT) + Lambda1/Lambda2/Lambda3 (full Lambda-CCSDT)
 + the 1-RDM built from those. Lambda3 IS included: the generator's
@@ -17,7 +17,7 @@ generalized below sees it: max abs diff ~1e-13 with the factor, ~1e3 without.
 Validation ladder (cheapest/most-trusted oracle first):
 1. Restricted-integral sanity: Fock diagonal / HF energy reproduce the
    existing (already-validated) generalized spin-orbital pipeline's values.
-2. l3_aaaaaa/aabaab/abbabb_residual vs the generalized lambda3_residual.py,
+2. l3_aaaaaa/aabaab/abbabb_residual vs the generalized lambdas/lambda3.py,
    on random spin-consistent synthetic amplitudes/integrals (no solver, no
    molecule) -- the cheapest and most direct oracle for the new Lambda3
    equations themselves. This is the check that sees the sign factor above.
@@ -48,16 +48,19 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 import numpy as np
 import pyscf
 
-from src.SingleReference.CC.integrals import (build_restricted_integrals_from_mf,
-                                           build_spinorbital_integrals_from_mf,
-                                           energy_denominators)
-from src.SingleReference.CC.restricted_solver import (kernel_t_restricted,
-                                                    compute_ccsdt_density_matrix_restricted)
-from src.SingleReference.CC.generated_restricted import amplitudes_restricted as TR
-from src.SingleReference.CC.generated_restricted import lambda_residual_restricted as LR
-from src.SingleReference.CC import lambda3_residual as L3M
-from src.SingleReference.CC.pipeline import compute_ccsdt_density_matrix
-from src.SingleReference.CC import amplitudes
+from src.Base.numerics.numerics import CCSDTIteration, Numerics
+from src.SingleReference.CC.ccsdt.integrals import (build_restricted_integrals_from_mf,
+                                                        build_spinorbital_integrals_from_mf, energy_denominators)
+from src.SingleReference.CC.ccsdt.ground.restricted import (kernel_t_restricted,
+                                                                compute_ccsdt_density_matrix_restricted)
+from src.SingleReference.CC.ccsdt.generated.restricted import amplitudes_restricted as TR
+from src.SingleReference.CC.ccsdt.generated.restricted import lambda_residual_restricted as LR
+from src.SingleReference.CC.ccsdt.lambdas import lambda3 as L3M
+from src.SingleReference.CC.ccsdt.density.pipeline import compute_ccsdt_density_matrix
+from src.SingleReference.CC.ccsdt.ground import amplitudes
+
+TIGHT_DENSITY = Numerics().derive('both densities converged to 1e-11',
+                                  ccsdt={'density_ref_tol': 1e-11, 'density_lambda_tol': 1e-11})
 
 
 def check_integral_sanity():
@@ -88,7 +91,7 @@ def check_integral_sanity():
 # under any occ<->occ or vir<->vir spinorbital exchange. Feeds the spatial
 # restricted blocks (literal even/odd sub-slices) into the new
 # l3_*_residual, and the full spin-orbital tensors into the trusted
-# generalized lambda3_residual.py (sliced the same way) -- both describe
+# generalized lambdas/lambda3.py (sliced the same way) -- both describe
 # the same physical residual in different bases, so they must agree to
 # float-roundoff.
 # ---------------------------------------------------------------------------
@@ -283,7 +286,7 @@ def check_l3_residual_matches_generalized(seed=42):
         rel = diff / scale
         ok = rel < 1e-9
         all_ok &= ok
-        print(f"l3_{name}_residual vs generalized lambda3_residual.py: "
+        print(f"l3_{name}_residual vs generalized ccsdt/lambdas/lambda3.py: "
               f"max abs diff {diff:.2e}, relative {rel:.2e}: {'OK' if ok else 'FAIL'}")
     return all_ok
 
@@ -302,7 +305,7 @@ def _t_ccsdt_corr_energy_restricted(mf, stopping_eps=1e-11):
     t1_aa, t2_aaaa, t2_abab, t3_aaaaaa, t3_aabaab, t3_abbabb = kernel_t_restricted(
         t1_aa, t2_aaaa, t2_abab, t3_aaaaaa, t3_aabaab, t3_abbabb,
         f_aa, g_aaaa, g_abab, o, v, ints['hf_energy'],
-        stopping_eps=stopping_eps, verbose=False)
+        CCSDTIteration(tol=stopping_eps, max_cycle=100, diis_space=8, diis_start=2), verbose=False)
     e_total = TR.cc_energy_restricted(t1_aa, t1_aa, t2_aaaa, t2_abab, t2_aaaa,
                                       f_aa, f_aa, g_aaaa, g_abab, g_aaaa, o, v)
     return e_total - ints['hf_energy']
@@ -318,7 +321,8 @@ def _t_ccsdt_corr_energy_generalized(mf, stopping_eps=1e-11):
     t2 = np.zeros((nvir, nvir, nocc, nocc))
     t3 = np.zeros((nvir, nvir, nvir, nocc, nocc, nocc))
     t1, t2, t3 = amplitudes.kernel(t1, t2, t3, fock, g, o, v, e_ai, e_abij, e_abcijk,
-                                   ints['hf_energy'], stopping_eps=stopping_eps)
+                                   ints['hf_energy'],
+                                   CCSDTIteration(tol=stopping_eps, max_cycle=100, diis_space=6, diis_start=2))
     e_total = amplitudes.cc_energy(t1, t2, fock, g, o, v)
     return e_total - ints['hf_energy']
 
@@ -372,17 +376,17 @@ def check_lih_sto3g_density_matches_generalized():
     match to DIIS-convergence level, not just be 'small but nonzero'.
 
     Both solves are converged to 1e-11 here. At the default
-    l_stopping_eps=1e-8 each density is only good to ~1e-7, and two
+    Lambda tolerance of 1e-8 each density is only good to ~1e-7, and two
     independently stopped DIIS histories differed by 1.44e-7 on CI (the SCF,
     and with it the DIIS path, moves in the last bits between processes with
     threaded integrals). Tightly converged, the diff is ~2e-12."""
     mol = pyscf.M(atom='Li 0 0 0; H 0 0 1.5957', basis='sto-3g')
     mf = mol.RHF(); mf.verbose = 0; mf.run()
 
-    tight = dict(t_stopping_eps=1e-11, l_stopping_eps=1e-11, verbose=False)
+    tight = TIGHT_DENSITY
     out_r, out_g = {}, {}
-    dm_restricted = compute_ccsdt_density_matrix_restricted(mf, out=out_r, **tight)
-    dm_generalized = compute_ccsdt_density_matrix(mf, out=out_g, **tight)
+    dm_restricted = compute_ccsdt_density_matrix_restricted(mf, numerics=tight, out=out_r, verbose=False)
+    dm_generalized = compute_ccsdt_density_matrix(mf, numerics=tight, out=out_g, verbose=False)
     diff = np.max(np.abs(dm_restricted - dm_generalized))
     converged = all(out_r.values()) and all(out_g.values())
 

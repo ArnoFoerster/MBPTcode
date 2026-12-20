@@ -67,6 +67,7 @@ contracts them with its own in one `fit_rows_adjoints` call. The chain's point
 adjoint closes on the frozen frames and the skeletons' on the SCF's turning
 frames, so the two share one pass but not one seed.
 """
+import contextlib
 import time
 import weakref
 
@@ -74,14 +75,17 @@ import numpy as np
 from pyscf import df as pyscf_df
 
 from src.Base.basis.ri_fallback import paired_auxbasis
-from src.Base.geometry.body_frame import BodyFrame
+from src.Base.curve_layout import fit_is_held
+from src.Base.geometry.body_frame import BodyFrame, frame_kind_matches
 from src.Base.numerical_flags import flag
+from src.Base.progress import note
 from src.gradients.mean_field_surface import mean_field_force
 from src.gradients.surface_identity import chain_identity
 from src.Base.numerics.constants import (ENVIRONMENT_CACHE_SIZE,
                                          EVALUATION_CACHE_SIZE, FIT_CHOLESKY_BLOCK,
                                          FIT_REALIZATIONS, ISDF_DEFAULT_TEST_SET,
-                                         ISDF_FIT_ERROR_FAILED)
+                                         ISDF_FIT_ERROR_FAILED,
+                                         ISDF_PIVOT_POINTS_PER_ATOM)
 from src.Base.numerics.numerics import (Numerics, required_numerics,
                                         require_same_numerics)
 from src.environments.environment import dresses_interaction
@@ -95,11 +99,13 @@ from src.Base.factorization.separable_ri import (UnrepresentedOrbitals,
                                                  subshells, fit_test_set_layout,
                                                  MetricEigensystems)
 from src.Base.factorization.separable_ri import content_key, require_grid
-from src.Base.factorization.ao_product_fit import (ao_product_fit,
+from src.Base.factorization.ao_product_fit import (PIVOT_ORBIT_GROUP,
+                                                   ao_product_fit,
                                                    ao_product_fit_rows,
                                                    grown_pivot_count,
                                                    level_pivot_floor,
-                                                   pivot_count, pivoted_points,
+                                                   orbitals_unrepresented,
+                                                   pivot_atoms, pivot_count, pivoted_points,
                                                    pivots_grown,
                                                    refused_on_parent,
                                                    release_geometries)
@@ -120,7 +126,7 @@ from src.gradients.ao_product_fit_adjoint import ao_product_fit_adjoint_gauges
 from src.gradients.rpa.exchange_double_counting import (exx_double_counting_Y,
                                                         exx_double_counting_skeleton)
 from src.gradients.evaluation import GeometryCache
-from src.gradients.reference_mean_field import ReferenceMeanField
+from src.gradients.reference_mean_field import ReferenceMeanField, held_scf_fit
 from src.Base.factorization.factor_storage import (gathers_of, is_sliced,
                                                    whole, whole_shape)
 
@@ -129,7 +135,8 @@ FACTORIZATION_RECORD = ('basis', 'auxbasis', 'counts', 'n_start', 'radii_tag',
                         'radii', 'fit_errors', 'seconds', 'pts_local', 'owner',
                         'frames', 'M', 'naux', 'layout', 'sliced', 'fit',
                         'fit_block', 'test_set', 'pivot_points',
-                        'pivots_grown', 'runtime_radii')
+                        'pivots_grown', 'runtime_radii', 'pivot_points_per_atom',
+                        'pivot_threshold')
 
 
 class _PointsGrown(Exception):
@@ -293,8 +300,13 @@ class FrozenFactorization:
     (`ao_product_fit.level_pivot_floor`), raised to the count the default
     grew to (None where neither applies), carried by every rebuild, so a
     walk's count never changes between steps and never shrinks; it is in the
-    record (`to_record`, omitted while None). The whole parent, or its
-    numerical rank, is refused. An explicit `pivot_points` never grows.
+    record (`to_record`, omitted while None). An explicit `pivot_points`
+    never grows. Where the count can grow no further (the whole parent, its
+    numerical rank, or an explicit count) a miss is refused at the reference
+    geometry before anything was served, and after that (`served`; a
+    factorization built after served ones, `served_before`) warned about and
+    flagged 'isdf_orbitals_unrepresented': the run goes on with the factors
+    (`refused`).
     """
 
     def __init__(self, mol, numerics=None, pivot_floor=None):
@@ -305,6 +317,11 @@ class FrozenFactorization:
         # AO-product one
         self.test_set = numerics.isdf.test_set or ISDF_DEFAULT_TEST_SET
         self.pivot_points = numerics.isdf.pivot_points
+        # the per-atom count of the default rule (None: the constant's)
+        self.pivot_points_per_atom = numerics.isdf.pivot_points_per_atom
+        # the relative threshold that chooses the count instead (None: the
+        # count rule); `pivot_mode` names which
+        self.pivot_threshold = numerics.isdf.pivot_threshold
         if pivot_floor is not None and (self.pivot_points is not None or
                                         self.test_set != 'ao_products'):
             raise ValueError(
@@ -322,8 +339,10 @@ class FrozenFactorization:
         # A named level carries the floor of its default pivot count
         # (`level_pivot_floor`); the level is stored as its counts, so the
         # floor travels as the grown count does, through every rebuild.
-        level_floor = (level_pivot_floor(mol, numerics.isdf.level, self.basis)
+        level_floor = (level_pivot_floor(mol, numerics.isdf.level, self.basis,
+                                          self.pivot_points_per_atom)
                        if self.pivot_points is None
+                       and self.pivot_threshold is None
                        and self.test_set == 'ao_products' else None)
         if level_floor is not None:
             self.pivots_grown = max(self.pivots_grown or 0, level_floor)
@@ -425,15 +444,26 @@ class FrozenFactorization:
             t0 = time.perf_counter()
             pts_local, owner, self.parent_size = pivoted_points(
                 mol, self.radii, origins, self.frames, self.pivot_points,
-                floor=self.pivots_grown)
+                floor=self.pivots_grown, per_atom=self.pivot_points_per_atom,
+                stop_fraction=self.pivot_threshold)
             self.pts_local, self.owner = lockstep((pts_local, owner))
             self.seconds['pivot'] = time.perf_counter() - t0
-            asked = (self.pivot_points if self.pivot_points is not None else
-                     min(self.parent_size,
-                         max(pivot_count(mol.natm, self.parent_size),
-                             self.pivots_grown or 0)))
+            if self.pivot_threshold is not None:
+                # the threshold decides the count: short only below the
+                # points a growth asked for
+                asked = min(self.parent_size, self.pivots_grown or 0)
+            else:
+                asked = (self.pivot_points if self.pivot_points is not None
+                         else min(self.parent_size,
+                                  max(pivot_count(pivot_atoms(mol), self.parent_size,
+                                                  self.pivot_points_per_atom),
+                                      self.pivots_grown or 0)))
             # stopped at the parent's numerical rank: more points add none
             self.pivot_short = len(self.owner) < asked
+            if self.pivot_threshold is not None:
+                # the count the threshold chose, once, for the run's log
+                note(f'ISDF pivots: threshold {self.pivot_threshold:g}, '
+                     f'{len(self.owner)} of {self.parent_size} points')
         # Frozen frames are frozen in the molecule: they turn with the Kabsch
         # rotation of each geometry onto this one, so a rigid motion moves
         # the points with the atoms and the energy cannot see it.
@@ -505,6 +535,7 @@ class FrozenFactorization:
         """No factors served yet (`served`), no larger count asked of the
         next rebuild (`ask_more_points`)."""
         self.served = False
+        self.served_before = False
         self.pivot_request = None
 
     def can_grow(self):
@@ -531,10 +562,18 @@ class FrozenFactorization:
         """What the chain does where its factors at `mol` refuse (`exc`):
         True after the points were pivoted again with a grown count at the
         reference geometry, in place (`grow_at_reference`), where nothing has
-        been served yet; else raises -- `PivotsShort` where only a refreeze
-        can grow the count, `exc` where the count never grows (explicit, or
-        the whole parent)."""
+        been served yet; False where the count can grow no further (explicit,
+        the whole parent or its numerical rank) after factors were served
+        here or by the factorization this one replaces (`served_before`): the
+        orbitals and residuals are warned about and flagged
+        'isdf_orbitals_unrepresented', and the run goes on with these
+        factors; else raises -- `PivotsShort` where only a refreeze can grow
+        the count, `exc` where the count never grows and nothing was served
+        (the whole parent, grown to, says so)."""
         if not self.can_grow():
+            if self.served or self.served_before:
+                orbitals_unrepresented(exc, self.M, self.parent_size)
+                return False
             if self.test_set == 'ao_products' and self.pivot_points is None:
                 raise refused_on_parent(exc, self.M,
                                         self.parent_size or self.M) from exc
@@ -553,8 +592,9 @@ class FrozenFactorization:
         if exc is not None:
             pivots_grown(self.M, grown, self.parent_size or grown, exc)
         fresh = self._rebuilt(mol, grown)
-        seconds = dict(self.seconds)
+        seconds, before = dict(self.seconds), self.served_before
         self.__dict__.update(fresh.__dict__)
+        self.served_before = before
         for key, value in seconds.items():
             self.seconds[key] = self.seconds.get(key, 0.0) + value
 
@@ -635,6 +675,15 @@ class FrozenFactorization:
         """
         return self._rebuilt(mol, self.carried_floor())
 
+    def held_at(self, mol):
+        """The same factorization held for a rebuild at `mol` that keeps the
+        fit (`Base.curve_layout.fit_is_held`): its record read back
+        (`from_record`), so the points, frames, body frame and pair layout
+        are this one's, nothing is placed or pivoted again, and the caches
+        start empty. `mol` is where it is evaluated next; the points turn
+        to it with the body frame, as along a walk."""
+        return type(self).from_record(self.to_record())
+
     def carried_floor(self):
         """The default pivot count a factorization built after this one
         starts from: the count this one grew to, raised to what
@@ -644,32 +693,96 @@ class FrozenFactorization:
 
     def _rebuilt(self, mol, pivot_floor):
         """`rebuilt_at` on the default pivot count raised to `pivot_floor`."""
-        return type(self)(mol, Numerics(
+        out = type(self)(mol, Numerics(
             isdf={'basis': self.basis, 'auxbasis': self.auxbasis,
                   'counts': self.counts, 'n_start': self.n_start,
                   'radii': (self.radii if self.radii_tag is not None
                             else None),
                   'fit': self.fit, 'test_set': self.test_set,
                   'pivot_points': self.pivot_points,
+                  'pivot_points_per_atom': self.pivot_points_per_atom,
+                  'pivot_threshold': self.pivot_threshold,
                   'runtime_radii': self.runtime_radii},
             layout={'sliced': self.sliced, 'fit_block': self.fit_block}),
             pivot_floor=pivot_floor)
+        out.served_before = self.served or self.served_before
+        return out
 
     def to_record(self):
         """Every convention this object owns -- the settings, radii,
         placed points, owners, frames, body frame and pair layout, and the
         grown pivot count where the default grew -- for `from_record`
         (`record_io` writes it)."""
-        return {name: getattr(self, name) for name in FACTORIZATION_RECORD
-                if not (name == 'pivots_grown' and self.pivots_grown is None)
-                and not (name == 'runtime_radii' and not self.runtime_radii)
-                } | {'body_reference': self.body.reference}
+        out = {name: getattr(self, name) for name in FACTORIZATION_RECORD
+               if not (name == 'pivots_grown' and self.pivots_grown is None)
+               and not (name == 'runtime_radii' and not self.runtime_radii)
+               and name != 'pivot_points_per_atom'
+               and not (name == 'pivot_threshold'
+                        and self.pivot_threshold is None)
+               } | {'body_reference': self.body.reference,
+                    'body_frame': self.body.mode,
+                    'pivot_orbits': self.pivot_orbits()}
+        # the per-atom count a default AO-product count was made at, resolved:
+        # a record never leaves it to the constant of the code that reads it
+        if (self.test_set == 'ao_products' and self.pivot_points is None
+                and self.pivot_threshold is None):
+            out['pivot_points_per_atom'] = self.resolved_per_atom()
+        if self.pivot_threshold is not None:
+            # the count the threshold chose is `M`
+            out['pivot_mode'] = 'threshold'
+        return out
+
+    def pivot_mode(self):
+        """How the point count was chosen: 'threshold' (the pivot stopped at
+        `pivot_threshold`), 'points' (an explicit count) or 'per_atom' (the
+        default rule); the count itself is `M`."""
+        if self.pivot_threshold is not None:
+            return 'threshold'
+        return 'points' if self.pivot_points is not None else 'per_atom'
+
+    def pivot_orbits(self):
+        """The group the pivots are closed under ('C4' about the axis of a
+        linear reference, `ao_product_fit.pivot_orbits`), None for plain
+        pivots."""
+        return PIVOT_ORBIT_GROUP if self.body.linear else None
+
+    def pivot_line(self):
+        """The mode, the threshold, the count and the orbit group, as a run
+        header names them."""
+        threshold = ('' if self.pivot_threshold is None
+                     else f' {self.pivot_threshold:g}')
+        group = self.pivot_orbits()
+        closed = '' if group is None else f', closed under {group} orbits'
+        return (f'ISDF pivots: {self.pivot_mode()}{threshold}, {self.M} '
+                f'points{closed}')
+
+    def resolved_per_atom(self):
+        """The per-atom count of the default rule this factorization holds:
+        its own, else the constant's."""
+        return (ISDF_PIVOT_POINTS_PER_ATOM if self.pivot_points_per_atom is None
+                else int(self.pivot_points_per_atom))
+
+    def settings_pivot(self):
+        """What the pivot rule is, for `settings`: the threshold, else the
+        per-atom count."""
+        return (('threshold', float(self.pivot_threshold))
+                if self.pivot_threshold is not None
+                else ('per_atom', self.resolved_per_atom()))
 
     @classmethod
     def from_record(cls, record):
         """The factorization `to_record` wrote, with nothing placed or
         optimized again, and empty caches; a field an older record lacks
         reads as `record_compat.FACTORIZATION_ABSENT` says."""
+        if not frame_kind_matches(record.get('body_frame'),
+                                  record['body_reference']):
+            raise ValueError(
+                f'this factorization record was placed under the '
+                f'{record.get("body_frame")!r} body frame, and its reference '
+                f'now takes {BodyFrame(record["body_reference"]).mode!r} (a '
+                'linear reference: C4-closed clouds, the twist read modulo '
+                '90 degrees); its points cannot be read under it: build the '
+                'surface afresh')
         out = cls.__new__(cls)
         for name in FACTORIZATION_RECORD:
             setattr(out, name, record[name] if name in record
@@ -742,7 +855,8 @@ class FrozenFactorization:
         """What two chains must agree on to be allowed to share one of these."""
         return (self.basis, self.auxbasis, tuple(sorted(self.counts.items()))
                 if isinstance(self.counts, dict) else tuple(np.ravel(self.counts)),
-                self.n_start, self.radii_tag, self.test_set, self.pivot_points)
+                self.n_start, self.radii_tag, self.test_set, self.pivot_points,
+                self.settings_pivot())
 
     def require_match(self, numerics):
         """Refuse a chain whose own settings (`numerics`) contradict this
@@ -797,13 +911,26 @@ class FrozenFactorization:
         named = isdf.test_set_named()
         if named is None:
             other.test_set, other.pivot_points = self.test_set, self.pivot_points
+            other.pivot_points_per_atom = self.pivot_points_per_atom
+            other.pivot_threshold = self.pivot_threshold
         else:
             other.test_set, other.pivot_points = named, isdf.pivot_points
+            other.pivot_points_per_atom = isdf.pivot_points_per_atom
+            other.pivot_threshold = isdf.pivot_threshold
         if other.settings() != self.settings():
+            note = ''
+            if other.pivot_threshold != self.pivot_threshold:
+                note = (f' (the pivot threshold asked is '
+                        f'{other.pivot_threshold}, the shared '
+                        f'factorization\'s {self.pivot_threshold})')
+            elif other.resolved_per_atom() != self.resolved_per_atom():
+                note = (f' (the per-atom pivot count asked is '
+                        f'{other.resolved_per_atom()}, the shared '
+                        f'factorization\'s {self.resolved_per_atom()})')
             raise ValueError(
                 f'this chain asks for {other.settings()} but the shared '
-                f'factorization was built for {self.settings()}; build the '
-                f'factorization with the settings you want and pass it to '
+                f'factorization was built for {self.settings()}{note}; build '
+                f'the factorization with the settings you want and pass it to '
                 f'both chains, or pass none and let each build its own')
 
 
@@ -967,9 +1094,15 @@ class FactorChain(ReferenceMeanField):
             raise ValueError(f'{type(self).__name__} holds no explicit '
                              'quasiparticle set: qp_floor has nothing to '
                              'carry')
+        held = fit_is_held()
         if factorization is None:
-            factorization = self.factorization.rebuilt_at(mol)
-        out = self._refrozen(mol, factorization, mf, walked, qp_floor)
+            # from a refreeze loop's pass 2 the fit is held, not pivoted
+            # again (`Base.curve_layout`)
+            factorization = (self.factorization.held_at(mol) if held
+                             else self.factorization.rebuilt_at(mol))
+        with held_scf_fit(self.scf_frames, self.scf_layout()) if held \
+                else contextlib.nullcontext():
+            out = self._refrozen(mol, factorization, mf, walked, qp_floor)
         # only the geometry differs: a refrozen chain on other numerics is
         # another surface, whose energies do not continue this one's
         require_same_numerics(self.settings, out.settings, 'refreeze')
@@ -1054,7 +1187,8 @@ class FactorChain(ReferenceMeanField):
         force on every rank.
         """
         self.require_scf_quality(mf, 'mean_field_gradient')
-        return np.asarray(mean_field_force(mf, self.settings))
+        # every geometry is solved in the reference's span (`frozen_span`)
+        return np.asarray(mean_field_force(mf, self.settings, held_span=True))
 
     def environment_at(self, mol):
         """The environment around this geometry, built once per geometry.
@@ -1303,7 +1437,9 @@ class FactorChain(ReferenceMeanField):
             # are built again), else by a refreeze (`PivotsShort`)
             if self.factorization.refused(mol, exc):
                 raise _PointsGrown() from exc
-            raise
+            # the count can grow no further and factors were served: these
+            # carry on, flagged (`FrozenFactorization.refused`)
+            rel = exc.residuals
         self._orbital_residuals = ([(weakref.ref(mf), rel)] + [
             (held, r) for held, r in self._orbital_residuals
             if held() is not None])[:EVALUATION_CACHE_SIZE + 1]

@@ -10,6 +10,12 @@ the previous geometry's), shared by every GW and ADC front end. davidson.py
 holds the one matrix-free symmetric eigensolver (`solve_symmetric`): both ADC
 routes, the Tamm-Dancoff BSE and the (A - B) probe iterate on it. The full
 Casida/BSE problem (paired, row-distributed) and the upfolded BSE
-(non-symmetric) keep loops of their own; davidson.py says why. diis.py holds
+(non-symmetric) keep loops of their own; davidson.py says why.
+distributed_davidson.py holds the one distributed non-symmetric Davidson
+(`DistributedDavidson.follow`): one root of a non-Hermitian, possibly
+omega-dependent operator, followed by its weight on a target vector, with the
+trial space split by rows over the ranks (numpy or device arrays, collectives
+from Base/utils/parallel/collectives.py); the charged EOM-CC sectors use it.
+diis.py holds
 the DIIS extrapolation of the CC, GW and ADC fixed-point loops.
 """

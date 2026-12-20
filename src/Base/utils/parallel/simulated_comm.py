@@ -6,6 +6,11 @@ import threading
 
 import numpy as np
 
+from src.Base.numerics.constants import RANK_THREAD_STACK
+
+#: one caller at a time sets the process-wide stack size of new threads
+_STACK_LOCK = threading.Lock()
+
 
 class _SimulatedWorld:
     """Shared state of one simulated communicator group: a barrier and the
@@ -241,7 +246,9 @@ def run_simulated(fn, size, *args, **kwargs):
     without `comm=` finds it through `current_comm()`. A rank that raises
     brings the exception to the caller instead of hanging the rest: the
     barrier is aborted so the other threads exit, and the first exception is
-    re-raised."""
+    re-raised. Every rank thread runs on RANK_THREAD_STACK bytes of stack, as
+    a rank's main thread of an MPI process has its whole stack; the process's
+    stack size for new threads is put back once they have started."""
     # the rank context lives in mpi_grid, which imports this module
     from src.Base.utils.parallel.mpi_grid import distributed
 
@@ -257,8 +264,13 @@ def run_simulated(fn, size, *args, **kwargs):
             comms[r]._world.barrier.abort()
 
     threads = [threading.Thread(target=worker, args=(r,)) for r in range(size)]
-    for th in threads:
-        th.start()
+    with _STACK_LOCK:
+        previous = threading.stack_size(RANK_THREAD_STACK)
+        try:
+            for th in threads:
+                th.start()
+        finally:
+            threading.stack_size(previous)
     for th in threads:
         th.join()
     for exc in errors:

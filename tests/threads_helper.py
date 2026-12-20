@@ -1,4 +1,6 @@
-"""One pyscf OpenMP thread for a test, so its K partials add in one order."""
+"""One pyscf OpenMP thread for a test, so its K partials add in one order;
+one BLAS thread for a block of it."""
+import contextlib
 import warnings
 
 import pyscf.lib
@@ -17,3 +19,18 @@ def pyscf_one_thread():
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         pyscf.lib.num_threads(threads)
+
+
+def one_blas_thread(on=True):
+    """Every BLAS pool at one thread for the block (where `on`; a no-op
+    without threadpoolctl). The simulated ranks are threads, and
+    `blas_single_threaded` holds the pool on the main thread only, so a rank
+    would place its poles at the pool's count where the serial run, wrapped,
+    places them at one: around the comparison both run at one, as a real MPI
+    rank, a main thread, does."""
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        return contextlib.nullcontext()
+    return (threadpool_limits(limits=1, user_api='blas') if on
+            else contextlib.nullcontext())

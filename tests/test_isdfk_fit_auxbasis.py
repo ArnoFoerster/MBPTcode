@@ -1,9 +1,9 @@
 """The ISDF-K mean field takes J on the -jkfit set and fits its exchange by
 basis family over the factors' -ri grid rows (`chain.mean_field_factory`,
 `chain.exchange_fit_auxbasis`, `ISDFJK(fit_auxbasis=)`): a Dunning basis on
-the factors' -ri set, a def2 basis on J's -jkfit set; any other basis, a
-mixed per-element basis and a Dunning basis carrying an atom beyond argon
-are refused.
+the factors' -ri set, a def2 basis on J's -jkfit set; on a Dunning basis an
+atom beyond argon is fitted on its own -jkfit set and the rest on -ri;
+any other basis and a mixed per-element basis are refused.
 
 Gated, water/cc-pVDZ PBE0 on the production factory at its converged density:
   - the exchange is the one a handle on the -ri set alone builds on the same
@@ -103,11 +103,17 @@ def test_a_def2_factory_fits_its_exchange_on_js_set():
     assert w.fit_mole() is w.auxmol
 
 
+@pytest.mark.parametrize('basis', ['cc-pvdz', 'aug-cc-pvtz'])
+def test_a_heavy_atom_on_a_dunning_basis_fits_on_its_jkfit_set(basis):
+    mol = gto.M(atom='C 0 0 0; Se 0 0 1.71; H 0 0.92 -0.55; H 0 -0.92 -0.55',
+                basis=basis, verbose=0)
+    assert chain.exchange_fit_auxbasis(mol) == {
+        'C': f'{basis}-ri', 'H': f'{basis}-ri', 'Se': f'{basis}-jkfit'}
+
+
 @pytest.mark.parametrize('atom, basis, match', [
     (WATER, '6-31g*', 'no family'),
-    (WATER, {'O': 'aug-cc-pvdz', 'H': 'def2-svp'}, 'mixed families'),
-    ('C 0 0 0; Se 0 0 1.71; H 0 0.92 -0.55; H 0 -0.92 -0.55', 'cc-pvdz',
-     'Se on a Dunning basis')])
+    (WATER, {'O': 'aug-cc-pvdz', 'H': 'def2-svp'}, 'mixed families')])
 def test_a_basis_without_a_ruled_fit_is_refused(atom, basis, match):
     mol = gto.M(atom=atom, basis=basis, verbose=0)
     with pytest.raises(chain.ExchangeFitRefused, match=match):

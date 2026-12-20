@@ -468,7 +468,7 @@ if __name__ == '__main__':
           f"({len(built_shapes4)} slices, 0 of shape {sorted(banned4)}): "
           f"{'OK' if ok else 'FAIL'}" + (f" offenders={offenders4}" if offenders4 else ""))
 
-    # --- S4 followup: EN-dressed (hh/pp, spin_adapted) streaming --------
+    # --- EN-dressed (hh/pp, spin_adapted) streaming --------
     # u2_2h1p_amplitude_chunks/u2_2p1h_amplitude_chunks gained optional
     # dh/dp shift matrices so the same occupied-index streaming covers
     # u2_denom_dress={'hh':.., 'pp':..} (spin_adapted=True, the production

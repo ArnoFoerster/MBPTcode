@@ -13,7 +13,7 @@ nothing is solved.
 import pytest
 from pyscf import gto
 
-from src.Base.numerics.constants import QP_SWITCH
+from src.Base.numerics.constants import QP_MODE_A_RESUMED, QP_SWITCH
 from src.Base.numerics.numerics import (QP_SCHEME_D, Numerics, QPNumerics,
                                         qp_scheme_name)
 from src.Base.factorization.separable_ri import resolve_isdf_grid
@@ -107,7 +107,9 @@ def test_a_chain_takes_a_sw_unless_d_is_named(h2):
 def test_a_route_without_the_switched_pairs_is_refused_until_named(h2, route):
     with pytest.raises(ValueError, match='--no-qp-switch'):
         chain_of(h2, residue_route=route)
-    assert chain_of(h2, residue_route=route, switch=None).qp_hamiltonian
+    with pytest.raises(ValueError, match='the groups alone'):
+        chain_of(h2, residue_route=route, switch=None)
+    assert not chain_of(h2, residue_route=route, **QP_SCHEME_D).qp_hamiltonian
 
 
 def test_the_continuation_is_refused_until_d_is_named(h2):
@@ -151,12 +153,14 @@ A_SW_IDENTITY = 'a73300b5c5681d4c10e647256712a44c7a3435a805233da7bae3e0e0084aa37
 def test_a_scheme_named_keeps_the_identity_written_before():
     """A record of either scheme resumes: the switched pairs off are dropped
     from the identity as they were while None was the default, and on they
-    are named, as they were."""
+    are named, as they were. The A_sw identity written then is mode A's,
+    which its record resumes in; the default, mode B, names its own."""
     d = Numerics(qp={'residue_route': 'explicit', **QP_SCHEME_D})
     assert d.identity() == D_EXPLICIT_IDENTITY
     a_sw = Numerics(qp={'residue_route': 'sop', 'hamiltonian': True,
-                        'switch': QP_SWITCH})
-    assert a_sw.identity() == A_SW_IDENTITY == Numerics().identity()
+                        'switch': QP_SWITCH,
+                        'offdiagonal_at': QP_MODE_A_RESUMED})
+    assert a_sw.identity() == A_SW_IDENTITY != Numerics().identity()
 
 
 def test_a_record_without_the_scheme_reads_the_diagonal_one():

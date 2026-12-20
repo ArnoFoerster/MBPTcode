@@ -11,11 +11,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from src.Base import progress
+from src.Base.stability_record import measuring, record_min_eig_amb
+from src.Base.utils.timing import clocked, stage as timed_stage
 from src.Base.factorization.sliced_factors import GridTileRows
 from src.Base.numerical_flags import flag
 from src.Base.step_failed import StepFailed
-from src.Base.numerics.constants import (ROOT_FOLLOW_MARGIN_MIN,
+from src.Base.numerics.constants import (QP_KS_BLOCK_SWITCH, ROOT_FOLLOW_MARGIN_MIN,
                                          ROOT_ANCHOR_MARGIN_MIN,
+                                         ROOT_PAIR_OVERLAP_MIN,
                                          HOLD_IRREP_PURITY_MIN,
                                          ROOT_FOLLOW_RESOLVE_FACTOR,
                                          ROOT_FOLLOW_WEIGHT_MIN, BSE_FORCE_RESIDUAL_TOL,
@@ -40,6 +43,7 @@ from src.gradients.gwbse.bse_df import (df_bse_backward, df_bse_blocks,
                                         df_static_screening)
 from src.gradients.gwbse.qp_factors import is_density_fitted
 from src.gradients.gwbse.qp_set import QPGroupsDemoted
+from src.gradients.gwbse.qp_ks_block import flag_diagonal_near_degenerate
 from src.gradients.state_identity import ORBITAL_IDENTITY
 from src.gradients.state_identity import follow_state, transported_overlap
 from src.Base.factorization.factor_storage import grid_size, paired_factors
@@ -156,6 +160,10 @@ class StateFollower:
             if one_body is not None:
                 a = dense_one_body(a, one_body, self.chain.nocc,
                                    len(eps_qp) - self.chain.nocc)
+            if b is not None and measuring():
+                # a loop asked for it: one more eigenvalue problem on (A - B)
+                record_min_eig_amb(float(np.linalg.eigvalsh(
+                    0.5 * ((a - b) + (a - b).T))[0]))
             om, xn, yn = casida_phase(*bse_solve(a, b))
             return om, xn, yn, (cache if self.chain.bse_adjoint == 'explicit'
                                 else {})
@@ -392,6 +400,7 @@ class StateFollower:
             return np.asarray(out).reshape(k, no * nv).T
         return apply, np.asarray(diag, float).ravel()
 
+    @clocked('forward')
     def shared_forward(self, mol, mf):
         """The `SharedForward` at one geometry: everything before the Casida
         step, which reads neither `spin` nor `state`, on the conventions
@@ -440,6 +449,8 @@ class StateFollower:
                                                 screening=pair)
         d_sigma = d if d_bare is None else d_bare
         qp_h = None
+        self.chain.qp_ks_block_pairs = None
+        self.chain.qp_ks_diagonal_pairs = None
         # A GROUP THAT FAILS WHERE ITS SEED IS FROZEN LEAVES THE SET. Its
         # members go to the outside treatment and the set is solved again,
         # once (`QuasiparticleSet.demote_failed_groups`).
@@ -469,14 +480,27 @@ class StateFollower:
                     if tape is not None:
                         tape.release()
             qp_tape = route_out.get('tape')
+            # a window edge on a root the pole fit does not carry leaves the
+            # set and it is solved again (`QuasiparticleSet.demote_edges`)
+            if self.chain.quasiparticles.demote_edges(
+                    mol, mf, x_mo, d_sigma, eps, ws, shift):
+                if qp_tape is not None:
+                    qp_tape.release()
+                continue
             eps_qp = eps.copy()
             eps_qp[self.chain.resolved.qp_set] = self.chain.quasiparticles.block_shared(eps, ws)
             continuum = (None if shift is None
                          else (x_mo, d_w, d_bare, screening, shift))
             if self.chain.qp_hamiltonian:
+                # mode B: every member on its own root, its couplings at
+                # mid-gap, and no group solved but a pair a walk tied
+                # (`QuasiparticleSet.solves_groups`)
                 try:
-                    qp_h = self.chain.quasiparticles.grouped_hamiltonian(
-                        mf, eps, ws, route_out, continuum)
+                    with timed_stage(None, 'qp_grouped_hamiltonian'):
+                        qp_h = (self.chain.quasiparticles.grouped_hamiltonian(
+                            mf, eps, ws, route_out, continuum)
+                            if self.chain.quasiparticles.solves_groups()
+                            else None)
                 except QPGroupsDemoted as demoted:
                     if qp_tape is not None:
                         qp_tape.release()
@@ -484,9 +508,26 @@ class StateFollower:
                         demoted.failed)
                     continue
                 if self.chain.qp_switch is not None:
-                    qp_h = self.chain.quasiparticles.switched_hamiltonian(
-                        qp_h, mf, eps, ws, route_out, continuum)
+                    with timed_stage(None, 'switched_pairs'):
+                        qp_h = self.chain.quasiparticles.switched_hamiltonian(
+                            qp_h, mf, eps, ws, route_out, continuum)
             break
+        if (self.chain.qp_hamiltonian and self.chain.qp_switch is None
+                and self.chain.qp_ks_block is not None):
+            # no switch (F1): the orbitals the Kohn-Sham pair rule can take
+            # at one energy are matched as one unit, as the switch's chains
+            # are (`FrozenConventions.hold_ks_pairs`)
+            self.chain.conventions.hold_ks_pairs(
+                self.chain.resolved, eps, self.chain.qp_ks_block[1])
+        if self.chain.qp_offdiagonal is None and not (
+                self.chain.qp_hamiltonian and self.chain.qp_switch is not None):
+            # no off-diagonal element: a Kohn-Sham near-degenerate pair of the
+            # set is where the diagonal scheme is not invariant (`qp_ks_block`)
+            self.chain.qp_ks_diagonal_pairs = [
+                {'pair': [p, q], 'ks_gap_Ha': g}
+                for p, q, g in flag_diagonal_near_degenerate(
+                    eps, self.chain.resolved.qp_set, self.chain.nocc,
+                    QP_KS_BLOCK_SWITCH[1])]
         # inside a group the quasiparticle energy is H's diagonal
         ws = np.array(ws, float)
         pos = {int(p): i for i, p in enumerate(self.chain.resolved.qp_set)}
@@ -502,21 +543,23 @@ class StateFollower:
         # at the reference geometry and spent unchanged afterwards; the
         # environment's static term below is added on top of it, not
         # instead of it.
-        if self.chain.outside_scissor != 'tiers':
-            self.chain.quasiparticles.freeze_outside_curve(
-                mol, mf, x_mo, d_sigma, eps, eps_qp, shift)
-        self.chain.quasiparticles.freeze_outside_shift(eps, ws, shift)
-        for p in np.flatnonzero(self.chain.quasiparticles.outside_window(len(eps))):
-            scissor_p = frozen_scissor(self.chain.resolved.outside_shift, p)
-            if scissor_p is not None:
-                eps_qp[p] = eps[p] + scissor_p
-        # beyond the window, Delta(eps_p) at this geometry's eps_p
-        for idx, delta, _ in self.chain.quasiparticles.curve_at(eps):
-            eps_qp[idx] = eps[idx] + delta
+        with timed_stage(None, 'outside_scissor'):
+            if self.chain.outside_scissor != 'tiers':
+                self.chain.quasiparticles.freeze_outside_curve(
+                    mol, mf, x_mo, d_sigma, eps, eps_qp, shift)
+            self.chain.quasiparticles.freeze_outside_shift(eps, ws, shift)
+            for p in np.flatnonzero(self.chain.quasiparticles.outside_window(len(eps))):
+                scissor_p = frozen_scissor(self.chain.resolved.outside_shift, p)
+                if scissor_p is not None:
+                    eps_qp[p] = eps[p] + scissor_p
+            # beyond the window, Delta(eps_p) at this geometry's eps_p
+            for idx, delta, _ in self.chain.quasiparticles.curve_at(eps):
+                eps_qp[idx] = eps[idx] + delta
         # the off-diagonal window, at the scissored energies outside the set
         if self.chain.qp_offdiagonal is not None:
-            qp_h = self.chain.quasiparticles.window_hamiltonian(
-                qp_h, mf, eps, ws, route_out, eps_qp, continuum)
+            with timed_stage(None, 'offdiag_window'):
+                qp_h = self.chain.quasiparticles.window_hamiltonian(
+                    qp_h, mf, eps, ws, route_out, eps_qp, continuum)
         env_outside = self.chain.quasiparticles.env_static_outside(shift, len(eps))
         if env_outside is not None:
             eps_qp = eps_qp + env_outside
@@ -606,17 +649,37 @@ class StateFollower:
         the first evaluation (carried through a refreeze by `hand_over`): the
         candidates are the roots whose overlap with it is within
         ROOT_ANCHOR_MARGIN_MIN of the largest, and among them the one with the
-        largest overlap with the last committed step is the state. So a
-        crossing passed in small steps cannot ratchet the walk onto another
-        state, and where the starting character has spread over two roots
-        about evenly, the walk stays on the branch it is on rather than
-        alternating between them. The step overlap of the root taken is
+        largest overlap with the last committed step is the state. The walk
+        follows the adiabatic root while it keeps the start state through a
+        gradual mixing (at least ROOT_PAIR_OVERLAP_MIN of it); at an abrupt
+        crossing, where no root continues the last step, it takes the
+        anchor's root, so small steps cannot ratchet it onto another state;
+        below the floor it drops to a lower anchor root, or refuses an upper
+        one with the remedies. Where the starting character has spread over
+        two roots about evenly, the walk stays on the branch it is on rather
+        than alternating between them. The step overlap of the root taken is
         logged (`step`, and `step_best` where the step's best root is
-        another; `anchor_best` where the anchor's is). Weight and margin are
-        the anchor's (the root taken, and the anchor's best minus its
-        runner-up): below ROOT_FOLLOW_WEIGHT_MIN the solve is widened and then
-        refused as above; a margin below ROOT_ANCHOR_MARGIN_MIN, a choice the
-        step decided, is warned about and flagged 'anchor_margin_small'. Overlaps between irreps of a point group the
+        another; `anchor_best` where the anchor's is). The root that plainly
+        continues the last step (step overlap at least ROOT_FOLLOW_WEIGHT_MIN,
+        ahead of the runner-up by ROOT_FOLLOW_MARGIN_MIN) stays in the band
+        while its anchor overlap is at least ROOT_PAIR_OVERLAP_MIN, logged
+        'pair_kept' and flagged 'pair_followed': where the start state is
+        spread over a pair of roots whose anchor margin hovers at the band's
+        edge, the walk stays on the adiabatic root it is on instead of
+        jumping to the other one across the edge, a jump a trust-region walk
+        rejects step after step. Below ROOT_PAIR_OVERLAP_MIN the continuing
+        root has lost the start state: the anchor's root is taken when it
+        lies below it, and a jump up to it is refused (`RootFollowingLost`,
+        naming both roots and the remedies, --hold-point-group or --track
+        overlap). Weight and margin are the anchor's: the
+        weight is the root taken, or in a band of two or more roots the
+        start state's weight in all of them, sqrt(sum |S|^2) (`pair_weight`),
+        and the margin the anchor's best minus its runner-up. Below
+        ROOT_FOLLOW_WEIGHT_MIN the solve is widened and then refused as above;
+        a margin below ROOT_ANCHOR_MARGIN_MIN, a choice the step decided, is
+        warned about and flagged 'anchor_margin_small'. Every entry carries
+        the root's leading occupied-virtual pairs (`character`,
+        `transition_character`). Overlaps between irreps of a point group the
         geometry keeps vanish (the orbitals of both geometries are symmetry
         adapted in the same frame), so the anchor holds the starting irrep, and
         on a linear molecule its Lambda, wherever the walk keeps the symmetry.
@@ -631,7 +694,10 @@ class StateFollower:
             self.chain.anchor = self.chain.followed
             self._matched_at(mol, mf, self.chain.followed)
             first = dict(index=self.chain.state, weight=1.0, margin=1.0,
-                         anchor=1.0, identity=ORBITAL_IDENTITY)
+                         anchor=1.0, identity=ORBITAL_IDENTITY,
+                         character=transition_character(
+                             xn[:, self.chain.state],
+                             solution.y[:, self.chain.state], self.chain.nocc))
             changed = self._held_irrep(mol, here, solution, self.chain.state,
                                        first)
             self.chain.follow_log.append(first)
@@ -649,19 +715,54 @@ class StateFollower:
             match = self._match_followed(here, solution)
             index, weight, margin = match['decided']
         xn, yn = solution.x, solution.y
-        band = {}
+        band, paired = {}, False
         if anchored:
             index, band = self._band_rank(mol, mf, match, index)
-            weight = float(match['anchor'][index])
+            paired = int(np.count_nonzero(match['tied'])) > 1
+            # in a band the start state is read in its roots together
+            weight = (match['pair_weight'] if paired
+                      else float(match['anchor'][index]))
         if weight < ROOT_FOLLOW_WEIGHT_MIN:
             against = 'the state it started on' if anchored else \
                 'its own previous step'
+            held_by = ('the roots of its band together hold'
+                       if anchored and paired else 'the tracked state overlaps')
             raise RootFollowingLost(
-                f'the tracked state overlaps {against} by only '
+                f'{held_by} {against} by only '
                 f'{weight:.2f} among the {xn.shape[1]} roots solved here '
                 f'(first {solved}): it is not in the manifold, and the walk '
                 f'is refused rather than continued on another state. Shorten '
                 f'the step or raise nroots.')
+        going = int(match['step_best'])
+        if (anchored and match['continuing'] and going != index
+                and not match['tied'][going]
+                and solution.omega[index] > solution.omega[going]):
+            # the walk's root has lost the start state; the anchor's root is
+            # above it, a jump up that a trust-region walk rejects at every
+            # trial: refused, with what it is
+            raise RootFollowingLost(
+                f'the walk is on root {going} (Omega '
+                f'{solution.omega[going]:.6f} Ha), which continues its last '
+                f'step (overlap {match["step"][going]:.2f}) but holds only '
+                f'{match["anchor"][going]:.2f} of the state it started on, '
+                f'below {ROOT_PAIR_OVERLAP_MIN}; the start state is now root '
+                f'{index} (overlap {match["anchor"][index]:.2f}, Omega '
+                f'{solution.omega[index]:.6f} Ha), above it. The pair has '
+                f'exchanged its character along the walk, and a jump up to '
+                f'root {index} is refused rather than taken. Walk in the '
+                f'point group of the start geometry (--hold-point-group), '
+                f'where the two do not mix, or follow the adiabatic root '
+                f'(--track overlap).')
+        if anchored and match['pair_kept']:
+            flag('pair_followed',
+                 f'the state the walk started on is spread over roots '
+                 f'{going} and {int(match["anchor_best"])} (overlaps '
+                 f'{match["anchor"][going]:.2f} and '
+                 f'{match["anchor"][match["anchor_best"]]:.2f}); the walk '
+                 f'stays on root {going}, which continues its last step '
+                 f'(overlap {match["step"][going]:.2f}), so its energy stays '
+                 f'one adiabatic root of the pair', RuntimeWarning,
+                 stacklevel=2)
         mixed = bool(margin < (ROOT_ANCHOR_MARGIN_MIN if anchored
                                else ROOT_FOLLOW_MARGIN_MIN))
         if mixed and anchored:
@@ -690,7 +791,9 @@ class StateFollower:
                                           yn[:, [index]].copy()))
         step = dict(index=int(index), weight=weight, margin=margin,
                     anchor=anchor, omega=float(solution.omega[index]),
-                    identity=ORBITAL_IDENTITY)
+                    identity=ORBITAL_IDENTITY,
+                    character=transition_character(xn[:, index], yn[:, index],
+                                                   self.chain.nocc))
         if anchored:
             step['rule'] = 'anchor'
             step['step'] = float(match['step'][index])
@@ -706,6 +809,10 @@ class StateFollower:
             step['orbital_count'] = counted
         if anchored:
             step.update(band)
+            if paired:
+                step['pair_weight'] = float(match['pair_weight'])
+            if match['pair_kept']:
+                step['pair_kept'] = True
             step['crossings'] = self._crossings(match, index)
         changed = self._held_irrep(mol, here, solution, index, step)
         self.chain.follow_log.append(step)
@@ -759,8 +866,11 @@ class StateFollower:
                 f'than the last {self.chain.evaluations.size} geometries); the '
                 'followed state and the keys stay where they were last '
                 'committed')
-        if held is not None:
-            self.chain.conventions.commit(mol, held.mf)
+        conventions = getattr(self.chain, 'conventions', None)
+        if held is not None and conventions is not None:
+            # a surface that keys no conventions (the dense quasi-boson
+            # surface freezes its set by index) has only its state to adopt
+            conventions.commit(mol, held.mf)
         holder = self.chain.__dict__.get('davidson_warm_start')
         if holder is not None:
             # the next geometry's Davidson starts from the roots solved here
@@ -911,10 +1021,25 @@ class StateFollower:
         best, _, margin = follow_state(s_anchor, 0)
         # the roots the anchor cannot tell apart; the step picks among them
         tied = anchor >= anchor[best] - ROOT_ANCHOR_MARGIN_MIN
+        # the root that plainly continues the last step stays in the band
+        # while it still holds a share of the start state: the pair keeps it
+        going, going_weight, going_margin = by_step
+        continuing = bool(going_weight >= ROOT_FOLLOW_WEIGHT_MIN
+                          and going_margin >= ROOT_FOLLOW_MARGIN_MIN)
+        kept = bool(continuing and not tied[going]
+                    and anchor[going] >= ROOT_PAIR_OVERLAP_MIN)
+        if kept:
+            tied = tied.copy()
+            tied[going] = True
         index = int(np.argmax(np.where(tied, step, -1.0)))
-        return {'decided': (index, float(anchor[index]), margin),
-                'step_best': by_step[0], 'anchor_best': int(best),
-                'anchor': anchor, 'step': step, 'tied': tied}
+        # the start state's weight in the band's roots together
+        pair_weight = float(np.sqrt(np.sum(anchor[tied] ** 2)))
+        weight = pair_weight if tied.sum() > 1 else float(anchor[index])
+        return {'decided': (index, weight, margin),
+                'step_best': going, 'anchor_best': int(best),
+                'anchor': anchor, 'step': step, 'tied': tied,
+                'pair_kept': kept, 'pair_weight': pair_weight,
+                'continuing': continuing}
 
     def _wider_solve(self, shared, solution):
         """The `CasidaSolution` of the same forward's Casida step solved for
@@ -977,6 +1102,19 @@ class StateFollower:
                                 **self.chain.quasiparticles.tile_kw())
         return interstate_backward(m, n, x_mo, d, eps_qp, w_aux, nocc, cache,
                                    xn, yn, **self.chain.quasiparticles.tile_kw())
+
+
+def transition_character(x, y, nocc, leading=3):
+    """The leading occupied-virtual pairs of one root, [[i, a, w], ...] by
+    weight w = X^2 - Y^2 (the pair's share of the root under the Casida
+    normalisation), i counted down from the HOMO (0, -1, ...) and a up
+    from the LUMO (0, 1, ...)."""
+    x = np.asarray(x, float).ravel()
+    y = np.zeros_like(x) if y is None else np.asarray(y, float).ravel()
+    w = (x ** 2 - y ** 2).reshape(nocc, -1)
+    top = np.argsort(np.abs(w), axis=None)[::-1][:leading]
+    return [[int(k // w.shape[1]) - (nocc - 1), int(k % w.shape[1]),
+             round(float(w.flat[k]), 4)] for k in top]
 
 
 def coupled(qp_h):

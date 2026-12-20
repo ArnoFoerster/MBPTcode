@@ -16,9 +16,11 @@ downfolded active-space root.
 import numpy as np
 
 from src.Base.geometry.body_frame import centred, kabsch_rotation
-from src.Base.numerics.constants import (AMU_TO_ME, HARTREE_TO_CM, HARTREE_TO_EV,
+from src.Base.numerics.constants import (AMU_TO_ME, GEOM_OPT_CONV,
+                                         HARTREE_TO_CM, HARTREE_TO_EV,
                                          IMAGINARY_MODE_ZERO_REL)
 from src.Base.declaration import PhysicsMismatch
+from src.Base.numerical_flags import flag
 from src.Base.geometry.geometry import molecule_at
 from src.environments.pcm_derivatives import require_pyscf_pcm_hessian_fits
 from src.gradients.isdf_mean_field import refuse_isdf_jk_gradient
@@ -94,6 +96,114 @@ def imaginary_modes(omega):
         return np.zeros(0, dtype=int)
     ev = omega * np.abs(omega)
     return np.flatnonzero(ev < -IMAGINARY_MODE_ZERO_REL * np.abs(ev).max())
+
+
+def mode_curvatures(omega, modes, masses):
+    """Ha/Bohr^2: the curvature of the energy along each normal mode's
+    Cartesian displacement, k_p = omega_p |omega_p| / (l_p^T M^-1 l_p) for
+    the mass-weighted mode l_p (`normal_modes`), x_p = M^-1/2 l_p. Its sign is
+    the mode's, so a count and a curvature read off one analysis agree."""
+    inv = np.repeat(1.0 / np.asarray(masses, float), 3)
+    modes = np.asarray(modes, float)
+    omega = np.asarray(omega, float)
+    return omega * np.abs(omega) / np.einsum('pk,p,pk->k', modes, inv, modes)
+
+
+def rotation_force(hess, coords):
+    """(natm, 3), Ha/Bohr: the force of a rotation-invariant energy that its
+    Cartesian Hessian `hess` at `coords` carries in its rigid rotations.
+    Differentiating sum_i g_i . (e x R_i) = 0 gives (H r_e)_j = e x g_j for
+    the rotation r_e about e, so g_j = -1/2 sum_k e_k x (H r_k)_j over the
+    three axes (a translation in r_e is a null vector of H). Zero at a
+    stationary point; read off the Hessian alone, so every route has it."""
+    coords = np.asarray(coords, float).reshape(-1, 3)
+    n = len(coords)
+    h = cartesian_hessian(hess, n)
+    h = 0.5 * (h + h.T)
+    c = coords - coords.mean(axis=0)
+    g = np.zeros((n, 3))
+    for k in range(3):
+        e = np.zeros(3)
+        e[k] = 1.0
+        hr = (h @ np.cross(e, c).reshape(-1)).reshape(n, 3)
+        g -= 0.5 * np.cross(e, hr)
+    return g
+
+
+def ground_mode_check(hess, coords, omega, modes, masses):
+    """The one analysis a Hessian at R0 is judged by: its normal modes'
+    (`normal_modes`, Eckart frame) imaginary count (`imaginary_modes`) and the
+    curvature of each along its Cartesian displacement (`mode_curvatures`,
+    zero for a numerical zero), whose lowest is negative exactly when a mode
+    is counted; and whether R0 is
+    a stationary point of the Hessian's energy (`rotation_force` at most
+    GEOM_OPT_CONV['opt_grad_max']). At a point that is not, the rigid
+    rotations couple to the internal modes through the force, so the softest
+    modes' signs are not a property of a minimum or a saddle.
+
+    {'saddle' (any imaginary mode), 'negative_modes', 'imaginary' (their
+    indices), 'lowest_curvature' (Ha/Bohr^2), 'mode' (natm, 3, its unit
+    Cartesian displacement), 'stationary', 'rotation_force_max' (Ha/Bohr),
+    'stationary_bar'}."""
+    coords = np.asarray(coords, float).reshape(-1, 3)
+    imag = imaginary_modes(omega)
+    k = mode_curvatures(omega, modes, masses)
+    # a numerical zero (`imaginary_modes`' bar) has no curvature of either
+    # sign: zero, so the lowest is negative exactly when a mode is counted
+    ev = np.asarray(omega, float) * np.abs(np.asarray(omega, float))
+    zero = np.abs(ev) <= IMAGINARY_MODE_ZERO_REL * np.abs(ev).max()
+    k = np.where(zero, 0.0, k)
+    low = int(np.argmin(k))
+    x = (np.asarray(modes, float)[:, low]
+         * np.repeat(np.asarray(masses, float), 3) ** -0.5)
+    g = float(np.abs(rotation_force(hess, coords)).max())
+    bar = float(GEOM_OPT_CONV['opt_grad_max'])
+    return {'saddle': bool(imag.size), 'negative_modes': int(imag.size),
+            'imaginary': [int(p) for p in imag],
+            'lowest_curvature': float(k[low]),
+            'mode': (x / np.linalg.norm(x)).reshape(coords.shape),
+            'stationary': g <= bar, 'rotation_force_max': g,
+            'stationary_bar': bar}
+
+
+def ground_mode_words(check):
+    """What `ground_mode_check` found, in the words a log line and a refusal
+    use: the count and the lowest curvature, and that R0 is not a stationary
+    point where it is not."""
+    out = (f'{check["negative_modes"]} imaginary modes at R0, lowest '
+           f'curvature {check["lowest_curvature"]:.2e} Ha/Bohr^2 along its '
+           f'mode')
+    if not check['stationary']:
+        out += (f'; R0 is not a stationary point of the Hessian\'s energy '
+                f'(force read off its rigid rotations, max '
+                f'{check["rotation_force_max"]:.2e} Ha/Bohr, above '
+                f'{check["stationary_bar"]:.1e}): its rotations couple to the '
+                f'internal modes through that force, and a soft mode\'s sign '
+                f'there marks neither a minimum nor a saddle')
+    return out
+
+
+def flag_ground_modes(check):
+    """Warn, and flag 'hess_imaginary_at_r0', where `ground_mode_check` counted
+    an imaginary mode at R0; {flag: message}, empty where it counted none.
+
+    R0 is the geometry the run declares (`--r0 input`: the input structure as
+    it is, often another method's or another state's), so a negative
+    curvature there is a property of that geometry on this energy, not a
+    failed computation: the Hessian is kept as computed and the stage goes on.
+    What reads its modes decides for itself: a rate's displaced-oscillator
+    bath refuses an imaginary mode where it is built
+    (`franck_condon.require_vibrational_modes`), and a walk that takes the
+    file as data takes it as it is."""
+    if not check['negative_modes']:
+        return {}
+    what = ('a saddle point of the Hessian\'s energy' if check['stationary']
+            else 'not a minimum of the Hessian\'s energy')
+    message = (f'{ground_mode_words(check)}: R0 is {what}. The Hessian is '
+               f'kept as computed; a rate built on these modes refuses the '
+               f'imaginary one where its bath is built')
+    flag('hess_imaginary_at_r0', message, RuntimeWarning, stacklevel=3)
+    return {'hess_imaginary_at_r0': message}
 
 
 def huang_rhys_from_gradient(grad, omega, modes, masses):

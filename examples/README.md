@@ -32,6 +32,8 @@ periodic H2 slab.
 | `22_rpa_downfolding.py` | downfolding onto the pi space of ethylene (2,2) and benzene (6,6): one low-level run per method and route, HF (CASCI) and RPA with bare, cRPA, cRPA_ph and mRPA screening, with and without the environment self-energy Sigma^E (`sigma='srg'`), on the casida, imaginary-frequency and space-time routes, the E_0 breakdown and the lowest singlet and triplet excitation energies |
 | `23_unrestricted_downfolding.py` | downfolding from an unrestricted reference: the OH radical on UHF/cc-pVDZ with one active space per spin, (N_alpha, N_beta) = (3, 2) in four orbitals; HF (UCASCI) and RPA with bare, cRPA, cRPA_ph and mRPA screening, cRPA with the environment self-energy of each spin, on the Casida, imaginary-frequency and space-time routes; the terms of E_0, the two lowest states from `fci.direct_uhf` and <S^2> of each from the alpha-beta overlaps |
 | `24_gw_bse_many_nodes.py` | S1, T1 and Delta-E_ST by BSE@G0W0 the way a large molecule runs over many nodes: an LRC-wPBEh ISDF mean field, its fit reused for the GW and BSE factors, G0W0 on every orbital with the singlet BSE in one call, the triplet on the same W(0); the `srun` line and the environment for four nodes |
+| `25_ucc_satellites.py` | satellite states of the water cation named by symmetry and dominant 2h1p configuration: the labelled satellites of IP-UCCSD on 1h + 2h1p, and the same labels on Dyson-UCCSD with 2h1p + 2p1h satellites, whose cation roots are interior eigenvalues found by the harmonic Davidson |
+| `26_ucc_ip_ea.py` | ionization potential and electron affinity of water by UCCSD: IP-UCCSD on 1h + 2h1p and 1h + 2h1p + 3h2p, Dyson-UCCSD for the IP and the EA from one matrix with their pole strengths, and pyscf EOM-IP/EA-CCSD on the same reference for comparison |
 
 The auxiliary basis is a choice, not a detail. `<basis>-ri` is an MP2
 correlation-fitting set for occupied-virtual products, while J, K and the BSE
@@ -119,6 +121,13 @@ only valid for the bare amplitude.
     (water/aug-cc-pVDZ, density-fitted)
 24  S1 = 3.565 eV   T1 = 2.782 eV   Delta-E_ST = 0.783 eV   (1 rank)
     (formaldehyde/aug-cc-pVDZ, LRC-wPBEh, ISDF G3; the same on any rank count)
+25  2 2B1 (3a1)-1(1b1)-1(4a1)1  IP-UCCSD 32.598 eV  Dyson-UCCSD 32.598 eV
+    2 2A1 (1b1)-2(4a1)1         IP-UCCSD 32.070 eV  Dyson-UCCSD 32.068 eV
+    (water/6-31G, 1s frozen, two commutators, 1h + 2h1p and 2h1p + 2p1h)
+26  IP-UCCSD kmax=2 IP = 12.040 eV, kmax=3 IP = 11.843 eV
+    Dyson-UCCSD IP = 12.046 eV (pole strength 0.937), EA = -5.196 eV (0.978)
+    EOM-IP-CCSD IP = 11.644 eV, EOM-EA-CCSD EA = -5.185 eV (pyscf)
+    (water/6-31G, 1s frozen, two commutators; the 6-31G anion is unbound)
 ```
 
 ## Large systems

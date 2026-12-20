@@ -135,6 +135,11 @@ def test_the_s0_walk_runs(tmp_path, extra):
                       stages=('s0',))['s0']
     flags = record.get('numerical_flags') or {}
     assert 'walk_not_converged' not in flags, flags
+    # the record names the fit that ran
+    assert record['scf_fit']['test_set'] == (
+        'ao_products' if extra == SCF_FIT else 'duchemin_blase')
+    assert record['scf_fit']['pivot_points'] == (200 if extra == SCF_FIT
+                                                 else None)
 
 
 def test_the_pivoted_ground_surface_keeps_its_selection():
@@ -166,5 +171,6 @@ def test_the_vertical_stands_on_the_declared_fit(tmp_path):
     rec = vertical(run)
     handle = run.frozen.mf0.with_df
     assert (handle.test_set, handle.pivot_points) == ('ao_products', 200)
+    assert rec['factor_layout']['scf_test_set'] == 'ao_products'
     omega = rec['props']['omega']
     assert 0 < omega['T1'] < omega['S1']

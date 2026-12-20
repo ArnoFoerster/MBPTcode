@@ -178,7 +178,7 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
         np.put(eps, frozen, eps0.ravel()[frozen])
     history, untested_history = [], []
     converged = False
-    accel = DIIS(int(diis_size), start_iter=int(diis_start)) if diis_size else None
+    accel = DIIS(int(diis_size), 'legacy', start_iter=int(diis_start)) if diis_size else None
     for cycle in range(int(max_cycle)):
         eps_new = step(eps)
         if frozen.size:
@@ -207,7 +207,7 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
         # map being accelerated is the one on all of it, whatever subset is
         # tested for convergence.
         if accel is not None:
-            eps = accel.compute_new_vec(eps_new.ravel(), residual).reshape(eps0.shape)
+            eps = accel.update(eps_new.ravel(), residual).reshape(eps0.shape)
         else:
             eps = (1.0 - damping) * eps_new + damping * eps
 

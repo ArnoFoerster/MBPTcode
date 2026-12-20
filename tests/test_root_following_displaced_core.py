@@ -17,15 +17,12 @@ import numpy as np
 import pytest
 from pyscf import gto, scf, tdscf
 
-from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import ROOT_FOLLOW_WEIGHT_MIN
-from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.evaluation import GeometryCache
-from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.state_following import CasidaSolution
 from src.gradients.state_identity import (mo_overlap, relative_overlap,
                                           state_overlap)
 from src.SingleReference.LinearResponse.linear_response import from_pyscf
+from tests.chain_standin import chain_standin
 
 #: Rigid translation, Bohr: far enough that D is well below the weight floor.
 SHIFT = 0.3
@@ -46,16 +43,8 @@ def reference():
 
 def follower(mol):
     """An overlap-following chain with nothing built but what following reads."""
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.settings = Numerics()
-    chain.conventions = FrozenConventions()
-    chain.track, chain.state, chain.nroots = 'overlap', 0, NROOTS
-    chain.nocc = mol.nelectron // 2
-    chain.followed = chain.anchor = None
-    chain.evaluations, chain.selection_owner = GeometryCache(), object()
-    chain.follow_log, chain.follow_coords = [], []
-    chain.timer = None
-    return chain
+    return chain_standin(track='overlap', state=0, nroots=NROOTS,
+                         nocc=mol.nelectron // 2)
 
 
 def solution(om, x, y):

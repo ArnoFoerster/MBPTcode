@@ -44,7 +44,8 @@ def test_the_floor_grid_carbon_columns_follow_the_fitted_hessian():
         g = {}
         for sign in (+1, -1):
             with frozen_pair_layout(layout):
-                g[sign] = gradient_at(ch2o, build, CARBON, y, sign)
+                g[sign] = gradient_at(ch2o, build, CARBON, y, sign,
+                                              NUCLEAR_FD_STEP)
         columns[:, :, y] = (g[+1] - g[-1]) / (2.0 * NUCLEAR_FD_STEP)
     mf = factory('df', None)(ch2o)
     ref = np.asarray(mf.Hessian().kernel())[:, CARBON]

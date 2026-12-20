@@ -4,7 +4,8 @@
     the run is (the enclosing labels), the stage, its cycle and its wall
     time, and one more line when it ends; a later pass replaces the label of
     the pass before (keyed labels) instead of nesting it;
-  * at most PROGRESS_MAX_LINES lines a stage, however long it runs;
+  * the wait between two lines of a stage grows by PROGRESS_GROWTH a line up
+    to PROGRESS_LONGEST_SECONDS, and the lines do not stop while it runs;
   * with no sink installed, nothing is printed and nothing runs;
   * the heartbeat thread runs inside `reporting` and stops after it;
   * an SCF (H2/cc-pVDZ, RHF) inside the 'scf' stage reports its cycle
@@ -24,7 +25,9 @@ import pytest
 from pyscf import gto, scf
 
 from src.Base import progress
-from src.Base.numerics.constants import PROGRESS_MAX_LINES
+from src.Base.numerics.constants import (PROGRESS_EVERY_SECONDS,
+                                         PROGRESS_GROWTH,
+                                         PROGRESS_LONGEST_SECONDS)
 from src.Base.pyscf.scf_convergence import SCFHistory
 
 
@@ -63,14 +66,29 @@ def test_a_short_stage_prints_nothing():
     assert lines == []
 
 
-def test_a_stage_prints_at_most_its_cap(at_once):
-    lines = []
-    with progress.reporting(lines.append):
+def test_the_wait_between_lines_grows_and_the_lines_do_not_stop(monkeypatch):
+    """A clock the test moves: the lines of a stage that runs for days come at
+    the geometric waits up to the longest, and keep coming."""
+    clock = [0.0]
+    monkeypatch.setattr(progress.time, 'perf_counter', lambda: clock[0])
+    monkeypatch.setattr(progress, 'PROGRESS_POLL_SECONDS', 3600.0)
+    lines, stamps = [], []
+    with progress.reporting(lambda text: (lines.append(text),
+                                          stamps.append(clock[0]))):
         with progress.stage('scf'):
-            for _ in range(3 * PROGRESS_MAX_LINES):
+            for _ in range(5 * 24 * 3600 // 5):
+                clock[0] += 5.0
                 progress.beat()
-    assert len(lines) == PROGRESS_MAX_LINES
-    assert 'done after' in lines[-1]
+    waits = np.diff(stamps)
+    assert len(lines) > 100, len(lines)
+    assert stamps[0] == pytest.approx(progress.PROGRESS_FIRST_SECONDS, abs=5.0)
+    assert waits[0] == pytest.approx(PROGRESS_EVERY_SECONDS, abs=5.0)
+    assert waits[1] == pytest.approx(PROGRESS_EVERY_SECONDS * PROGRESS_GROWTH,
+                                     abs=5.0)
+    assert (np.diff(waits[:10]) > 0).all()
+    assert waits.max() <= PROGRESS_LONGEST_SECONDS + 5.0
+    # (the last line is the stage's own end)
+    assert waits[-2] == pytest.approx(PROGRESS_LONGEST_SECONDS, abs=5.0)
 
 
 def test_without_a_sink_nothing_is_printed_or_run(at_once):

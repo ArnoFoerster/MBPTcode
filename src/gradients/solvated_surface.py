@@ -57,9 +57,11 @@ rebuilt one from there on. The loops at later geometries do not: a walk's
 refusal goes to the walker. The walkers'
 accepted steps (gradients.surface.commit) reach the model's own
 `commit(mol)`, which moves a chain's conventions and followed state there.
-A walk's converged geometry (gradients.surface.confirm) reaches the model's
-own `confirm(mol)` (ADC(2): the fold's full completeness check there); its
-flags are logged at that geometry and returned.
+A walk's converged geometry (gradients.surface.confirm) is not confirmed where
+the loop there did not converge ('solvation_loop_not_converged': its force
+was taken on the loop's last cycle), and reaches the model's own
+`confirm(mol)` (ADC(2): the fold's full completeness check there); the flags
+are logged at that geometry and returned.
 
 Refreeze (`refreeze(mol)`, the outer loop of `optimize.relax(...,
 refreeze=1)`): a model on a surface of its own is rebuilt at `mol` by its
@@ -107,33 +109,63 @@ estimate exceeds f times it: the loop is then continued from its charges to
 the bar of the new force (or the full tolerances below `final_grad_max`) and
 the force taken again. Every gradient's loop is logged in `loop_log`
 ({'coords', 'mode' ('full', 'calibration' or 'tied'), 'cycles', 'bar',
-'estimate', 'kappa', 'continued'}), a loop not tied to the gradient as
-'full', one log for a walk and its refreezes. A
+'estimate', 'kappa', 'continued', 'densities'), a loop not tied to the gradient as
+'full', one log for a walk and its refreezes. 'densities' says whether the
+state's relaxed densities were evaluated at that gradient's call:
+'not evaluated' for a gas step of a state that leaves them out (ADC2State,
+`defer_densities`: no charges read them and its force builds its own), else
+'evaluated'; an energy evaluation, which the walk drivers make at the
+geometry the walk returns (converged or stopped at its step cap), always
+evaluates them. A
 finite-difference Hessian takes its forces on `untied()`, the same surface
 with every loop to the full tolerances: a displaced force lies above
 `final_grad_max` and a tied loop would let it miss by up to f of itself,
 which the difference of two displaced forces does not cancel.
+
+A loop checkpoint. `checkpoint=path` keeps the loop of the surface's FIRST
+evaluation (`solvation_loop.equilibrate`'s checkpoint, written after every
+cycle and resumed from when present), so a force taken directly on the
+surface, whose one loop is the whole computation, survives a stop: a relaunch of
+the same call resumes at the cycle it stopped in. The S0 loop that seeds or
+(out of equilibrium) fixes the slow charges keeps its own beside it
+(`solvation_loop.start_checkpoint(path, 'ground')`), so a relaunch solves
+it once more in its converged charges and the state's loop starts from the
+same charges to the bit. A checkpoint written for another loop (geometry,
+cavity, state, start, tolerances) is refused, never resumed. Later
+evaluations keep none, and a loop tied to the gradient (`loop_force_fraction`)
+cannot keep one. The surface never removes the files: the caller that holds
+the result does (`stages.Run.drop_loop_checkpoints`).
 
 A checkpoint. A walk's checkpoint keeps this surface's record (`to_record`):
 the frozen chain of the model it moves (`ExcitedStateChain.to_record`), the
 orbitals of the mean field that chain was built on, the fit frames and pair
 layout of the models' SCFs (`SurfaceFrames`), and what the loop carries from
 one geometry to the next (the start charges with their site keys, the gradient
-scale and kappa).
+scale and kappa), the followed root and the roots' fold start of an ADC(2)
+model (`follow`).
 A surface built afresh and handed that record (`restore`) takes all of it in
 at its first evaluation, so a resumed walk goes on on the surface it stood
 on, its conventions those frozen where the walk froze them, never decided
-again where it resumes. A model without such a chain (HF, MP2, ADC(2))
-writes no record.
+again where it resumes. A model without a frozen chain (HF, MP2, ADC(2))
+writes the record without the chain: what the loop and the model carry from
+one geometry to the next, so that a resumed walk is the uninterrupted walk.
+It writes none before it has carried anything. The record keeps the hash of
+the model's and the frozen chain's identities and of the medium
+(`model_hash`), which is what the surface's `identity` names: a force cache
+or a walk checkpoint tells the surface of one reference from another's by
+it, and a surface handed a record answers the record's before its first
+evaluation.
 """
 import copy
 
 import numpy as np
 
+from src.Base.factorization.isdf_jk import FrozenFrames
 from src.Base.geometry.geometry import molecule_at
 from src.Base.numerics.constants import LOOP_TIED_Q_FLOOR
 from src.Base.numerics.numerics import required_numerics
-from src.Base.utils.record_io import record_class
+from src.Base.utils.record_io import record_class, record_hash
+from src.Base.utils.timing import stage as timed_stage
 from src.environments import solvation_loop as sl
 from src.gradients.surface import PotentialEnergySurface, adopt_admitted
 
@@ -146,15 +178,18 @@ class SolvatedSurface(PotentialEnergySurface):
     noneq: G_neq(X | S0) in place of G_eq, which needs make_ground;
     start_charges: the first loop's start (a branch a loop from several starts
     chose at the start geometry, `solvation_loop.equilibrate_starts`), on
-    the sites of mol0's cavity, used at mol0 only; None: the default start."""
+    the sites of mol0's cavity, used at mol0 only; None: the default start;
+    checkpoint: a path, the loop checkpoint of the first evaluation (module
+    docstring, A loop checkpoint); None: none."""
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
     INGREDIENTS = frozenset({'mean_field', 'to_record'})
 
     def __init__(self, mol0, make_field, make_state, label='solvated state',
                  make_ground=None, final_grad_max=None, noneq=False,
-                 start_charges=None, **loop_kw):
+                 start_charges=None, checkpoint=None, **loop_kw):
         self.mol0 = mol0
+        self._checkpoint = None if checkpoint is None else str(checkpoint)
         self.make_field, self.make_state = make_field, make_state
         self.make_ground = make_ground
         if noneq and make_ground is None:
@@ -182,13 +217,16 @@ class SolvatedSurface(PotentialEnergySurface):
         self._surface_key = None
         self.flags = []
         self._untied = False
+        # inside total_gradient: the call is a step of a walk
+        self._stepping = False
         # a record handed by `restore`, taken in at the first evaluation
         self._restoring = None
         # the SCF frames of the ground state's models (`_ground_model`), and
         # those a restored record hands them before their first SCF
         self._ground_frames = None
         self._ground_frames_held = None
-
+        # the followed root and fold start a restored record hands the model
+        self._follow_held = None
     def _carried(self, mol, field, fill):
         """The carried charges on `field`'s sites (`solvation_loop.carried`),
         S0's charges `fill` on the sites the cavity gained; start charges
@@ -259,8 +297,9 @@ class SolvatedSurface(PotentialEnergySurface):
         def stop(cycle, q, q_new, r):
             if cycle == 1:
                 est = sl.residual_force(field, r.dm_eff, q, q_new)
-                F = self._force(state, field, sl.LoopResult(
-                    energy=r.energy, q=q, converged=True), None)
+                with timed_stage(None, 'loop_calibration_force'):
+                    F = self._force(state, field, sl.LoopResult(
+                        energy=r.energy, q=q, converged=True), None)
                 self._probe = (est, F)
             return False
         return stop
@@ -273,12 +312,12 @@ class SolvatedSurface(PotentialEnergySurface):
                             self.last_ground['result'], flags,
                             self.loop_kw.get('numerics'))
 
-    def _ground_loop(self, mol, field):
+    def _ground_loop(self, mol, field, checkpoint=None):
         """S0's equilibrium loop at `mol` (module docstring): (slow, q0 for
-        X's loop at a surface's first geometry)."""
+        X's loop at a surface's first geometry). checkpoint: its path."""
         model = self._ground_model(mol, field)
         q0 = sl.carried(self._q_ground, self._q_ground_keys, field)
-        g = sl.equilibrate(model, field, q0=q0, **self.loop_kw)
+        g = sl.equilibrate(model, field, q0=q0, **kept(checkpoint), **self.loop_kw)
         self._log_flags(mol, g.flags)
         self._q_ground, self._q_ground_keys = g.q, field.site_keys()
         self.last_ground = dict(state=model, result=g)
@@ -289,12 +328,17 @@ class SolvatedSurface(PotentialEnergySurface):
         # the last geometry's models are released before this one's are built
         # (module docstring)
         self.last, self.last_ground = None, None
+        # the first evaluation's loops alone keep a checkpoint
+        path, self._checkpoint = self._checkpoint, None
+        ground_path = sl.start_checkpoint(path, 'ground')
         field = self.make_field(mol)
-        slow, q_ground = (self._ground_loop(mol, field) if self.noneq
-                          else (None, None))
+        slow, q_ground = (self._ground_loop(mol, field, ground_path)
+                          if self.noneq else (None, None))
         state = self.make_state(mol, field)
         if self._restoring is not None:
             self._take_in(state)
+        if self._follow_held is not None:
+            self._carry_follow(state)
         key = getattr(state, 'surface_key', None)
         if self._surface_key is not None and key is not self._surface_key:
             raise ValueError(
@@ -302,6 +346,13 @@ class SolvatedSurface(PotentialEnergySurface):
                 '(its surface_key is not the first geometry\'s): build the model '
                 'once and move it, make_state = lambda m, f: reference.at(\n'
                 'm, make_scf, f.transition_environment())')
+        # a gradient's step in the gas phase: no charges read the state's
+        # relaxed densities, so a state that can leave them out does
+        # (ADC2State.defer_densities)
+        deferred = bool(self._stepping and not field.nsites
+                        and hasattr(state, 'defer_densities'))
+        if deferred:
+            state.defer_densities = True
         if self.y_follow is not None and hasattr(state, 'y_follow'):
             state.y_follow = self.y_follow
         if self.fold_start is not None and hasattr(state, 'fold_start'):
@@ -316,7 +367,7 @@ class SolvatedSurface(PotentialEnergySurface):
             # S0's equilibrium charges here (module docstring): the start, or
             # the start on the sites the cavity gained
             seed = sl.equilibrate(self._ground_model(mol, field), field,
-                                  **self.loop_kw)
+                                  **kept(ground_path), **self.loop_kw)
             self._log_flags(mol, seed.flags)
             q0 = seed.q if q0 is None else self._carried(mol, field, seed.q)
         f = self._fraction(state)
@@ -332,12 +383,17 @@ class SolvatedSurface(PotentialEnergySurface):
             stop = self._tied(field, bar, seen) if tied else None
             tie = dict(mode='tied' if tied else 'full', bar=bar, seen=seen,
                        fraction=f)
+        if path is not None and stop is not None:
+            raise ValueError(f'{self._label}: a loop tied to the gradient '
+                             'keeps no checkpoint (its stop criterion would '
+                             'not be known to a resumed loop): run it '
+                             'without one or with loop_force_fraction None')
         # at the surface's first geometry its model may rebuild the surface
         # the loop's charges cannot read (solvation_loop, A surface lost at
         # one geometry); every later geometry stands on that one
         r = sl.equilibrate(state, field, slow=slow, q0=q0, stop=stop,
                            refreeze=self._surface_key is None,
-                           **self.loop_kw)
+                           **kept(path), **self.loop_kw)
         self.last_slow = slow
         self._log_flags(mol, r.flags)
         self._q, self._q_keys = r.q, field.site_keys()
@@ -347,14 +403,19 @@ class SolvatedSurface(PotentialEnergySurface):
             self.fold_start = state.fold_start
         if self._surface_key is None:
             self._surface_key = getattr(state, 'surface_key', None)
-        self.last = dict(mol=mol, field=field, state=state, result=r, tie=tie)
+        self.last = dict(mol=mol, field=field, state=state, result=r, tie=tie,
+                         densities='not evaluated' if deferred else 'evaluated')
         return field, state, r
 
     def total_energy(self, mol=None, mf=None):
         return self._solve(mol)[2].energy
 
     def total_gradient(self, mol=None, mf=None):
-        field, state, r = self._solve(mol, calibrate=True)
+        self._stepping = True
+        try:
+            field, state, r = self._solve(mol, calibrate=True)
+        finally:
+            self._stepping = False
         flags = []
         F = self._force(state, field, r, flags)
         tie = self.last['tie']
@@ -415,7 +476,8 @@ class SolvatedSurface(PotentialEnergySurface):
                   else 'tied' if r.stopped_early else 'full'),
             cycles=len(r.history), bar=tie.get('bar'),
             estimate=seen[-1] if r.stopped_early else None,
-            kappa=self._kappa, continued=bool(tie.get('continued'))))
+            kappa=self._kappa, continued=bool(tie.get('continued')),
+            densities=self.last['densities']))
 
     def mean_field(self, mol=None, mf=None):
         mol = self.mol0 if mol is None else mol
@@ -466,17 +528,30 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def confirm(self, mol):
         """Flags that the walk's converged geometry `mol` is not on the state
-        followed (gradients.surface.confirm): the state model's
-        `confirm(mol)` on its evaluation at `mol` (made again when the last
-        evaluation was elsewhere, as for a walk resumed at its minimum),
-        logged at `mol`; empty for a model without one."""
+        followed (gradients.surface.confirm): 'solvation_loop_not_converged'
+        (or 'solvation_loop_stopped') where the loop there did not converge,
+        so its force was taken on the loop's last cycle, then the state
+        model's `confirm(mol)` on its evaluation at `mol` (made again when
+        the last evaluation was elsewhere, as for a walk resumed at its
+        minimum), logged at `mol`; empty for a converged loop of a model
+        without one."""
         if self.last is None or not np.allclose(
                 self.last['mol'].atom_coords(), mol.atom_coords(), rtol=0, atol=1e-12):
             self._solve(mol)
+        flags = []
+        r = self.last['result']
+        if not r.converged:
+            # the force there was taken on the loop's last cycle, not on its
+            # converged charges: that minimum is not one of G_eq
+            flags.append(next(
+                (f for f in r.flags if f['flag'] in (
+                    'solvation_loop_not_converged', 'solvation_loop_stopped')),
+                {'flag': 'solvation_loop_not_converged',
+                 'message': f'{self._label}: the solvation loop at the walk\'s '
+                            f'converged geometry did not converge'}))
         check = getattr(self.last['state'], 'confirm', None)
-        if check is None:
-            return []
-        flags = list(check(mol))
+        if check is not None:
+            flags += list(check(mol))
         self._log_flags(mol, flags)
         return flags
 
@@ -511,25 +586,24 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def to_record(self):
         """The record a walk's checkpoint keeps (module docstring, A
-        checkpoint); None before the first evaluation or for a model without
-        a frozen chain. A surface handed a record and not yet evaluated
-        writes that record."""
+        checkpoint); None before the first evaluation, and for a model
+        without a frozen chain that has carried nothing. A surface handed a
+        record and not yet evaluated writes that record."""
         if self._restoring is not None:
             return self._restoring
         chain = self._surface_key
-        if chain is None or not hasattr(chain, 'to_record'):
-            return None
-        mf0 = chain.mf0
+        chain = chain if hasattr(chain, 'to_record') else None
         state = None if self.last is None else self.last['state']
-        return {
+        frames = _frames_record(getattr(state, 'scf_frames', None))
+        follow = self._follow_record()
+        if chain is None and frames is None and follow is None and self._q is None \
+                and self._q_ground is None and self._scale is None \
+                and self._kappa is None:
+            return None
+        record = {
             'class': f'{type(self).__module__}:{type(self).__qualname__}',
-            'chain': chain.to_record(),
-            'chain_mean_field': {
-                'mo_coeff': np.array(mf0.mo_coeff, float),
-                'mo_energy': np.array(mf0.mo_energy, float),
-                'mo_occ': np.array(mf0.mo_occ, float),
-                'e_tot': float(mf0.e_tot)},
-            'frames': _frames_record(getattr(state, 'scf_frames', None)),
+            'chain': None, 'chain_mean_field': None,
+            'frames': frames,
             'ground_frames': _frames_record(self._ground_frames),
             'loop': {'q': None if self._q is None else np.array(self._q, float),
                      'q_keys': _keys(self._q_keys),
@@ -537,6 +611,38 @@ class SolvatedSurface(PotentialEnergySurface):
                                   else np.array(self._q_ground, float)),
                      'q_ground_keys': _keys(self._q_ground_keys),
                      'scale': self._scale, 'kappa': self._kappa}}
+        if follow is not None:
+            record['follow'] = follow
+        identify = getattr(state, 'identity', None)
+        if chain is None and identify is not None:
+            record['model_identity'] = record_hash(identify())
+        model = self._model_hash()
+        if model is not None:
+            record['model_hash'] = model
+        if chain is not None:
+            mf0 = chain.mf0
+            record['chain'] = chain.to_record()
+            record['chain_mean_field'] = {
+                'mo_coeff': np.array(mf0.mo_coeff, float),
+                'mo_energy': np.array(mf0.mo_energy, float),
+                'mo_occ': np.array(mf0.mo_occ, float),
+                'e_tot': float(mf0.e_tot)}
+        return record
+
+    def _follow_record(self):
+        """What an ADC(2) model carries between geometries, as arrays and
+        the nuclei they stand on (Bohr): the followed root's amplitude and
+        the roots' fold start with its count of warm calls; None for a model
+        that carries neither."""
+        if self.y_follow is None and self.fold_start is None:
+            return None
+        y, fold = self.y_follow, self.fold_start
+        return {'y_follow': None if y is None else {
+                    'coords': np.array(y.mol.atom_coords(), float),
+                    'T': np.array(y.T, float)},
+                'fold_start': None if fold is None else {
+                    'coords': np.array(fold[0].atom_coords(), float),
+                    'T': np.array(fold[1], float), 'warm': int(fold[2])}}
 
     def restore(self, record):
         """Take `record` (`to_record` of the surface a walk stood on) in:
@@ -553,6 +659,7 @@ class SolvatedSurface(PotentialEnergySurface):
                           else np.array(loop['q_ground'], float))
         self._q_ground_keys = _keys(loop['q_ground_keys'])
         self._scale, self._kappa = loop['scale'], loop['kappa']
+        self._follow_held = record.get('follow')
         self._ground_frames_held = record.get('ground_frames')
         self._restoring = record
         return self
@@ -568,14 +675,46 @@ class SolvatedSurface(PotentialEnergySurface):
         self._ground_frames = getattr(model, 'scf_frames', None)
         return model
 
+    def _carry_follow(self, state):
+        """At the first evaluation of a restored surface: the recorded
+        followed root and fold start become the surface's, on the nuclei
+        they were taken at, and `_solve` hands them to the model."""
+        held, self._follow_held = self._follow_held, None
+        if held['y_follow'] is not None:
+            y = held['y_follow']
+            self.y_follow = state.followed_root(
+                molecule_at(state.mol, y['coords']), y['T'])
+        if held['fold_start'] is not None:
+            f = held['fold_start']
+            self.fold_start = (molecule_at(state.mol, f['coords']),
+                               np.array(f['T'], float), int(f['warm']))
+
+    @staticmethod
+    def _same_declaration(record, state):
+        """Refuse a record of a model without a frozen chain that was
+        written under another declaration than the model built now (its
+        `identity`): the walk would go on with forces of a surface it never
+        took a step on."""
+        held, identify = record.get('model_identity'), getattr(state, 'identity', None)
+        if held is not None and identify is not None \
+                and held != record_hash(identify()):
+            raise RuntimeError(
+                'the surface rebuilt from the checkpoint is not the one the walk '
+                'stood on (its force identity differs): resume with the '
+                'declaration the checkpoint was written under')
+
     def _take_in(self, state):
         """At the first evaluation of a restored surface: the recorded
         chain, rebuilt on the recorded orbitals of its mean field, becomes
         `state`'s (the model every later geometry moves), and the recorded
         SCF frames its mean fields'."""
         record = self._restoring
+        self._same_declaration(record, state)
         _place_frames(state, record.get('frames'))
         held = record['chain']
+        if held is None:
+            self._restoring = None
+            return
         orbitals = record['chain_mean_field']
         mol0 = molecule_at(state.mol, held['mol0_coords'])
         mf0 = state.make_scf(mol0)
@@ -590,17 +729,51 @@ class SolvatedSurface(PotentialEnergySurface):
         # its set is an admitted one (`adopt_admitted`)
         adopt_admitted(chain, getattr(getattr(state, 'chain', None),
                                       'qp_low_weight_outside', None))
-        state.chain, state._owns_chain = chain, False
+        state.adopt_chain(chain)
         self._surface_key = chain
         self._restoring = None
 
     def identity(self):
-        """None: this surface freezes nothing that its forces could be told
-        apart by (`surface_identity`)."""
-        return None
+        """What a force of this surface is a force of (`surface_identity`):
+        its class, whether it is out of equilibrium, and the hash of its
+        model's identity with the frozen chain's (`_model_hash`). A surface
+        handed a record answers that record's until its first evaluation, so
+        a Hessian relaunched on its reference names its forces as the first
+        run did. None before the first evaluation of a surface handed no
+        record (or one written before records kept the hash): it has frozen
+        nothing yet."""
+        model = (self._model_hash() if self._restoring is None
+                 else self._restoring.get('model_hash'))
+        if model is None:
+            return None
+        return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
+                'noneq': bool(self.noneq), 'model': model}
+
+    def _model_hash(self):
+        """sha256 of what the model computes (its `identity`), of the chain
+        it froze (the chain's `identity`: conventions, grid, settings,
+        environment, mean field) and of the medium the loop stands in (the
+        field's `identity` without its sites, which move with the nuclei);
+        None before the first evaluation."""
+        if self.last is None:
+            return None
+        state, field = self.last['state'], self.last['field']
+        identify = getattr(state, 'identity', None)
+        chain = getattr(self._surface_key, 'identity', None)
+        medium = getattr(field, 'identity', None)
+        return record_hash({
+            'model': None if identify is None else identify(),
+            'chain': None if chain is None else chain(),
+            'medium': None if medium is None else
+            {k: v for k, v in medium().items() if k != 'sites'}})
 
     def label(self):
         return self._label
+
+
+def kept(path):
+    """The checkpoint keyword of a loop: none without a path."""
+    return {} if path is None else {'checkpoint': path}
 
 
 def _keys(keys):
@@ -620,10 +793,19 @@ def _frames_record(frames):
         return None
     held = frames.frames
     return {'layout': frames.layout,
-            'frames': None if held is None else {
-                'reference': np.array(held.reference, float),
-                'frames': np.array(held.frames, float),
-                'selection': held.selection}}
+            'frames': None if held is None else held.to_record()}
+
+
+def _frozen_frames(record):
+    """The `FrozenFrames` a `_frames_record` holds. A record written before
+    the frames kept their own record holds the arrays and the selection as a
+    pair: it is read as the same record."""
+    if 'convention' not in record:
+        held = record['selection']
+        record = dict(record, convention='reference-body-fixed',
+                      selection=None if held is None else
+                      {'pts_local': held[0], 'owner': held[1]})
+    return FrozenFrames.from_record(record)
 
 
 def _place_frames(model, record):
@@ -633,16 +815,8 @@ def _place_frames(model, record):
     frames = getattr(model, 'scf_frames', None)
     if record is None or frames is None or frames.captured:
         return
-    from src.Base.factorization.isdf_jk import FrozenFrames
-    from src.Base.geometry.body_frame import BodyFrame
     held = record['frames']
-    if held is not None:
-        out = FrozenFrames.__new__(FrozenFrames)
-        out.reference = np.array(held['reference'], float)
-        out.frames = np.array(held['frames'], float)
-        out.body = BodyFrame(out.reference)
-        out.selection = held['selection']
-        held = out
+    held = None if held is None else _frozen_frames(held)
     frames.frames, frames.layout, frames.captured = held, record['layout'], True
     # the model built its mean field before the frames were handed back
     # (`HFState` places its fit at construction): place that one too

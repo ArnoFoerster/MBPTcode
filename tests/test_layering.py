@@ -333,7 +333,8 @@ LAYERS = {
     'src.fragments': 2.7,
     'src.gradients': 3.0,                               # the method-neutral core
     'src.gradients.rpa': 3.1,                           # the RPA screening GW-BSE is built on
-    'src.gradients.gwbse': 3.2, 'src.gradients.adc': 3.2,
+    'src.gradients.gwbse': 3.2, 'src.gradients.adc': 3.2, 'src.gradients.cc2': 3.2,
+    'src.gradients.cc3': 3.2,                           # the dense CC3 oracle forces
     'src.properties': 4, 'src.autograd_oracle': 4,
     'src.photophysics': 5, 'tools': 5,                  # physics
     'src.CodeGeneration': 9,                            # generators: no runtime module imports them
@@ -343,8 +344,18 @@ LAYERS = {
 #: them follows the physics: GW-BSE is built on RPA
 #: screening, so gwbse may import rpa (its rank is higher) and rpa never gwbse;
 #: ADC is built on neither, so adc and rpa are kept apart like adc and gwbse.
+#: CC2 (built on the CC kernels and the core engine, reading eeADC's factor
+#: layout below) is kept apart from all three, and so are the CC3 oracle
+#: forces (built on the CC kernels and the core engine), from CC2 as well.
 SIBLINGS = (('src.gradients.gwbse', 'src.gradients.adc'),
-            ('src.gradients.rpa', 'src.gradients.adc'))
+            ('src.gradients.rpa', 'src.gradients.adc'),
+            ('src.gradients.cc2', 'src.gradients.adc'),
+            ('src.gradients.cc2', 'src.gradients.gwbse'),
+            ('src.gradients.cc2', 'src.gradients.rpa'),
+            ('src.gradients.cc3', 'src.gradients.adc'),
+            ('src.gradients.cc3', 'src.gradients.gwbse'),
+            ('src.gradients.cc3', 'src.gradients.rpa'),
+            ('src.gradients.cc3', 'src.gradients.cc2'))
 #: Separate side by side: imported by no
 #: module outside it.
 ISOLATED = ('src.SingleReference.Periodic',)
@@ -452,6 +463,7 @@ def dotted_module(path):
     ('from src.Base.numerics.constants import KAPPA\n', 3, False),
     ('from src.gradients.gwbse.excited_state import ExcitedStateChain\n', 3.0, True),
     ('from src.gradients.rpa.ground_state import RPAGroundStateChain\n', 3.2, False),
+    ('from src.gradients.cc2.cc2_gradient import cc2_force\n', 3.0, True),
     ('from src.gradients.gwbse.excited_state import ExcitedStateChain\n', 3.1, True),
     ('from src.environments.reaction_field import x\n', 0, True),
     ('from src.SingleReference.GW import qp_solve\n', 1, True),
@@ -468,6 +480,10 @@ def test_the_layer_scanner_sees_an_upward_import(planted, rank, bad):
     ('from src.gradients.rpa.factor_chain import FactorChain\n', 'src.gradients.adc.ee_gradient', True),
     ('from src.gradients.adc import ee_state_model\n', 'src.gradients.rpa.ground_state', True),
     ('from src.gradients.rpa.factor_chain import FactorChain\n', 'src.gradients.gwbse.excited_state', False),
+    ('from src.gradients.cc2.reference import CC2Reference\n', 'src.gradients.adc.ee_gradient', True),
+    ('from src.gradients.adc import ee_gradient\n', 'src.gradients.cc2.cc2_gradient', True),
+    ('from src.gradients.gwbse.conventions import x\n', 'src.gradients.cc2.reference', True),
+    ('from src.gradients.cc2.reference import CC2Reference\n', 'src.gradients.cc2.cc2_gradient', False),
     ('from src.SingleReference.Periodic import pbc_rpa\n', 'src.SingleReference.GW.qp_solve', True),
     ('from src.SingleReference.Periodic import pbc_rpa\n', 'src.SingleReference.Periodic.pbc_wav', False),
 ])
@@ -521,6 +537,63 @@ def test_the_private_exceptions_are_still_read():
     """An exception nobody needs any more is removed, not kept."""
     for path, names in PRIVATE_EXCEPTIONS.items():
         assert set(private_names(parsed(REPO / path))) >= names, path
+
+
+#: The density-fitted coupled-cluster folders, each importing only those of a
+#: lower rank; CC_APART (CCSDT on four-index integrals, IP-UCC) imports none
+#: of them, and only the drivers import CC_APART.
+CC = 'src.SingleReference.CC'
+CC_CHAIN = {'dfbase': 0, 'cc2': 1, 'ccsd': 2, 'cc3': 3, 'mlcc': 4, 'drivers': 5}
+CC_APART = ('ccsdt', 'ucc')
+CC_MODULES = sorted((REPO / 'src/SingleReference/CC').rglob('*.py'))
+
+
+def cc_folder(name):
+    """The method folder of CC module `name` ('cc3' for
+    src.SingleReference.CC.cc3.model), None outside them."""
+    parts = name.split('.')
+    if name.startswith(CC + '.') and len(parts) > 3 and parts[3] in (*CC_CHAIN, *CC_APART):
+        return parts[3]
+    return None
+
+
+def cc_edges(tree, own):
+    """[(line, module)] of every import of CC module `own` that goes against
+    the direction: up the chain, from the chain (but the drivers) into
+    CC_APART, or from CC_APART into the chain."""
+    mine, found = cc_folder(own), []
+    for line, name in imported(tree):
+        theirs = cc_folder(name)
+        if mine is None or theirs is None or theirs == mine:
+            continue
+        up = mine in CC_CHAIN and theirs in CC_CHAIN and CC_CHAIN[theirs] > CC_CHAIN[mine]
+        into_apart = theirs in CC_APART and mine in CC_CHAIN and mine != 'drivers'
+        out_of_apart = mine in CC_APART and theirs in CC_CHAIN
+        if up or into_apart or out_of_apart:
+            found.append((line, name))
+    return found
+
+
+@pytest.mark.parametrize('planted, own, bad', [
+    ('from src.SingleReference.CC.cc3.corrections import ground_feedback\n', 'src.SingleReference.CC.ccsd.model', True),
+    ('from src.SingleReference.CC.cc2.model import CC2\n', 'src.SingleReference.CC.cc3.model', False),
+    ('from src.SingleReference.CC.cc3.space import EESpace\n', 'src.SingleReference.CC.dfbase.space', True),
+    ('from src.SingleReference.CC.dfbase.space import DFSpace\n', 'src.SingleReference.CC.ccsdt.eom.eom', True),
+    ('from src.SingleReference.CC.ccsdt.eom.eom import EOMCC\n', 'src.SingleReference.CC.cc2.model', True),
+    ('from src.SingleReference.CC.ccsdt.eom.eom import EOMCC\n', 'src.SingleReference.CC.drivers.ip_ea', False),
+    ('from src.SingleReference.CC.parallel_accum import pacc\n', 'src.SingleReference.CC.ucc.ucc', False),
+    ('from src.SingleReference.CC import mlcc\n', 'src.SingleReference.CC.cc3.model', True),
+])
+def test_the_cc_scanner_sees_an_import_against_the_direction(planted, own, bad):
+    assert bool(cc_edges(ast.parse(planted), own)) is bad
+
+
+@pytest.mark.parametrize('path', CC_MODULES, ids=module_id)
+def test_cc_imports_follow_the_method_chain(path):
+    """drivers -> mlcc -> cc3 -> ccsd -> cc2 -> dfbase, never back; CCSDT and
+    IP-UCC stand apart from that chain."""
+    found = cc_edges(parsed(path), dotted_module(path))
+    assert not found, (module_id(path), found)
 
 
 #: The packages of each rank a fresh interpreter imports whole; the

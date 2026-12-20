@@ -37,3 +37,17 @@ def pytest_configure(config):
     (tests/test_conventions.py checks the same by parsing)."""
     config.addinivalue_line('filterwarnings',
                             'error::pytest.PytestReturnNotNoneWarning')
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fresh_correlation_fit():
+    """Every test builds its own correlation fit: the one `correlation_df`
+    keeps between calls at one geometry is dropped before and after, so a
+    test that plants a different build never reads another test's."""
+    from src.Base.factorization.distributed_df import release_correlation_fit
+    release_correlation_fit()
+    yield
+    release_correlation_fit()

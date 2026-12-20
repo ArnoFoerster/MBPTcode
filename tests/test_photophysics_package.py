@@ -270,8 +270,9 @@ def test_the_default_stages_are_the_rate_model_s(tmp_path):
         assert args.stages is None
         default = stages.stages_of(cli.declaration_of(args).rate_model)
         assert ('vib' in default) is vib
+        # 'point' is opt-in (stages.OPT_IN_STAGES): named with --stages
         assert default == tuple(s for s in stages.STAGE_ORDER
-                                if vib or s != 'vib')
+                                if (vib or s != 'vib') and s != 'point')
 
 
 # ------------------------------------------------- ADC(2) through the table

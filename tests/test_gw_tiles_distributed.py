@@ -16,10 +16,11 @@ tile budget small enough that the grid is cut into tens of tiles:
     or a whole D in another gauge), and the old realization's to a few ulp;
     a running sum moved as it is handed between ranks breaks the bits (the
     planted defect);
-  * the self-energy's branch sums (`self_energy_branch_sums_tiles`): the
-    same bits at every rank count, sliced or whole, with and without the
-    far-field screen (which drops tile pairs on a stretched water dimer),
-    and the AO-pair sweep's (`SigmaPairs`) to a few ulp;
+  * the self-energy's one build per tau point (`self_energy_mo_tiles`),
+    its diagonal branch sums: the same bits at every rank count, sliced or
+    whole, with and without the far-field screen (which drops tile pairs on
+    a stretched water dimer), and a dense build of the same matrices
+    (X^T (Zt * G) X on the whole grid) to a few ulp;
   * THE MEMORY ASSERTION: the tiles a rank holds (`tile_ledger`, read off
     the arrays) are about 1/ranks of the factors -- at most one tile more
     than its share -- and a sweep's pass is bounded by the budget, not by
@@ -245,10 +246,30 @@ def sigma_sums(comm, factors, mf, nocc, Wt, tau, cut, slice_them):
         tiled, far = imaginary_time.sigma_factor_tiles(
             a, d, mf.mo_coeff, eps, nocc, mu, comm, coords=factors[3],
             screen_r_cut=cut, numerics=NUM)
-        out = imaginary_time.self_energy_branch_sums_tiles(
-            tiled, ProjRows(Wt[:, b0:b1].copy(), naux, many),
-            np.arange(len(eps)), tau, far)
-    return np.array(out), dict(led), 0 if far is None else int(far.sum())
+        out = imaginary_time.self_energy_mo_tiles(
+            tiled, ProjRows(Wt[:, b0:b1].copy(), naux, many), tau,
+            lambda s_l, s_g: np.stack([np.diagonal(s_l), np.diagonal(s_g)]),
+            far)
+    return (np.stack(out, axis=1), dict(led),
+            0 if far is None else int(far.sum()))
+
+
+def dense_branch_sums(factors, mf, nocc, Wt, tau):
+    """(2, ntau, nmo): the diagonal of X^T (Zt * G^{<,>}) X on the whole
+    grid, Zt = D Wt D^T, with X = X_ao C, for each tau point: the build
+    `self_energy_mo_tiles` makes tile by tile."""
+    eps = mf.mo_energy
+    mu = 0.5 * (eps[nocc - 1] + eps[nocc])
+    X = factors[2] @ mf.mo_coeff
+    D = factors[1]
+    out = np.zeros((2, len(tau), X.shape[1]))
+    for k, t in enumerate(tau):
+        Zt = D @ Wt[k] @ D.T
+        G_l = (X[:, :nocc] * np.exp((eps[:nocc] - mu) * t)) @ X[:, :nocc].T
+        G_g = (X[:, nocc:] * np.exp(-(eps[nocc:] - mu) * t)) @ X[:, nocc:].T
+        out[0, k] = np.einsum('Pp,Pp->p', X, (G_l * Zt) @ X)
+        out[1, k] = -np.einsum('Pp,Pp->p', X, (G_g * Zt) @ X)
+    return out
 
 
 def model_wt(naux, ntau=5):
@@ -264,13 +285,7 @@ def test_self_energy_sums_are_the_same_bits_at_every_rank_count(dimer, cut):
     one, _, nfar = run_simulated(sigma_sums, 1, factors, mf, nocc, Wt, tau,
                                  cut, False)[0]
     if cut is None:
-        eps = mf.mo_energy
-        pairs = imaginary_time.SigmaPairs(
-            factors[2], factors[1], mf.mo_coeff, eps, nocc,
-            np.arange(len(eps)), 0.5 * (eps[nocc - 1] + eps[nocc]))
-        old = imaginary_time.self_energy_branch_sums(
-            pairs, ProjRows(Wt, Wt.shape[1]), tau)
-        assert few_ulp(one, np.array(old))
+        assert few_ulp(one, dense_branch_sums(factors, mf, nocc, Wt, tau))
     else:
         assert nfar > 0, 'the screen dropped no tile pair'
     whole = sum(a.nbytes for a in factors[1:3])

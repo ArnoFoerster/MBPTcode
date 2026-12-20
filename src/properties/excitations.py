@@ -435,13 +435,20 @@ def relaxation_flags(stage, info):
     'walk_budget_exhausted_descending' for a walk that reached its iteration
     cap still on its way down (`still_descending`), and
     'refreeze_not_converged' (the drift, meV, or the pass that raised and
-    why), and 'held_walk_left_group' (Bohr) for a walk held in a point group
+    why), 'refreeze_pass_failed' (a pass whose walk did not converge: the
+    minimum of the pass before stands, and its walk's convergence is the one
+    read; `optimize.refreeze_pass_failed`), and 'held_walk_left_group' (Bohr) for a walk held in a point group
     that ended further than HOLD_POINT_GROUP_TOL_BOHR from it. Empty for a
     relaxed walk; the stage
     carries on where the walk stopped (the policy: refuse inputs, warn
     numerics)."""
     name = stage.upper()
-    last = info.get('refreeze_info') or info
+    # a refreeze pass that raised or whose walk did not converge leaves the
+    # minimum of the pass before standing, with that walk's convergence in
+    # `info` itself (`refreeze_pass_failed`); its failed walk is not the
+    # walk whose geometry the record holds
+    failed = info.get('refreeze_failed')
+    last = info if failed is not None else (info.get('refreeze_info') or info)
     flags = {}
     if not last.get('converged') and still_descending(last):
         flags['walk_budget_exhausted_descending'] = (
@@ -461,7 +468,9 @@ def relaxation_flags(stage, info):
              f'{name} did not relax: {last.get("status")}; the '
              f'stage carries on where the walk stopped and its '
              f'record is flagged', WalkNotRelaxed, stacklevel=2)
-    failed = info.get('refreeze_failed')
+    if failed is not None and info.get('refreeze') != 'not converged':
+        flags['refreeze_pass_failed'] = (f'pass {failed["pass"]}: '
+                                         f'{failed["reason"]}')
     if info.get('refreeze') == 'not converged' and failed is not None:
         flags['refreeze_not_converged'] = (f'pass {failed["pass"]} raised: '
                                            f'{failed["reason"]}')

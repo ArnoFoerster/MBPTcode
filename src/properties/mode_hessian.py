@@ -23,15 +23,21 @@ not exact, because the gradient couples to rotations. The rows here
 live on the vibrational modes only. A vibrationally relaxed excited state is
 probed at its own minimum, so evaluate there when the frequency is meant to
 be compared with a measured one.
+
+The forces are those `surface_hessian` takes: a solvated surface's untied
+twin (`force_surface`), whose every loop runs to its full tolerances, and a
+surface that freezes conventions holds its reference at `mol`, evaluated
+there before any displacement (`reference_surface`), on each geometry's own
+frames as every displaced force here is.
 """
 import numpy as np
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (HARTREE_TO_CM, HESSIAN_FD_ASYMMETRY_TOL,
-                                         NUCLEAR_FD_STEP)
+from src.Base.numerics.constants import HARTREE_TO_CM, HESSIAN_FD_ASYMMETRY_TOL
 from src.Base.geometry.geometry import displaced
 from src.Base.utils.finite_difference import central_differences
-from src.properties.hessian import HessianAsymmetric, ladder_ratios
+from src.properties.hessian import (HessianAsymmetric, fd_step, force_surface,
+                                    ladder_ratios, reference_surface)
 from src.gradients.surface import evaluate
 
 
@@ -68,7 +74,7 @@ def stretch_modes(mol, modes, masses, bonds, top=1):
     return order, weights[order]
 
 
-def mode_step(mode, masses, step=NUCLEAR_FD_STEP):
+def mode_step(mode, masses, step):
     """h_k in the mass-weighted coordinate at which the furthest atom moves `step` Bohr."""
     u = cartesian_mode(mode, masses)
     return step / float(np.linalg.norm(u, axis=1).max())
@@ -81,13 +87,14 @@ def mode_gradient(grad, modes, masses):
 
 
 def mode_hessian(surface, mol, omega, modes, masses, selected,
-                 step=NUCLEAR_FD_STEP, map_fn=None, verbose=False,
+                 step=None, map_fn=None, verbose=False,
                  asymmetry_tol=HESSIAN_FD_ASYMMETRY_TOL):
     """Frequencies of `surface` in the subspace of the `selected` ground-state modes.
 
     omega, modes, masses: `vibronic.normal_modes` of the ground state; `modes`
         is only a basis, so `mol` need not be its minimum.
-    step: Bohr moved by the furthest atom along each mode.
+    step: Bohr moved by the furthest atom along each mode; None takes the
+        `walk.fd_step` of the `Numerics` the surface stands on (`fd_step`).
     map_fn: anything with `map`'s signature, for the 2m independent gradients.
 
     Returns a dict: `omega_cm` (ascending, negative for a negative curvature)
@@ -99,6 +106,8 @@ def mode_hessian(surface, mol, omega, modes, masses, selected,
     `steps` (h_k, mass-weighted Bohr); `gradients`.
     """
     selected = [int(k) for k in selected]
+    step = fd_step(step, holder=surface)
+    surface = reference_surface(force_surface(surface), mol, None)
     hs = [mode_step(modes[:, k], masses, step) for k in selected]
     def one(job):
         i, sign = job
@@ -155,16 +164,20 @@ def mode_hessian(surface, mol, omega, modes, masses, selected,
 
 
 def frequency_ladder(surface, mol, omega, modes, masses, selected,
-                steps=(4.0 * NUCLEAR_FD_STEP, 2.0 * NUCLEAR_FD_STEP,
-                       NUCLEAR_FD_STEP),
-                **kw):
+                steps=None, **kw):
     """`mode_hessian` at halved steps, and the convergence order of each frequency.
+
+    steps: the Bohr steps, halved; None takes 4h, 2h, h of h = the
+    `walk.fd_step` of the surface's `Numerics` (`fd_step`).
 
     Returns (results, ratios) with ratios[j] = (w_j - w_{j+1}) / (w_{j+1} - w_{j+2}).
     A clean central difference gives 4. A ratio near 2 means an error first
     order in h, i.e. a gradient that is not the derivative of its own energy
     at the displaced geometries, and no step makes that frequency usable.
     """
+    if steps is None:
+        h = fd_step(holder=surface)
+        steps = (4.0 * h, 2.0 * h, h)
     steps = tuple(steps)
     halved = all(np.isclose(steps[j] / steps[j + 1], 2.0)
                  for j in range(len(steps) - 1))

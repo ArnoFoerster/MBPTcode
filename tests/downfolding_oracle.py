@@ -69,7 +69,7 @@ def unrestricted(atom, spin, basis='6-31g', xc=None, density_fit=False):
     if density_fit:
         mf = mf.density_fit()
     # 1e-10, not 1e-12: the open-shell SCFs stall short of 1e-12 with other
-    # BLAS builds (OH / UKS-PBE0 on ADA's Linux nodes); every test compares
+    # BLAS builds (OH / UKS-PBE0 on a Linux cluster node with OpenBLAS); every test compares
     # quantities of this one mean field, not against a second SCF
     mf.conv_tol = 1e-10
     mf.verbose = 0

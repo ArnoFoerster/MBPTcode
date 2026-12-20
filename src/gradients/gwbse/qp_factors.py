@@ -53,13 +53,15 @@ class SeparableFactors:
     """The ISDF chain's (X_mo, D), as the pass read them: whole, or as this
     rank's grid rows (`SlicedFactors`, X and D on X's rows) read by tiles and
     never gathered whole (`by_rows`). `tile_gb`: the pass's tile budget, set
-    by the pass on the object it built. `on_tiles`, set by the pass to its
-    rank count above one: over ranks every layout, whole or sliced, reads the
+    by the pass on the object it built. `on_tiles`, set by the pass on every
+    rank count, one included: every layout, whole or sliced, reads the
     factors in the fixed grid tiles the static screening uses
     (`grid_factor_tiles`), proj(tau) summed over them in tile order and the
     C_ov adjoint taken tile by tile, so every call's shape is set by the grid
-    alone and whole and sliced factors give the same bits at every rank
-    count. Serially the whole-factor kernels run."""
+    alone and whole and sliced factors give the serial bits at every rank
+    count. Off, the whole-factor kernels run: their sums are associated
+    otherwise, a few ulp apart, which the pole model's fit carries into its
+    roots and adjoints some thousand times larger."""
 
     tile_gb = None
     on_tiles = False
@@ -106,12 +108,12 @@ class SeparableFactors:
                                              comm=comm)
 
     def _proj_by_tiles(self, eps, nocc, tau_points, mu, comm=None):
-        """proj(tau) as `ProjRows` over ranks: the fixed grid tiles' sweep
-        (`polarizability_tile_rows`), each rank holding its tiles of
+        """proj(tau) as `ProjRows`, serially and over ranks: the fixed grid
+        tiles' sweep (`polarizability_tile_rows`), each rank holding its tiles of
         [X_mo | D] and one streamed tile, never either factor whole, and each
         point summed over the tiles in tile order (`ordered=True`): the
         one-rank tile sum at every rank count, whole factors or sliced. It
-        re-associates the serial whole-factor sweep's sum."""
+        re-associates the whole-factor sweep's sum."""
         rank, nranks = ((0, 1) if comm is None
                         else (comm.Get_rank(), comm.Get_size()))
         tiled = grid_factor_tiles(
@@ -135,10 +137,10 @@ class SeparableFactors:
                               tile_gb=self.tile_gb, columns=columns)
 
     def zero_adjoints(self, naux, rows_block, eps, nocc, comm=None):
-        # tiled adjoints over ranks: the factors read from this rank's tiles
-        # of the adjoint's layout, whole or sliced, so the C_ov adjoint's
-        # calls are the tiles' whatever the layout, and sliced factors are
-        # never gathered
+        # tiled adjoints at every rank count: the factors read from this
+        # rank's tiles of the adjoint's layout, whole or sliced, so the C_ov
+        # adjoint's calls are the tiles' whatever the layout, and sliced
+        # factors are never gathered
         tiled = self.on_tiles and rows_block is not None
         if tiled:
             X, D = self.X_in, self.D_in

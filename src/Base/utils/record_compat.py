@@ -29,6 +29,9 @@ would have written the same run.
       S0_MINIMUM, s0_minimum_absent
                                 the S0 minimum a stage was computed from; a
                                 held stamp without it read as the store's own
+      span_by_pyscf             a run's span counted at pyscf's own cut
+                                ({'by': 'pyscf'}) read as MBPTcode's
+                                ({'by': 'mbpt'}): the same cut, the same count
     the frozen factorization (`factor_chain.FrozenFactorization.from_record`)
       FACTORIZATION_ABSENT
     the solvated driver's record (`solvated._start_record`)
@@ -36,7 +39,8 @@ would have written the same run.
     the code stamp
       same_code                 a full commit of the old form
 """
-from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, QP_OFFDIAGONAL_ETA,
+from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, QP_MODE_A_RESUMED,
+                                         QP_OFFDIAGONAL_ETA,
                                          XC_GRID_LEVEL_UNRECORDED)
 
 # ------------------------------------------------------------------ Numerics
@@ -44,7 +48,7 @@ from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, QP_OFFDIAGONAL_ETA
 #: without one reads its defaults, and one at its defaults leaves the identity
 #: what it was before the section existed.
 NUMERICS_LATER_SECTIONS = ('evgw', 'qsgw', 'imagfreq', 'gwdensity', 'adc', 'properties',
-                           'downfolding', 'ucc')
+                           'downfolding', 'ucc', 'cc3', 'ccsdt')
 
 #: Later sections whose default is not what a record written without them was
 #: computed with: such a record reads these values, the rest at the defaults.
@@ -59,7 +63,10 @@ NUMERICS_UNRECORDED_SECTIONS = {'properties': {'soc_two_electron': 'somf'}}
 #: None, every probe a knot of the outside curve; and its quasiparticle
 #: scheme is the diagonal one D on the explicit residues, the defaults before
 #: A_sw was: a record without the switched pairs, the quasiparticle
-#: Hamiltonian or a residue route was written with none of them.
+#: Hamiltonian or a residue route was written with none of them; and its
+#: off-diagonal elements sit at the roots (mode A, QP_MODE_A_RESUMED), the
+#: only place before the field existed: a resumed run stays on its surface;
+#: and a mode B record from before the Kohn-Sham pair rule resumes without it.
 NUMERICS_ABSENT = {('scf', 'xc_grid'): XC_GRID_LEVEL_UNRECORDED,
                    ('scf', 'prelude_tol'): None,
                    ('qp', 'offdiagonal'): None,
@@ -68,7 +75,9 @@ NUMERICS_ABSENT = {('scf', 'xc_grid'): XC_GRID_LEVEL_UNRECORDED,
                    ('qp', 'curve_core'): None,
                    ('qp', 'switch'): None,
                    ('qp', 'hamiltonian'): False,
-                   ('qp', 'residue_route'): 'explicit'}
+                   ('qp', 'residue_route'): 'explicit',
+                   ('qp', 'offdiagonal_at'): QP_MODE_A_RESUMED,
+                   ('qp', 'ks_block'): None}
 
 #: A Numerics section decoded from a record whole (`record_io`), by its class
 #: name: the fields its record lacks read as `NUMERICS_ABSENT` says, the qp
@@ -96,7 +105,26 @@ IDENTITY_AT_DEFAULT_OMITTED = (('isdf', 'test_set'), ('isdf', 'pivot_points'),
                                ('qp', 'beyond_reach'),
                                ('qp', 'sop_refit_z_min'),
                                ('qp', 'f_ov'), ('qp', 'static_update'),
-                               ('qp', 'matrix_levels'), ('qp', 'matrix_valence'))
+                               ('qp', 'matrix_levels'), ('qp', 'matrix_valence'),
+                               ('cc3', 'cc2_root_residual'), ('cc3', 'cc2_multiplier_tol'),
+                               ('ccsdt', 'device'), ('ccsdt', 'ea_sliced'))
+#: The CC solver settings that were module constants or keyword defaults until the one-Numerics change, and the
+#: fields added since (cc3.mlcc3_counts), by section: an identity written then is the identity at their defaults,
+#: and a record or a checkpoint's settings written then hold none of them (`CC.drivers.ee` leaves them out of its checkpoint at their defaults).
+NUMERICS_ADDED_AT_DEFAULT = {
+    'cc3': ('fold_orders', 'max_space', 'max_cycle', 'omega_tol', 'omega_max_iter', 'subspace_omega_tol',
+            'cc2_residual_tol', 'root_buffer', 'degeneracy', 'ground_start_tol', 'folded_res_tol', 'folded_nodes',
+            'folded_range_low', 'folded_pole_margin', 'inner_max_space', 'inner_max_cycle', 'ground_inner',
+            'excited_inner', 'inner_floor', 'cc2_ground_tol', 'cc2_root_max_steps', 'cc2_inner_fraction',
+            'cc2_gmres_restart', 'cc2_multiplier_max_cycle', 'cc2_omega_match', 'mlcc3_counts', 'solver_host_gb'),
+    'ccsdt': ('ref_tol', 'ref_max_cycle', 'ref_diis_space', 'ref_restricted_diis_space', 'ref_diis_start',
+              'lambda_tol', 'lambda_max_cycle', 'lambda_diis_space', 'density_ref_tol', 'density_lambda_tol',
+              'density_max_cycle', 'eom_tol', 'eom_max_cycle', 'eom_max_space', 'eom_extra_roots',
+              'sector_residual_tol', 'sector_eig_tol', 'sector_max_cycle', 'sector_max_space'),
+    'ucc': ('fold_check_every', 'fold_check_nu', 'fold_deflation_tol', 'satellite_certify_tol',
+            'satellite_space_per_root')}
+IDENTITY_AT_DEFAULT_OMITTED += tuple((section, name) for section, names in NUMERICS_ADDED_AT_DEFAULT.items()
+                                     for name in names)
 
 #: (section, field, value): left out of the identity at that value, as the
 #: field's absence was before it existed (the Duchemin-Blase fit of a named
@@ -108,9 +136,15 @@ IDENTITY_OMITTED_AT = (('isdf', 'test_set', ISDF_DUCHEMIN_BLASE),)
 #: written then (a gas SCF before a continuum's converged in full).
 #: The qp section's switched pairs off (None) are dropped as they were while
 #: that was the default, so an identity written then is the same now that the
-#: default is QP_SWITCH, and one with the pairs on keeps naming them.
+#: default is QP_SWITCH, and one with the pairs on keeps naming them. The
+#: off-diagonal elements at the roots (mode A) likewise: an identity written
+#: before mode B is the identity of its resumed record, and one written
+#: before the Kohn-Sham pair rule (`ks_block` None) is too. (A scheme without
+#: off-diagonal elements drops the field at any value, `Numerics.identity`.)
 IDENTITY_DROPPED_AT = (('scf', 'prelude_tol', None), ('qp', 'switch', None),
-                       ('qp', 'curve_core', None))
+                       ('qp', 'curve_core', None),
+                       ('qp', 'offdiagonal_at', QP_MODE_A_RESUMED),
+                       ('qp', 'ks_block', None))
 
 
 def without_retired(values):
@@ -155,10 +189,12 @@ def numerics_sections_as_read(record, sections):
 #: loop_density: the scheme-B loop's relaxed density (SolventNumerics).
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
+                      'pivot_points_per_atom': None,
                       'ground_state': None, 't1_start': 's1',
                       'realization': 'isdf', 'hold_point_group': False,
                       't1_far_start': None, 'vert_derivatives': False,
-                      'loop_density': 'relaxed'}
+                      'loop_density': 'relaxed', 'singlet_transition': None,
+                      'restart_from': None}
 
 
 def stamp_unless(stamp, name, value):
@@ -197,6 +233,33 @@ def s0_minimum_absent(held, wanted):
     return out
 
 
+def saddle_check_dropped(held, wanted):
+    """`held` (a stage stamp as it was written) without `saddle_check` where
+    `wanted` has none: the S1 walk's own records were stamped with the
+    stage's saddle check before they were stamped without it
+    (`photophysics.stages.S1_WALK_RECORDS`), and the walk never read it."""
+    if (isinstance(held, dict) and isinstance(wanted, dict)
+            and 'saddle_check' in held and 'saddle_check' not in wanted):
+        return {k: v for k, v in held.items() if k != 'saddle_check'}
+    return held
+
+
+def span_by_pyscf(tree):
+    """`tree` (a stamp) with every span counted at pyscf's own overlap cut
+    ({'by': 'pyscf'}, written while pyscf >= 2.13 took that cut inside every
+    SCF) read as MBPTcode's ({'by': 'mbpt'}): the same cut at the same count,
+    which MBPTcode now takes itself (`isdf_jk.mbpt_overlap_cut`)."""
+    out = {}
+    for key, value in tree.items():
+        if key == 'span' and isinstance(value, dict) \
+                and value.get('by') == 'pyscf':
+            value = dict(value, by='mbpt')
+        elif isinstance(value, dict):
+            value = span_by_pyscf(value)
+        out[key] = value
+    return out
+
+
 def retired_dropped(tree):
     """`tree` (a stamp) with every scf section in it (a stage's, and the
     Hessian stage's inside a later stage's stamp) read through
@@ -216,6 +279,7 @@ def retired_dropped(tree):
 #: the Duchemin-Blase fit on the grid's own points, on a count that did not
 #: grow.
 FACTORIZATION_ABSENT = {'test_set': ISDF_DUCHEMIN_BLASE, 'pivot_points': None,
+                        'pivot_points_per_atom': None, 'pivot_threshold': None,
                         'pivots_grown': None, 'runtime_radii': False}
 
 
@@ -225,7 +289,8 @@ FACTORIZATION_ABSENT = {'test_set': ISDF_DUCHEMIN_BLASE, 'pivot_points': None,
 #: Bondi radii scaled by 1.2; one without walk_start walked S1 and T1 from
 #: the S0 minimum; one without ground stood on the reference's own energy.
 SOLVATED_ABSENT = dict(outside_scissor=None, residues=None, xc_grid=None,
-                       isdf_test_set=None, pivot_points=None, cavity='bondi-1.2',
+                       isdf_test_set=None, pivot_points=None,
+                       pivot_threshold=None, cavity='bondi-1.2',
                        spin_scaling=None, solvent_arm=None, loop_tolerance='fixed',
                        loop_starts='single', walk_start=None, ground=None)
 

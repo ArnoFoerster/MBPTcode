@@ -8,6 +8,8 @@ their pivot counts, the tolerances, the kernel, the physics policies).
 'walk' is the excited-state walk of a GW-BSE run:
 
     the ISDF-K mean field                    --scf isdf
+      (or, declared, a density-fitted one:   --scf df; the factors stay
+      ISDF, `SCF_ROUTES_OF_REALIZATION`)
     the production XC grid                   --xc-grid XC_GRID_LEVEL
     the pole model for the residues          --residues sop
     the admitted quasiparticle set           --qp-states admitted
@@ -30,10 +32,10 @@ walk's store) TAKES 'walk' unless it names another recipe: on the command line w
 omitted, and in `stages.run_tadf` for a declaration that names none
 (`resolved_declaration`), the recipe's choices filling those left at their
 defaults. 'none' is the opt-out: every choice as given, as before the recipe
-existed (a reference or benchmark walk). A single point (stages s0 and vert
-alone) takes no recipe unless it names one; a run that takes it carries it
-to every stage, its vertical spectrum included, so a later launch of hess,
-rate or vib on the same store is stamped as the walk was.
+existed (a reference or benchmark walk). A single point (stages s0, vert
+and point alone) takes no recipe unless it names one; a run that takes it
+carries it to every stage, its vertical spectrum included, so a later
+launch of hess, rate or vib on the same store is stamped as the walk was.
 
 `resolved_declaration(declaration, stages)` is the one resolver a driver
 calls; the command line resolves its options the same way (`recipe_for`,
@@ -53,7 +55,7 @@ from src.Base.numerics.numerics import SECTIONS
 #: The stages of a single point: a run of these alone takes no recipe unless
 #: it names one; any other stage (a walk, or what is read off a walk's store:
 #: the Hessian, the rates, the vibronics) takes the walk recipe by default.
-SINGLE_POINT_STAGES = ('s0', 'vert')
+SINGLE_POINT_STAGES = ('s0', 'vert', 'point')
 #: The recipe a walk takes when it names none.
 WALK_DEFAULT = 'walk'
 #: The opt-out: every choice as given.
@@ -112,10 +114,16 @@ CLOSED_REALIZATIONS = {
            'satellite branch and fail to converge where the same factor on the '
            "time grid converges. Take realization 'df_tau', the density-fitted "
            'factor on the time grid, or the default isdf')}
-#: The mean-field route each realization stands on: ISDF-K under the
-#: separable chain, a density-fitted mean field under the density-fitted
-#: factor.
-SCF_OF_REALIZATION = {'isdf': 'isdf', 'df': 'df', 'df_tau': 'df'}
+#: The mean-field routes each realization may stand on, its default first:
+#: the separable chain on ISDF-K, or on a density-fitted mean field where the
+#: run declares one (--scf df: the augmented triple-zeta emitters, whose
+#: ISDF-K mean field is retired; the GW-BSE factors stay ISDF); the
+#: density-fitted factor on a density-fitted mean field only.
+SCF_ROUTES_OF_REALIZATION = {'isdf': ('isdf', 'df'), 'df': ('df',),
+                             'df_tau': ('df',)}
+#: The mean-field route a realization takes where the run declares none.
+SCF_OF_REALIZATION = {r: routes[0]
+                      for r, routes in SCF_ROUTES_OF_REALIZATION.items()}
 
 
 def wanted(dest, want, realization):
@@ -125,6 +133,14 @@ def wanted(dest, want, realization):
     if dest == 'scf':
         return SCF_OF_REALIZATION[realization or 'isdf']
     return want
+
+
+def declared_choice(dest, have, realization):
+    """Whether `have` is a value of `dest` the recipe takes as declared
+    under `realization` beside its own: a mean-field route the realization
+    may stand on (`SCF_ROUTES_OF_REALIZATION`)."""
+    return (dest == 'scf' and have is not None
+            and have in SCF_ROUTES_OF_REALIZATION[realization or 'isdf'])
 
 
 class RecipeRefused(ValueError):
@@ -171,6 +187,8 @@ def _spelled(recipe, realization=None):
         value = wanted(dest, value, realization)
         if value is None or value is False:
             continue
+        if dest == 'scf':
+            value = '|'.join(SCF_ROUTES_OF_REALIZATION[realization or 'isdf'])
         out.append(option_name(dest, value) if value is True
                    else f'{option_name(dest, value)} {_shown(value)}')
     return ', '.join(out)
@@ -184,7 +202,8 @@ def apply_recipe(args, name, defaults, given=None):
     set (None where unknown: an option then counts as given where its value
     is not the default). An option of the recipe that was given, or holds
     another value than its default, with a value other than the recipe's is
-    refused (SystemExit), the refusal naming it."""
+    refused (SystemExit), the refusal naming it. A mean-field route the
+    realization may stand on (`declared_choice`) is kept as given."""
     if name is None or name == NO_RECIPE:
         return args
     recipe = RECIPES[name]
@@ -194,7 +213,7 @@ def apply_recipe(args, name, defaults, given=None):
     for dest, want, _ in recipe.options:
         want = wanted(dest, want, realization)
         have = getattr(args, dest, None)
-        if _same(have, want):
+        if _same(have, want) or declared_choice(dest, have, realization):
             continue
         set_here = (dest in given if given is not None
                     else not _same(have, defaults.get(dest)))
@@ -223,7 +242,8 @@ def resolved_declaration(declaration, stages):
 
     A numerics choice at its `Numerics` default takes the recipe's value; any
     other value than the recipe's is refused (`RecipeRefused`), naming the
-    field, as are the quasiparticle set and the refreeze policy, which a
+    field (a mean-field route the realization may stand on is kept,
+    `declared_choice`), as are the quasiparticle set and the refreeze policy, which a
     declaration always states. The result names the recipe it took."""
     name = recipe_for(getattr(declaration, 'recipe', None), stages)
     if name is None or name == NO_RECIPE:
@@ -240,7 +260,7 @@ def resolved_declaration(declaration, stages):
         if head == 'numerics':
             section, key = rest
             have = getattr(getattr(numerics, section), key)
-            if _same(have, want):
+            if _same(have, want) or declared_choice(dest, have, realization):
                 continue
             if _same(have, _numerics_default(section, key)):
                 change.setdefault(section, {})[key] = want

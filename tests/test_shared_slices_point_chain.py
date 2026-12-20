@@ -89,10 +89,12 @@ def test_a_mean_field_that_places_its_grid_itself_lands_on_the_same_points():
         assert_same(g_b, g_a, quantity='gradient', label='exchange skeleton')
 
 
-def test_the_parent_cloud_is_larger_than_the_fit():
-    """The case is one where the unpivoted parent and the pivoted fit
-    differ, so a chain on the parent cannot pass for the fit's."""
+def test_the_unpivoted_cloud_differs_from_the_fit():
+    """The case is one where the unpivoted tabulated cloud and the pivoted
+    fit differ in size, so a chain on the cloud cannot pass for the fit's
+    (at the default count the fit, pivoted from the denser parent, holds
+    more points than the tabulated cloud)."""
     mf = make()
     pts, radii, origins = mf.with_df.place_grid()
-    parent = point_layout(mf.mol, radii, origins)[1]
-    assert len(parent) > len(pts) == len(mf.with_df.selection[1])
+    cloud = point_layout(mf.mol, radii, origins)[1]
+    assert len(cloud) != len(pts) == len(mf.with_df.selection[1])

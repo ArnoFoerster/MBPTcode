@@ -72,6 +72,9 @@ import dataclasses
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
+from src.SingleReference.LinearResponse.casida import CasidaInstability
+
 from src.gradients.orbital_coupling import coupling_degenerate_pairs
 from src.Base.numerics.constants import KAPPA
 from src.Base.numerics.numerics import Stamped, surface_numerics
@@ -146,6 +149,9 @@ class StateEvaluation:
         self.energy, self.omega, self.root, self.target = {}, {}, {}, {}
         self.gradient, self.info, self.interstate = {}, {}, {}
         self.spectrum = {}
+        # {spin: reason} of a spin left out for its unstable Casida block
+        # (`StateManifold(required_spins=)`)
+        self.unstable = {}
         self.element_response = {}
         self.g0 = None
         self.e0 = None
@@ -194,9 +200,18 @@ class StateEvaluation:
 class StateManifold:
     """A root set of one chain, and the interstate slot that needs it."""
 
-    def __init__(self, chain, states=(0,)):
+    def __init__(self, chain, states=(0,), required_spins=None):
         """`states` are root indices into the chain's own ordering, ascending,
         or (spin, root) targets in the order given (`evaluate`).
+
+        required_spins: None (every spin's Casida solve must hold), or the
+        spins that must; a spin outside them whose solve finds the reference
+        unstable (`CasidaInstability`: an imaginary root, A - B or A + B not
+        positive definite) is recorded in `StateEvaluation.unstable` and
+        flagged 'casida_unstable_other_spin', and its states are left out of
+        the evaluation, with its couplings and elements. A spin carrying a
+        force target is always required. A singlet walk is not refused for its
+        triplet block.
 
         The chain is COPIED, shallowly, and so is the half that holds its
         spectrum: the manifold drives a root attribute and must not move the
@@ -224,6 +239,8 @@ class StateManifold:
         # the per-spin Casida solvers and the per-target views, taken off the
         # driven chain once its first forward has frozen the conventions
         self._solvers, self._views = {}, {}
+        self.required_spins = (None if required_spins is None
+                               else frozenset(required_spins))
         self._require_reachable()
 
     @property
@@ -469,9 +486,16 @@ class StateManifold:
         ground = None
         if composed and gradients:
             ground = self.chain.ground.total_gradient(mol, mf)
+        # a force needs its spin; a coupling or element of a spin left out
+        # is left out with it
+        required = None if self.required_spins is None else (
+            self.required_spins | {self._target(k)[0] for k in gradients})
         shared = self.forward(mol, mf)
         try:
-            shared, solved = self.spectra(mol, mf, shared, wanted, ev)
+            shared, solved = self.spectra(mol, mf, shared, wanted, ev,
+                                          required)
+            wanted = tuple(k for k in wanted
+                           if self._target(k)[0] not in ev.unstable)
             for k in wanted:
                 ev.target[k] = self._target(k)
                 spin = ev.target[k][0]
@@ -498,6 +522,8 @@ class StateManifold:
             if ground is not None:
                 ev.g0 = ground[0]
             for m, n in couplings:
+                if self._target(m)[0] in ev.unstable:
+                    continue
                 spin = ev.target[m][0]
                 ev.interstate[(m, n)] = self._solvers[
                     spin].reverse.interstate_gradient_of(
@@ -505,7 +531,9 @@ class StateManifold:
                     release_tape=False,
                     held=coupling_degenerate_pairs(shared.mf.mo_energy))
             if elements is not None:
-                self._elements(elements(ev), shared, solved, ev)
+                self._elements([r for r in elements(ev)
+                                if self._target(r.key)[0] not in ev.unstable],
+                               shared, solved, ev)
         finally:
             shared.release()
         return ev
@@ -556,19 +584,21 @@ class StateManifold:
         the Casida step, unreleased (the caller releases it)."""
         return self.driven.shared_forward(mol, mf)
 
-    def spectra(self, mol, mf, shared, wanted, ev):
+    def spectra(self, mol, mf, shared, wanted, ev, required=None):
         """(shared, {spin: `CasidaSolution`}): one Casida solve per spin of
         the keys `wanted` on `shared`, with an adaptive explicit set checked
         on those eigenvectors at the reference geometry, by the chain
         (`verified`); a set that grows is solved and checked again on a
         fresh forward, and the spin views taken on the old set are
-        dropped."""
-        solved = self._solve_spins(shared, wanted, ev)
+        dropped. required: the spins whose instability refuses (None: every
+        spin); another spin's is recorded in `ev.unstable` (`_solve_spins`)."""
+        solved = self._solve_spins(shared, wanted, ev, required)
 
         def again(fresh):
             self._solvers.clear()
             self._views.clear()
-            return self._solve_spins(fresh, wanted, ev)
+            ev.unstable.clear()
+            return self._solve_spins(fresh, wanted, ev, required)
         return self.driven.follower.verified(mol, mf, shared, solved, again)
 
     def ac_shifts(self, mol, mf, shared, states):
@@ -589,8 +619,11 @@ class StateManifold:
         return {spin: solver.follower.solve_casida(moved, warm=False).omega
                 for spin, solver in self._solvers.items()}
 
-    def _solve_spins(self, shared, wanted, ev):
-        """{spin: `CasidaSolution`}: one Casida solve per spin on `shared`."""
+    def _solve_spins(self, shared, wanted, ev, required=None):
+        """{spin: `CasidaSolution`}: one Casida solve per spin on `shared`.
+        A spin outside `required` (None: every spin is) whose solve raises
+        `CasidaInstability` is left out, its reason in ev.unstable[spin] and
+        flagged 'casida_unstable_other_spin'."""
         solved = {}
         for spin in dict.fromkeys(self._target(k)[0] for k in wanted):
             top = max(self._target(k)[1] for k in wanted
@@ -599,7 +632,17 @@ class StateManifold:
             if solver is None:
                 solver = self._solvers[spin] = self.driven.spin_view(spin)
             solver.state, solver.timer = top, self.driven.timer
-            solved[spin] = solver.follower.solve_casida(shared)
+            try:
+                solved[spin] = solver.follower.solve_casida(shared)
+            except CasidaInstability as exc:
+                if required is None or spin in required:
+                    raise
+                ev.unstable[spin] = str(exc)
+                flag('casida_unstable_other_spin',
+                     f'the {spin} Casida block is unstable at this geometry '
+                     f'({exc}); its states are left out and the walked '
+                     f'spin(s) {sorted(required)} carry on', RuntimeWarning)
+                continue
             ev.spectrum[spin] = ev.spectrum_of(solved[spin])
         return solved
 
@@ -643,7 +686,8 @@ class StateManifold:
         window -- refreezing each surface separately is how a manifold stops
         being one solve.
         """
-        return type(self)(self.chain.refreeze(mol, mf=mf), states=self.states)
+        return type(self)(self.chain.refreeze(mol, mf=mf), states=self.states,
+                          required_spins=self.required_spins)
 
     def label(self):
         """The method and the root set, for a log line."""

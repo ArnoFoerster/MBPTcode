@@ -6,10 +6,12 @@ element alike. `ExcitedStateChain` inherits these methods.
 """
 from dataclasses import dataclass
 
+import time
 import numpy as np
 
 from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
 from src.Base.utils.parallel.mpi_grid import current_comm
+from src.Base.utils.timing import stage
 from src.environments.environment import dresses_interaction
 from src.gradients.mean_field_response import SummedMultiplier
 from src.gradients.gwbse.bse_isdf import screening_backward
@@ -130,6 +132,18 @@ class ReversePass:
         """The `ReverseState` of `fold_to_nuclei` at its integrals: the
         quasiparticle, screening and reaction-field stages folded."""
         switched = None if shared.qp_h is None else shared.qp_h.switch
+        block = None if shared.qp_h is None else shared.qp_h.ks_block
+        ks_adj, w_seed = None, None
+        if block is not None and h_bar is not None:
+            # a Kohn-Sham pair's elements at one energy (`qp_ks_block`): its
+            # diagonal and coupling consumed, the mode B element's adjoint
+            # passed on, and its switch's seed on the units' energies
+            start = time.perf_counter()
+            h_bar, w_seed, ks_adj = block.backward(h_bar)
+            self.chain.qp_ks_block_backward_seconds = (
+                getattr(self.chain, 'qp_ks_block_backward_seconds', 0.0)
+                + time.perf_counter() - start)
+            eqp_bar = np.asarray(eqp_bar, float) + w_seed
         if switched is not None and switched.blend is not None:
             # the inside-scissor members' shared shifts move with s
             eqp_bar = (np.asarray(eqp_bar, float)
@@ -140,15 +154,40 @@ class ReversePass:
             # on a lone root's eps^QP and on a group's H (`qp_switch`)
             h_bar, m = switched.seeds(h_bar)
             eqp_bar = np.asarray(eqp_bar, float) + np.diag(m)
+            if switched.energy_blend is not None:
+                # a Kohn-Sham near-degenerate set's links read its blended
+                # energies (`KSEnergyBlend`): their seeds (the switch's and
+                # the pairs' s) pass back onto every member's root and, by
+                # the blend's weights, onto the Kohn-Sham energies
+                ks_adj = self._energy_blend_backward(
+                    switched, m, w_seed, eqp_bar, ks_adj, len(eqp_bar))
             np.fill_diagonal(m, 0.0)
             h_bar = h_bar + m
-        st = self._fold_seeds(shared, eqp_bar, x_bar, d_bar, h_bar)
+        st = self._fold_seeds(shared, eqp_bar, x_bar, d_bar, h_bar, ks_adj)
         self._fold_quasiparticle(shared, st, eqp_bar, release_tape)
         self._fold_screening(shared, st, w_bar)
         self._fold_reaction_field(shared, st, eqp_bar)
         return st
 
-    def _fold_seeds(self, shared, eqp_bar, x_bar, d_bar, h_bar):
+    @staticmethod
+    def _energy_blend_backward(switched, m, w_seed, eqp_bar, ks_adj, norb):
+        """Move the seeds on the blended energies of `switched` onto the
+        members' roots (eqp_bar, in place) and the Kohn-Sham energies
+        (ks_adj.eps, a fresh `KSBlockAdjoint` when there is none)."""
+        from src.gradients.gwbse.qp_ks_block import KSBlockAdjoint
+        blend = switched.energy_blend
+        seed = {p: float(m[p, p]) + (0.0 if w_seed is None
+                                     else float(w_seed[p]))
+                for p in blend.rows}
+        w_bar, eps_bar = blend.backward(seed, switched.roots, norb)
+        for p in set(seed) | set(w_bar):
+            eqp_bar[p] += w_bar.get(p, 0.0) - seed.get(p, 0.0)
+        if ks_adj is None:
+            ks_adj = KSBlockAdjoint(norb)
+        ks_adj.eps += eps_bar
+        return ks_adj
+
+    def _fold_seeds(self, shared, eqp_bar, x_bar, d_bar, h_bar, ks_adj=None):
         """The reverse pass's state: the seeds cut to tiles, the shared
         correction and the quasiparticle Hamiltonian's backward."""
         x_mo, d, eps, d_bare = shared.x_mo, shared.d, shared.eps, shared.d_bare
@@ -179,7 +218,7 @@ class ReversePass:
             # a group's members are H's diagonal, not their own roots
             grouped, eps_h, pairs, lam, roots, outside = (
                 self.chain.quasiparticles.qp_hamiltonian_backward(
-                    qp_h, h_bar, eqp_bar, eps))
+                    qp_h, h_bar, eqp_bar, eps, ks_adj))
             seed_set[grouped] = 0.0
             eps_bar += eps_h
         return ReverseState(
@@ -368,7 +407,8 @@ class ReversePass:
             static = st.w_corr
             if lam is not None and self.chain.is_ks:
                 static = np.diag(st.w_corr) + lam - np.diag(np.diag(lam))
-            y_xc, g_xc = self.chain.xc_chain(mf, static, pending=pending)
+            with stage(None, 't_xc_chain'):
+                y_xc, g_xc = self.chain.xc_chain(mf, static, pending=pending)
             fock, x_bar = self._fock_partial(st), st.x_bar
             riding = getattr(self.chain, '_riding', None)
             d_bar_bare = st.d_bar_bare
@@ -396,30 +436,40 @@ class ReversePass:
 
     def root_gradient(self, shared, solution, root, release_tape=True):
         """(dOmega_root/dR, diagnostics) off one forward and its Casida
-        solution."""
-        with self.chain.phase('t_bse_backward'):
-            seeds = self.chain.follower.casida_seeds(shared, solution, root)
-            h_bar = self.chain.quasiparticles.one_body_seed(shared, solution, root)
-        grad, diags = self.fold_to_nuclei(shared, *seeds,
-                                          release_tape=release_tape,
-                                          h_bar=h_bar)
+        solution. Clocked as `excitation_gradient` (once, where a caller's
+        clock of that name is open already)."""
+        with stage(None, 'excitation_gradient'):
+            with self.chain.phase('t_bse_backward'):
+                seeds = self.chain.follower.casida_seeds(shared, solution, root)
+                h_bar = self.chain.quasiparticles.one_body_seed(shared, solution,
+                                                                root)
+            grad, diags = self.fold_to_nuclei(shared, *seeds,
+                                              release_tape=release_tape,
+                                              h_bar=h_bar)
         return grad, self._root_record(diags, solution, root)
 
     def root_state(self, shared, solution, root, release_tape=True):
         """The `ReverseState` of dOmega_root at the integrals
-        (`fold_to_integrals`), off one forward and its Casida solution."""
-        with self.chain.phase('t_bse_backward'):
-            seeds = self.chain.follower.casida_seeds(shared, solution, root)
-            h_bar = self.chain.quasiparticles.one_body_seed(shared, solution, root)
-        return self.fold_to_integrals(shared, *seeds, release_tape=release_tape,
-                                      h_bar=h_bar)
+        (`fold_to_integrals`), off one forward and its Casida solution.
+        Clocked as `excitation_gradient`: the first part of the pass a
+        relaxed density runs and its force finishes."""
+        with stage(None, 'excitation_gradient'):
+            with self.chain.phase('t_bse_backward'):
+                seeds = self.chain.follower.casida_seeds(shared, solution, root)
+                h_bar = self.chain.quasiparticles.one_body_seed(shared, solution,
+                                                                root)
+            return self.fold_to_integrals(shared, *seeds,
+                                          release_tape=release_tape,
+                                          h_bar=h_bar)
 
     def integrals_gradient(self, shared, solution, root, st):
         """(dOmega_root/dR, diagnostics) from the root's reverse state `st`
-        at the integrals (`root_state`), which it consumes."""
+        at the integrals (`root_state`), which it consumes. Clocked as
+        `excitation_gradient`, as `root_gradient` is."""
         if shared.resolved is not None:
             self.chain.resolved_view = shared.resolved
-        grad, diags = self._fold_integrals(shared, st)
+        with stage(None, 'excitation_gradient'):
+            grad, diags = self._fold_integrals(shared, st)
         return grad, self._root_record(diags, solution, root)
 
     @staticmethod

@@ -409,12 +409,22 @@ class FoldResult:
 
 
 class _Shifted:
-    """u -> M u + d u for a diagonal d (n,), with M's block form where it has one."""
+    """u -> M u + d u for a diagonal d (n,), with M's block form where it has one.
+
+    `matmat` is a property, not a closure over self stored on self, so an
+    instance is no reference cycle and releases M when it goes (`_Deflated`)."""
 
     def __init__(self, mv, d):
         self.mv, self.d = mv, np.asarray(d, float)
-        if hasattr(mv, 'matmat'):
-            self.matmat = lambda U: mv.matmat(U) + self.d[:, None] * U
+
+    @property
+    def matmat(self):
+        if not hasattr(self.mv, 'matmat'):
+            raise AttributeError('matmat: M has no block form')
+        return self._matmat
+
+    def _matmat(self, U):
+        return self.mv.matmat(U) + self.d[:, None] * U
 
     def __call__(self, u):
         return self.mv(u) + self.d * np.ravel(u)

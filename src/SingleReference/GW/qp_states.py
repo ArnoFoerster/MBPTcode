@@ -71,6 +71,8 @@ from pyscf.data.elements import chemcore
 from scipy.interpolate import CubicSpline
 
 from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_BIN_EV,
+                                         OUTSIDE_CURVE_GAP_EV,
+                                         OUTSIDE_CURVE_OUTLIER_EV,
                                          OUTSIDE_CURVE_OVERSHOOT_EV,
                                          OUTSIDE_CURVE_TAIL_EV,
                                          QP_WINDOW_Z_MIN)
@@ -111,6 +113,13 @@ class CurveCrossesGap(ValueError):
     the BSE."""
 
 
+class FallbackRootNotQuasiparticle(ValueError):
+    """An explicit orbital's pole fit has no quasiparticle and the root it
+    takes on the log-spaced start poles is far from the analytic
+    continuation's: wrong by construction, so it is refused rather than
+    handed to the BSE."""
+
+
 @dataclass(frozen=True)
 class OutsideCurve:
     """The frozen correction Delta(eps) one side of the spectrum beyond the
@@ -127,7 +136,20 @@ class OutsideCurve:
     tail leaves y_end by at most |s_end| * L and its slope decays to zero. A
     linear continuation carried one noisy end pair over hundreds of eV
     (benzene-TCNE/cc-pVTZ: end slope -2.9 over 300 eV of virtuals, Delta -981
-    eV and 16 members across the window edge). C2 matters because a knot sits on a member's
+    eV and 16 members across the window edge).
+
+    A GAP between two neighbouring knots wider than OUTSIDE_CURVE_GAP_EV is
+    spanned by no cubic: the knots on either side are separate natural
+    splines (clusters), each leaves its inner end on the same bounded tail,
+    and a quintic smoothstep w(t) = 10 t^3 - 15 t^4 + 6 t^5 (w' = w'' = 0 at
+    t = 0 and 1) carries the left tail T_l into the right one T_r: Delta =
+    (1 - w) T_l + w T_r. Value, slope and curvature meet the splines at both
+    ends, so the curve stays C2, and inside the gap it lies between the two
+    tails, each within |s_end| * L of its knot. A cubic across a gap swings
+    with its end slopes instead (aniline/def2-TZVPP: -597 eV between knots of
+    6 and 24 eV). A curve without such a gap is one spline, as before.
+
+    C2 matters because a knot sits on a member's
     eigenvalue at the geometry the curve is built at: a C1 interpolant puts a
     curvature jump into the surface exactly there. The knots are frozen; the
     orbital's CURRENT eigenvalue is what is read, so the force carries
@@ -141,6 +163,14 @@ class OutsideCurve:
     peak:    where the spline leaves its bracketing knots most at the members'
              eigenvalues when it was fitted (`peak_overshoot`), eV; empty
              when no member lies between two knots.
+    bins:    the probe orbitals of each knot after the anchor's, by index;
+             with the dropped probes' verdicts the structure a refreeze
+             loop's later pass keeps (`structure`, `fit_outside_curve`
+             layout); empty in a curve fitted before it was kept.
+    decided_at: the refreeze-loop pass whose rebuild decided that structure
+             (`Base.curve_layout`), None where it was decided outside the
+             loop (the surface a walk started on, a convention refreeze
+             during a walk).
     """
     side: str
     members: Tuple[int, ...]
@@ -148,17 +178,44 @@ class OutsideCurve:
     knots: Tuple[Tuple[float, float], ...]
     probes: Dict[int, dict] = field(default_factory=dict, hash=False)
     peak: Dict[str, float] = field(default_factory=dict, hash=False)
+    bins: Tuple[Tuple[int, ...], ...] = field(default=(), hash=False)
+    decided_at: int = field(default=None, hash=False)
+
+    def structure(self):
+        """What a refreeze loop's later pass keeps of this curve
+        (`fit_outside_curve`, layout): {'bins': the probes of each knot,
+        'dropped': {probe: the reason it is no knot}, 'decided_at': the pass
+        that decided them}; None for a curve fitted before bins were kept."""
+        if not self.bins:
+            return None
+        return {'bins': tuple(tuple(int(q) for q in b) for b in self.bins),
+                'dropped': {int(p): str(rec['dropped'])
+                            for p, rec in sorted(self.probes.items())
+                            if 'dropped' in rec},
+                'decided_at': self.decided_at}
 
     def _spline(self):
         x = np.array([k[0] for k in self.knots])
         y = np.array([k[1] for k in self.knots])
         return x, y, CubicSpline(x, y, bc_type='natural', extrapolate=False)
 
+    def clusters(self):
+        """The knot index ranges [(i0, i1)] no gap wider than
+        OUTSIDE_CURVE_GAP_EV splits, ascending; one range for a curve
+        without such a gap."""
+        x = np.array([k[0] for k in self.knots])
+        cut = np.flatnonzero(np.diff(x) > OUTSIDE_CURVE_GAP_EV / HARTREE_TO_EV)
+        starts = [0] + [int(c) + 1 for c in cut]
+        ends = [int(c) + 1 for c in cut] + [len(x)]
+        return list(zip(starts, ends))
+
     def __call__(self, e):
         """(Delta(e), dDelta/de) at the eigenvalues e, Hartree."""
         e = np.asarray(e, float)
         if len(self.knots) == 1:
             return np.full_like(e, self.knots[0][1]), np.zeros_like(e)
+        if len(self.clusters()) > 1:
+            return self._across_gaps(e)
         x, y, fit = self._spline()
         slope = fit.derivative()
         inner = np.clip(e, x[0], x[-1])
@@ -171,6 +228,50 @@ class OutsideCurve:
             t = np.tanh(outward * (e - x[end]) / length)
             delta = np.where(past, y[end] + outward * s * length * t, delta)
             d = np.where(past, s * (1.0 - t * t), d)
+        return delta, d
+
+    def _across_gaps(self, e):
+        """`__call__` of a curve with gaps (class docstring): each cluster's
+        natural spline inside it, the bounded tail of each cluster end
+        (y_end + s_end L tanh(u / L), u signed from the knot), the outermost
+        ones alone and an inner gap's two blended by the smoothstep."""
+        x = np.array([k[0] for k in self.knots])
+        y = np.array([k[1] for k in self.knots])
+        length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+        ends = []                   # per cluster: (x, y, slope) at both ends
+        delta, d = np.zeros(e.shape), np.zeros(e.shape)
+        for i0, i1 in self.clusters():
+            if i1 - i0 == 1:
+                ends.append(((x[i0], y[i0], 0.0), (x[i0], y[i0], 0.0)))
+                here = e == x[i0]
+                delta = np.where(here, y[i0], delta)
+                continue
+            fit = CubicSpline(x[i0:i1], y[i0:i1], bc_type='natural',
+                              extrapolate=False)
+            slope = fit.derivative()
+            ends.append(((x[i0], y[i0], float(slope(x[i0]))),
+                         (x[i1 - 1], y[i1 - 1], float(slope(x[i1 - 1])))))
+            here = (e >= x[i0]) & (e <= x[i1 - 1])
+            inner = np.clip(e, x[i0], x[i1 - 1])
+            delta = np.where(here, fit(inner), delta)
+            d = np.where(here, slope(inner), d)
+
+        def tail(end):
+            x0, y0, s0 = end
+            t = np.tanh((e - x0) / length)
+            return y0 + s0 * length * t, s0 * (1.0 - t * t)
+        for end, past in ((ends[0][0], e < x[0]), (ends[-1][1], e > x[-1])):
+            v, dv = tail(end)
+            delta, d = np.where(past, v, delta), np.where(past, dv, d)
+        for left, right in zip(ends[:-1], ends[1:]):
+            lo, hi = left[1][0], right[0][0]
+            gap = (e > lo) & (e < hi)
+            t = np.clip((e - lo) / (hi - lo), 0.0, 1.0)
+            w = t ** 3 * (10.0 - 15.0 * t + 6.0 * t * t)
+            dw = 30.0 * t * t * (1.0 - t) ** 2 / (hi - lo)
+            (vl, dl), (vr, dr) = tail(left[1]), tail(right[0])
+            delta = np.where(gap, (1.0 - w) * vl + w * vr, delta)
+            d = np.where(gap, (1.0 - w) * dl + w * dr + dw * (vr - vl), d)
         return delta, d
 
     def excursions(self, e):
@@ -188,7 +289,8 @@ class OutsideCurve:
         i = np.clip(np.searchsorted(x, e[inside], side='right') - 1, 0,
                     len(x) - 2)
         lo, hi = np.minimum(y[i], y[i + 1]), np.maximum(y[i], y[i + 1])
-        delta = fit(e[inside])
+        delta = (fit(e[inside]) if len(self.clusters()) == 1
+                 else self(e[inside])[0])
         out[inside] = np.maximum(delta - hi, lo - delta).clip(0.0)
         return out
 
@@ -233,6 +335,9 @@ class OutsideCurve:
                                         else v) for k, v in rec.items()}
                            for p, rec in sorted(self.probes.items())},
                 'overshoot': dict(self.peak),
+                # the anchor's knot and every bin's: which pass decided the
+                # probes each is made of (`Base.curve_layout`)
+                'knots_decided_at_pass': [self.decided_at] * len(self.knots),
                 'n_satellite_probes': sum(
                     1 for rec in self.probes.values()
                     if str(rec.get('dropped', '')).startswith('a satellite'))}
@@ -522,7 +627,8 @@ def continuation_failed(p, failures):
 
 
 def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
-                      bin_ev=OUTSIDE_CURVE_BIN_EV, failures=None, core=None):
+                      bin_ev=OUTSIDE_CURVE_BIN_EV, failures=None, core=None,
+                      layout=None, npass=None):
     """The frozen `OutsideCurve` of one side from its probes' corrections.
 
     ac_shift/z: {probe: AC correction (without its orbital's own Eq. (18)
@@ -541,6 +647,23 @@ def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
     and no knot, since a core level from a continuation route is not reliable
     data; the core members still carry the curve, read past its outermost
     knot on its bounded tail (`OutsideCurve`).
+
+    layout: the structure of the curve a refreeze loop's later pass is
+    rebuilt from (`OutsideCurve.structure`, in this geometry's indices),
+    kept instead of deciding afresh (`Base.curve_layout`): the same probes
+    make each knot, each knot the mean eps and median correction of its
+    probes here, and each dropped probe stays dropped for the reason it was;
+    only the values are this geometry's. Where the structure no longer
+    holds -- the probes are not the ones it was decided on, or a probe of a
+    knot is now dropped for its own root (continuation failed, Z_AC outside
+    (0, 1] or below QP_WINDOW_Z_MIN, a core level) -- the curve is decided
+    afresh, warned about and flagged 'outside_curve_layout_redecided'.
+    npass: the refreeze-loop pass this fit belongs to, recorded as the
+    curve's `decided_at` where it decides afresh (None outside the loop).
+
+    A curve decided afresh drops an inner knot that departs from its
+    neighbours' line by more than OUTSIDE_CURVE_OUTLIER_EV
+    (`drop_outlier_knots`); a carried layout keeps its knots as decided.
 
     A C2 spline gives up the no-overshoot of a shape-preserving cubic: where
     it reads furthest past its bracketing knots at a member is recorded on
@@ -572,25 +695,30 @@ def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
             rec['used'] = True
             used.append(int(p))
         probes[int(p)] = rec
-    used.sort(key=lambda p: abs(float(eps[p]) - e0))
+    decided = npass
+    if layout is not None:
+        why = structure_lost(layout, probes)
+        if why is None:
+            bins = keep_structure(layout, probes)
+            decided = layout.get('decided_at')
+        else:
+            flag('outside_curve_layout_redecided',
+                 f'the {side} outside curve decided at refreeze pass '
+                 f"{layout.get('decided_at')} no longer holds at pass {npass}: "
+                 f'{why}; its probes are binned afresh here and that layout '
+                 f'is carried from this pass on', RuntimeWarning)
+            layout = None
+    if layout is None:
+        bins = binned(used, eps, e0, width)
+        bins = drop_outlier_knots(side, bins, eps, ac_shift, e0,
+                                  float(anchor_shift), probes)
     knots = [(e0, float(anchor_shift))]
-    start, members_bin = None, []
-    for p in used + [None]:
-        dist = None if p is None else abs(float(eps[p]) - e0)
-        if p is None or (start is not None and dist - start >= width):
-            if members_bin:
-                knots.append((float(np.mean([eps[q] for q in members_bin])),
-                              float(np.median([ac_shift[q]
-                                               for q in members_bin]))))
-            start, members_bin = dist, []
-        if p is None:
-            break
-        if start is None:
-            start = dist
-        members_bin.append(p)
+    for b in bins:
+        knots.append(bin_knot(b, eps, ac_shift))
     knots.sort()
     curve = OutsideCurve(side=side, members=tuple(int(p) for p in members),
-                         anchor=int(anchor), knots=tuple(knots), probes=probes)
+                         anchor=int(anchor), knots=tuple(knots), probes=probes,
+                         bins=bins, decided_at=decided)
     peak = curve.peak_overshoot(eps)
     curve = replace(curve, peak=peak)
     refuse_gap_crossing(curve, eps, e0 + float(anchor_shift))
@@ -603,6 +731,111 @@ def fit_outside_curve(eps, side, anchor, anchor_shift, members, ac_shift, z,
              f"past the window edge, slope dDelta/deps {peak['slope']:.3g}; "
              f'the curve is kept', CurveOvershoots)
     return curve
+
+
+def bin_knot(b, eps, ac_shift):
+    """(eps, Delta) of the knot of bin `b`: its mean eigenvalue and median
+    correction, Hartree."""
+    return (float(np.mean([eps[q] for q in b])),
+            float(np.median([ac_shift[q] for q in b])))
+
+
+def drop_outlier_knots(side, bins, eps, ac_shift, e0, anchor_shift, probes):
+    """`bins` without the bins whose knot is an outlier: an inner knot whose
+    correction departs from the straight line through its two neighbouring
+    knots by more than OUTSIDE_CURVE_OUTLIER_EV, dropped worst first and the
+    rest tested again. The anchor's knot, and a knot with a neighbour further
+    than OUTSIDE_CURVE_GAP_EV away (an end of a cluster, `OutsideCurve`), are
+    not tested. Each probe of a dropped bin is recorded in `probes` as dropped
+    for it, which a refreeze loop's later pass carries as it is
+    (`OutsideCurve.structure`); flagged 'outside_curve_outlier_dropped'."""
+    gap = OUTSIDE_CURVE_GAP_EV / HARTREE_TO_EV
+    bar = OUTSIDE_CURVE_OUTLIER_EV / HARTREE_TO_EV
+    kept = list(bins)
+    while True:
+        knots = sorted([(e0, anchor_shift, None)]
+                       + [(*bin_knot(b, eps, ac_shift), k)
+                          for k, b in enumerate(kept)])
+        worst, at = bar, None
+        for i in range(1, len(knots) - 1):
+            (x0, y0, _), (x, y, k), (x1, y1, _) = knots[i - 1:i + 2]
+            if k is None or x - x0 > gap or x1 - x > gap:
+                continue
+            off = abs(y - (y0 + (y1 - y0) * (x - x0) / (x1 - x0)))
+            if off > worst:
+                worst, at = off, (k, x, y)
+        if at is None:
+            return tuple(kept)
+        k, x, y = at
+        why = (f'an outlier knot: its bin at {x * HARTREE_TO_EV:.3f} eV reads '
+               f'{y * HARTREE_TO_EV:.3f} eV, {worst * HARTREE_TO_EV:.3f} eV '
+               f'off the line through its neighbouring knots (above '
+               f'OUTSIDE_CURVE_OUTLIER_EV = {OUTSIDE_CURVE_OUTLIER_EV} eV)')
+        for q in kept[k]:
+            probes[int(q)].pop('used', None)
+            probes[int(q)]['dropped'] = why
+        flag('outside_curve_outlier_dropped',
+             f'the {side} outside curve drops probe(s) {list(kept[k])}: '
+             f'{why}', RuntimeWarning)
+        del kept[k]
+
+
+def binned(used, eps, e0, width):
+    """The probes `used` in bins of `width` (Hartree) stepping outward from
+    the anchor's eigenvalue `e0`, nearest first, each in the order of its
+    distance (the order its knot's mean is summed in)."""
+    used = sorted(used, key=lambda p: abs(float(eps[p]) - e0))
+    out, start, members_bin = [], None, []
+    for p in used + [None]:
+        dist = None if p is None else abs(float(eps[p]) - e0)
+        if p is None or (start is not None and dist - start >= width):
+            if members_bin:
+                out.append(tuple(members_bin))
+            start, members_bin = dist, []
+        if p is None:
+            break
+        if start is None:
+            start = dist
+        members_bin.append(int(p))
+    return tuple(out)
+
+
+#: the reasons a probe is dropped for its own root, which a carried
+#: structure cannot keep it as a knot through (`structure_lost`)
+OWN_ROOT_DROPS = ('continuation failed', 'Z_AC ', 'a satellite', 'core level')
+
+
+def structure_lost(layout, probes):
+    """Why the carried `layout` (`OutsideCurve.structure`) no longer holds
+    for `probes` (this fit's records, each 'used' or 'dropped' as decided
+    afresh), or None: the probes must be the ones it was decided on, and no
+    probe of a knot may be dropped here for its own root."""
+    carried = {q for b in layout['bins'] for q in b} | set(layout['dropped'])
+    now = set(probes)
+    if carried != now:
+        return (f'the probes are not the ones it was decided on (new '
+                f'{sorted(now - carried)}, gone {sorted(carried - now)})')
+    bad = {q: probes[q]['dropped'] for b in layout['bins'] for q in b
+           if str(probes[q].get('dropped', '')).startswith(OWN_ROOT_DROPS)}
+    if bad:
+        return 'probe(s) of a knot no longer a quasiparticle here: ' + '; '.join(
+            f'{q}: {why}' for q, why in sorted(bad.items()))
+    return None
+
+
+def keep_structure(layout, probes):
+    """The carried `layout`'s bins, each probe's verdict set to the one it
+    carries (`structure_lost` found it holds): a probe of a knot used, a
+    dropped probe dropped for its carried reason."""
+    inside = {q for b in layout['bins'] for q in b}
+    for p, rec in probes.items():
+        rec.pop('used', None)
+        rec.pop('dropped', None)
+        if p in inside:
+            rec['used'] = True
+        else:
+            rec['dropped'] = layout['dropped'][p]
+    return tuple(tuple(int(q) for q in b) for b in layout['bins'])
 
 
 def refuse_gap_crossing(curve, eps, edge_qp):

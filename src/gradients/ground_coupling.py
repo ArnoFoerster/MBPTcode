@@ -144,7 +144,8 @@ def ground_coupling(mol, mf, seed, numerics=None, flags=None):
         w = float(seed.weight)
         scaled = tcf.FactoredDerivatives(w * d.g_oo, w * d.g_vv, w * d.GL,
                                          None if d.Goo is None else w * d.Goo, d.X,
-                                         None if d.y is None else w * d.y)
+                                         None if d.y is None else w * d.y,
+                                         g_ov=None if getattr(d, 'g_ov', None) is None else w * d.g_ov)
         F, _, asym = tcf.correlation_force(mol, mf, factors, auxmol, scaled, nf, Bc, Y,
                                            numerics=numerics, flags=flags)
     S = basis_motion(mol, mf, seed.gamma, nocc, nf)

@@ -159,9 +159,9 @@ def fourier_interpolate(cell, kmesh, kpts_mesh, values, kpts_target,
         # holds the Nyquist component at +N/2 with no -N/2 partner -- so the
         # raw sum is complex between mesh points even for real data. Measured
         # on bulk Al with random values: max|imag| = 0.84 at 2^3 and 1.27 at
-        # 4^3, against 1.5e-16 at 3^3 where the set IS symmetric. An earlier
-        # version returned real only when the residue fell under 1e-8, so on
-        # every even mesh it silently returned a complex array.
+        # 4^3, against 1.5e-16 at 3^3 where the set IS symmetric. Returning real only
+        # when the residue falls under 1e-8 would silently give a complex array on
+        # every even mesh.
         #
         # Re() is not a cast that discards information here, it is the correct
         # interpolant: for real data c_{-R} = conj(c_R), so

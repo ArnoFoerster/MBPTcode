@@ -85,14 +85,16 @@ from src.gradients.skeleton_tiles import fitted_fock_skeleton
 
 class FactoredDerivatives:
     """dE_c/df and dE_c/dB of a correlated energy on the fold's factors,
-    active orbitals: g_oo (no, no), g_vv (nv, nv); GL (no nv, naux) =
+    active orbitals: g_oo (no, no), g_vv (nv, nv), g_ov (no, nv) or None; GL (no nv, naux) =
     dE/dB^P_ia; Goo (no, no, naux) = dE/dB^P_ij or None; dE/dB^P_ab = sum_k
     y_ka X[(k, b), P] with X (m nv, naux) and y (m, nv), or None: m = no
     for one root, more for factors stacked from several (ee_pair_density)."""
 
-    def __init__(self, g_oo, g_vv, GL, Goo=None, X=None, y=None):
+    def __init__(self, g_oo, g_vv, GL, Goo=None, X=None, y=None, g_ov=None):
         self.g_oo, self.g_vv, self.GL = g_oo, g_vv, GL
         self.Goo, self.X, self.y = Goo, X, y
+        # dE_c/df_ia (no, nv), symmetric halves of gamma; None for MP2 and ADC(2), CC2's T1 makes it nonzero
+        self.g_ov = g_ov
 
     def plus(self, t1, pc):
         """self + t1 x an excitation's factored pieces pc (its g_oo, g_vv, GL,
@@ -453,6 +455,8 @@ def relaxed_gamma(mf, mol, factors, d, nf, Bc=None, Y_extra=None, numerics=None,
     gamma0 = np.zeros((nmo, nmo))
     o, v = slice(nf, nocc), slice(nocc, nmo)
     gamma0[o, o], gamma0[v, v] = d.g_oo, d.g_vv
+    if getattr(d, 'g_ov', None) is not None:
+        gamma0[o, v], gamma0[v, o] = d.g_ov, d.g_ov.T
     with distributed(comm):
         closed = dcf.relax_gradient(mf, mol, YG, gamma0, nf, numerics, flags)
     return closed._replace(**dict(zip(('gamma', 'M', 'Y', 'lam'), lockstep(

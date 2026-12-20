@@ -435,7 +435,7 @@ def sigma_transforms(eps, nocc, tau_points, omega_in, omega_out, mu=None,
     geometry, like the grid size and the interpolation points, not a
     differentiable function of eps.
 
-    `intermediate` is the orbital mask `selfenergy_block` sums over. Sigma =
+    `intermediate` is the orbital mask the self-energy sums over. Sigma =
     -G Wt is a product, so masking the summed index to the environment of an
     active window removes the orbitals nearest mu and raises the slowest
     surviving decay rate, narrowing rS -- fitting the masked self-energy on

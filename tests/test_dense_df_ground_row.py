@@ -54,7 +54,9 @@ def spec(auxbasis=AUXBASIS):
 
 def test_every_dense_row_with_a_state_reads_the_auxbasis_as_its_ground_row():
     for row in dispatch_table():
-        if row.excitation == NO_EXCITATION or row.chi0 != 'dense-qb':
+        # E_KS has one row for every route, which fits nothing of its own
+        if (row.excitation == NO_EXCITATION or row.chi0 != 'dense-qb'
+                or row.ground_state == 'dft'):
             continue
         ground, = [g for g in dispatch_table()
                    if g.excitation == NO_EXCITATION

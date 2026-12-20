@@ -45,9 +45,9 @@ def _psum(*arrays):
             reduce_sum(a, comm)
 
 
-# ===================== S4 followup: C-block occupied-index streaming =====================
+# ===================== C-block occupied-index streaming =====================
 # g_voov/g_vovo (2h1p) and g_ovov/g_ovvo (2p1h) are the last O^2V^2 arrays
-# alive on the bare-DF path after S4/S5 -- they feed the C sub-block
+# alive on the bare-DF path -- they feed the C sub-block
 # (coupling) appliers directly (not via an EN-dressed amplitude quotient, so
 # _u2_*_amplitude_chunks don't apply here). Same idea as those generators:
 # stream over one occupied axis, rebuilt from B every matvec, never
@@ -383,8 +383,8 @@ def _build_u_blocks_streamed(B, O, V, norb, eps_o, eps_v, dh, dp, dens,
                 # UNRELATED indices sharing the letter 'i' in the
                 # source (X_abkl has no 'i' of its own here), so Z
                 # stays FULL for this term -- the l-restriction rides on
-                # P's own l-axis. The former einsum against a materialized
-                # g_klpi[:, lo:hi] is replaced by its two DF halves
+                # P's own l-axis. The term g_klpi[:, lo:hi] is never materialized: it is
+                # formed from its two DF halves
                 # (g_klpi[k,l,p,i] = sum_Q B[Q,k,p]B[Q,l,i] +/- (k<->l)),
                 # each a rank-3 GEMM chain.
                 P = _cached_einsum('abkl,iab->kli', X_abkl_c, Zfull, optimize=True)

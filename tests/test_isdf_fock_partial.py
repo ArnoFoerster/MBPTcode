@@ -15,8 +15,8 @@ gamma, D and the MO coefficients are held fixed as arrays while the geometry
 moves, which is the skeleton convention, and a missing term shows as a residual
 that stops falling.
 
-IT CANNOT SAY ANYTHING ABOUT THE PREFACTOR, and the first version of this file
-believed it did. A difference of -(c/4) Tr[gamma K[D]] confirms whatever c the
+IT CANNOT SAY ANYTHING ABOUT THE PREFACTOR, and a check of this kind can look as if
+it did. A difference of -(c/4) Tr[gamma K[D]] confirms whatever c the
 analytic side uses, because the reference is built from the same constant --
 the check was reading its own answer back. The factor was wrong by four, the
 sweep converged at h^2 to 1.5e-08, and the excited-state gradient it fed was

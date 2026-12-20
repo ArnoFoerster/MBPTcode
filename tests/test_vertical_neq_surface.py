@@ -133,8 +133,8 @@ def test_the_equilibrium_loop_rebuilds_the_shared_surface():
 
 
 def test_both_loops_start_on_one_surface_after_a_rebuild():
-    """Before the fix the non-equilibrium loop's first cycle stood on the
-    chain rebuilt in the state's charges: C x (that charge - S0's) apart."""
+    """The non-equilibrium loop's first cycle does not stand on the
+    chain rebuilt in the state's charges (C x (that charge - S0's) apart)."""
     r, w = vertical()
     eq, neq = first_g(r, 'eq_state'), first_g(r, 'neq_state')
     assert abs(neq - eq) <= VERTICAL_LOOPS_START_AGREE, (eq, neq)

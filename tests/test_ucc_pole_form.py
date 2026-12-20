@@ -1,4 +1,4 @@
-"""PoleForm.diagonal_root (src/SingleReference/CC/ucc/folded.py) on random one-orbital pole forms, no generated code.
+"""diagonal_root (tests/pole_form_root.py) of a PoleForm (src/SingleReference/CC/ucc/folded.py) on random one-orbital pole forms, no generated code.
 
 With one primary orbital the diagonal equation Omega = S + sum_k w_k^2 / (Omega - lambda_k) is the whole fold, so its
 root of largest weight must be the upfolded eigenvalue of largest weight (roots()), and its Z that weight. Covered:
@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 
 from src.Base.numerics.constants import UCC_FOLD_ROOT_TOL
-from src.SingleReference.CC.ucc.folded import DiagonalRootLight, PoleForm
+from src.SingleReference.CC.ucc.folded import PoleForm
+from tests.pole_form_root import DiagonalRootLight, diagonal_root
 
 #: the bracketed root against the upfolded eigenvalue (Ha), and its weight
 ROOT_TOL = 10 * UCC_FOLD_ROOT_TOL
@@ -34,7 +35,7 @@ def pole_form(kind, rng):
 
 
 # a light diagonal root is flagged (tested below); here only the root itself is compared
-@pytest.mark.filterwarnings('ignore::src.SingleReference.CC.ucc.folded.DiagonalRootLight')
+@pytest.mark.filterwarnings('ignore::tests.pole_form_root.DiagonalRootLight')
 @pytest.mark.parametrize('kind', KINDS)
 def test_diagonal_root_is_the_heaviest_upfolded_root(kind):
     rng = np.random.default_rng(KINDS.index(kind))
@@ -42,16 +43,17 @@ def test_diagonal_root_is_the_heaviest_upfolded_root(kind):
         form = pole_form(kind, rng)
         roots, weights = form.roots()
         k = int(np.argmax(weights))
-        root, z = form.diagonal_root(0)
+        root, z = diagonal_root(form, 0)
         assert abs(root - roots[k]) < ROOT_TOL and abs(z - weights[k]) < WEIGHT_TOL
 
 
 def test_no_poles_is_the_static_energy():
-    root, z = PoleForm(np.array([[0.3]]), np.zeros(0), np.zeros((1, 0)), UCC_FOLD_ROOT_TOL).diagonal_root(0)
+    form = PoleForm(np.array([[0.3]]), np.zeros(0), np.zeros((1, 0)), UCC_FOLD_ROOT_TOL)
+    root, z = diagonal_root(form, 0)
     assert abs(root - 0.3) < ROOT_TOL and z == 1.0
 
 
-@pytest.mark.filterwarnings('ignore::src.SingleReference.CC.ucc.folded.DiagonalRootLight')
+@pytest.mark.filterwarnings('ignore::tests.pole_form_root.DiagonalRootLight')
 def test_strong_coupling_finds_the_heaviest_root_outside_the_window():
     rng = np.random.default_rng(7)
     for _ in range(20):
@@ -59,7 +61,7 @@ def test_strong_coupling_finds_the_heaviest_root_outside_the_window():
         form = PoleForm(np.array([[0.0]]), rng.uniform(-6.0, 6.0, n), rng.normal(0.0, 0.5, (1, n)), UCC_FOLD_ROOT_TOL)
         roots, weights = form.roots()
         k = int(np.argmax(weights))
-        root, z = form.diagonal_root(0)
+        root, z = diagonal_root(form, 0)
         assert abs(root - roots[k]) < ROOT_TOL and abs(z - weights[k]) < WEIGHT_TOL
 
 
@@ -67,7 +69,7 @@ def test_an_orbital_without_a_quasiparticle_root_is_flagged():
     """Two poles at +-0.1 Ha coupled by 1 Ha split the orbital: no root holds half of it."""
     form = PoleForm(np.array([[0.0]]), np.array([-0.1, 0.1]), np.ones((1, 2)), UCC_FOLD_ROOT_TOL)
     with pytest.warns(DiagonalRootLight):
-        root, z = form.diagonal_root(0)
+        root, z = diagonal_root(form, 0)
     roots, weights = form.roots()
     assert z < 0.5 and abs(z - weights.max()) < WEIGHT_TOL
     assert [f['flag'] for f in form.numerical_flags] == ['ucc_fold_diagonal_root_light']

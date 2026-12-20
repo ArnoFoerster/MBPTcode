@@ -543,13 +543,46 @@ def _build_on_rank0_factor(with_df, comm):
     return with_df
 
 
+#: The last correlation fit built in memory on a single process, with its key
+#: (`_fit_key`): (key, DF) or None.
+_LAST_CORRELATION_FIT = None
+
+
+def _fit_key(mol, auxbasis):
+    """What fixes the correlation fit of auxbasis on mol: the molecule's atoms,
+    shells and environment (geometry and basis) and the auxiliary set."""
+    return (mol._atm.tobytes(), mol._bas.tobytes(), mol._env.tobytes(),
+            bool(mol.cart), repr(auxbasis))
+
+
 def correlation_df(mol, auxbasis, max_memory, comm=None):
     """A built `pyscf.df.DF` of the correlation fit auxbasis on mol, with the
     factor `auxmol_metric_mode` chooses on this process, or over the ranks of
-    comm rank 0's (`build_by_spectrum`)."""
+    comm rank 0's (`build_by_spectrum`).
+
+    On a single process the last fit built in memory is kept and handed back
+    while geometry, basis and auxiliary set stay the same: a state-specific
+    solvent loop asks for the same tensor in every factor and density of
+    every cycle. Callers only read it. A new geometry or set replaces it; over
+    several ranks, or on disk, every call builds anew."""
+    global _LAST_CORRELATION_FIT
+    single = comm is None or comm.Get_size() == 1
+    key = _fit_key(mol, auxbasis) if single else None
+    if single and _LAST_CORRELATION_FIT is not None and _LAST_CORRELATION_FIT[0] == key:
+        return _LAST_CORRELATION_FIT[1]
+    _LAST_CORRELATION_FIT = None
     with_df = df.DF(mol, auxbasis=auxbasis)
     with_df.max_memory = max_memory
-    return build_by_spectrum(with_df, comm)
+    build_by_spectrum(with_df, comm)
+    if single and isinstance(with_df._cderi, np.ndarray):
+        _LAST_CORRELATION_FIT = (key, with_df)
+    return with_df
+
+
+def release_correlation_fit():
+    """Drop the kept correlation fit (`correlation_df`)."""
+    global _LAST_CORRELATION_FIT
+    _LAST_CORRELATION_FIT = None
 
 
 def fit_by_spectrum(mf):

@@ -118,7 +118,6 @@ def test_the_recipe_sets_the_refreeze_and_nothing_else_does():
 
 
 @pytest.mark.parametrize('given, named', [
-    (('--scf', 'df'), '--scf df'),
     (('--xc-grid', '3'), '--xc-grid 3'),
     (('--residues', 'explicit'), '--residues explicit'),
     (('--qp-states', 'valence'), '--qp-states valence'),

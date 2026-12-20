@@ -11,19 +11,20 @@ down to Bp, chi0 or C_ov is the one that route already owns.
 """
 import numpy as np
 
-from src.Base.numerics.constants import QP_SUBSPACE_POLE_CHUNK, SOP_FIT_RCOND
+from src.Base.numerics.constants import QP_SUBSPACE_POLE_CHUNK
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.GW.sum_over_poles import (
     PoleSlice, denominators, large_group, lockstep_group, pole_pseudoinverse,
-    subspace_self_energy_jacobian)
+    subspace_self_energy_jacobian, support_of)
 
 
 def sigma_sop_backward(omega, amplitudes, poles, eps, nocc, nu_points,
                        sigma_bar=1.0, rcond=None):
     """(eps_bar, wc_bar, omega_bar) of sigma_bar * Sigma^c_pp.
 
-    With the poles frozen, A = F^+ wc, so the adjoint on the imaginary-axis
-    data is one transpose:
+    With the poles and their active sets frozen (poles: an array, every pole
+    on every column, or a `PoleSupport`), A = F^+ wc column by column on the
+    active poles, so the adjoint on the imaginary-axis data is one transpose:
 
         wc_bar[k, q] = sigma_bar sum_m (F^+)[m, k] / D[q, m] ,
 
@@ -38,9 +39,12 @@ def sigma_sop_backward(omega, amplitudes, poles, eps, nocc, nu_points,
     amp = np.asarray(amplitudes, float).T                      # (norb, M)
     eps_bar = sigma_bar * np.sum(amp * inv2, axis=1)
     omega_bar = -sigma_bar * float(np.sum(amp * inv2))
-    f_pinv = pole_pseudoinverse(nu_points, poles,
-                                SOP_FIT_RCOND if rcond is None else rcond)
-    wc_bar = sigma_bar * (f_pinv.T @ (1.0 / den).T)            # (nfreq, norb)
+    support = support_of(poles)
+    if rcond is None or support.active is not None:
+        wc_bar = sigma_bar * support.transpose((1.0 / den).T, nu_points)
+    else:
+        wc_bar = sigma_bar * (pole_pseudoinverse(nu_points, poles, rcond).T
+                              @ (1.0 / den).T)                 # (nfreq, norb)
     return eps_bar, wc_bar, omega_bar
 
 
@@ -93,10 +97,10 @@ def subspace_residues_backward(amp_bar, poles, nu_points, pairs):
     """{(a, b): wc_ab_bar} for `subspace_residues`' pairs a <= b, each
     (nfreq, norb): the transpose of A = F^+ wc, an off-diagonal pair taking
     both of its symmetric elements."""
-    n_poles = len(poles)
-    pinv = pole_pseudoinverse(nu_points, poles)
+    support = support_of(poles)
+    n_poles = len(support)
     out = {}
     for a, b in pairs:
         g = amp_bar[:, a, b] if a == b else amp_bar[:, a, b] + amp_bar[:, b, a]
-        out[(a, b)] = pinv.T @ g.reshape(-1, n_poles).T
+        out[(a, b)] = support.transpose(g.reshape(-1, n_poles).T, nu_points)
     return out

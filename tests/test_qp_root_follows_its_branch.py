@@ -157,15 +157,18 @@ def test_the_root_kept_does_not_depend_on_where_it_was_followed_from():
 
 
 def test_a_branch_that_has_gone_is_picked_again_by_weight():
-    """A labelled pole that is no pole here (its weight zero, or merged
-    away) or labels out of order: the branch is gone, the largest weight is
-    kept again (followed False, flipped), and nothing is refused."""
+    """Labels whose poles' positions are out of order: the branch is gone,
+    the largest weight is kept again (followed False, flipped), and nothing
+    is refused. A labelled pole of zero weight is no pole of f but keeps its
+    position, and the bracket it bounds stands: the root between
+    -2 and 0.1 is followed."""
     num, pol = np.array([0.05, 0.0]), np.array([-2.0, 0.1])
     got = find_qp_root(PoleSum(num, pol, A, 1e-13), A, follow=(0.01, (0, 1)))
-    assert got.followed is False and got.flipped(1e-10)
-    assert (got.w, got.z) == got.largest
     ref = find_qp_root(PoleSum(num, pol, A, 1e-13), A)
-    assert got.w == ref.w
+    assert got.followed is True and -2.0 < got.w < 0.1 and got.w == ref.w
+    gone = find_qp_root(PoleSum(num, pol, A, 1e-13), A, follow=(0.01, (1, 0)))
+    assert gone.followed is False and gone.flipped(1e-10)
+    assert (gone.w, gone.z) == gone.largest and gone.w == ref.w
     swapped = find_qp_root(source('poles', 0.1), A, follow=(0.01, (1, 0)))
     assert swapped.followed is False
 

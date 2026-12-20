@@ -31,6 +31,7 @@ from pyscf import gto
 
 from src.Base.numerical_flags import collecting
 from src.Base.step_failed import convention_events_handled
+from src.Base.numerics.constants import QP_MODE_A_RESUMED, QP_OFFDIAGONAL_AT
 from src.Base.numerics.numerics import Numerics
 from src.environments.solvent_screening import SolventScreening
 from src.gradients.gwbse.conventions import ConventionsLost, FrozenConventions
@@ -50,12 +51,14 @@ REGION = (0.03, 0.1)
 SLOPE_TOL = 1e-6
 
 
-def chain(factory=rhf, switched=REGION, environment=False, scissor=None):
+def chain(factory=rhf, switched=REGION, environment=False, scissor=None,
+          hamiltonian=True, at=QP_OFFDIAGONAL_AT):
     warnings.simplefilter('ignore')
     mol = gto.M(atom=FORMALDEHYDE, basis=BASIS, verbose=0)
     numerics = Numerics()
     for field, value in (('qp.window', WINDOW), ('qp.residue_route', 'sop'),
-                         ('qp.hamiltonian', True), ('qp.switch', switched),
+                         ('qp.hamiltonian', hamiltonian), ('qp.switch', switched),
+                         ('qp.offdiagonal_at', at),
                          ('qp.scissor', scissor), ('bse.solver', 'dense')):
         numerics = with_setting(numerics, field, value)
     env = SolventScreening(mol, solvent='toluene') if environment else None
@@ -103,11 +106,25 @@ def test_a_unit_pair_switch_is_the_derivative_of_its_energies():
 
 
 def test_far_apart_the_surface_is_the_groups_alone():
-    grouped, far = chain(switched=None), chain(switched=FAR)
+    """A record resumed in mode A: past the region the switched pairs add
+    nothing to its groups."""
+    grouped = chain(switched=None, at=QP_MODE_A_RESUMED)
+    far = chain(switched=FAR, at=QP_MODE_A_RESUMED)
     assert coupling(far).switch is None
     assert far.excitation(far.mol0) == grouped.excitation(grouped.mol0)
     assert np.array_equal(far.excitation_gradient()[0],
                           grouped.excitation_gradient()[0])
+
+
+def test_far_apart_mode_b_is_the_diagonal_scheme():
+    """Mode B solves no groups: past the region nothing couples, and the
+    surface is the diagonal one."""
+    diagonal = chain(switched=None, hamiltonian=False)
+    far = chain(switched=FAR)
+    assert far.excitation(far.mol0) == pytest.approx(
+        diagonal.excitation(diagonal.mol0), abs=1e-10)
+    np.testing.assert_allclose(far.excitation_gradient()[0],
+                               diagonal.excitation_gradient()[0], atol=1e-9)
 
 
 @pytest.mark.parametrize('factory, environment', [

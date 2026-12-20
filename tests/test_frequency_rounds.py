@@ -16,6 +16,12 @@ Water/cc-pVDZ Hartree-Fock, 8 tau points, 24 frequencies, naux 84, at 1, 2,
     serial bits on every rank;
   * planted, a frequency skipped, a frequency factorized twice, or a round's
     rows sent to the wrong owner each fails the gate.
+
+The serial run and the simulated ranks place the SOP poles at one BLAS
+thread (`threads_helper.one_blas_thread`): the simulated ranks are threads,
+where `blas_single_threaded` does not hold the pool, and the relocation moves
+with the thread count (2 threads: QP energies 7.9e-6 Ha off serial). A real
+MPI rank is a main thread and fits at one thread, as serial does.
 """
 import os
 import sys
@@ -41,6 +47,7 @@ from src.SingleReference.GW.real_screening import ResidueRefused
 from src.Solvers.qp_equation import QPRootNotConverged
 from tests.isdf_test_grid import g1
 from tests.molecules import WATER
+from tests.threads_helper import one_blas_thread
 
 NTAU, NFREQ = 8, 24
 SIZES = [1, 2, 3, 5, 8]
@@ -141,9 +148,10 @@ def qp_outputs(w, tile, comm=None, forward=False):
 def moved(w, tile, size, forward=False):
     """(name, rank) of every output a rank holds that is not serial's bits,
     and whether the ranks hold every output serial does between them."""
-    serial = qp_outputs(w, tile, forward=forward)
-    ranks = run_simulated(lambda comm: qp_outputs(w, tile, comm,
-                                                  forward=forward), size)
+    with one_blas_thread():
+        serial = qp_outputs(w, tile, forward=forward)
+        ranks = run_simulated(lambda comm: qp_outputs(w, tile, comm,
+                                                      forward=forward), size)
     out = [(name, rank) for rank, got in enumerate(ranks)
            for name, a in got.items() if a.tobytes() != serial[name].tobytes()]
     held = sorted(set(name for got in ranks for name in got))

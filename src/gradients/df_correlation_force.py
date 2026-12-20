@@ -42,6 +42,7 @@ import numpy as np
 import scipy.linalg
 from pyscf import df as pyscf_df
 
+from src.Base.pyscf.cphf import kernel_on_device
 from src.Base.pyscf.pyscf_interface import auxmol_of, response_kernel
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.common.df_amplitudes import (PAIR, amplitude_fock,
@@ -170,10 +171,13 @@ def relax_gradient(mf, mol, YG, gamma0, nf, numerics, flags=None):
     free = np.zeros((nmo, nmo), bool)
     free[:nocc, nocc:] = True
     free[:nf, nf:nocc] = True
-    # the stationary gradient in one build of the whole relaxed density
-    return close_lagrangian(lambda L: rotation_gradient(C, fock, L, nocc, kernel),
-                            Y_of(gamma0), eps, gamma0, numerics=numerics, free=free,
-                            flags=flags, total=lambda L: Y_of(gamma0 + L))
+    # the stationary gradient in one build of the whole relaxed density; on
+    # layout.device 'gpu' every build of the kernel runs on the device
+    with kernel_on_device(kernel, numerics):
+        return close_lagrangian(lambda L: rotation_gradient(C, fock, L, nocc, kernel),
+                                Y_of(gamma0), eps, gamma0, numerics=numerics,
+                                free=free, flags=flags,
+                                total=lambda L: Y_of(gamma0 + L))
 
 
 def correlation_force(mol, mf, ri, gamma0, Gam, nf, Y_extra=None, numerics=None,

@@ -33,67 +33,35 @@ from src.Base.orbital_spaces import (get_occ_virt_indices,
 from src.SingleReference.LinearResponse.space_time import (
     FrequencyBlock, ProjRows, TiledFactors, dyson_screening, grid_tile_rows,
     layout_tile_gb,
-    owned_frequency_blocks, polarizability_projected_sweep,
-    polarizability_projected_tau, split_branches, sweep_waves,
-    three_index_slice, wave_items)
+    owned_frequency_blocks, polarizability_projected_tau, split_branches)
 from src.Base.factorization.factor_storage import is_sliced, on_layout
 
 
-class SigmaPairs:
-    """The (P block, Q block) pairs of the self-energy sweep over the
-    interpolation points and what they contract: X_o, X_v and the states'
-    columns X_s of the MO collocation X_ao C, and D. The blocks are the AO
-    build's (`sigma_blocks`) and the far-field screen (coords, screen_r_cut)
-    drops the same pairs, the points Morton-ordered first. X_ao is read once
-    here and not kept.
-    """
+#: The rule's record (`counting_sigma_builds`): None outside a count, else a
+#: list of (route, tau index) of every self-energy build, one per tau point
+#: of an evaluation (space-time GW: one self-energy build, every MO element
+#: from it).
+_SIGMA_BUILDS = None
 
-    def __init__(self, X_ao, D, mo_coeff, eps, nocc, states, mu,
-                 block_memory_gb=ISDF_TILE_GB, coords=None, screen_r_cut=None):
-        occ, virt = get_occ_virt_indices(eps, nocc)
-        blocks = sigma_blocks(X_ao.shape[0], D.shape[1], block_memory_gb)
-        X_ao, D, far = spatially_ordered(X_ao, D, coords, blocks, screen_r_cut)
-        X_mo = X_ao @ mo_coeff
-        del X_ao
-        # the branches, and the whole diagonal's states, are column ranges of
-        # the one MO collocation: views, so a rank holds it once
-        self.X_o, self.X_v = X_mo[:, :len(occ)], X_mo[:, len(occ):]
-        states = np.atleast_1d(states)
-        self.X_s = (X_mo if np.array_equal(states, np.arange(X_mo.shape[1]))
-                    else np.ascontiguousarray(X_mo[:, states]))
-        self.D, self.blocks = D, blocks
-        self.e_o, self.e_v = eps[occ] - mu, eps[virt] - mu
-        self.pairs = [(ip, iq) for ip in range(len(blocks))
-                      for iq in range(len(blocks))
-                      if far is None or not far[ip, iq]]
 
-    def add(self, out, Wk, tau, js):
-        """out[0] += Sigma^<_pp(tau) and out[1] += Sigma^>_pp(tau) of the
-        pairs `js`, one after another in that order:
+def counting_sigma_builds():
+    """Start recording the self-energy builds (`_record_sigma_build`) and
+    return the list they go into; `stop_counting_sigma_builds` ends it. The
+    space-time GW rule: each tau point's self-energy is built once per
+    evaluation, on one rank, and every MO element read from that build."""
+    global _SIGMA_BUILDS
+    _SIGMA_BUILDS = []
+    return _SIGMA_BUILDS
 
-            Sigma^{<,>}_pp += sum_{P in p, Q in q} X_s[P,p] (Zt*G)_PQ X_s[Q,p]
 
-        with Zt = D_p Wk D_q^T; D_p Wk is formed once per run of one P block.
-        """
-        eo_t, ev_t = np.exp(self.e_o * tau), np.exp(-self.e_v * tau)
-        X_o, X_v, X_s, D = self.X_o, self.X_v, self.X_s, self.D
-        last = None
-        for j in js:
-            ip, iq = self.pairs[j]
-            (p0, p1), (q0, q1) = self.blocks[ip], self.blocks[iq]
-            if ip != last:
-                DW = D[p0:p1] @ Wk
-                Xo_p, Xv_p = X_o[p0:p1] * eo_t, X_v[p0:p1] * ev_t
-                last = ip
-            Zt = DW @ D[q0:q1].T
-            G = Xo_p @ X_o[q0:q1].T
-            G *= Zt                                  # in place; Zt reused
-            out[0] += np.einsum('Pp,Pp->p', X_s[p0:p1], G @ X_s[q0:q1])
-            G = Xv_p @ X_v[q0:q1].T
-            G *= Zt
-            out[1] -= np.einsum('Pp,Pp->p', X_s[p0:p1], G @ X_s[q0:q1])
-            del Zt, G
+def stop_counting_sigma_builds():
+    global _SIGMA_BUILDS
+    _SIGMA_BUILDS = None
 
+
+def _record_sigma_build(route, k):
+    if _SIGMA_BUILDS is not None:
+        _SIGMA_BUILDS.append((route, int(k)))
 
 def screening_frequency_grid(ntau, eps, nocc, mu=None):
     """(points, weights): the minimax frequencies W(i.omega) is sampled on.
@@ -499,6 +467,7 @@ def self_energy_matrix_imaginary_time(X_ao, D, W_omega, mo_coeff, eps, nocc,
 
     which = range(ntau) if tau_indices is None else np.atleast_1d(tau_indices)
     for k in which:
+        _record_sigma_build('ao', k)
         tau = tau_points[k]
         Wk = Wt_tau[k]
         Xo_t = X_o * np.exp(e_o * tau)
@@ -533,51 +502,6 @@ def self_energy_matrix_imaginary_time(X_ao, D, W_omega, mo_coeff, eps, nocc,
             out.imag[w] += S[w, k] * odd_k
     out *= -0.5
     return out
-
-
-def self_energy_diagonal_rows(pairs, Wt, eps, nocc, tau_points, omega_out,
-                              mu=None, ranges=None):
-    """Sigma^c_pp(i.omega_out) for the states of `pairs` (`SigmaPairs`),
-    (nstates, nfreq), whole on every rank, from Wt(i.tau) held by auxiliary
-    rows (`ProjRows` over the ranks).
-
-    `self_energy_matrix_imaginary_time`'s sweep with the (tau point, block
-    pair) items split over the ranks in `sweep_waves` windows instead of the
-    tau points alone, so it divides past ntau ranks: a rank gathers the at
-    most two Wt(tau) slices its items read and adds each pair's branch sums
-    straight to the diagonal (`SigmaPairs.add`), so neither the (nao, M)
-    accumulators of the AO build nor the (nfreq, nao, nao) AO matrix is
-    formed. The branch sums, (2, ntau, nstates), are the one reduction -- a
-    sum re-associated over the ranks' items -- and the tau -> omega transform
-    follows on every rank.
-    """
-    occ, virt = get_occ_virt_indices(eps, nocc)
-    if mu is None:
-        mu = particle_hole_window(eps, nocc)[2]
-    _, rS = ranges or sigma_fit_ranges(eps, nocc, mu=mu)
-    C, _ = minimax_transform_weights(COSINE_TW, tau_points, omega_out, *rS,
-                                     warn=False)
-    S, _ = minimax_transform_weights(SINE_TW, tau_points, omega_out, *rS,
-                                     warn=False)
-    sig_l, sig_g = self_energy_branch_sums(pairs, Wt, tau_points)
-    return -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))
-
-
-def self_energy_branch_sums(pairs, Wt, tau_points):
-    """(Sigma^<_pp(tau), Sigma^>_pp(tau)), (2, ntau, nstates), whole on every
-    rank: the (tau point, block pair) items in `sweep_waves` windows, each
-    rank's items added in their order and the ranks' partials reduced."""
-    size, rank = Wt.size_rank()
-    ntau = len(tau_points)
-    sig = np.zeros((2, ntau, pairs.X_s.shape[1]))    # lesser, greater branch
-    for k0, k1 in sweep_waves(ntau, size):
-        mine = wave_items(k0, k1, len(pairs.pairs), rank, size)
-        need = sorted({k for k, _ in mine})
-        slabs = {k: slab.copy() for k, slab in Wt.gather_slices(need)}
-        for k in need:
-            pairs.add(sig[:, k], slabs.pop(k), tau_points[k],
-                      [j for kk, j in mine if kk == k])
-    return reduce_sum(sig, Wt.comm)
 
 
 def sigma_factor_tiles(X_ao, D, mo_coeff, eps, nocc, mu=None, comm=None,
@@ -645,13 +569,11 @@ def sigma_factor_tiles(X_ao, D, mo_coeff, eps, nocc, mu=None, comm=None,
                          eps[occ] - mu, eps[virt] - mu), far)
 
 
-def self_energy_diagonal_tiles(tiled, Wt, eps, nocc, states, tau_points,
-                               omega_out, mu=None, ranges=None, far=None):
+def self_energy_diagonal_mo(tiled, Wt, eps, nocc, states, tau_points,
+                            omega_out, mu=None, ranges=None, far=None):
     """Sigma^c_pp(i.omega_out) for `states`, (nstates, nfreq), whole on
-    every rank, from the self-energy's grid tiles (`sigma_factor_tiles`) and
-    Wt(i.tau) held by auxiliary rows (`ProjRows` over the ranks):
-    `self_energy_diagonal_rows` with no rank holding the collocation or D
-    whole (`self_energy_branch_sums_tiles`)."""
+    every rank: the diagonal of the one self-energy build per tau point
+    (`self_energy_mo_tiles`), folded from the tau points onto omega_out."""
     if mu is None:
         mu = particle_hole_window(eps, nocc)[2]
     _, rS = ranges or sigma_fit_ranges(eps, nocc, mu=mu)
@@ -659,80 +581,89 @@ def self_energy_diagonal_tiles(tiled, Wt, eps, nocc, states, tau_points,
                                      warn=False)
     S, _ = minimax_transform_weights(SINE_TW, tau_points, omega_out, *rS,
                                      warn=False)
-    sig_l, sig_g = self_energy_branch_sums_tiles(tiled, Wt, states, tau_points,
-                                                 far)
+    states = np.atleast_1d(states)
+
+    def diagonal(s_l, s_g):
+        return np.stack([np.diagonal(s_l)[states], np.diagonal(s_g)[states]])
+    sig = np.stack(self_energy_mo_tiles(tiled, Wt, tau_points, diagonal, far),
+                   axis=1)                       # (2, ntau, nstates)
+    sig_l, sig_g = sig[0], sig[1]
     return -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))
 
 
-def self_energy_branch_sums_tiles(tiled, Wt, states, tau_points, far=None):
-    """(Sigma^<_pp(tau), Sigma^>_pp(tau)), (2, ntau, nstates), whole on every
-    rank, the same bits at every rank count.
+def self_energy_mo_tiles(tiled, Wt, tau_points, take, far=None):
+    """[take(Sigma^<(tau), Sigma^>(tau)) for each tau point], on every rank:
+    the ONE self-energy build per tau point of a space-time GW evaluation,
+    every matrix element a caller needs taken from it.
 
-    The (tau point, p tile) items go over the ranks in `sweep_waves` windows
-    (`wave_items`); a rank gathers the at most two Wt(tau) slices its items
-    read, and each item runs against every q tile in order
-    (`GridTileRows.sweep`), the pair's branch sums
+        Sigma^{<,>}(tau) = X^T (Zt * G^{<,>}(tau)) X,   Zt = (D Wt) D^T,
 
-        Sigma^{<,>}_pp += sum_{P in p, Q in q} X_s[P,p] (Zt*G)_PQ X_s[Q,p],
-        Zt = (D_p Wt) D_q^T,
-
-    added onto the item's own zeros, the pairs `far` marks skipped. Every
-    item's (2, nstates) sum is gathered and the items are added in (tau, p)
-    order onto zeros, so the result is the same at any rank count, one rank
-    included."""
+    (nmo, nmo) in the MO collocation X = X_ao C of the tiles
+    (`sigma_factor_tiles`), which is C^T Sigma_AO C: the AO self-energy and
+    its MO transform in one, with nothing per state. Each tau point is built
+    whole on one rank (tau k on rank k % size, in rounds of `size`): its p
+    tiles in order, each against every q tile streamed past
+    (`GridTileRows.sweep`), Y_p = sum_q (Zt * G)_pq X_q, then
+    Sigma += X_p^T Y_p, p ascending, all of it GEMMs on the tiles' rows. So
+    a tau point's matrix is the same bits at every rank count, one rank
+    included, and the (tau, elements) the owners take are gathered in tau
+    order. A rank holds its tiles, the passing q tile and two (nmo, nmo)
+    accumulators; Wt(tau) is gathered whole on its owner alone. far: the
+    (p, q) tile pairs the far-field screen drops."""
     size, rank = Wt.size_rank()
     comm = Wt.comm
     F, no, nmo = tiled.tiles, tiled.nocc, tiled.nmo
     naux = tiled.naux
     tau_points = np.asarray(tau_points, float)
     ntau, nt = len(tau_points), len(F.bounds)
-    states = np.atleast_1d(states)
-    if states.size and np.array_equal(states, np.arange(states[0],
-                                                        states[-1] + 1)):
-        cols = slice(int(states[0]), int(states[-1]) + 1)
-    else:
-        cols = states
-    ns = len(states)
-    partials = []
-    for k0, k1 in sweep_waves(ntau, size):
-        mine = wave_items(k0, k1, nt, rank, size)
-        need = sorted({k for k, _ in mine})
-        slabs = {k: slab.copy() for k, slab in Wt.gather_slices(need)}
+    mine = []
+    for k0 in range(0, ntau, size):
+        k = k0 + rank
+        own = k < ntau
+        slabs = {kk: slab.copy() for kk, slab in
+                 Wt.gather_slices([k] if own else [])}
+        acc = ([np.zeros((nmo, nmo)), np.zeros((nmo, nmo))] if own
+               else None)
 
-        def start(k, p, rows):
-            tau = tau_points[k]
-            return [p, rows[:, nmo:] @ slabs[k],
-                    rows[:, :no] * np.exp(tiled.e_o * tau),
-                    rows[:, no:nmo] * np.exp(-tiled.e_v * tau),
-                    np.ascontiguousarray(rows[:, :nmo][:, cols]),
-                    np.zeros((2, ns))]
+        def start(kk, p, rows):
+            tau = tau_points[kk]
+            x = rows[:, :nmo]
+            return [p, rows[:, nmo:] @ slabs[kk],
+                    x[:, :no] * np.exp(tiled.e_o * tau),
+                    x[:, no:] * np.exp(-tiled.e_v * tau),
+                    np.zeros((rows.shape[0], nmo)),
+                    np.zeros((rows.shape[0], nmo))]
 
         def step(state, q, rows):
-            p, DW, xo, xv, xs, out = state
+            p, DW, xo, xv, y_l, y_g = state
             if far is not None and far[p, q]:
                 return
             Zt = DW @ rows[:, nmo:].T
-            Xs_q = rows[:, :nmo][:, cols]
-            G = xo @ rows[:, :no].T
+            x_q = rows[:, :nmo]
+            G = xo @ x_q[:, :no].T
             G *= Zt
-            out[0] += np.einsum('Pp,Pp->p', xs, G @ Xs_q)
-            G = xv @ rows[:, no:nmo].T
+            y_l += G @ x_q
+            G = xv @ x_q[:, no:].T
             G *= Zt
-            out[1] -= np.einsum('Pp,Pp->p', xs, G @ Xs_q)
+            y_g -= G @ x_q
 
-        def finish(k, p, rows, state):
-            partials.append(((k, p), state[5]))
+        def finish(kk, p, rows, state):
+            x = rows[:, :nmo]
+            acc[0] += x.T @ state[4]
+            acc[1] += x.T @ state[5]
 
-        F.sweep(mine, start, step, finish,
+        F.sweep([(k, p) for p in range(nt)] if own else [], start, step,
+                finish,
                 lambda p: (F.bounds[p][1] - F.bounds[p][0]) * 8
-                * (naux + nmo + ns + F.rows.shape[1]))
-        del slabs
-    every = (partials if comm is None
-             else [pair for part in comm.allgather(partials) for pair in part])
-    sig = np.zeros((2, ntau, ns))
-    for (k, _), v in sorted(every, key=lambda pair: pair[0]):
-        sig[:, k] += v
-    return sig[0], sig[1]
+                * (naux + 3 * nmo + F.rows.shape[1]))
+        if own:
+            _record_sigma_build('tiles', k)
+            mine.append((k, take(acc[0], acc[1])))
+        del slabs, acc
+    every = (mine if comm is None
+             else [pair for part in comm.allgather(mine) for pair in part])
+    got = dict(every)
+    return [got[k] for k in range(ntau)]
 
 
 def sigma_ao_to_mo_diagonal(sigma_ao, mo_coeff, states=None):
@@ -786,158 +717,17 @@ def screened_interaction_tau(proj_tau, grid, Ctw, tile_gb=ISDF_TILE_GB,
     return Wt_tau
 
 
-def _screened_sweep(X, D, eps, nocc, grid, states, transforms, mu, memory,
-                    comm, label, audited):
-    """What `selfenergy_block` and `selfenergy_diag` share before their
-    self-energy sums: the branches, the tau split over the ranks, proj(tau)
-    (reduced), Wt(tau) and the states' slices B_p. `memory` is the caller's
-    tile budget in GB; `audited` is the inputs an audited run digests under
-    `label`.
-
-    Returns (comm, nranks, tau_mine, e_o, e_v, occ, virt, proj_tau, Wt_tau,
-    states, Bs)."""
-    Ctw = transforms[0]
-    _, _, e_o, e_v, _, occ, virt = split_branches(X, eps, nocc, mu)
-    comm = current_comm() if comm is None else comm
-    rank, nranks = ((comm.Get_rank(), comm.Get_size()) if comm is not None
-                    else (0, 1))
-    if nranks > 1:
-        agreement(audited, comm, audit_only=True, label=f'{label} inputs')
-    tau_mine = partition(grid.ntau, rank, nranks) if nranks > 1 else None
-    proj_tau = polarizability_projected_sweep(X, D, eps, nocc, grid.tau_points,
-                                              mu=mu, tau_indices=tau_mine,
-                                              tile_memory_gb=memory)
-    if nranks > 1:
-        reduce_sum(proj_tau, comm)            # the others' slots are zero
-    Wt_tau = screened_interaction_tau(proj_tau, grid, Ctw, tile_gb=memory,
-                                      comm=comm)
-    states = np.atleast_1d(states)
-    Bs = np.stack([three_index_slice(X, D, int(s), tile_gb=memory)
-                   for s in states])                        # (nstates, naux, norb)
-    return (comm, nranks, tau_mine, e_o, e_v, occ, virt, proj_tau, Wt_tau,
-            states, Bs)
-
-
-def selfenergy_block(X, D, eps, nocc, grid, states, transforms, mu,
-                     intermediate=None, tile_gb=ISDF_TILE_GB, comm=None):
-    """Sigma^c_pq(i.omega_out) for p, q in `states`: the self-energy matrix on a
-    block, (nfreq_out, nstates, nstates), by the space-time route.
-
-    `selfenergy_diag`'s construction with both bra and ket free,
-
-        Sigma^<_pq(tau) = sum_i e^{e_i tau} B_p[:,i]^T Wt(tau) B_q[:,i],
-        Sigma^>_pq(tau) = -sum_a e^{-e_a tau} B_p[:,a]^T Wt(tau) B_q[:,a],
-
-    one (naux, norb) GEMM per tau and bra state. `intermediate` restricts the
-    summed index i, a to a set of orbitals: with the environment orbitals of an
-    active window it is Sigma_c^{G^E W}, the embedding self-energy in which the
-    intermediate state lies outside the window and the screening is the full
-    system's (Sheng et al., JCTC 18, 3512 (2022)). Real orbitals make
-    Sigma_pq(tau) real, so every element obeys Sigma(z*) = Sigma(z)* and is
-    continued like a diagonal one.
-
-    Returns (Sigma, cache) as `selfenergy_diag` does; the cache holds proj(tau),
-    Wt(tau) and the state slices B_p, which is what the reverse pass
-    (`gradients.rpa.space_time_adjoint.selfenergy_block_backward`) reads.
-
-    comm: an MPI communicator (or `simulated_world` rank) whose ranks all call
-    this in lockstep. Three sweeps, each on the axis that carries its own
-    O(N^3) work: the M^2 polarizability sweep over tau (one reduction of
-    proj(tau), ntau x naux^2, over disjoint slots and so bitwise), the Dyson
-    inversions over frequency inside `screened_interaction_tau` (one reduction
-    of Wt(tau), ntau x naux^2), and the naux^2 norb self-energy GEMMs over tau
-    again (one reduction of Sigma^< and Sigma^> together, ntau x nstates^2).
-    The cache leaves reduced, so every rank reverses through the same tape.
-    None is `current_comm()`; the inputs are identical by construction and an
-    audited run compares their digests and the outputs' (`mpi_grid.agreement`).
-    """
-    C, S = transforms[1:]
-    (comm, nranks, tau_mine, e_o, e_v, occ, virt, proj_tau, Wt_tau, states,
-     Bs) = _screened_sweep(X, D, eps, nocc, grid, states, transforms, mu,
-                           tile_gb, comm, 'selfenergy_block',
-                           (X, D, eps, transforms, states, intermediate))
-    n_s = len(states)
-    keep = np.ones(len(eps), bool)
-    if intermediate is not None:
-        keep[:] = False
-        keep[np.atleast_1d(intermediate)] = True
-    w_occ = np.where(keep[occ], 1.0, 0.0)
-    w_virt = np.where(keep[virt], 1.0, 0.0)
-    ntau = len(grid.tau_points)
-    sig_l = np.zeros((ntau, n_s, n_s))
-    sig_g = np.zeros((ntau, n_s, n_s))
-    for k in (range(ntau) if tau_mine is None else tau_mine):
-        tau = grid.tau_points[k]
-        w, u = np.exp(e_o * tau) * w_occ, np.exp(-e_v * tau) * w_virt
-        for s in range(n_s):
-            Y = Wt_tau[k] @ Bs[s]                            # (naux, norb)
-            for t in range(n_s):
-                bYb = np.einsum('Pq,Pq->q', Bs[t], Y)
-                sig_l[k, t, s] = bYb[occ] @ w
-                sig_g[k, t, s] = -(bYb[virt] @ u)
-    if nranks > 1:
-        sig_l, sig_g = reduce_sum(np.stack([sig_l, sig_g]), comm)
-    sigma = -0.5 * (np.tensordot(C, sig_g + sig_l, axes=(1, 0))
-                    + 1j * np.tensordot(S, sig_g - sig_l, axes=(1, 0)))
-    if nranks > 1:
-        agreement((sigma, Bs), comm, audit_only=True,
-                  label='selfenergy_block outputs')
-    return sigma, (proj_tau, Wt_tau, Bs)
-
-
-def selfenergy_diag(X, D, eps, nocc, grid, states, transforms, mu,
-                    tile_gb=ISDF_TILE_GB, comm=None):
-    """Sigma^c_pp(i.omega_out) by the space-time route, and the tape it needs.
-
-    The diagonal of `self_energy_matrix_imaginary_time`, built in the
-    auxiliary basis: W - I is folded into Wt(tau) one frequency block at a
-    time, then per tau and state one (naux, norb) GEMM. Returns (Sigma,
-    cache); the cache holds proj(tau), Wt(tau) and the state slices B_p --
-    (naux, naux) and (naux, norb) objects only.
-
-    comm: `selfenergy_block`'s three splits with one index of Sigma fixed --
-    tau for the polarizability sweep and for the self-energy GEMMs, frequency
-    for the Dyson inversions; the reductions are proj(tau), Wt(tau) and the
-    two branch sums. None is `current_comm()`; an audited run compares the
-    digests of the inputs and outputs, as `selfenergy_block` does.
-    """
-    C, S = transforms[1:]
-    (comm, nranks, tau_mine, e_o, e_v, occ, virt, proj_tau, Wt_tau, states,
-     Bs) = _screened_sweep(X, D, eps, nocc, grid, states, transforms, mu,
-                           tile_gb, comm, 'selfenergy_diag',
-                           (X, D, eps, transforms, states))
-    ntau = len(grid.tau_points)
-    sig_l = np.zeros((ntau, len(states)))
-    sig_g = np.zeros((ntau, len(states)))
-    for k in (range(ntau) if tau_mine is None else tau_mine):
-        tau = grid.tau_points[k]
-        w, u = np.exp(e_o * tau), np.exp(-e_v * tau)
-        for s in range(len(states)):
-            bYb = np.einsum('Pq,Pq->q', Bs[s], Wt_tau[k] @ Bs[s])
-            sig_l[k, s] = bYb[occ] @ w
-            sig_g[k, s] = -(bYb[virt] @ u)
-    if nranks > 1:
-        sig_l, sig_g = reduce_sum(np.stack([sig_l, sig_g]), comm)
-    sigma = -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))
-    if nranks > 1:
-        agreement((sigma, Bs), comm, audit_only=True,
-                  label='selfenergy_diag outputs')
-    return sigma, (proj_tau, Wt_tau, Bs)
-
-
-def self_energy_diagonal_density_fitted(B, W_omega, eps, nocc, tau_points,
-                                        omega_in, omega_out, states, mu=None,
-                                        ranges=None):
+def self_energy_density_fitted(B, W_omega, eps, nocc, tau_points, omega_in,
+                              omega_out, states, mu=None, ranges=None):
     """Sigma^c_pp(i.omega_out) on the density-fitted factor B (naux, nmo,
     nmo), (nstates, nfreq): `self_energy_matrix_imaginary_time`'s
     quadrature -- W - I carried to the time grid by the same cosine
     transform, Sigma^<,> per tau and folded back by the same cosine and sine
-    transforms -- with the pair densities read off B,
-
-        Sigma^<_pp(tau) =  sum_i e^{(e_i - mu) tau} B_p[:,i]^T Wt(tau) B_p[:,i]
-        Sigma^>_pp(tau) = -sum_a e^{-(e_a - mu) tau} B_p[:,a]^T Wt(tau) B_p[:,a]
-
-    (B_p = B[:, p, :]), the diagonal the separable factors give on the grid."""
+    transforms -- with ONE self-energy build per tau point, the whole MO
+    matrix from the pair densities,
+        Sigma^<_pq(tau) =  sum_i e^{(e_i - mu) tau} B[:,p,i]^T Wt(tau) B[:,q,i]
+        Sigma^>_pq(tau) = -sum_a e^{-(e_a - mu) tau} B[:,p,a]^T Wt(tau) B[:,q,a]
+    as GEMMs, and the states' diagonal read from it."""
     occ, virt = get_occ_virt_indices(eps, nocc)
     if mu is None:
         mu = particle_hole_window(eps, nocc)[2]
@@ -951,15 +741,25 @@ def self_energy_diagonal_density_fitted(B, W_omega, eps, nocc, tau_points,
                                      warn=False)
     e_o, e_v = eps[occ] - mu, eps[virt] - mu
     states = np.atleast_1d(states)
+    naux, nmo = B.shape[0], B.shape[1]
     ntau = len(tau_points)
     sig_l = np.zeros((ntau, len(states)))
     sig_g = np.zeros((ntau, len(states)))
+    # [p, (P, m)] and [(P, m), q] views of B for each branch's orbitals m
+    branches = []
+    for m, sign in ((occ, 1.0), (virt, -1.0)):
+        Bm = np.ascontiguousarray(B[:, :, m])                 # (P, p, m)
+        branches.append((m, sign, Bm,
+                         np.ascontiguousarray(Bm.transpose(1, 0, 2))
+                         .reshape(nmo, naux * len(m))))
     for k in range(ntau):
+        _record_sigma_build('df', k)
         tau = tau_points[k]
-        w, u = np.exp(e_o * tau), np.exp(-e_v * tau)
-        for s, p in enumerate(states):
-            Bp = B[:, int(p), :]
-            bYb = np.einsum('Pq,Pq->q', Bp, Wt_tau[k] @ Bp)
-            sig_l[k, s] = bYb[occ] @ w
-            sig_g[k, s] = -(bYb[virt] @ u)
+        for (m, sign, Bm, Bm_p), e, out in zip(
+                branches, (np.exp(e_o * tau), np.exp(-e_v * tau)),
+                (sig_l, sig_g)):
+            WB = (Wt_tau[k] @ Bm.reshape(naux, -1)).reshape(Bm.shape)
+            WB *= e[None, None, :]
+            sigma = Bm_p @ WB.transpose(0, 2, 1).reshape(naux * len(m), nmo)
+            out[k] = sign * np.diagonal(sigma)[states]
     return -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))

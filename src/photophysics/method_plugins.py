@@ -1,5 +1,4 @@
-"""The method plug-ins of the stage driver (`method_stages`): ADC(2) here;
-another method adds its own class beside it, nothing else.
+"""The method plug-ins of the stage driver (`method_stages`): ADC(2) and CC2.
 
 ADC2Plugin: the folded DF-ADC(2) of `gradients.adc` on a density-fitted RHF,
 E_0 = E_HF + E_MP2. The walks run on `MP2State` (S0) and `ADC2State` (S1, T1:
@@ -10,6 +9,10 @@ densities on the run's declared operator, the transition dipoles, the
 second-order spin-vibronic derivative of <S1|H_SO|T1> and d(S0,S1)).
 SCS-ADC(2) is refused: it has no spin-orbit couplings (`SCS_SOC_REFUSAL`),
 so no rate table; its energies and geometries run through `solvated`.
+
+CC2Plugin: RI-CC2 (`gradients.cc2`) on a density-fitted RHF, E_0 = E_CC2 (never E_MP2). The walks run on
+`CC2State` (S0) and `CC2ExcitedState` (S1, T1), every evaluation is `cc2_minimum.from_cc2_spectrum` with derivatives
+(the CC2 spin-orbit table, dipoles, the HT derivative and both directed d(S0,S1)). No spin scaling.
 """
 import numpy as np
 from pyscf import scf
@@ -129,3 +132,73 @@ class ADC2Plugin(MethodPlugin):
                  for s in ('singlet', 'triplet')
                  for i, w in enumerate(spec.omega[s][:n_states])}
         return fields, provenance, omega
+
+
+class CC2Plugin(ADC2Plugin):
+    """RI-CC2 (module docstring); the options and the mean field are ADC2Plugin's, spin_scaling refused."""
+    name = 'cc2'
+    #: CC2State answers no loop response: the noneq walks are ADC(2)'s (MP2State) only
+    noneq_walks = False
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        # {n_states: the plug-in's numerics with that cc2_nroots}, each derived once
+        self._root_numerics = {}
+
+    def root_numerics(self, n_states=None):
+        """The Numerics of the CC2 models that solve n_states roots of a spin (Numerics.cc3.cc2_nroots): the
+        plug-in's own where it already says so (or n_states is None), else derived from it once per count and
+        reused at every geometry."""
+        if n_states is None or self.numerics.cc3.cc2_nroots == n_states:
+            return self.numerics
+        if n_states not in self._root_numerics:
+            self._root_numerics[n_states] = self.numerics.derive('the stage driver asks for this many CC2 roots',
+                                                                 cc3={'cc2_nroots': n_states})
+        return self._root_numerics[n_states]
+
+    def loop_numerics(self, n_states):
+        """The solvent loop's Numerics (`MethodPlugin.loop_numerics`): the root count's, which the S0 and
+        excited models of `make_state(kind, n_states)` both hold."""
+        return self.root_numerics(n_states)
+
+    def cc2(self, mol, n_states=None):
+        """The CC2State at mol; n_states: the CC2 roots its excited state models solve (`root_numerics`)."""
+        from src.gradients.cc2.cc2_state_model import CC2State
+        return CC2State(HFState(mol, self.make_scf), self.frozen, self.auxbasis, force_route='dense',
+                        numerics=self.root_numerics(n_states))
+
+    def make_state(self, kind, n_states, root=0):
+        """build(mol, field) of the CC2 state model: S0, or root `root` (zero-based) of the spin `kind`."""
+        from src.gradients.cc2.cc2_state_model import CC2ExcitedState
+
+        def build(mol, field):
+            if kind == 'S0':
+                # the run's root count, so S0 holds the one Numerics its solvent loop is handed (loop_numerics)
+                return self.cc2(mol, n_states)
+            return CC2ExcitedState(self.cc2(mol, n_states), kind, root, None, follow=self.track)
+        return build
+
+    def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas',
+                derivatives=True):
+        """The CC2 StateMinimum at mol; with a field (a ContinuumField) and its charges, evaluated in the frozen
+        reaction field (h, e) = field.operator(charges) (the ss arm: CC2 has no LR term yet, so a solvent arm
+        'ss+lr' is refused)."""
+        from src.gradients.cc2.cc2_spectrum import cc2_spectrum
+        from src.photophysics.cc2_minimum import from_cc2_spectrum
+        if getattr(self, 'solvent_arm', 'ss') != 'ss':
+            raise ValueError(f"CC2 solvent_arm={self.solvent_arm!r}: CC2 has the ss arm only (no LR term of its "
+                             "transition densities in the loop yet)")
+        h = e = None
+        if field is not None:
+            h, e = field.operator(charges)
+        spec = cc2_spectrum(self.cc2(mol), n_states, h=h, e=0.0 if e is None else e)
+        return from_cc2_spectrum(spec, where, n_states, solvation=solvation, derivatives=derivatives,
+                                 numerics=self.numerics)
+
+    def soc_derivatives(self, mol, n_states, emitter='S1', reservoir='T1'):
+        raise ValueError('the CC2 plug-in records its spin-orbit derivatives in the minimum (derivatives=True) '
+                         'and has no separate redo of them: the ADC(2) redo is not a CC2 quantity')
+
+    def vib_point(self, mol, n_states):
+        raise ValueError('the UISC vib stage has no CC2 route: its singles and spin-orbit inputs are ADC(2)\'s '
+                         '(ADC2Plugin.vib_point); CC2 would need its own, not built')

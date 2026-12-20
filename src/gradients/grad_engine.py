@@ -39,6 +39,8 @@ from src.gradients.df_assembly import df_densities, two_electron_skeleton_df
 from src.gradients.mean_field_response import fock_partial_Y, fock_partial_skeleton
 from src.gradients.multipliers import (close_lagrangian, lagrangian_skeleton,
                                        solve_orbital_multipliers)
+from src.gradients.ov_gamma import (OVGamma4, df_densities_thin, orbital_y_df,
+                                    three_index)
 from src.Base.factorization.shell_runs import shell_runs
 
 
@@ -190,10 +192,21 @@ def kohn_sham_correlation_gradients(mol, mf, target_list, eri_mo, auxmol=None,
     C = mf.mo_coeff
     nocc = mol.nelectron // 2
     h_mo = C.T @ mf.get_hcore() @ C
+    # a fitted integral set without the full tensor: every contraction of the
+    # four-index partial goes through its three-index one (`three_index`)
+    fitted = isinstance(eri_mo, MOEriBlocks)
+    if fitted and auxmol is None:
+        raise ValueError('fitted integral blocks need their auxiliary basis')
     closed, four, diags = [], [], []
     for target in target_list:
         gammaF, Gamma4 = target[0], target[1]
-        Y_E = orbital_Y(np.zeros_like(gammaF), Gamma4, h_mo, eri_mo)
+        if fitted:
+            Gamma4 = _three_index_of(Gamma4, eri_mo.factors[1])
+            Y_E = orbital_y_df(Gamma4, eri_mo.factors[0])
+        else:
+            if isinstance(Gamma4, OVGamma4):
+                Gamma4 = Gamma4.to_dense()
+            Y_E = orbital_Y(np.zeros_like(gammaF), Gamma4, h_mo, eri_mo)
         Y_E = Y_E + fock_partial_Y(mf, gammaF, nocc)
         if len(target) > 2 and target[2] is not None:
             Y_E = Y_E + target[2]
@@ -207,12 +220,25 @@ def kohn_sham_correlation_gradients(mol, mf, target_list, eri_mo, auxmol=None,
     if auxmol is None:
         Gbar = [permutation_sum(ao_backtransform(G4, C)) for G4 in four]
         G = two_electron_skeleton(mol, Gbar)
+    elif fitted:
+        three, two = zip(*(df_densities_thin(G3, C, eri_mo.factors[1])
+                           for G3 in four))
+        G = two_electron_skeleton_df(mol, auxmol, three, two)
     else:
         three, two = zip(*(df_densities(G4, C, mol, auxmol) for G4 in four))
         G = two_electron_skeleton_df(mol, auxmol, three, two)
     G += lagrangian_skeleton(mol, mf, closed)
     return [g + fock_partial_skeleton(mf, c.gamma, nocc, numerics=numerics)
             for g, c in zip(G, closed)], diags
+
+
+def _three_index_of(Gamma4, K):
+    """`three_index` of a partial held as `OVGamma4` or as the full array."""
+    if isinstance(Gamma4, OVGamma4):
+        return three_index(Gamma4, K)
+    a = np.einsum('pqrs,rsP->pqP', Gamma4, K, optimize=True)
+    b = np.einsum('rspq,rsP->pqP', Gamma4, K, optimize=True)
+    return a + a.transpose(1, 0, 2) + b + b.transpose(1, 0, 2)
 
 
 def correlation_gradients(mol, mf, target_list, eri_mo=None, auxmol=None,
@@ -238,6 +264,13 @@ def correlation_gradients(mol, mf, target_list, eri_mo=None, auxmol=None,
     matrix on one.
     """
     if isinstance(eri_mo, MOEriBlocks):
+        if (eri_mo.dense is None and eri_mo.factors is not None
+                and auxmol is not None and xc_hybrid_coeff(mf)[0]):
+            # a fitted set on a Kohn-Sham reference: the partials contract
+            # through the factors and the full tensor is never formed
+            return kohn_sham_correlation_gradients(
+                mol, mf, target_list, eri_mo, auxmol=auxmol,
+                verbose=verbose, numerics=numerics)
         # The skeleton sweep contracts a four-index density against the whole
         # tensor; blocks exist exactly so that tensor is never formed.
         eri_mo = eri_mo.require_dense('correlation_gradients')
@@ -264,7 +297,8 @@ def correlation_gradients(mol, mf, target_list, eri_mo=None, auxmol=None,
         # the multiplier solve, because it shares Lambda with everything else.
         gammaF, Gamma4_E = target[0], target[1]
         Y_extra = target[2] if len(target) > 2 else None
-        Gamma4 = Gamma4_E.copy()
+        Gamma4 = (Gamma4_E.to_dense() if isinstance(Gamma4_E, OVGamma4)
+                  else Gamma4_E.copy())
         gh_E, _ = fold_fock(gammaF, nocc, Gamma4)
         Y_E = orbital_Y(gh_E, Gamma4, h_mo, eri_mo)
         if Y_extra is not None:

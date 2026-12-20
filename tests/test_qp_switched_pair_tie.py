@@ -54,6 +54,7 @@ import pytest
 
 from src.Base.numerical_flags import collecting
 from src.Base.step_failed import convention_events_handled
+from src.Base.numerics.constants import QP_MODE_A_RESUMED
 from src.Base.numerics.numerics import Numerics
 from src.environments import solvation_loop as sl
 from src.gradients.gwbse.conventions import ConventionsLost, FrozenConventions
@@ -94,6 +95,25 @@ def test_a_tie_in_a_switched_chain_joins_a_group():
         with collecting(flags), convention_events_handled():
             conv._matched(t)
     assert 'qp_switched_pair_grouped' not in [f['flag'] for f in flags]
+
+
+def test_in_mode_b_an_absorbed_tie_is_held_together():
+    """In mode B the refreeze's check that a tied pair is held together
+    (`holds_together`) takes the pair absorbed, so a walk carries on past
+    the tie. Where groups of the window are recorded (a mode A record) only
+    a solved group holds it."""
+    conv, t = turned(np.pi / 4)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with collecting([]), convention_events_handled(), \
+                pytest.raises(ConventionsLost) as lost:
+            conv._matched(t)
+    assert not conv.group_slots()
+    assert not conv.holds_together([(3, 4)])
+    conv.absorb(lost.value.mixing)
+    assert conv.holds_together([(3, 4)])
+    conv.qp_subspaces = (tuple(range(6)), ((0, 1),))
+    assert not conv.holds_together([(3, 4)])
 
 
 def test_with_no_caller_to_rebuild_a_tie_is_matched_and_flagged():
@@ -241,7 +261,7 @@ def test_a_loop_across_a_tie_converges_once_the_pair_is_one_group():
 
 
 def test_the_force_through_a_grouped_switched_pair_is_its_derivative():
-    probe = chain()
+    probe = chain(at=QP_MODE_A_RESUMED)
     switched = coupling(probe).switch
     lone = [(switched.units[i][0], switched.units[j][0])
             for i, j, s, _, _ in switched.links
@@ -249,13 +269,13 @@ def test_the_force_through_a_grouped_switched_pair_is_its_derivative():
             and len(switched.units[j][0]) == 1]
     assert lone, 'no lone switched pair in the switching region'
     pair = tuple(sorted((lone[0][0][0], lone[0][1][0])))
-    ch = chain()
+    ch = chain(at=QP_MODE_A_RESUMED)
     ch.absorb_groups([pair], tied=[pair])
     groups = [tuple(g.orbitals) for g in coupling(ch).groups]
     assert any(set(pair) <= set(g) for g in groups)
     # absorbed alone (not at a tie) the pair keeps its own diagonal roots
     # beyond the window: the tie is what couples it whole
-    plain = chain()
+    plain = chain(at=QP_MODE_A_RESUMED)
     plain.absorb_groups([pair])
     assert not any(set(pair) <= set(tuple(g.orbitals))
                    for g in coupling(plain).groups)
@@ -274,16 +294,16 @@ def test_a_tied_pair_is_coupled_alone_never_its_range_or_a_window_group():
     and 10 is coupled as (8, 10), 9 between them keeping its own diagonal
     root; a tie of 11 and 12 is not coupled at all, flagged, and the
     window's group (12, 13) stays as it was."""
-    window = [tuple(g.orbitals) for g in coupling(chain()).groups]
+    window = [tuple(g.orbitals) for g in coupling(chain(at=QP_MODE_A_RESUMED)).groups]
     assert window == [(12, 13)]
-    ch = chain()
+    ch = chain(at=QP_MODE_A_RESUMED)
     ch.absorb_groups([(8, 10)], tied=[(8, 10)])
     groups = [tuple(g.orbitals) for g in coupling(ch).groups]
     assert (8, 10) in groups
     assert not any(9 in g for g in groups)
     assert (12, 13) in groups
     flags = []
-    ch = chain()
+    ch = chain(at=QP_MODE_A_RESUMED)
     ch.absorb_groups([(11, 12)], tied=[(11, 12)])
     with collecting(flags):
         groups = [tuple(g.orbitals) for g in coupling(ch).groups]

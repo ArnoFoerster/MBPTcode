@@ -9,8 +9,9 @@ where tiles travel between processes and nodes:
 
   * W(0) (`static_screening_matrix`) from `SlicedFactors` is the one-rank
     W every rank computes on its own, bitwise;
-  * the self-energy's branch sums (`self_energy_branch_sums_tiles`) from
-    sliced factors are the one-rank sums, bitwise;
+  * the self-energy's one build per tau point (`self_energy_mo_tiles`),
+    its diagonal branch sums, from sliced factors are the one-rank sums,
+    bitwise;
   * the in-core quasiparticle window on sliced factors is the window on the
     replicated factors at this rank count, bitwise, and every rank's is
     rank 0's;

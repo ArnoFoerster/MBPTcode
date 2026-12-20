@@ -26,6 +26,7 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from src.Base.numerics.constants import ISDF_PIVOT_POINTS_PER_ATOM  # noqa: E402
 from src.Base.numerics.numerics import Numerics  # noqa: E402
 from src.photophysics.rank_memory import (excited_step_estimate,  # noqa: E402
                                           require_excited_step_fits)
@@ -40,7 +41,7 @@ NUM = Numerics().derive('a gate at emitter size', quadrature={'ntau_gw': NTAU})
 
 def test_the_parts_at_emitter_size():
     est = excited_step_estimate(NAO, NAUX, NATM, 32, NUM, n_surf=N_SURF)
-    rows = -(-200 * NATM // 32)
+    rows = -(-ISDF_PIVOT_POINTS_PER_ATOM * NATM // 32)
     assert est['factors'] == pytest.approx(rows * (2 * NAO + 2 * NAUX) * 8e-9)
     assert est['proj_tau'] == pytest.approx(
         2 * NTAU * -(-NAUX // 32) * NAUX * 8e-9)

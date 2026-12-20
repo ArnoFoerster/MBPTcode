@@ -101,11 +101,7 @@ from src.Base.utils.parallel.mpi_grid import (NodeShared, allgather_ranges, curr
                                               exchange_blocks, ordered_chain_sum, ordered_sum,
                                               reduce_sum)
 from src.Base.utils.parallel.threads import openmp_threads, row_map
-
-try:
-    import cupy as cp
-except ImportError:              # optional: only layout.device='gpu' needs it
-    cp = None
+from src.SingleReference.ADC.eeADC.ee_ri_fold_device import DeviceFold
 
 SPINS = ('singlet', 'triplet')
 DEVICES = ('cpu', 'gpu')
@@ -304,187 +300,6 @@ def _segments(r0, r1, nv):
     return out
 
 
-class _DoublesGPU:
-    """The doubles kernel of an RIFoldADC2 on this rank's GPU (CuPy, FP64): the
-    factor L auxiliary-major and the orbital energies resident; per tile the
-    pair GEMMs H = Bt L^T and H^T = L Bt^T, one fused pass forming
-    Gt = 2 S - S~ (singlet, S = H + H^T) or 2 H - S~ (triplet), spin-component
-    scaled where the operator is (module docstring), one fused pass
-    scaling it by (w - D)^-1 with D_kcld = e_c + e_d - e_k - e_l formed on
-    the fly, the Gam GEMM and the B_oo half of the back-transformation. Gam
-    goes back to the host, where the B_vv half is formed by the chunks' owners.
-    For doubles_dot, one fused pass forms the overlap summand of two columns'
-    images and only its sum goes back.
-    The arithmetic is the CPU path's; the sums run in another order, so the two
-    agree to rounding, not to the bit."""
-
-    _GT = r"""
-        long long q = i; const long long d = q % nv; q /= nv;
-        const long long l = q % no; q /= no; const long long c = q % nv;
-        const long long k = q / nv;
-        const long long x = ((k * nv + d) * no + l) * nv + c;   // (k, d, l, c)
-        const double sx = H[x] + HT[x];
-        if (!scaled) { G = singlet ? 2.0 * (H[i] + HT[i]) - sx : 2.0 * H[i] - sx; }
-        else if (singlet) { G = (c_os + c_ss) * (H[i] + HT[i]) - c_ss * sx; }
-        else { G = c_os * (H[i] - HT[i]) + c_ss * (H[i] + HT[i] - sx); }
-    """
-    _R = r"""
-        long long q = i; const long long d = q % nv; q /= nv;
-        const long long l = q % no; q /= no; const long long c = q % nv;
-        const long long k = q / nv;
-        const double x = w - (ev[c] + ev[d] - eo[k0 + k] - eo[l]);
-        R = G[i] / x;
-    """
-    # the ω-derivative of R: d/dω G / (ω - D) = -G / (ω - D)^2
-    _R2 = r"""
-        long long q = i; const long long d = q % nv; q /= nv;
-        const long long l = q % no; q /= no; const long long c = q % nv;
-        const long long k = q / nv;
-        const double x = w - (ev[c] + ev[d] - eo[k0 + k] - eo[l]);
-        R = -G[i] / (x * x);
-    """
-    # |Y|^2 summand of the image at w: singlet w^2 S (S - S~/2), triplet
-    # w^2 [(H - H^T)^2 / 2 + (S - S~)^2 / 4], S = H + H^T
-    _N = r"""
-        long long q = i; const long long d = q % nv; q /= nv;
-        const long long l = q % no; q /= no; const long long c = q % nv;
-        const long long k = q / nv;
-        const long long x = ((k * nv + d) * no + l) * nv + c;
-        const double y = 1.0 / (w - (ev[c] + ev[d] - eo[k0 + k] - eo[l]));
-        const double s = H[i] + HT[i], sx = H[x] + HT[x];
-        if (scaled && singlet) {
-            N = y * y * (0.5 * c_os * s * s + 0.25 * c_ss * (s - sx) * (s - sx)); }
-        else if (scaled) { const double a = H[i] - HT[i], b = s - sx;
-            N = y * y * (0.5 * c_os * a * a + 0.25 * c_ss * b * b); }
-        else if (singlet) { N = y * y * s * (s - 0.5 * sx); }
-        else { const double a = H[i] - HT[i], b = s - sx;
-               N = y * y * (0.5 * a * a + 0.25 * b * b); }
-    """
-    # overlap summand of the images of columns r at wr and s at ws,
-    # y = 1 / ((wr - D)(ws - D)): singlet y S_r (S_s - S~_s/2), triplet
-    # y [(H_r - H^T_r)(H_s - H^T_s) / 2 + (S_r - S~_r)(S_s - S~_s) / 4];
-    # scaled, _N's weights: singlet y [c_os S_r S_s / 2
-    # + c_ss (S_r - S~_r)(S_s - S~_s) / 4], triplet c_os and c_ss on the two terms
-    _O = r"""
-        long long q = i; const long long d = q % nv; q /= nv;
-        const long long l = q % no; q /= no; const long long c = q % nv;
-        const long long k = q / nv;
-        const long long x = ((k * nv + d) * no + l) * nv + c;
-        const double D = ev[c] + ev[d] - eo[k0 + k] - eo[l];
-        const double y = 1.0 / ((wr - D) * (ws - D));
-        const double sr = Hr[i] + HTr[i], ss = Hs[i] + HTs[i];
-        const double sxs = Hs[x] + HTs[x];
-        if (scaled && singlet) { const double sxr = Hr[x] + HTr[x];
-            O = y * (0.5 * c_os * sr * ss + 0.25 * c_ss * (sr - sxr) * (ss - sxs)); }
-        else if (scaled) { const double sxr = Hr[x] + HTr[x];
-            O = y * (0.5 * c_os * (Hr[i] - HTr[i]) * (Hs[i] - HTs[i])
-                     + 0.25 * c_ss * (sr - sxr) * (ss - sxs)); }
-        else if (singlet) { O = y * sr * (ss - 0.5 * sxs); }
-        else { const double sxr = Hr[x] + HTr[x];
-               O = y * (0.5 * (Hr[i] - HTr[i]) * (Hs[i] - HTs[i])
-                        + 0.25 * (sr - sxr) * (ss - sxs)); }
-    """
-
-    def __init__(self, op):
-        if cp is None:
-            raise ImportError("layout.device='gpu' needs CuPy, which is not "
-                              'importable')
-        self.op = op
-        f = op.f
-        self.no, self.nv, self.naux = op.no, op.nv, f.naux
-        self.L2 = cp.asarray(f.LT.reshape(f.naux, -1))              # (naux, no nv)
-        self.Boo = cp.asarray(np.ascontiguousarray(f.Boo))          # (no, no, naux)
-        self.eo, self.ev = cp.asarray(f.eo), cp.asarray(f.ev)
-        self.singlet = op.spin == 'singlet'
-        # spin-component scaling: (scaled, c_os, c_ss); unscaled keeps ADC(2)'s
-        # own arithmetic
-        self.scs = ((False, 1.0, 1.0) if op.scs is None else (True,) + op.scs)
-        self.k_gt = cp.ElementwiseKernel(
-            'raw float64 H, raw float64 HT, int64 nv, int64 no, bool singlet, '
-            'bool scaled, float64 c_os, float64 c_ss',
-            'float64 G', self._GT, 'ee_fold_gt')
-        self.k_r = cp.ElementwiseKernel(
-            'raw float64 G, raw float64 eo, raw float64 ev, int64 k0, int64 nv, '
-            'int64 no, float64 w', 'float64 R', self._R, 'ee_fold_r')
-        self.k_r2 = cp.ElementwiseKernel(
-            'raw float64 G, raw float64 eo, raw float64 ev, int64 k0, int64 nv, '
-            'int64 no, float64 w', 'float64 R', self._R2, 'ee_fold_r2')
-        self.k_n = cp.ElementwiseKernel(
-            'raw float64 H, raw float64 HT, raw float64 eo, raw float64 ev, '
-            'int64 k0, int64 nv, int64 no, float64 w, bool singlet, '
-            'bool scaled, float64 c_os, float64 c_ss', 'float64 N',
-            self._N, 'ee_fold_n')
-        self.k_o = cp.ElementwiseKernel(
-            'raw float64 Hr, raw float64 HTr, raw float64 Hs, raw float64 HTs, '
-            'raw float64 eo, raw float64 ev, int64 k0, int64 nv, int64 no, '
-            'float64 wr, float64 ws, bool singlet, bool scaled, float64 c_os, '
-            'float64 c_ss', 'float64 O', self._O, 'ee_fold_o')
-
-    def upload(self, BtT):
-        """The dressed factor of one column, (naux, no nv), on the device."""
-        return cp.asarray(BtT)
-
-    def _pair(self, Btg, k0, k1):
-        nv = self.nv
-        rows = slice(k0 * nv, k1 * nv)
-        H = Btg[:, rows].T @ self.L2
-        HT = self.L2[:, rows].T @ Btg
-        return H, HT
-
-    def _back_oo(self, Gam, k0, k1):
-        """sum_kP B_kjP Gam_kbP for Gam (kt nv, naux) on the device, (no nv,)."""
-        kt = k1 - k0
-        GkPb = Gam.reshape(kt, self.nv, -1).transpose(0, 2, 1).reshape(-1, self.nv)
-        Bjk = self.Boo[k0:k1].transpose(1, 0, 2).reshape(self.no, -1)
-        return (Bjk @ GkPb).ravel()
-
-    def images_tile(self, k0, k1, Btg, nodes, derivative):
-        """The CPU path's _images_tile: (Gam (p, kt nv, naux), B_oo half (p, no nv))
-        as host arrays."""
-        nv, no = self.nv, self.no
-        H, HT = self._pair(Btg, k0, k1)
-        G = cp.empty_like(H)
-        self.k_gt(H, HT, nv, no, self.singlet, *self.scs, G)
-        del H, HT
-        R = cp.empty_like(G)
-        gams = np.empty((len(nodes), (k1 - k0) * nv, self.naux))
-        img = np.empty((len(nodes), no * nv))
-        for q, w in enumerate(nodes):
-            kern = self.k_r2 if derivative[q] else self.k_r
-            kern(G, self.eo, self.ev, k0, nv, no, float(w), R)
-            Gam = R @ self.L2.T
-            img[q] = cp.asnumpy(self._back_oo(Gam, k0, k1))
-            gams[q] = cp.asnumpy(Gam)
-        return gams, img
-
-    def doubles_tile(self, k0, k1, Btg, omega):
-        """The CPU path's _doubles_tile: (Gam, B_oo half, |Y|^2) on the host."""
-        nv, no = self.nv, self.no
-        H, HT = self._pair(Btg, k0, k1)
-        N = cp.empty_like(H)
-        self.k_n(H, HT, self.eo, self.ev, k0, nv, no, float(omega), self.singlet,
-                 *self.scs, N)
-        nrm = float(N.sum())
-        G = N                                                       # reused
-        self.k_gt(H, HT, nv, no, self.singlet, *self.scs, G)
-        del H, HT
-        R = cp.empty_like(G)
-        self.k_r(G, self.eo, self.ev, k0, nv, no, float(omega), R)
-        Gam = R @ self.L2.T
-        return cp.asnumpy(Gam), cp.asnumpy(self._back_oo(Gam, k0, k1)), nrm
-
-    def overlap(self, k0, k1, Bgr, wr, Bgs, ws):
-        """One tile's share of doubles_dot for the dressed factors Bgr at wr and
-        Bgs at ws on the device, a float."""
-        nv, no = self.nv, self.no
-        Hr, HTr = self._pair(Bgr, k0, k1)
-        Hs, HTs = (Hr, HTr) if Bgs is Bgr else self._pair(Bgs, k0, k1)
-        O = cp.empty_like(Hr)
-        self.k_o(Hr, HTr, Hs, HTs, self.eo, self.ev, k0, nv, no, float(wr),
-                 float(ws), self.singlet, *self.scs, O)
-        return float(O.sum())
-
-
 class SpinScaling:
     """The (c_os, c_ss) weights of the doubles of spin-component scaled ADC(2),
     (1, 1) for ADC(2) itself. G is a pair tensor (k, c, l, d) and Gx its
@@ -525,8 +340,9 @@ class RIFoldADC2:
     process's OpenMP count); aux_chunk the width of the auxiliary chunks
     (default: aux_chunks' rule), which split factors were built with;
     numerics the run's Numerics (None: the defaults), whose layout.device 'gpu'
-    runs the doubles kernel on this rank's GPU (_DoublesGPU), 'cpu' on the
-    host. scaling: None (ADC(2)) or the spin-component factors
+    runs the products on this rank's GPU (ee_ri_fold_device.DeviceFold: at
+    adc2 the whole column there, and no MP1 amplitudes kept on the host),
+    'cpu' on the host. scaling: None (ADC(2)) or the spin-component factors
     (c_os, c_ss) of SCS/SOS-ADC(2) (module docstring).
 
     Over MPI ranks (comm, default the current one) the occupied tiles are
@@ -596,8 +412,15 @@ class RIFoldADC2:
                              'reads: build both with the same comm and aux_chunk')
         self.chunk_ranges = [[self.chunks[c] for c, o in enumerate(self.owners)
                               if o == r] for r in range(size)]
+        # the device the run asked for; a solve on this operator stays there
+        self.device = device
+        # at adc2 on a GPU the factors go to the device first, and the MP1
+        # amplitude pass and the fold diagonal's sums run there (_setup)
+        self.gpu = (DeviceFold(self, numerics) if device == 'gpu' and level == 'adc2'
+                    else None)
         self._setup()
-        self.gpu = _DoublesGPU(self) if device == 'gpu' and level == 'adc2' else None
+        if self.gpu is not None:
+            self.gpu.take_intermediates()
 
     # ---- element-wise passes over one tile --------------------------------
 
@@ -636,7 +459,9 @@ class RIFoldADC2:
         if self.level == 'adc1':
             self.diag = diag
             return
-        tot = self._amplitude_pass()
+        # no amplitudes kept on the host for a device operator (rebuilt on demand)
+        self._T = {}
+        tot = self._amplitude_pass() if self.gpu is None else self.gpu.amplitude_pass()
         self.e_mp2 = float(tot[0])
         xdiag = tot[1:1 + no * nv].reshape(no, nv)
         self.x_oo = tot[1 + no * nv:1 + no * nv + no * no].reshape(no, no)
@@ -646,7 +471,11 @@ class RIFoldADC2:
         diag = (diag + (np.diag(self.xo)[:, None] + np.diag(self.xv)[None, :]).ravel()
                 - xdiag.ravel())
         self.diag = diag
-        self._fold_diag_setup()
+        self._laplace_grid()
+        if self.gpu is None:
+            self._fold_diag_setup()
+        else:
+            self.lap_p, self.lap_h = self.gpu.fold_diag_sums(self.lap_t)
 
     def _first_order_diagonal(self):
         """The orbital-energy differences plus the first-order (and reaction
@@ -708,7 +537,9 @@ class RIFoldADC2:
             xv_t = np.zeros((nv, nv))
             for k in range(kt):
                 xv_t += 0.5 * (I[k].reshape(nv, -1) @ tau[k].reshape(nv, -1).T)
-            if kept + tau.nbytes / BYTES_PER_GB <= EE_RI_AMPLITUDE_CACHE_GB:
+            # on the device the amplitudes are rebuilt there per tile instead
+            if (self.device == 'cpu'
+                    and kept + tau.nbytes / BYTES_PER_GB <= EE_RI_AMPLITUDE_CACHE_GB):
                 # singlet: tau is T itself; triplet: T = -(ic|ka) / D, from I
                 self._T[t] = tau if singlet else self._triplet_amplitudes(I, k0)
                 kept += tau.nbytes / BYTES_PER_GB
@@ -717,6 +548,17 @@ class RIFoldADC2:
                                              xv_t.ravel()])))
         return ordered_sum(parts, self.comm, shape=(1 + no * nv + no * no + nv * nv,),
                            onto=np.zeros(1 + no * nv + no * no + nv * nv))
+
+    def _laplace_grid(self):
+        """The Laplace points lap_t and weights lap_w of fold_diagonal
+        (_fold_diag_setup)."""
+        f = self.f
+        x_hi = 2.0 * (f.ev.max() - f.eo.min())
+        s = np.arange(np.log(EE_RI_FOLD_DIAG_TAIL / x_hi),
+                      np.log(EE_RI_FOLD_DIAG_EXPONENT / EE_RI_FOLD_DIAG_GAP)
+                      + EE_RI_FOLD_DIAG_STEP, EE_RI_FOLD_DIAG_STEP)
+        self.lap_t = np.exp(s)
+        self.lap_w = EE_RI_FOLD_DIAG_STEP * self.lap_t
 
     def _fold_diag_setup(self):
         """The Laplace sums of fold_diagonal, once: with 1/x = sum_t W_t e^(-t x)
@@ -732,12 +574,6 @@ class RIFoldADC2:
         product, so the bits do not depend on the rank count."""
         f, no, nv, naux = self.f, self.no, self.nv, self.f.naux
         eo, ev = f.eo, f.ev
-        x_hi = 2.0 * (ev.max() - eo.min())
-        s = np.arange(np.log(EE_RI_FOLD_DIAG_TAIL / x_hi),
-                      np.log(EE_RI_FOLD_DIAG_EXPONENT / EE_RI_FOLD_DIAG_GAP)
-                      + EE_RI_FOLD_DIAG_STEP, EE_RI_FOLD_DIAG_STEP)
-        self.lap_t = np.exp(s)
-        self.lap_w = EE_RI_FOLD_DIAG_STEP * self.lap_t
         gap = ev.min() - eo.max()
         L2 = self.LT.reshape(naux, -1)
         eld = (ev[None, :] - eo[:, None]).ravel() - gap
@@ -984,6 +820,8 @@ class RIFoldADC2:
             U = U[:, None]
         m = U.shape[1]
         self.matvecs += m
+        if self.gpu is not None:
+            return self.gpu.apply(U, omegas)
         no, nv = self.no, self.nv
         singlet = self.spin == 'singlet'
         out = self.delta[:, None] * U
@@ -1017,12 +855,9 @@ class RIFoldADC2:
         omegas = np.broadcast_to(np.asarray(omegas, float), (m,))
         for j in range(m):
             BtT = self.dressed(U[:, j])
-            Btg = None if self.gpu is None else self.gpu.upload(BtT)
             parts, gams = [], {}
             for t, (k0, k1) in self.my_tiles:
-                Gam, img, nrm = (self._doubles_tile(k0, k1, BtT, omegas[j])
-                                 if Btg is None else
-                                 self.gpu.doubles_tile(k0, k1, Btg, omegas[j]))
+                Gam, img, nrm = self._doubles_tile(k0, k1, BtT, omegas[j])
                 parts.append((t, np.concatenate([img, [nrm]])))
                 gams[t] = Gam[None]
             del BtT
@@ -1088,17 +923,16 @@ class RIFoldADC2:
         self.node_images += m * p
         if self.level == 'adc1':
             return MU, np.zeros((p, n, m))
+        if self.gpu is not None:
+            return MU, self.gpu.images(U, nodes, derivative)
         F = np.empty((p, n, m))
         for j in range(m):
             BtT = self.dressed(U[:, j])
-            Btg = None if self.gpu is None else self.gpu.upload(BtT)
             parts, gams = [], {}
             for t, (k0, k1) in self.my_tiles:
-                gams[t], img = (self._images_tile(k0, k1, BtT, nodes, derivative)
-                                if Btg is None else
-                                self.gpu.images_tile(k0, k1, Btg, nodes, derivative))
+                gams[t], img = self._images_tile(k0, k1, BtT, nodes, derivative)
                 parts.append((t, img.ravel()))
-            del BtT, Btg
+            del BtT
             # the tiles in tile order, then the B_vv half in chunk order
             F[:, :, j] = ordered_sum(parts, self.comm, shape=(p * n,),
                                      onto=np.zeros(p * n)).reshape(p, n)
@@ -1143,16 +977,11 @@ class RIFoldADC2:
         """sum_K Y_K(ur, wr) Y_K(us, ws), the doubles images' overlap."""
         if self.level == 'adc1':
             return 0.0
+        if self.gpu is not None:
+            return self.gpu.doubles_dot(ur, wr, us, ws)
         same = ur is us or np.array_equal(ur, us)
         Br = self.dressed(ur)
         Bs = Br if same else self.dressed(us)
-        if self.gpu is not None:
-            Bgr = self.gpu.upload(Br)
-            Bgs = Bgr if same else self.gpu.upload(Bs)
-            parts = [(t, np.array([self.gpu.overlap(k0, k1, Bgr, wr, Bgs, ws)]))
-                     for t, (k0, k1) in self.my_tiles]
-            return float(ordered_sum(parts, self.comm, shape=(1,),
-                                     onto=np.zeros(1))[0])
         singlet, wt = self.spin == 'singlet', self.weights
         parts = []
         for t, (k0, k1) in self.my_tiles:

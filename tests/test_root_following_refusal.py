@@ -3,10 +3,10 @@ then refused -- never replaced by whichever root overlaps it best.
 
 `StateFollower.tracked_root` matches the previous step's eigenvector
 against the roots of this geometry. A best overlap below
-ROOT_FOLLOW_WEIGHT_MIN means the state is not among them: the walk used to
-warn and carry on with that best root, which put another state's force into
+ROOT_FOLLOW_WEIGHT_MIN means the state is not among them: carrying on with
+that best root would put another state's force into
 the step (DMABN S1, overlaps of 0.00 to 0.49 against force spikes of
-1.45 Ha/Bohr). Now the same forward is solved again for
+1.45 Ha/Bohr). Instead the same forward is solved again for
 ROOT_FOLLOW_RESOLVE_FACTOR times the roots and matched again, and a state
 still missing raises `RootFollowingLost`.
 
@@ -20,14 +20,11 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import (ROOT_FOLLOW_RESOLVE_FACTOR,
                                          ROOT_FOLLOW_WEIGHT_MIN)
-from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.evaluation import GeometryCache
-from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.state_following import CasidaSolution, RootFollowingLost
 from tests.molecules import WATER_AT_ORIGIN
+from tests.chain_standin import chain_standin
 
 #: Roots a matrix-free solve returns; the planted pair space holds 10.
 NROOTS = 3
@@ -54,16 +51,8 @@ def roots(mean_field):
 
 def follower(mol):
     """An overlap-following chain with nothing built but what following reads."""
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.settings = Numerics()
-    chain.conventions = FrozenConventions()
-    chain.track, chain.state, chain.nroots = 'overlap', 0, NROOTS
-    chain.nocc = mol.nelectron // 2
-    chain.followed = chain.anchor = None
-    chain.evaluations, chain.selection_owner = GeometryCache(), object()
-    chain.follow_log, chain.follow_coords = [], []
-    chain.timer = None
-    return chain
+    return chain_standin(track='overlap', state=0, nroots=NROOTS,
+                         nocc=mol.nelectron // 2)
 
 
 def forward(mol, mf, x):

@@ -107,7 +107,10 @@ def refuse_diagonal_near_degeneracies(chain):
     pair with corrections of its own that no frozen group of the
     quasiparticle Hamiltonian holds whole (module docstring). The pairs are
     the chain's own record (`qp_block_record`'s rejected blocks), decided at
-    the reference geometry; true degeneracies share one correction and pass."""
+    the reference geometry; true degeneracies share one correction and pass.
+    A Kohn-Sham near-degenerate pair taken whole by the pair rule (weight
+    beta = 1, `qp_ks_block`) holds its two orbitals at one energy, so its H
+    block rotates with them: it counts as a group."""
     frozen = getattr(chain, 'conventions', chain)
     record = getattr(frozen, 'qp_block_record', None) or {}
     # the groups' coupled parts: a member outside them has its own root
@@ -115,6 +118,9 @@ def refuse_diagonal_near_degeneracies(chain):
     subspaces = getattr(frozen, 'qp_subspaces', None)
     groups = ([set(g) for g in coupled()] if coupled is not None else
               [set(g) for g in subspaces[1]] if subspaces else [])
+    groups += [set(r['pair']) for r in
+               getattr(chain, 'qp_ks_block_pairs', None) or []
+               if r['b'] * r['s'] >= 1.0 - 1e-12]
     loose = [b for b in record.get('rejected', [])
              if not any(set(b['members']) <= g for g in groups)]
     if loose:

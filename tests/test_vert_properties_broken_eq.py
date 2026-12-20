@@ -68,7 +68,7 @@ def test_an_intact_loop_is_evaluated_on_its_chain_as_before():
 @pytest.mark.parametrize('broke', ['solvation_loop_refreeze_failed',
                                    'solvation_loop_state_failed'])
 def test_a_broken_loop_whose_chain_raises_takes_the_neq_chain(broke):
-    """Before the fix the Refused left properties_in_s0_charges."""
+    """The refusal does not leave the properties in S0's charges."""
     (ev, where, event), flags = run(result([broke], eq_chain='broken'))
     assert ev == ('manifold', 'neq at S0 mf')
     assert where == ss.PROPS_ON_NEQ_STATE
@@ -77,14 +77,14 @@ def test_a_broken_loop_whose_chain_raises_takes_the_neq_chain(broke):
 
 
 def test_a_broken_loop_whose_chain_reads_silently_takes_the_neq_chain_too():
-    """Before the fix the properties came from the chain the loop broke on."""
+    """The properties come from the non-equilibrium chain, not from the chain the loop broke on."""
     (ev, where, _), flags = run(result(['solvation_loop_refreeze_failed']))
     assert ev == ('manifold', 'neq at S0 mf') and where == ss.PROPS_ON_NEQ_STATE
     assert flags == ['vert_properties_on_neq_chain']
 
 
 def test_a_model_with_no_chain_takes_the_neq_chain():
-    """Before the fix: AttributeError on the missing chain."""
+    """A missing chain raises no AttributeError."""
     (ev, where, _), _ = run(result(eq_chain=None))
     assert ev == ('manifold', 'neq at S0 mf') and where == ss.PROPS_ON_NEQ_STATE
 

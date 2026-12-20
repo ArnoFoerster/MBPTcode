@@ -10,9 +10,9 @@ from src.Base.pyscf.pyscf_interface import (get_antisymmetrized_spin_block_eri,
                                             get_uhf_spin_orbital_df_factor_blockstacked,
                                             uhf_blockstacked_order)
 from src.Base.environment_seam import environment_of
-from src.SingleReference.CC.pipeline import (compute_ccsd_density_matrix,
-                                             compute_ccsd_density_matrix_uhf,
-                                             compute_ccsdt_density_matrix)
+from src.SingleReference.CC.ccsdt.density.pipeline import (compute_ccsd_density_matrix, compute_ccsd_density_matrix_uhf,
+                                                       compute_ccsdt_density_matrix)
+from src.SingleReference.CC.ccsdt.ground.restricted import compute_ccsdt_density_matrix_restricted
 from src.SingleReference.DensityMatrix.density_matrix import (
     build_dgamma_block, relaxation_numerics, semicanonicalize_restricted,
     semicanonicalize_uhf, solve_cphf_relaxation, solve_cphf_relaxation_uhf,
@@ -698,7 +698,7 @@ def build_ccsd_static_correction(mf, mol=None, ncore=0):
 
     Same G[Delta_gamma] construction as build_mp2_static_correction (see there for
     the Sigma(infinity) justification), but with Delta_gamma taken from the full
-    CCSD ground-state 1-RDM (src/SingleReference/CC/pipeline.py:compute_ccsd_density_matrix,
+    CCSD ground-state 1-RDM (src/SingleReference/CC/ccsdt/density/pipeline.py:compute_ccsd_density_matrix,
     a thin wrapper around pyscf's CCSD Lambda density) instead of a perturbative
     (MPn) one.
 
@@ -770,9 +770,9 @@ def build_ccsdt_static_correction(mf, mol=None, **kwargs):
 
     Same construction as build_ccsd_static_correction, but with Delta_gamma taken
     from the full CCSDT ground-state 1-RDM
-    (src/SingleReference/CC/pipeline.py:compute_ccsdt_density_matrix, from-scratch
+    (src/SingleReference/CC/ccsdt/density/pipeline.py:compute_ccsdt_density_matrix, from-scratch
     spin-orbital T/Lambda-CCSDT). **kwargs are forwarded to
-    compute_ccsdt_density_matrix (e.g. t_stopping_eps, l_stopping_eps, max_iter).
+    compute_ccsdt_density_matrix (e.g. numerics, verbose, out).
 
     Cost warning: full spin-orbital CCSDT with no frozen core, same caveat as
     compute_ccsdt_density_matrix -- can take tens of minutes to hours beyond a
@@ -792,10 +792,15 @@ def build_ccsdt_static_correction(mf, mol=None, **kwargs):
     return _static_correction_from_ao_density(mf, dm_cc_ao, g_anti_spin)
 
 
-def build_ccsdt_static_correction_restricted(mf, mol=None, **kwargs):
+def build_ccsdt_static_correction_restricted(mf, mol=None, B_aa=None, **kwargs):
     """Restricted (spatial-MO) counterpart of build_ccsdt_static_correction, for
     ADCSolverRestricted/solve_ip_ea_restricted. Same cost warning as
     build_ccsdt_static_correction -- can take tens of minutes to hours.
+    The CCSDT density has no frozen core: all electrons are correlated.
+
+    B_aa: DF/RI factor (naux, norb, norb); contracts the density with it
+        instead of the dense four-index integrals (the CCSDT amplitudes
+        themselves stay on the exact integrals).
 
     Returns the (nmo, nmo) restricted correction G[Delta_gamma], symmetric.
     """
@@ -804,10 +809,11 @@ def build_ccsdt_static_correction_restricted(mf, mol=None, **kwargs):
         raise NotImplementedError("build_ccsdt_static_correction_restricted is RHF-only.")
 
     mol = mol if mol is not None else mf.mol
-    eri_chemist = get_two_electron_integrals_chemist(mol, mf, representation='spatial')
-
-    dm_cc_ao = compute_ccsdt_density_matrix(mf, **kwargs)
+    dm_cc_ao = compute_ccsdt_density_matrix_restricted(mf, **kwargs)
     dgamma_spatial = _dgamma_spatial_from_ao_density(mf, dm_cc_ao)
+    if B_aa is not None:
+        return _static_correction_from_dgamma_restricted_df(B_aa, dgamma_spatial)
+    eri_chemist = get_two_electron_integrals_chemist(mol, mf, representation='spatial')
     return _static_correction_from_dgamma_restricted(eri_chemist, dgamma_spatial)
 
 
@@ -1039,6 +1045,11 @@ def build_static_correction(mf, mol=None, kind='mp2_relaxed', en_dress=None,
                 f"amplitudes= applies to the MP2 density kinds only (got kind={kind!r}): "
                 "an MP3/MP4/CC/None static has no second-order amplitude functional "
                 "to substitute into.")
+    if kind == 'ccsdt' and ncore != 0:
+        raise NotImplementedError(
+            f"kind='ccsdt' correlates every electron (the CCSDT density has no frozen-core path); "
+            f"ncore={ncore} would be dropped and the correction would not match a frozen-core pool: "
+            "pass ncore=0")
     en_dress = validate_en_dress(en_dress)
     if en_dress is not None and kind not in ('mp2_unrelaxed', 'mp2_relaxed',
                                              'mp3_unrelaxed', 'mp3_relaxed'):
@@ -1069,7 +1080,7 @@ def build_static_correction(mf, mol=None, kind='mp2_relaxed', en_dress=None,
             base = build_ccsd_static_correction_restricted(mf, mol, ncore=ncore,
                                                           B_aa=B_aa)
         else:
-            base = build_ccsdt_static_correction_restricted(mf, mol)
+            base = build_ccsdt_static_correction_restricted(mf, mol, B_aa=B_aa)
         base = _add_ks(base, build_ks_static_correction_restricted(mf, mol))
         return _add_ks(base, build_solvent_static_correction_restricted(mf, mol))
 

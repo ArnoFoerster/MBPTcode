@@ -9,7 +9,34 @@ three-index tensor from the memory budget.
 A grid level (`Numerics(isdf={'level': 'G3'})`) names the fit described under
 "Augmented basis sets" below: least-squares tensor hypercontraction on points
 pivoted from the level's grid, by default
-max(0.16 x the candidate points, 200 x the atoms), or `pivot_points` of them.
+max(0.16 x the candidate points, 400 x the atoms), or `pivot_points` of them.
+The 400 a atom is an input, `pivot_points_per_atom` (`--pivot-points-per-atom`
+and, for the ISDF-K mean field, `--scf-pivot-points-per-atom`): 200 halves
+the points, a cheaper fit with pivot-tie noise of a few meV, with
+the same fraction term, level floors and growth; `pivot_points` is a total
+count and takes none of them, so the two are refused together.
+The count can also be chosen by a threshold in place of a count:
+`pivot_threshold` (`--pivot-threshold`) stops the pivoted Cholesky where the
+largest residual diagonal falls below that fraction of the largest diagonal of
+the AO-product Gram matrix, and the points it kept are the count.
+Give the threshold or a count (`pivot_points` or `pivot_points_per_atom`),
+never both; a smaller threshold keeps more points, and the first points of
+a threshold run are those of a count run of that size. A walk decides the
+count at its first geometry and at each refreeze and keeps it in between. The
+orbital check and the growth of the count apply as for a count; the levels'
+floors do not.
+
+```python
+numerics = Numerics(isdf={'level': 'G3', 'pivot_threshold': 1e-3})
+```
+
+The ISDF-K mean field's own fit is the `--scf-grid` level's tabulated
+Duchemin-Blase grid unless `--scf-isdf-test-set ao_products` is given, and a
+`--scf-pivot-points` or `--scf-pivot-points-per-atom` given alone switches it
+to the pivoted `ao_products` fit: the energies are those of another fit, not
+the default's. The run's header line names the fit that ran, and the ground
+state's record holds it (`scf_fit`) beside the stage records' `factor_layout`
+(`scf_test_set`).
 There is no default level: a calculation names one. The separable RI of
 Duchemin and Blase
 ([J. Chem. Phys. 150, 174120 (2019)](https://doi.org/10.1063/1.5090605)) on
@@ -51,6 +78,12 @@ mf = scf.RHF(mol).density_fit(auxbasis='aug-cc-pvdz-ri').run()
 numerics = Numerics(isdf={'level': 'G3', 'pivot_points': 800})
 omega, X, Y, info = solve_bse_isdf(mf, mol, mol.nelectron // 2, qp=None,
                                    numerics=numerics)
+```
+
+The cheaper 200 a atom is one field away:
+
+```python
+numerics = Numerics(isdf={'level': 'G3', 'pivot_points_per_atom': 200})
 ```
 
 The same `Numerics` serves the gradient chains: the points are chosen once,

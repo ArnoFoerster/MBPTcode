@@ -111,7 +111,9 @@ def oo_contract(A, B):
 def vv_contract(A, B):
     """sum_{i in tile} sum_jc A[i,a,j,c] B[i,b,j,c] -> (a, b)."""
     nv = A.shape[1]
-    out = np.zeros((nv, nv))
-    for i in range(A.shape[0]):
+    # the first row's product stands for zeros plus it (exact), so the
+    # arrays may live on any device
+    out = A[0].reshape(nv, -1) @ B[0].reshape(nv, -1).T
+    for i in range(1, A.shape[0]):
         out += A[i].reshape(nv, -1) @ B[i].reshape(nv, -1).T
     return out

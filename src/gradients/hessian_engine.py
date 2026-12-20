@@ -188,30 +188,86 @@ def correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent, eri_mo, *,
     d_eri = (None if fit is None
              else [fit.eri_derivative(a) for a in range(mol.natm)])
     for b in range(mol.natm):
-        dg, dm, gbar = [], [], []
-        for U, dh, deri, dF in tangents.along(b):
-            dgammaF, dGamma4_E = target_tangent(dF, deri)
-            t = state.tangent(dgammaF, dGamma4_E, dh, deri, dF)
-            g_ao, m_ao, G_ao_y = state.ao_tangents(C, U, *t)
-            dg.append(g_ao)
-            dm.append(m_ao)
-            gbar.append(G_ao_y if fit is not None
-                        else permutation_sum(G_ao_y))
-        # (3 directions of atom b, natm, 3): first derivatives of the
-        # integrals contracted with the densities' tangents along (b, y)
-        if fit is None:
-            two = two_electron_skeleton(mol, gbar)
-        else:
-            two = np.array([[[np.sum(g * d[x]) for x in range(3)]
-                             for d in d_eri] for g in gbar])
-        cols = two + one_electron_skeleton(mol, mf, dg, dm)
+        cols = _tangent_columns(mol, mf, state, tangents.along(b),
+                                target_tangent, fit, d_eri)
         hess[:, b] += cols.transpose(1, 2, 0)
     return hess
+
+
+def _tangent_columns(mol, mf, state, directions, target_tangent, fit, d_eri):
+    """(len(directions), natm, 3): the gradient's skeleton contracted with
+    the densities' tangents along each direction (U, dh, deri, dF), the
+    total-derivative half of a Hessian column."""
+    C = mf.mo_coeff
+    dg, dm, gbar = [], [], []
+    for U, dh, deri, dF in directions:
+        dgammaF, dGamma4_E = target_tangent(dF, deri)
+        t = state.tangent(dgammaF, dGamma4_E, dh, deri, dF)
+        g_ao, m_ao, G_ao_y = state.ao_tangents(C, U, *t)
+        dg.append(g_ao)
+        dm.append(m_ao)
+        gbar.append(G_ao_y if fit is not None
+                    else permutation_sum(G_ao_y))
+    # first derivatives of the integrals contracted with the densities'
+    # tangents along each direction
+    if fit is None:
+        two = two_electron_skeleton(mol, gbar)
+    else:
+        two = np.array([[[np.sum(g * d[x]) for x in range(3)]
+                         for d in d_eri] for g in gbar])
+    return two + one_electron_skeleton(mol, mf, dg, dm)
+
+
+def correlation_hessian_vectors(mol, mf, gammaF, Gamma4_E, target_tangent,
+                                eri_mo, vectors, *, numerics, tangents,
+                                fit=None):
+    """(3 natm, k): the correlation Hessian of `correlation_hessian` applied
+    to k nuclear directions (columns of `vectors`, Cartesian, atom-major).
+
+    The fixed-density second derivative is the whole (3 natm)^2 matrix,
+    formed once; the densities' tangents, the target's and the multiplier's
+    solve are taken along each direction alone (`MOTangents.along_vector`),
+    so that part costs k directions and not 3 natm."""
+    if xc_hybrid_coeff(mf)[0]:
+        raise NotImplementedError(
+            'correlation_hessian_vectors: the four-index route folds the '
+            'Hartree-Fock Fock; a Kohn-Sham reference needs its own response '
+            'kernel')
+    vectors = np.asarray(vectors, float)
+    natm = mol.natm
+    if vectors.ndim != 2 or vectors.shape[0] != 3 * natm:
+        raise ValueError(f'vectors: (3 natm, k) = ({3 * natm}, k), got '
+                         f'{vectors.shape}')
+    C = mf.mo_coeff
+    state = LagrangianState(mf, gammaF, Gamma4_E, eri_mo, numerics)
+    gamma_ao = _sym(C @ state.gamma @ C.T)
+    M_ao = _sym(C @ state.M @ C.T)
+    G_ao = ao_backtransform(state.G4, C)
+    fixed = one_electron_second(mol, mf, gamma_ao, M_ao)
+    fixed += (two_electron_second(mol, G_ao) if fit is None
+              else fit.second(G_ao))
+    fixed = fixed.transpose(0, 2, 1, 3).reshape(3 * natm, 3 * natm)
+    d_eri = (None if fit is None
+             else [fit.eri_derivative(a) for a in range(natm)])
+    out = fixed @ vectors
+    for j in range(vectors.shape[1]):
+        cols = _tangent_columns(mol, mf, state,
+                                [tangents.along_vector(vectors[:, j])],
+                                target_tangent, fit, d_eri)
+        out[:, j] += cols[0].ravel()
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Kohn-Sham reference
 # ---------------------------------------------------------------------------
+
+def _weight_matrix(w):
+    """The symmetric MO weight of a shift: diag(w) for a vector, the
+    symmetric part of a matrix."""
+    w = np.asarray(w, float)
+    return np.diag(w) if w.ndim == 1 else 0.5 * (w + w.T)
+
 
 def coulomb_density(A, B):
     """Gamma with sum Gamma (ab|cd)^x = Tr[A J^x[B]]."""
@@ -277,7 +333,8 @@ class KohnShamPieces:
 
 def kohn_sham_correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent,
                                   eri_mo, Y_extra, *, numerics, tangents,
-                                  fit=None):
+                                  fit=None, shift_weights=None,
+                                  double_counting=True):
     """(natm, natm, 3, 3): the Hessian of the correlated Lagrangian on a
     Kohn-Sham (or Hartree-Fock) reference, the twin of
     `grad_engine.kohn_sham_correlation_gradients` plus the exact-exchange
@@ -296,6 +353,18 @@ def kohn_sham_correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent,
     multiplier's from one solve per coordinate) and the density D's own:
     Tr[gamma (J^x - c K^x/2)[dD]] + d/dx Tr[gamma f_xc dD] for the Fock and
     Tr[dD O^x] for E_dc, O = Sigma_x - v_xc.
+
+    A static shift E_s = sum_pq w_pq <p|O|q> rides along when shift_weights
+    (w over the MO index, or a symmetric matrix of them) is given, the
+    quasiparticle energies' Sigma_x - v_xc: the target then also reads the
+    shifts' tangent, the MO matrix dO, and returns its weights' tangent,
+    target_tangent(dF, dERI, dO) -> (d gammaF, d Gamma4, d w), and Y_extra
+    must hold E_s's orbital-rotation gradient
+    (`static_correction.qp_xc_correction_Y`). E_s is the Fock partial's
+    pattern with O in place of the Fock matrix: its response
+    R(x) = J(x) - K(x)/2 - G(x), its skeleton -(1 - c)/2 K^x - v_xc^x, and
+    a fixed-density second derivative of each. double_counting=False drops
+    E_dc, for a ground state that is the reference's own E_KS.
 
     Global hybrids and pure functionals (LDA, GGA), exact or fitted
     integrals; the mean field's own Hessian is `mean_field_hessian`.
@@ -326,11 +395,27 @@ def kohn_sham_correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent,
     # fixed densities, second-derivative integrals
     hess = (second2e(G4E_ao) + one_electron_second(mol, mf, gam_ao, M_ao)
             + second2e(coulomb_density(gam_ao, D)
-                       - 0.5 * cx * exchange_density(gam_ao, D))
-            + second2e(-0.25 * (1.0 - cx) * exchange_density(D, D)))
-    if p.ks:
+                       - 0.5 * cx * exchange_density(gam_ao, D)))
+    if double_counting:
+        hess += second2e(-0.25 * (1.0 - cx) * exchange_density(D, D))
+    if p.ks and double_counting:
         hess += (p.grid('potential', gam_ao, D)[1]
                  - p.grid('energy', D)[1])
+    elif p.ks:
+        hess += p.grid('potential', gam_ao, D)[1]
+    if shift_weights is not None:
+        ws = _weight_matrix(shift_weights)
+        ws_ao = C @ ws @ C.T
+        hess += second2e(-0.5 * (1.0 - cx) * exchange_density(ws_ao, D))
+        if p.ks:
+            hess -= p.grid('potential', ws_ao, D)[1]
+
+        def respond(x):
+            vj, vk = mf.get_jk(mol, x, hermi=1)
+            return vj - 0.5 * vk - G(x)
+        Q_s = C.T @ respond(ws_ao) @ C
+        kmd_s = (p.grid('kernel_matrix_derivative', ws_ao, D) if p.ks
+                 else None)
 
     # the Fock partial's orbital-rotation gradient and its tangent
     held = {}
@@ -356,25 +441,55 @@ def kohn_sham_correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent,
         out[:, o] += 4.0 * (U.T @ Q + Q @ U + C.T @ dG @ C)[:, o]
         return out
 
-    def dyx(U, dD, b, x):
-        if not p.ks and cx == 1.0:
-            return np.zeros_like(F)
+    def static_operator_tangent(dD, b, x):
+        """d O / dR along (b, x), O = Sigma_x - v_xc in the AO basis."""
         _, k1 = p.jk1(b, x, D)
         vj, vk = mf.get_jk(mol, dD, hermi=1)
-        dO = (-0.5 * (1.0 - cx) * k1 - p.v1[b, x]
-              + vj - 0.5 * vk - G(dD))
+        return (-0.5 * (1.0 - cx) * k1 - p.v1[b, x]
+                + vj - 0.5 * vk - G(dD))
+
+    def dyx(U, dD, b, x):
+        if not double_counting or (not p.ks and cx == 1.0):
+            return np.zeros_like(F)
+        dO = static_operator_tangent(dD, b, x)
         out = np.zeros_like(F)
         out[:, o] = 4.0 * (U.T @ Obar + Obar @ U + C.T @ dO @ C)[:, o]
         return out
 
+    def shift_columns(U, dD, b, x, dF, deri):
+        """(target tangent, d Y of E_s, E_s's skeleton tangent) along (b, x)."""
+        dObar = (U.T @ Obar + Obar @ U
+                 + C.T @ static_operator_tangent(dD, b, x) @ C)
+        dgF, dG4E, dw = target_tangent(dF, deri, dObar)
+        dws = _weight_matrix(dw)
+        dws_ao = _sym(C @ (dws + U @ ws + ws @ U.T) @ C.T)
+        _, k1 = p.jk1(b, x, ws_ao)
+        dR = respond(dws_ao) - 0.5 * (1.0 - cx) * k1
+        if p.ks:
+            dR = dR - kmd_s[b, x] - p.grid('kernel_density_matrix', ws_ao,
+                                           dD, D)
+        dY = 2.0 * dObar @ ws + 2.0 * Obar @ dws
+        dY[:, o] += 4.0 * (U.T @ Q_s + Q_s @ U + C.T @ dR @ C)[:, o]
+        col = (p.coulomb_exchange(dws_ao, D, 0.0, -0.5 * (1.0 - cx))
+               + p.coulomb_exchange(ws_ao, dD, 0.0, -0.5 * (1.0 - cx)))
+        if p.ks:
+            col -= (np.einsum('axmn,mn->ax', p.v1, dws_ao)
+                    + p.grid('kernel_gradient', ws_ao, dD, D))
+        return (dgF, dG4E), dY, col
+
     for b in range(mol.natm):
         for x, (U, dh, deri, dF) in enumerate(tangents.along(b)):
             dD = density_tangent(C, U, nocc)
-            dgF, dG4E = target_tangent(dF, deri)
+            if shift_weights is None:
+                dgF, dG4E = target_tangent(dF, deri)
+                dY_s, col_s = 0.0, 0.0
+            else:
+                (dgF, dG4E), dY_s, col_s = shift_columns(U, dD, b, x, dF,
+                                                         deri)
             dY_E = (orbital_Y(zero, dG4E, h_mo, eri_mo)
                     + orbital_Y(zero, Gamma4_E, dh, deri)
                     + dfpy('F', gammaF, dgF, U, dF, dD, b, x)
-                    + dyx(U, dD, b, x))
+                    + dyx(U, dD, b, x) + dY_s)
             rhs = dY_E + dfpy('L', lam, zero, U, dF, dD, b, x)
             dlam, _ = solve_orbital_multipliers(fpy, rhs, eps,
                                                 numerics=numerics)
@@ -385,10 +500,13 @@ def kohn_sham_correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent,
             dM_ao = _sym(C @ (dM + U @ M + M @ U.T) @ C.T)
             dG4E_ao = ao_backtransform(dG4E + spread_four(Gamma4_E, U), C)
             col = (p.contract(dG4E_ao) + p.one(dgam_ao, dM_ao)
-                   + p.coulomb_exchange(gam_ao, dD, 1.0, -0.5 * cx)
-                   + p.coulomb_exchange(dD, D, 0.0, -0.5 * (1.0 - cx)))
-            if p.ks:
+                   + p.coulomb_exchange(gam_ao, dD, 1.0, -0.5 * cx))
+            if double_counting:
+                col += p.coulomb_exchange(dD, D, 0.0, -0.5 * (1.0 - cx))
+            if p.ks and double_counting:
                 col += (p.grid('kernel_gradient', gam_ao, dD, D)
                         - np.einsum('axmn,mn->ax', p.v1, dD))
-            hess[:, b, :, x] += col
+            elif p.ks:
+                col += p.grid('kernel_gradient', gam_ao, dD, D)
+            hess[:, b, :, x] += col + col_s
     return hess

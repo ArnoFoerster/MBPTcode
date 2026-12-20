@@ -90,7 +90,13 @@ def numerics_view(record):
 
 def frames_record(frames):
     """The frozen SCF frames' record, None without them."""
-    return None if frames is None else frames.to_record()
+    if frames is None:
+        return None
+    record = frames.to_record()
+    # the convention and where it is anchored: the frames and pivoted points
+    # are what a resume reads back (`FrozenFrames.from_record`), no choice
+    # a force is told apart by, and the identity stays what it was
+    return {k: record[k] for k in ('convention', 'reference')}
 
 
 def mean_field_identity(mf):

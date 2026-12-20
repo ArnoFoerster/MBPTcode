@@ -351,6 +351,15 @@ class CoupledClusterSolver(ActiveSpaceSolver):
     pyscf's (the OpenMP environment); the contractions run on pytblis when it is
     importable, else on pyscf's einsum.
 
+    comm=None runs pyscf in shared memory. An mpi4py communicator runs the
+    distributed RCCSDT of Distributed-CC (Jin, Hillenbrand, Berkelbach, Zhai,
+    arXiv:2607.00981) instead; it exists for closed-shell CCSDT only, so order 4
+    and open-shell sectors are refused. Every rank must call `roots` with the
+    same arguments, and the distributed code needs the same integrals on every
+    rank: two ranks that each ran their own SCF can differ in orbital signs, so
+    h1 and eri are broadcast from rank 0 first and every rank solves rank 0's
+    Hamiltonian, whatever the other ranks passed.
+
     `last_result` holds the reference and correlation energies of the last solve,
     its convergence and the named flags it raised.
     """
@@ -360,11 +369,15 @@ class CoupledClusterSolver(ActiveSpaceSolver):
     #: excitation order -> method name
     ORDERS = {3: 'CCSDT', 4: 'CCSDTQ'}
 
-    def __init__(self, order=3):
+    def __init__(self, order=3, comm=None):
         if order not in self.ORDERS:
             raise ValueError(f'CoupledClusterSolver has orders {sorted(self.ORDERS)} '
                              f'(CCSDT, CCSDTQ), asked for {order!r}')
+        if comm is not None and order != 3:
+            raise NotImplementedError('the distributed coupled cluster (comm) is CCSDT '
+                                      f'only, asked for {self.ORDERS[order]}')
         self.order = order
+        self.comm = comm
         self.last_result = None
 
     def roots(self, h1, eri, norb, nelec, nroots=1, spin=0):
@@ -373,12 +386,19 @@ class CoupledClusterSolver(ActiveSpaceSolver):
                              'sector, not a spectrum; give nroots=1')
         self._check_roots(nroots)
         h1, eri = np.asarray(h1, dtype=float), np.asarray(eri, dtype=float)
+        if self.comm is not None:
+            # collective, before any check that could raise on one rank only
+            h1, eri = self.comm.bcast((h1, eri), root=0)
         _require_hermitian(h1, eri, norb)
         n_alpha, n_beta = spin_sector(nelec, spin)
         if n_alpha != n_beta and self.order != 3:
             raise NotImplementedError(
                 f'{self.ORDERS[self.order]} is closed-shell only; the open-shell '
                 f'sector ({n_alpha}, {n_beta}) has spin-unrestricted CCSDT (order 3)')
+        if n_alpha != n_beta and self.comm is not None:
+            raise NotImplementedError(
+                f'the distributed CCSDT (comm) is closed-shell only; the sector '
+                f'({n_alpha}, {n_beta}) runs spin-unrestricted CCSDT in shared memory (comm=None)')
         if min(n_alpha, n_beta) < 0 or max(n_alpha, n_beta) > norb:
             raise ValueError(f'({n_alpha}, {n_beta}) electrons do not fit in '
                              f'{norb} orbitals')
@@ -410,7 +430,10 @@ class CoupledClusterSolver(ActiveSpaceSolver):
         """The pyscf CC object of this order and sector on the full tensor eri,
         its settings set."""
         from pyscf.cc import rccsdt, rccsdtq, uccsdt
-        if closed_shell:
+        if self.comm is not None:
+            mycc = _distributed_rccsdt(reference, self.comm)
+            mycc.ao2mo = types.MethodType(_restricted_eris(eri), mycc)
+        elif closed_shell:
             mycc = (rccsdt.RCCSDT if self.order == 3 else rccsdtq.RCCSDTQ)(reference)
             mycc.ao2mo = types.MethodType(_restricted_eris(eri), mycc)
         else:
@@ -420,13 +443,25 @@ class CoupledClusterSolver(ActiveSpaceSolver):
         mycc.conv_tol = CC_ACTIVE_ENERGY_TOL
         mycc.conv_tol_normt = CC_ACTIVE_RESIDUAL_TOL
         mycc.max_cycle = CC_ACTIVE_MAX_CYCLE
-        mycc.set_einsum_backend(_einsum_backend())
+        if self.comm is None:
+            mycc.set_einsum_backend(_einsum_backend())
         return mycc
 
     def rdms(self, vector, norb, nelec, spin=0):
         raise NotImplementedError(
             'the coupled-cluster engine gives energies only (no Lambda equations); '
             'use PyscfFCISolver or Block2DMRGSolver where dm1/dm2 are needed')
+
+
+def _distributed_rccsdt(reference, comm):
+    """Distributed-CC's RCCSDT of the reference under the communicator comm."""
+    # Distributed-CC is an optional dependency; only a run with comm needs it
+    try:
+        from distr_cc import RCCSDT
+    except ImportError as exc:
+        raise ImportError('CoupledClusterSolver with comm needs Distributed-CC '
+                          '(github.com/jinyuchem/Distributed-CC)') from exc
+    return RCCSDT(reference, comm=comm)
 
 
 def _einsum_backend():

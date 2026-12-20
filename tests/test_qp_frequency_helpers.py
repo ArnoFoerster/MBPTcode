@@ -15,8 +15,17 @@ Water, cc-pVDZ, RHF, 4 Gauss-Legendre frequencies, four states with the
 explicit residue route, and once with two of them joined by an off-diagonal
 pair (a subspace, which stays with the owner): on 8, 9 and 12 simulated ranks
 (team 2, 2 with an idle rank, 3) the eps^QP values, eps_bar, X_bar and D_bar are the serial
-call's on every rank, bit for bit under the recording BLAS and to
-CROSS_PATH_RTOL under any other, and the helpers really took states.
+call's on every rank, and the helpers really took states; on one simulated
+rank they are the serial call's bit for bit.
+
+The bar. The explicit residue route holds its particle-hole pair columns over
+the ranks and reduces each state's chi0 and adjoints over them, so past one
+rank its outputs are the serial ones up to that summation order, a few ulp,
+and on one rank the serial bits (`qp_set_gradient`'s contract). Under the
+recording BLAS a run on several ranks is therefore held to PIN_SAME_ULPS ulp
+of each output's largest serial magnitude, and a run on one rank, or a route
+that does not split over the columns, exactly; under any other BLAS every case
+is held to CROSS_PATH_RTOL.
 
 Run: python -m pytest tests/test_qp_frequency_helpers.py
 """
@@ -40,10 +49,14 @@ from src.SingleReference.LinearResponse.space_time import (  # noqa: E402
     frequency_team, team_frequencies)
 from src.gradients.gwbse.qp_space_time import qp_set_gradient  # noqa: E402
 from tests.isdf_test_grid import g1  # noqa: E402
+from src.Base.numerics.constants import PIN_SAME_ULPS  # noqa: E402
 from tests.pins import CROSS_PATH_RTOL, RECORDING_BLAS, blas_identity  # noqa: E402
 
 WATER = 'O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692'
 NFREQ = 4
+#: the route `qp_set` solves with, whose sums split over the ranks' pair columns
+ROUTE = 'explicit'
+COLUMN_ROUTES = ('explicit',)
 
 
 @pytest.fixture(scope='module')
@@ -78,7 +91,7 @@ def qp_set(w, paired=False):
         extra = dict(pairs=[(0, 1, wc_bar)], wc_pairs=[(0, 1)])
     out = qp_set_gradient(w['X'], w['D'], w['eps'], n, w['grid'], w['nu'], w['wt'],
                           [n - 2, n - 1, n, n + 1], np.array([0.3, -1.1, 0.8, 0.45]),
-                          mu=w['mu'], residue_route='explicit', **extra)
+                          mu=w['mu'], residue_route=ROUTE, **extra)
     return [np.asarray(a, float) for a in out]
 
 
@@ -91,7 +104,19 @@ def test_strided_owners_cover_the_frequencies():
     assert frequency_team(NFREQ, 7) == 1 and frequency_team(32, 63) == 1
 
 
-@pytest.mark.parametrize('size,paired', [(8, False), (9, False), (12, False), (8, True)])
+def bar_for(serial, size, exact):
+    """What a simulated run on `size` ranks may differ from the serial output
+    `serial` by (module docstring, The bar)."""
+    scale = max(np.abs(serial).max(initial=0.0), 1e-300)
+    if not exact:
+        return CROSS_PATH_RTOL * scale
+    if size > 1 and ROUTE in COLUMN_ROUTES:
+        return PIN_SAME_ULPS * np.finfo(float).eps * scale
+    return 0.0
+
+
+@pytest.mark.parametrize('size,paired', [(1, False), (8, False), (9, False), (12, False),
+                                         (8, True)])
 def test_helpers_give_the_one_rank_quasiparticle_set(water, size, paired, monkeypatch):
     with distributed(None):
         serial = qp_set(water, paired)
@@ -109,8 +134,10 @@ def test_helpers_give_the_one_rank_quasiparticle_set(water, size, paired, monkey
     exact = RECORDING_BLAS == blas_identity()
     for name, got in out:
         for a, b in zip(got, serial):
-            bar = 0.0 if exact else CROSS_PATH_RTOL * max(np.abs(b).max(), 1e-300)
+            bar = bar_for(b, size, exact)
             assert np.abs(a - b).max() <= bar, (name, np.abs(a - b).max(), bar)
+    if size == 1:
+        return
     team = frequency_team(NFREQ, size)
     # every member of a group factorizes its frequency: owners and helpers
     assert sum(1 for n in solved.values() if n) >= NFREQ * team, solved

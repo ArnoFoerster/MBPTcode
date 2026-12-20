@@ -33,6 +33,7 @@ from pyscf import gto, lib
 
 from src.Base import numerical_flags
 from src.Base.numerics.constants import QP_OFFDIAGONAL_CUT
+from src.Base.numerics.constants import QP_MODE_A_RESUMED
 from src.Base.numerics.numerics import Numerics, QPNumerics
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.environments.solvent_screening import SolventScreening
@@ -165,10 +166,12 @@ def test_the_window_is_refused_off_the_pole_model():
 
 
 def test_the_window_leaves_the_groups_as_solved():
+    """A record resumed in mode A (the groups solved at their roots)."""
+    mode_a = Numerics(qp={'offdiagonal_at': QP_MODE_A_RESUMED})
     grouped = coupling(chain(offdiagonal=None, qp_hamiltonian=True,
-                             qp_window=WIDE_SET))
+                             qp_window=WIDE_SET, numerics=mode_a))
     both = chain(offdiagonal=WIDE_WINDOW, qp_hamiltonian=True,
-                 qp_window=WIDE_SET)
+                 qp_window=WIDE_SET, numerics=mode_a)
     coupled = coupling(both)
     assert [g.orbitals for g in coupled.groups] == [PAIR]
     assert any(u.group is not None for u in coupled.window.units)

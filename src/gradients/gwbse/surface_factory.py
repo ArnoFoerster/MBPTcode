@@ -45,6 +45,7 @@ from src.environments.environment import environment_label
 from src.Base.environment_seam import NoEnvironment, resolve_environment
 from src.Base.geometry.geometry import elements_of
 from src.Base.orbital_spaces import occupied_count
+from src.Base.utils.timing import stage
 from src.Base.factorization.ao_product_fit import level_pivot_floor
 from src.Base.factorization.separable_ri import resolve_isdf_grid
 from src.Base.utils.parallel.mpi_grid import lockstep_mean_field
@@ -60,6 +61,8 @@ from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.reference_mean_field import converged_factory
 from src.gradients.gwbse.rpa_bse_surface import (MeanFieldQPSurface, RPABSESurface,
                                                  RPAQPSurface)
+from src.gradients.rpa.df_factorization import DFFactorization, df_auxbasis
+from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.gradients.rpa.factor_chain import FrozenFactorization
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.mean_field_surface import MeanFieldSurface
@@ -124,6 +127,11 @@ EXCITED_READS = frozenset({'quadrature.ntau_gw', 'quadrature.ntau_w',
 CASIDA_READS = frozenset({'bse.solver', 'bse.max_cycle', 'bse.guess_factor',
                           'bse.preconditioner', 'bse.track'})
 
+#: What the dense quasi-boson BSE rows read: how a state is followed, by the
+#: chain's rule (`DenseBSESurface`); their eigensolver is fixed and solves
+#: every root.
+DENSE_BSE_READS = frozenset({'bse.track'})
+
 #: What `RPAGroundStateChain` reads beyond the grid. Its imaginary-time count
 #: and its frequency quadrature are named apart from the GW ones: they
 #: integrate different integrands and a single `ntau` would silently tie them
@@ -138,6 +146,10 @@ CHAIN_BSE_READS = CHAIN_QP_READS | CASIDA_READS
 #: without a grid, and the auxiliary basis it fits in.
 DF_CHAIN_BSE_READS = ((CHAIN_BSE_READS - GRID_READS)
                       | frozenset({'isdf.auxbasis', 'isdf.basis'}))
+#: What the density-fitted dRPA ground-state row reads: the separable row's
+#: choices without a grid, and the auxiliary basis it fits in.
+DF_RPA_GROUND_READS = (RPA_GROUND_READS | WALK_READS
+                       | frozenset({'isdf.auxbasis', 'isdf.basis'}))
 #: The density-fitted excited-state rows' chi0 axis, by the chain's mode:
 #: chi0 on the separable chain's time grid, or summed in frequency.
 DF_CHI0_MODES = {'space-time': 'time_grid', 'imagfrequency': 'frequency'}
@@ -150,16 +162,7 @@ ROUTE_FIELDS = ('qp.residue_route', 'bse.solver', 'qp.window', 'qp.scissor',
 
 #: Combinations that have a class but cannot carry the declaration, with the
 #: reason.
-DENSE_BSE_REFUSAL = (
-    'the dense quasi-boson BSE surface puts E_HF + E_c^dRPA under every '
-    'excitation (Toelle Eq. 15) and has no mean-field ground state to offer. '
-    "Declare GroundState('rpa', xc) for it, or keep GroundState('dft', xc) "
-    "and take chi0='space-time'.")
-
-REFUSED_ROWS = {
-    ('dft', 'Excitation', 'dense-qb', 'four-index'): DENSE_BSE_REFUSAL,
-    ('dft', 'Excitation', 'dense-qb', 'df'): DENSE_BSE_REFUSAL,
-}
+REFUSED_ROWS = {}
 
 
 @dataclass(frozen=True)
@@ -272,6 +275,7 @@ def realizing_classes():
             'DenseRPASurface': DenseRPASurface,
             'ExcitedStateChain': ExcitedStateChain,
             'DFExcitedStateChain': DFExcitedStateChain,
+            'DFRPAGroundStateChain': DFRPAGroundStateChain,
             'MeanFieldQPSurface': MeanFieldQPSurface,
             'MeanFieldSurface': MeanFieldSurface,
             'QuasiparticleSurface': QuasiparticleSurface,
@@ -445,8 +449,10 @@ def pivot_floor_of(setup, row):
     None where neither applies."""
     grown = setup.options.get('pivot_floor')
     isdf = setup.numerics.isdf
-    level = (level_pivot_floor(setup.mol, isdf.level)
+    level = (level_pivot_floor(setup.mol, isdf.level,
+                              per_atom=isdf.pivot_points_per_atom)
              if row.isdf_grid and isdf.pivot_points is None
+             and isdf.pivot_threshold is None
              and (isdf.test_set or ISDF_DEFAULT_TEST_SET) == ISDF_AO_PRODUCTS
              else None)
     if grown is None and level is None:
@@ -480,11 +486,24 @@ def excited_numerics(chain):
     if chain.qp_switch is not None:
         out['qp_switch'] = list(chain.qp_switch)
         out['qp_offdiagonal_eta'] = chain.qp_offdiagonal_eta
+    if chain.qp_offdiagonal is not None or (chain.qp_hamiltonian and
+                                            chain.qp_switch is not None):
+        out['qp_offdiagonal_at'] = chain.qp_offdiagonal_at
+    if chain.qp_ks_block is not None:
+        out['qp_ks_block'] = list(chain.qp_ks_block)
     return out
 
 
+def df_chi0(row):
+    """The chain keyword of a density-fitted row: chi0 on the row's axis
+    (`DF_CHI0_MODES`); none on a separable row."""
+    return ({'chi0': DF_CHI0_MODES[row.chi0]} if row.factorization == 'df'
+            else {})
+
+
 def build_rpa_ground(row, setup):
-    """E_HF + E_c^dRPA on the space-time/ISDF chain.
+    """E_HF + E_c^dRPA on the space-time chain: the separable factors, or on
+    the 'df' row the density-fitted factor with chi0 on the row's axis.
 
     With `setup.settings` the chain stands on that object (E_0 of a record:
     the excited surface's), whose grid must be the one `numerics` resolves to.
@@ -495,19 +514,26 @@ def build_rpa_ground(row, setup):
                              'the ground surface against the excited one')
         numerics = setup.settings
     chain = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
-                    environment=setup.environment, numerics=numerics)
+                    environment=setup.environment, numerics=numerics,
+                    **df_chi0(row))
     return chain, {'ntau_rpa': int(chain.ntau),
                    'nfreq_rpa': int(len(chain.grid.omega_points))}
 
 
 def build_rpa_bse(row, setup):
-    """E_HF + E_c^dRPA + Omega_nu: the dRPA ground state and the BSE@GW state on it."""
+    """E_HF + E_c^dRPA + Omega_nu: the dRPA ground state and the BSE@GW state
+    on it. On the 'df' row both halves stand on one density-fitted
+    factorization, chi0 on the row's axis (`RPABSESurface` takes its halves'
+    classes from it, `half_classes`)."""
+    kw = excited_kwargs(setup, row)
+    if row.factorization == 'df':
+        kw['factorization'] = DFFactorization.of(
+            setup.mol, kw['numerics'], **df_chi0(row))
     surface = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
                       environment=setup.environment,
                       state=setup.excitation.root - 1,
                       spin=setup.excitation.spin,
-                      bse_tda=setup.excitation.kernel == 'bse-tda',
-                      **excited_kwargs(setup, row))
+                      bse_tda=setup.excitation.kernel == 'bse-tda', **kw)
     return surface, excited_numerics(surface.excited)
 
 
@@ -587,13 +613,21 @@ def build_dense_bse(row, setup):
     variant = 'BSEtda@GW' if setup.excitation.kernel == 'bse-tda' else 'BSE@GW'
     kw = {} if 'eri_blocks' not in setup.options else {
         'eri_blocks': setup.options['eri_blocks']}
-    if reads_field(row, 'isdf.auxbasis') \
+    if row.ground_state == 'dft' and row.factorization == 'df':
+        # E_KS under the state: the post-SCF integrals are fitted as the
+        # density-fitted chain fits its factors (`df_auxbasis`), the mean
+        # field's J and K being its own
+        kw['auxbasis'] = df_auxbasis(setup.mol, setup.numerics)
+    elif reads_field(row, 'isdf.auxbasis') \
             and setup.numerics.isdf.auxbasis is not None:
         kw['auxbasis'] = setup.numerics.isdf.auxbasis
+    if 'qp_mode' in setup.options:
+        kw['qp_mode'] = setup.options['qp_mode']
     surface = row.cls(setup.mol, variant, setup.excitation.root - 1,
                       qp_orbs=setup.qp_explicit, filter_z=False,
                       scf=setup.scf_factory, spin=setup.excitation.spin,
-                      numerics=numerics_read_by(row, setup.numerics), **kw)
+                      numerics=numerics_read_by(row, setup.numerics),
+                      ground=row.ground_state, **kw)
     return surface, {}
 
 
@@ -643,6 +677,12 @@ def dispatch_table():
             cls['RPAGroundStateChain'],
             GRID_READS | RPA_GROUND_READS | WALK_READS,
             build_rpa_ground, isdf_grid=True, reads_settings=True),
+        Row('rpa', NO_EXCITATION, 'space-time', 'df',
+            cls['DFRPAGroundStateChain'], DF_RPA_GROUND_READS,
+            build_rpa_ground, reads_settings=True),
+        Row('rpa', NO_EXCITATION, 'imagfrequency', 'df',
+            cls['DFRPAGroundStateChain'], DF_RPA_GROUND_READS,
+            build_rpa_ground, reads_settings=True),
         Row('rpa', NO_EXCITATION, 'dense-qb', 'four-index',
             cls['DenseRPASurface'], frozenset(), build_dense_rpa),
         Row('rpa', NO_EXCITATION, 'dense-qb', 'df',
@@ -653,14 +693,24 @@ def dispatch_table():
             build_rpa_bse, options=frozenset({'qp_partition', 'pivot_floor'}),
             qp_keyword='qp_window', outside_treatment='scissor',
             reads_solver=True, reads_residues=True, isdf_grid=True),
+        Row('rpa', 'Excitation', 'space-time', 'df',
+            cls['RPABSESurface'], DF_CHAIN_BSE_READS,
+            build_rpa_bse, options=frozenset({'qp_partition'}),
+            qp_keyword='qp_window', outside_treatment='scissor',
+            reads_solver=True, reads_residues=True),
+        Row('rpa', 'Excitation', 'imagfrequency', 'df',
+            cls['RPABSESurface'], DF_CHAIN_BSE_READS,
+            build_rpa_bse, options=frozenset({'qp_partition'}),
+            qp_keyword='qp_window', outside_treatment='scissor',
+            reads_solver=True, reads_residues=True),
         Row('rpa', 'Excitation', 'dense-qb', 'four-index',
-            cls['DenseBSESurface'], frozenset(), build_dense_bse,
-            options=frozenset({'eri_blocks'}),
+            cls['DenseBSESurface'], DENSE_BSE_READS, build_dense_bse,
+            options=frozenset({'eri_blocks', 'qp_mode'}),
             qp_keyword='qp_orbs', outside_treatment='mean-field',
             fixed_solver='dense'),
         Row('rpa', 'Excitation', 'dense-qb', 'df',
-            cls['DenseBSESurface'], frozenset({'isdf.auxbasis'}),
-            build_dense_bse, options=frozenset({'eri_blocks'}),
+            cls['DenseBSESurface'], DENSE_BSE_READS | {'isdf.auxbasis'},
+            build_dense_bse, options=frozenset({'eri_blocks', 'qp_mode'}),
             qp_keyword='qp_orbs',
             outside_treatment='mean-field', fixed_solver='dense'),
         Row('rpa', 'ChargedExcitation', 'space-time', 'isdf',
@@ -677,6 +727,17 @@ def dispatch_table():
         Row('dft', NO_EXCITATION, '*', '*',
             cls['MeanFieldSurface'], frozenset(), build_mean_field,
             post_scf=False),
+        Row('dft', 'Excitation', 'dense-qb', 'four-index',
+            cls['DenseBSESurface'], DENSE_BSE_READS, build_dense_bse,
+            options=frozenset({'eri_blocks', 'qp_mode'}),
+            qp_keyword='qp_orbs', outside_treatment='mean-field',
+            fixed_solver='dense'),
+        Row('dft', 'Excitation', 'dense-qb', 'df',
+            cls['DenseBSESurface'],
+            DENSE_BSE_READS | {'isdf.auxbasis', 'isdf.basis'},
+            build_dense_bse, options=frozenset({'eri_blocks', 'qp_mode'}),
+            qp_keyword='qp_orbs', outside_treatment='mean-field',
+            fixed_solver='dense'),
         Row('dft', 'Excitation', 'space-time', 'isdf',
             cls['ExcitedStateChain'], CHAIN_BSE_READS,
             build_excited_chain,
@@ -975,12 +1036,13 @@ def reference_mean_field(mol, scf_factory, environment, numerics):
     over the same ranks (`converged_factory`). Under ranks its spectrum is
     locked to rank 0's before anything is decided from it, since a factory
     that converges its own does so on each rank alone. numerics: the run's
-    Numerics, which the SCF is converged on.
+    Numerics, which the SCF is converged on. Clocked as `reference_scf`.
     """
     numerics = required_numerics(numerics, 'reference_mean_field')
-    mf = resolve_environment(environment, None).mean_field(
-        mol, converged_factory(scf_factory, numerics), numerics)
-    return lockstep_mean_field(mf)
+    with stage(None, 'reference_scf'):
+        mf = resolve_environment(environment, None).mean_field(
+            mol, converged_factory(scf_factory, numerics), numerics)
+        return lockstep_mean_field(mf)
 
 
 def refuse_undeclared_functional(ground_state, mf):
@@ -1083,7 +1145,7 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         the caller believes is in force. The mean field's sections
         (MEAN_FIELD_SECTIONS) are the `scf_factory`'s and pass.
     **options are the row's options that are no choice of `Numerics`
-        (`Row.options`: 'eri_blocks' of the dense BSE rows, 'qp_partition' of
+        (`Row.options`: 'eri_blocks' and 'qp_mode' of the dense BSE rows, 'qp_partition' of
         the cubic ones, a partition an earlier stage froze); one the row does
         not take is a TypeError.
     mf: the reference mean field of `mol` in `environment` where another

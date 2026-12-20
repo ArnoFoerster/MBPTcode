@@ -115,7 +115,7 @@ class Ground(Refrozen):
     def mean_field(self, mol, mf=None):
         return mol, 'walked mf'
 
-    def refreeze(self, mol, factorization=None, mf=None):
+    def refreeze(self, mol, factorization=None, mf=None, qp_floor=None):
         out = Refrozen(None, None, factorization)
         out.mf0 = 'mf at mol'
         return out
@@ -129,7 +129,8 @@ class Excited(Refrozen):
         super().__init__(2, spin)
         self.there = there
 
-    def refreeze(self, mol, factorization=None, mf=None, walked=None):
+    def refreeze(self, mol, factorization=None, mf=None, walked=None,
+                 qp_floor=None):
         assert (factorization, mf, walked) == ('new', 'mf at mol', 'walked mf')
         return Refrozen(self.there, self.spin, factorization)
 

@@ -88,17 +88,28 @@ def _root(case, poles):
 
 
 def test_the_merged_set_had_lost_the_quasiparticle():
-    """The case exercises the defect: the production fit merges the set
-    short, and on it the root of largest weight is a satellite far below the
-    orbital energy, below the refit's bound."""
+    """The case exercises the defect: the set a fit to every eighth column
+    merged short (recorded), and on it the root of largest weight is a
+    satellite far below the orbital energy, below the refit's bound."""
+    case = _case()
+    p = case['merged_poles']
+    w, z = _root(case, p)
+    assert p.size < SOP_N_POLES
+    assert z < SOP_QP_REFIT_Z_MIN
+    assert w < -0.8
+
+
+def test_the_production_fit_keeps_the_quasiparticle():
+    """Placed on every column, summed over each degenerate block
+    (`degenerate_column_sums`), the production fit keeps every pole and the
+    quasiparticle the start poles carry."""
     case = _case()
     poles, _ = sop_from_wc(case['wc'], case['nu'], case['eps'],
                            int(case['nocc']))
-    for p in (case['merged_poles'], poles):
-        w, z = _root(case, p)
-        assert p.size < SOP_N_POLES
-        assert z < SOP_QP_REFIT_Z_MIN
-        assert w < -0.8
+    w, z = _root(case, poles)
+    assert poles.size == SOP_N_POLES
+    assert z > QP_WINDOW_Z_MIN
+    assert abs(w - (-0.489)) < 1e-3
 
 
 def test_the_start_poles_keep_the_quasiparticle():
@@ -128,6 +139,7 @@ class _Chain:
 
     def __init__(self, nocc):
         self.nocc = nocc
+        self.qp_refit_orbitals = set()
 
 
 def test_the_reference_refits_a_lost_quasiparticle():

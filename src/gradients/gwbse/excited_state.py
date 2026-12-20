@@ -97,9 +97,14 @@ from dataclasses import replace
 
 import numpy as np
 
+from src.Base.factorization.distributed_isdf_jk import (
+    release_interaction_kernels)
 from src.Base import progress
+from src.Base.curve_layout import refreeze_pass_number
+from src.Base.utils.timing import stage as timed_stage
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import CD_NFREQ, CONTINUATION_ROUTE, KAPPA
+from src.Base.numerics.constants import QP_MODE_A_RESUMED
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting
 from src.gradients.gwbse.diagnostics import chain_diagnostics
 from src.Base.numerics.numerics import (numerics_identity, require_same_identity,
@@ -121,6 +126,7 @@ from src.Base.orbital_spaces import get_occ_virt_indices
 from src.gradients.evaluation import GeometryCache, geometry_hash
 from src.gradients.surface import PotentialEnergySurface, composed_force
 from src.gradients.surface_identity import chain_identity, force_identity
+from src.gradients.reference_mean_field import recorded_scf_fit
 from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
                                             OrbitalCapture)
 from src.gradients.gwbse.reaction_field_adjoint import (added_reaction_field_adjoint,
@@ -131,7 +137,8 @@ from src.gradients.isdf_adjoint_pieces import GaugeAdjoint
 from src.gradients.mean_field_response import relaxed_multiplier
 from src.gradients.gwbse.static_correction import (qp_xc_correction_Y,
                                                    qp_xc_correction_skeleton)
-from src.gradients.gwbse.conventions import FrozenConventions, ResolvedConventions
+from src.gradients.gwbse.conventions import (FrozenConventions, ResolvedConventions,
+                                             refusal_recovered)
 from src.gradients.surface import followed_root
 from src.gradients.gwbse.qp_space_time import qp_gradient_space_time
 from src.SingleReference.GW.qp_solve import (add_reaction_field,
@@ -168,12 +175,22 @@ def refuse_continuation_choices(numerics):
 
 def refuse_offdiagonal_choices(numerics):
     """Refuse an off-diagonal window (qp.offdiagonal) on residues other
-    than the pole model's: its elements Sigma^c_pq(E_p + i eta) are taken on
+    than the pole model's: its elements Sigma^c_pq(mu) are taken on
     each orbital's frozen poles. The switched pairs (qp.switch) take the same
     elements, and couple the quasiparticle Hamiltonian's units: they are
     refused off the pole model, without qp.hamiltonian, and beside a
     window."""
     qp = numerics.qp
+    if (qp.hamiltonian and qp.switch is None and qp.offdiagonal is None
+            and qp.offdiagonal_at != QP_MODE_A_RESUMED
+            and qp.residue_route != CONTINUATION_ROUTE):
+        raise ValueError(
+            'qp.hamiltonian without the switched pairs or an off-diagonal '
+            'window (the groups alone) solved its groups with the elements '
+            'at their roots, which is retired; with the elements at mid-gap '
+            'it couples nothing. Take the switched pairs (qp.switch, the '
+            'default A_sw), the window (qp.offdiagonal), or the diagonal '
+            'scheme (qp.hamiltonian False)')
     if qp.offdiagonal is not None and qp.residue_route != 'sop':
         raise ValueError(
             f'qp.offdiagonal with residues={qp.residue_route!r}: the '
@@ -320,7 +337,8 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
     # set's frozen groups as one quasiparticle Hamiltonian each;
     # `qp_offdiagonal` couples every orbital of an energy window (`qp_window`);
     # `qp_switch` couples the groups and lone orbitals by their gap
-    # (`qp_switch`).
+    # (`qp_switch`); `qp_ks_block` takes a Kohn-Sham near-degenerate pair at
+    # one energy in mode B (`qp_ks_block`).
     ntau_gw = chain_setting('quadrature.ntau_gw')
     e_min_below_gap = chain_setting('quadrature.e_min_below_gap')
     n_poles = chain_setting('qp.n_poles')
@@ -347,7 +365,19 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
     qp_hamiltonian = chain_setting('qp.hamiltonian')
     qp_offdiagonal = chain_setting('qp.offdiagonal')
     qp_offdiagonal_eta = chain_setting('qp.offdiagonal_eta')
+    qp_offdiagonal_at = chain_setting('qp.offdiagonal_at')
+
+    @property
+    def qp_groups(self):
+        """Whether the quasiparticle Hamiltonian solves its groups to
+        self-consistency: only a record written with the elements at the
+        roots (the retired mode A) does. Mode B takes every member's own
+        root on the diagonal and every coupling at mid-gap, inside a group
+        as between two."""
+        return (self.qp_hamiltonian
+                and self.qp_offdiagonal_at == QP_MODE_A_RESUMED)
     qp_switch = chain_setting('qp.switch')
+    qp_ks_block = chain_setting('qp.ks_block')
     solver = chain_setting('bse.solver')
     bse_adjoint = chain_setting('bse.adjoint')
     track = chain_setting('bse.track')
@@ -384,6 +414,12 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         # was elsewhere, by orbital and geometry
         # (`QuasiparticleSet._log_qp_branches`)
         self.qp_branch_log = []
+        # the explicit orbitals (slots) whose pole fit lost its quasiparticle
+        # in the reference's solve and which sit on the log-spaced start
+        # poles (`QuasiparticleSet._refit_lost_quasiparticles`); cleared at
+        # the start of each reference solve, read by `demote_edges` and
+        # `refuse_fallback_roots`
+        self.qp_refit_orbitals = set()
         # each quasiparticle-Hamiltonian group kept with Z outside (0, 1] or
         # carried on short of self-consistency, by group and geometry
         # (`QuasiparticleSet._log_qp_hamiltonian`)
@@ -583,6 +619,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         out = type(self).__new__(type(self))
         out.__dict__.update(self.__dict__)
         out.selection_owner = object()
+        out.qp_refit_orbitals = set(self.qp_refit_orbitals)
         out.anchor_follow = copy.deepcopy(self.__dict__.get('anchor_follow'))
         if self.conventions.anchored:
             out.conventions = self.conventions.keyed_copy()
@@ -601,11 +638,6 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         their orbitals, and the log), whether the set is an admitted one
         (`qp_low_weight_outside`), and the committed Davidson roots of the
         warm start (`DavidsonWarmStart.to_record`, None where it is off)."""
-        def followed(held):
-            if held is None:
-                return None
-            mol, mo, xn, yn = held
-            return (np.array(mol.atom_coords(), float), mo, xn, yn)
         warm = self.__dict__.get('davidson_warm_start')
         return {
             'class': f'{type(self).__module__}:{type(self).__qualname__}',
@@ -618,10 +650,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
                 if carries_set(self.qp_window) else None),
             'ntau_w': self.ntau_w, 'w_grid': self.w_grid, 'gap': self.gap,
             'scf_layout': self.scf_layout(),
-            'followed': followed(self.followed),
-            'anchor': followed(self.anchor),
-            'follow_log': copy.deepcopy(self.follow_log),
-            'follow_coords': list(self.follow_coords),
+            'scf_frames': (None if self.scf_frames is None
+                           else self.scf_frames.to_record()),
+            **self.following_record(),
             'qp_branch_log': copy.deepcopy(self.qp_branch_log),
             'qp_hamiltonian_log': copy.deepcopy(self.qp_hamiltonian_log),
             # whether the set is an admitted one, which alone moves a failed
@@ -634,9 +665,39 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             # the committed roots the next Davidson starts from, so a chain
             # read back (a resumed walk) solves as this one would
             'davidson_warm_start': (None if warm is None
-                                    else warm.to_record()),
-            **({} if self.__dict__.get('anchor_follow') is None
-               else {'anchor_follow': copy.deepcopy(self.anchor_follow)})}
+                                    else warm.to_record())}
+
+    def following_record(self):
+        """The root-following state a resumed walk decides by: the
+        committed and the anchor eigenvectors with their orbitals and
+        geometries, the log and where each entry was evaluated, and the
+        anchored following's band rank and crossing count (`anchor_follow`,
+        where the chain has one); `adopt_following` reads it back."""
+        def followed(held):
+            if held is None:
+                return None
+            mol, mo, xn, yn = held
+            return (np.array(mol.atom_coords(), float), mo, xn, yn)
+        return {'followed': followed(self.followed),
+                'anchor': followed(self.anchor),
+                'follow_log': copy.deepcopy(self.follow_log),
+                'follow_coords': list(self.follow_coords),
+                **({} if self.__dict__.get('anchor_follow') is None
+                   else {'anchor_follow': copy.deepcopy(self.anchor_follow)})}
+
+    def adopt_following(self, record, mol):
+        """Take the root-following state of `record` (`following_record`),
+        its geometries placed on the template molecule `mol`."""
+        def followed(held):
+            if held is None:
+                return None
+            coords, mo, xn, yn = held
+            return (molecule_at(mol, coords), mo, xn, yn)
+        self.followed = followed(record['followed'])
+        self.anchor = followed(record['anchor'])
+        self.follow_log = list(record['follow_log'])
+        self.follow_coords = list(record['follow_coords'])
+        self.anchor_follow = copy.deepcopy(record.get('anchor_follow'))
 
     def identity(self):
         """What a force of this chain is a force of, its frozen conventions
@@ -666,14 +727,19 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         another half of a composed surface, which this chain shares.
         """
         mol0 = molecule_at(mol, record['mol0_coords'])
-        chain = cls(mol0, scf_factory, spin=record['spin'],
-                    state=record['state'], bse_tda=record['bse_tda'],
-                    environment=environment, mf=mf,
-                    numerics=record['settings'],
-                    carried=record['carried'],
-                    factorization=(FrozenFactorization.from_record(
-                        record['factorization']) if factorization is None
-                        else factorization))
+        # the reference SCF on the recorded frames, points and pair layout
+        # (`recorded_scf_fit`): a resume pivots nothing again, also for a
+        # surface a refreeze loop's pass 2 rebuilt on a held fit
+        _, fit = recorded_scf_fit(record)
+        with fit:
+            chain = cls(mol0, scf_factory, spin=record['spin'],
+                        state=record['state'], bse_tda=record['bse_tda'],
+                        environment=environment, mf=mf,
+                        numerics=record['settings'],
+                        carried=record['carried'],
+                        factorization=(FrozenFactorization.from_record(
+                            record['factorization']) if factorization is None
+                            else factorization))
         chain.__dict__.update(record['stamped'])
         chain.conventions = FrozenConventions.from_record(
             dict(record['conventions'], ntau_w=record['ntau_w']), mol)
@@ -681,15 +747,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         chain.gap = record['gap']
         chain.hold_scf_layout(record['scf_layout'])
 
-        def followed(held):
-            if held is None:
-                return None
-            coords, mo, xn, yn = held
-            return (molecule_at(mol, coords), mo, xn, yn)
-        chain.followed = followed(record['followed'])
-        chain.anchor = followed(record['anchor'])
-        chain.follow_log = list(record['follow_log'])
-        chain.follow_coords = list(record['follow_coords'])
+        chain.adopt_following(record, mol)
         chain.qp_branch_log = list(record.get('qp_branch_log', []))
         chain.qp_hamiltonian_log = list(record.get('qp_hamiltonian_log', []))
         if 'qp_low_weight_outside' in record:
@@ -700,7 +758,6 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             chain.qp_low_weight_unrecorded = True
         chain.casida_log = list(record.get('casida_log', []))
         chain.numerical_flag_log = list(record.get('numerical_flag_log', []))
-        chain.anchor_follow = copy.deepcopy(record.get('anchor_follow'))
         warm = record.get('davidson_warm_start', {})
         if warm is None or warm:
             chain.davidson_warm_start = (
@@ -924,7 +981,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         (`rpa_bse_surface.single_lagrangian_force`). Exact by linearity:
         everything after the adjoints is linear in them. Such a force is
         neither read from nor kept in the root's held forces."""
-        with progress.stage('gradient'):
+        with progress.stage('gradient'), timed_stage(None, 'excitation_gradient'):
             return self._excitation_gradient(mol, mf, riding)
 
     def _excitation_gradient(self, mol, mf, riding=None):
@@ -936,6 +993,10 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             raise ValueError('the riding adjoints were taken on another mean '
                              'field than this force')
         root, shared, solution = self.follower.tracked(mol, mf)
+        # the reverse pass asks the mean field for no exchange: its ISDF-K
+        # interaction rows (n_k^2 / ranks for each range-separation
+        # operator) are let go and built again for the orbital response
+        release_interaction_kernels(mf)
         held = self.follower.held(mol, mf)
         if (riding is None and held is not None
                 and ('omega', root) in held.forces):
@@ -1289,6 +1350,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         with self.one_fit_adjoint(mf, mean_field=True):
             g_om, diags = self.reverse.root_gradient(shared, solution, root)
             g_0 = self.mean_field_gradient(mf)
+        # the lowest root of the spin solved, for the reference-crossed
+        # check (`surface.reference_crossed`)
+        diags = dict(diags, omega_lowest=float(np.min(solution.omega)))
         out = composed_force((g_0, mf.e_tot, {}), (g_om, diags))
         if held is not None:
             held.forces[('total', root)] = out
@@ -1306,7 +1370,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         The factorization (layout, frames; radii given explicitly travel as
         the choice they are), the Newton branch, the poles, the scissor and
         both quadratures are re-derived from `mol` and its own mean field
-        (`FrozenConventions.rebuild`); the physics, the realization and the
+        (`FrozenConventions.rebuild`), except that from a refreeze loop's
+        pass 2 the factorization and the mean field's ISDF-K fit are held
+        (`Base.curve_layout.fit_is_held`); the physics, the realization and the
         numerics travel verbatim -- the `Numerics` stays what was asked, its
         identity is the same before and after -- and the tau count and the
         contour-deformation size this chain grew to travel beside it
@@ -1348,7 +1414,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         state = followed_root(self, mol)
         reselect = self.qp_select is not None
         _, walked = self.mean_field(mol, walked)
-        view = self.conventions.at(mol, walked)
+        view = self.conventions.set_at(mol, walked)
         carried = self.conventions.rebuild(mol, walked)
         floor = set(int(p) for p in (qp_floor or ()))
         if view.qp_partition is not None:
@@ -1384,6 +1450,22 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         chain.conventions.set_up(
             outside_shift_before=carried['outside_shift_before'],
             outside_curve_before=carried['outside_curve_before'])
+        refused = refusal_recovered()
+        if refused is not None and getattr(refused, 'links', None):
+            # the recovery refreeze of a refusal resolves the unit refused:
+            # its links, which `demote_low_weight` reads at the reference
+            chain.conventions.set_up(qp_recovered_links=tuple(
+                (tuple(sorted(view.index(p) for p in e)),
+                 tuple(sorted(view.index(p) for p in q)))
+                for e, q in refused.links))
+        npass = refreeze_pass_number()
+        if npass is not None:
+            # a pass of the refreeze loop: from pass 2 the curves keep the
+            # structure of this surface's (`Base.curve_layout`), and each
+            # records the pass that decided it
+            chain.conventions.set_up(
+                outside_curve_layout=self.conventions.curve_layout_at(
+                    view, npass))
         # THE FOLLOWED STATE, NOT ITS INDEX: the new surface's first
         # evaluation matches this one's committed eigenvector by overlap, so
         # at a near-degenerate pair it cannot start on the other state, and

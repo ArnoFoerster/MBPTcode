@@ -42,17 +42,20 @@ from src.Base.numerical_flags import flag
 from src.Base.factorization.isdf_exchange_guard import guard_exchange
 from src.Base.numerics.constants import (CONVENTION_SPAN_MIN, ISDF_TEST_SETS,
                                          SCF_NEWTON_FINISH_FROM,
-                                         SOLVENT_RI_RESIDUAL_MAX)
+                                         SOLVENT_RI_RESIDUAL_MAX, ISDF_HEAVY_Z)
 from src.Base.declaration import Excitation, GroundState
 from src.Base.numerics.numerics import Numerics, SolventNumerics
 from src.Base.geometry.geometry import elements_of, molecule_at
 from src.Base.factorization.isdf_jk import (canonical_span_size,
+                                            mbpt_overlap_cut,
                                             pyscf_overlap_cut, span_confined)
 from src.Base.factorization.distributed_df import fit_by_spectrum, mark_prelude
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.Base.orbital_spaces import occupied_count
 from src.Base.pyscf.scaled_diis import install_scaled_diis
-from src.Base.pyscf.scf_convergence import SCFHistory, newton_finished, warm_started
+from src.Base.pyscf.scf_convergence import (GradientFloorStop, SCFHistory,
+                                            SCFNotConverged, newton_finished,
+                                            report_scf_outcome, warm_started)
 from src.Base.factorization.separable_ri import grid_identity, resolve_isdf_grid
 from src.environments.medium import parse as parse_medium
 from src.Base.utils.parallel.mpi_grid import lockstep, n_ranks
@@ -121,10 +124,12 @@ def exchange_fit_auxbasis(mol):
         40,25,15,5 rows the curvature is 0.47-0.49 against 0.615 (-jkfit:
         0.606).
 
-    A Dunning basis carrying an atom beyond argon is refused: the -ri set
-    does not fit its core's exchange, and -jkfit on the -ri rows is the
-    fit that is rough there. So are a basis outside the two families, and
-    a per-element basis that mixes them: no fit set is measured for them.
+    On a Dunning basis an atom beyond argon is fitted on its own -jkfit set
+    (`dunning_heavy_fit`) and every lighter atom stays on -ri: the -ri set
+    does not fit a core beyond argon (selenium/def2-tzvpp-ri: 1.76 Ha off
+    density fitting), and the light atoms keep the fit that is smooth for
+    them. A basis outside the two families, and a per-element basis
+    that mixes them, are refused: no fit set is measured for them.
     """
     elements = sorted(set(elements_of(mol)))
     families = {el: basis_family(element_basis_name(mol.basis, el))
@@ -139,15 +144,19 @@ def exchange_fit_auxbasis(mol):
             f'({"mixed families" if len(found) > 1 else "no family"}): '
             f'use a basis of one family, or --scf df')
     if found == {'dunning'}:
-        heavy = [el for el in elements if gto.charge(el) > 18]
-        if heavy:
-            raise ExchangeFitRefused(
-                f'{", ".join(heavy)} on a Dunning basis: the ISDF-K mean field '
-                f'fits its exchange there on the -ri set, which does not fit '
-                f'a core beyond argon (selenium/def2-tzvpp-ri: 1.76 Ha off '
-                f'density fitting). Use a def2 basis or --scf df')
+        if any(gto.charge(el) > ISDF_HEAVY_Z for el in elements):
+            return dunning_heavy_fit(mol, elements)
         return factor_auxbasis(mol)
     return scf_auxbasis(mol)
+
+
+def dunning_heavy_fit(mol, elements):
+    """The per-element exchange-fit set of a Dunning basis carrying an atom
+    beyond argon: <basis>-jkfit on the heavy atoms, <basis>-ri on the rest
+    (`exchange_fit_auxbasis`)."""
+    return {el: (paired_jk_auxbasis if gto.charge(el) > ISDF_HEAVY_Z
+                 else paired_auxbasis)(element_basis_name(mol.basis, el))
+            for el in elements}
 
 
 def grid_content(level, mol):
@@ -201,26 +210,30 @@ def solvated(env, factory, numerics):
 # ------------------------------------------------------------------ span
 def span_choice(declaration, mol):
     """The span every SCF of the run is solved in, counted once at the input
-    geometry `mol`: {'cut', 'n_kept', 'nao'}, cut and count None for the full
+    geometry `mol`: {'cut', 'n_kept', 'nao'}, the count None for the full
     basis. `numerics.span.cut` and its count of overlap eigenvectors at `mol`
     (`canonical_span_size`; the full basis where nothing lies below it). No
     span is chosen by refusal: a molecule whose orbital densities the factors
     miss in the declared span is refused in the run itself.
 
-    The full basis (no cut declared) is the full basis less what pyscf drops
-    inside every SCF (`pyscf_overlap_cut`: below 1e-6 from pyscf 2.13, none
-    before). pyscf takes that cut at each geometry, so the number of
-    orbitals would change where an eigenvalue crosses it along a walk; it is
-    counted here once instead, like a declared cut, and every geometry keeps
-    that count ({'by': 'pyscf'} in the choice)."""
+    With no cut declared MBPTcode takes, with every pyscf, the one pyscf >=
+    2.13 would take inside every SCF (`mbpt_overlap_cut`: OVERLAP_NULL_CUT),
+    counted here once ({'by': 'mbpt'}), with pyscf's own cut never taken
+    (`isdf_jk.keep_every_direction`): every geometry keeps that count, and
+    one where a fresh cut would keep another is flagged
+    'orbital_count_changed'. Where nothing lies below the cut the choice is
+    the full basis as it always was ({'cut': None, 'n_kept': None}), so the
+    stamps of such runs are unchanged. Records and stamps written when pyscf
+    took the cut itself say {'by': 'pyscf'} (`record_compat.span_by_pyscf`)."""
     cut = declaration.numerics.span.cut
     by = None
     if cut is None:
-        cut, by = pyscf_overlap_cut(), 'pyscf'
-    kept = None if cut is None else canonical_span_size(mol, cut)
-    out = {'cut': None if kept is None else cut, 'n_kept': kept,
-           'nao': int(mol.nao_nr())}
-    if kept is not None and by is not None:
+        cut, by = mbpt_overlap_cut(), 'mbpt'
+    kept = canonical_span_size(mol, cut)
+    if kept is None:
+        return {'cut': None, 'n_kept': None, 'nao': int(mol.nao_nr())}
+    out = {'cut': cut, 'n_kept': kept, 'nao': int(mol.nao_nr())}
+    if by is not None:
         out['by'] = by
     return out
 
@@ -239,7 +252,8 @@ REALIZATION_ROUTES = {'isdf': ('space-time', 'isdf'),
 SEPARABLE_GRID_FIELDS = {
     'isdf': ('level', 'counts', 'radii', 'n_start', 'l_max_second',
              'pair_tol', 'regularization', 'fit', 'runtime_radii',
-             'test_set', 'pivot_points'),
+             'test_set', 'pivot_points', 'pivot_points_per_atom',
+             'pivot_threshold'),
     'layout': ('tile_gb', 'fit_block', 'fit_gb', 'sliced')}
 
 
@@ -608,9 +622,6 @@ def distributed_here():
     return n_ranks() > 1
 
 
-class SCFNotConverged(RuntimeWarning):
-    """A mean field of the run whose SCF stopped short of convergence: the
-    stage that built it carries 'scf_not_converged' in its record."""
 
 
 def scf_fit_keyword(numerics):
@@ -622,7 +633,10 @@ def scf_fit_keyword(numerics):
     fit = scf_fit(numerics)
     if fit is None:
         return {}
-    isdf = {'test_set': fit[0], 'pivot_points': fit[1]}
+    # the mean field's fit has no threshold: the factors' (isdf section) is
+    # not the mean field's, which is a count
+    isdf = {'test_set': fit[0], 'pivot_points': fit[1],
+            'pivot_points_per_atom': fit[2], 'pivot_threshold': None}
     if all(getattr(numerics.isdf, k) == v for k, v in isdf.items()):
         return {'numerics': numerics}
     return {'numerics': numerics.derive(
@@ -639,18 +653,20 @@ def require_declared_fit(handle, numerics):
     ISDF_TEST_SETS[0] and no pivots, where it declares none): a declared fit
     never falls back silently to the tabulated grid."""
     fit = scf_fit(numerics)
-    want = (ISDF_TEST_SETS[0], None) if fit is None else fit
+    want = (ISDF_TEST_SETS[0], None, None) if fit is None else fit
     if want[0] != 'ao_products':
-        want = (want[0], None)
+        want = (want[0], None, None)
     got = (getattr(handle, 'test_set', None),
-           getattr(handle, 'pivot_points', None))
+           getattr(handle, 'pivot_points', None),
+           getattr(handle, 'pivot_points_per_atom', None))
     if got[0] != 'ao_products':
-        got = (got[0], None)
+        got = (got[0], None, None)
     if got != want:
         raise UndeclaredFit(
             f'the ISDF-K mean field is built on test set {got[0]!r} with '
-            f'pivot count {got[1]!r}, the declaration asks for {want[0]!r} '
-            f'with {want[1]!r}')
+            f'pivot count {got[1]!r} and per-atom count {got[2]!r}, the '
+            f'declaration asks for {want[0]!r} with {want[1]!r} and '
+            f'{want[2]!r}')
 
 
 def mean_field_factory(reference, numerics, max_memory, histories, finish,
@@ -709,6 +725,12 @@ def mean_field_factory(reference, numerics, max_memory, histories, finish,
         install_scaled_diis(mf)
         mf = span_confined(mf, *span)
         mf.max_memory = max_memory
+        if finish != 'newton':
+            # the floor stop of every run's SCF (`GradientFloorStop`): a large
+            # mean field on a fitted exchange and a grid can stall a few
+            # conv_tol_grad up, where the loop would spend its cycle cap; a
+            # Newton finish ends on its own steps
+            mf.check_convergence = GradientFloorStop()
         history = SCFHistory()
         history.attach(mf)
         histories.append(history)
@@ -727,14 +749,9 @@ def mean_field_factory(reference, numerics, max_memory, histories, finish,
             return mf
         with blas_single_threaded(), progress.stage('scf'):
             mf.kernel()
-        if not mf.converged:
-            # the policy: refuse inputs, warn numerics; the
-            # stage that built it counts it ('scf_not_converged')
-            history.not_converged = True
-            flag('scf_not_converged',
-                 f'SCF did not converge in {mf.max_cycle} cycles; '
-                 f'the run carries on and the stage record is flagged',
-                 SCFNotConverged, stacklevel=2)
+        # the policy: refuse inputs, warn numerics; the stage that built it
+        # counts it ('scf_not_converged', 'scf_grad_floor')
+        report_scf_outcome(mf, history, 'the run\'s SCF')
         if route != 'df':
             # an ISDF-K state the fitted operator alone holds is refused, a
             # large exchange offset flagged (`isdf_exchange_guard`); run on
@@ -782,7 +799,11 @@ def factor_layout(manifold):
     the fit's realization and tile edge, and the environment that dressed the
     kernel's gauge; on the AO-product fit the points it stands on
     ('pivot_points') and, where the default count grew
-    (`FrozenFactorization`), the count it grew to ('pivots_grown')."""
+    (`FrozenFactorization`), the count it grew to ('pivots_grown'); on a
+    pivoted ISDF-K mean field the points it stands on ('scf_pivot_points');
+    on an ISDF-K mean field the test set its exchange was fitted on
+    ('scf_test_set', 'duchemin_blase' for the level's tabulated fit), so two
+    records of different mean-field fits are told apart."""
     chain_ = manifold.driven
     env = chain_.environment
     out = {'sliced': bool(chain_.sliced), 'fit': chain_.fit,
@@ -793,4 +814,15 @@ def factor_layout(manifold):
         out['pivot_points'] = int(factorization.M)
         if factorization.pivots_grown is not None:
             out['pivots_grown'] = int(factorization.pivots_grown)
+        if getattr(factorization, 'pivot_threshold', None) is not None:
+            # 'pivot_points' above is the count the threshold chose
+            out['pivot_mode'] = 'threshold'
+            out['pivot_threshold'] = float(factorization.pivot_threshold)
+    # the ISDF-K mean field's own pivoted points, where it is pivoted
+    handle = getattr(getattr(chain_, 'mf0', None), 'with_df', None)
+    if getattr(handle, 'test_set', None) is not None:
+        out['scf_test_set'] = handle.test_set
+    selection = getattr(handle, 'selection', None)
+    if selection is not None:
+        out['scf_pivot_points'] = int(sum(len(p) for p in selection[0]))
     return out

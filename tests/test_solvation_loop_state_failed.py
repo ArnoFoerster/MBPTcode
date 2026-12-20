@@ -13,9 +13,9 @@ strengthened field gives the Casida problem an imaginary root
     not break gives, to the bit; the emission and the two loops it needs are
     NaN; both carry 'solvation_loop_state_failed';
   * `state_specific.vertical`, the caller of every scheme-B vertical,
-    returns too: before the fix it indexed the ground loop in the state's
-    slow charges, which never ran, and raised IndexError (that S2's triplet:
-    nothing of the run was stored although its singlet's loops converged);
+    returns too: it does not index the ground loop in the state's
+    slow charges, which never ran (an IndexError would leave nothing of the
+    run stored although the singlet's loops converged);
     its `models['neq_ground']` is None, the absorption stands;
   * `loop_diverging` names a history whose max|dq| rose twice in a row to
     above SOLVATION_LOOP_DIVERGENCE_Q (that S2 loop: 2.8e-4, 4.7e-4,
@@ -90,7 +90,7 @@ def test_a_diverging_loop_is_named_and_noise_is_not():
 
 def test_the_photophysics_vertical_keeps_the_absorption_when_the_state_breaks():
     """`state_specific.vertical` with the state's first model breaking at its
-    second call: before the fix IndexError (held['ground'][1])."""
+    second call: no IndexError from held['ground'][1]."""
     def make_state(kind):
         made = []
 

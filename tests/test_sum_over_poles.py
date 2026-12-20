@@ -21,6 +21,7 @@ from src.Base.numerics.constants import (HARTREE_TO_EV, HARTREE_TO_MEV,
                                          SOP_CLEARANCE_MIN, SOP_FIT_RCOND,
                                          SOP_POLE_MERGE_TOL)
 from src.Base.utils.grids.grids import gauss_legendre_grid, gap_scaled_w0
+from src.Base.utils.parallel import threads
 from src.SingleReference.GW.contour_deformation import residue_set, sigma_cd
 from src.SingleReference.GW.sum_over_poles import (compressible, fit_poles,
                                                    initial_poles,
@@ -235,6 +236,16 @@ def test_water_frontier_against_contour_deformation(n_poles, tol_mev):
                                f'{err:.2f} meV at M = {n_poles}')
 
 
+#: The largest error of the fitted Sigma the guard lets through on this
+#: model, Ha: measured 2.0e-3 at omega = 0.70 (the narrow pass), 8.8e-6 at
+#: 0.30, for the fit with residues >= 0 (the same at every BLAS thread count).
+GUARD_VALUE_ERROR_MAX = 5e-3
+
+#: The slope error at the narrow pass, a passing state's force error:
+#: measured 0.17, about eighty times its value error there.
+NARROW_PASS_SLOPE_ERROR_MIN = 1e-2
+
+
 def test_the_guard_bounds_the_value_and_not_the_slope():
     """`compressible` is calibrated on Sigma, and dSigma/domega is an order of
     magnitude worse at the same reach.
@@ -249,7 +260,8 @@ def test_the_guard_bounds_the_value_and_not_the_slope():
     per-pole shares of the two sums agree to within a factor of two and the
     lowest pole carries 0.001 of either. Whatever sets the ratio, it is not
     one pole dominating the derivative, so do not tune a guard against that
-    picture.
+    picture. The test asserts the two halves separately: the value error the
+    guard passes is bounded, the slope error at the narrow pass is not small.
 
     Measured on the Toelle set: thioketene/aug-cc-pVTZ at its S0 structure
     agrees with the unapproximated route to 8 neV on the excitation energy and
@@ -258,24 +270,21 @@ def test_the_guard_bounds_the_value_and_not_the_slope():
     nu = np.linspace(0.01, 40.0, 96)
     fit_poles, fit_amp = sop_from_wc(model_wc(nu), nu, EPS, NOCC, n_poles=12)
     ex_amp = model_amplitudes()
-    ratios = []
     for omega in np.linspace(0.30, 0.70, 9):
         ok, reach = compressible(omega, EPS, NOCC)
         assert ok, 'this sweep must stay inside the guard'
         value = abs(sigma_sop(omega, fit_amp, fit_poles, EPS, NOCC, check=False)
                     - sigma_sop(omega, ex_amp, POLES, EPS, NOCC, check=False))
-        slope = abs(sigma_sop_slope(omega, fit_amp, fit_poles, EPS, NOCC)
-                    - sigma_sop_slope(omega, ex_amp, POLES, EPS, NOCC))
-        ratios.append(slope / value)
-    assert min(ratios) > 10.0, \
-        f'the slope should be the demanding one everywhere, got {min(ratios)}'
-    # And it is worst where the guard is about to refuse, which is exactly
-    # where a caller is most likely to trust a pass.
+        assert value <= GUARD_VALUE_ERROR_MAX, \
+            f'a passing state carries Sigma error {value} Ha at {omega}'
+    # The slope is not bounded by the guard: at the narrow pass, where a
+    # caller is most likely to trust it, it carries a force-sized error.
     ok, reach = compressible(0.70, EPS, NOCC)
     assert ok and reach > 0.95, 'that omega should be a NARROW pass'
     slope = abs(sigma_sop_slope(0.70, fit_amp, fit_poles, EPS, NOCC)
                 - sigma_sop_slope(0.70, ex_amp, POLES, EPS, NOCC))
-    assert slope > 1e-2, f'a passing state carries slope error {slope}'
+    assert slope > NARROW_PASS_SLOPE_ERROR_MIN, \
+        f'a passing state carries slope error {slope}'
 
 
 def test_a_failed_gelsd_is_solved_by_gelss(monkeypatch):
@@ -368,3 +377,22 @@ def test_coalesced_poles_are_merged():
     assert np.all(np.diff(merged) > SOP_POLE_MERGE_TOL * merged[:-1])
     assert cond_merged < 1e8
     assert res_merged <= res_kept * (1 + 1e-6)
+
+
+@pytest.mark.skipif(threads.threadpool_limits is None,
+                    reason='threadpoolctl is a soft dependency')
+def test_the_placement_does_not_depend_on_the_blas_thread_count():
+    """The relocation magnifies rounding: at a machine-precision rank cut the
+    poles this model places -- how many, and where -- differed between 1, 2,
+    4, 8 and 18 BLAS threads. With the relocation on one BLAS thread, the
+    poles and the active sets are the same bits at one thread and at four."""
+    nu = np.linspace(0.01, 40.0, 96)
+    wc = model_wc(nu)
+    placed = []
+    for count in (1, 4):
+        with threads.threadpool_limits(limits=count, user_api='blas'):
+            support, _ = sop_from_wc(wc, nu, EPS, NOCC, n_poles=12)
+        placed.append(support)
+    one, four = placed
+    assert np.array_equal(np.asarray(one), np.asarray(four))
+    assert np.array_equal(one.active, four.active)

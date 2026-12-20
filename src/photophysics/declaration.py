@@ -35,6 +35,10 @@ from typing import Optional
 
 from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          ISDF_DEFAULT_TEST_SET,
+                                         ISDF_DUCHEMIN_BLASE,
+                                         ISDF_PIVOT_POINTS_PER_ATOM,
+                                         ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON,
+                                         ISDF_HEAVY_PIVOT_WEIGHT,
                                          RESIDUE_ROUTES_ALL,
                                          STATE_MODEL_SCF_GRAD_TOL)
 from src.Base.basis.basis_map import atom_elements, basis_keys
@@ -63,7 +67,7 @@ PROPERTY_SETS = ('all', 'energies')
 #: The stages a run declaring properties 'energies' can take: the walks keep
 #: the energies, oscillator strengths and dipoles at their minima; the rest
 #: read the spin-orbit table and the couplings it does not compute.
-ENERGY_STAGES = ('s0', 'hess', 'vert', 's1', 't1')
+ENERGY_STAGES = ('s0', 'hess', 'vert', 'point', 's1', 't1')
 #: Where R0 comes from: the ground-state walk from the input geometry, or the
 #: input geometry itself.
 R0_ROUTES = ('walk', 'input')
@@ -92,14 +96,18 @@ if not set(RESIDUES) <= set(RESIDUE_ROUTES_ALL):
 #: The stages a run on the continuation can take: the ground state, its
 #: Hessian and the vertical energies. Every other walks an excited state or
 #: reads a derivative the continuation has no adjoint for.
-CONTINUATION_STAGES = ('s0', 'hess', 'vert')
+CONTINUATION_STAGES = ('s0', 'hess', 'vert', 'point')
+#: The states the point stage evaluates (`stages.point_energies`): the
+#: ground state, and the declared singlet and triplet.
+POINT_STATES = ('S0', 'S1', 'T1')
 #: The mean-field routes of the production chain.
 SCF_ROUTES = ('isdf', 'df')
 #: The fields that admit None ('Class.field'); every other is required.
 OPTIONAL = ('Policies.far_start', 'Policies.t1_far_start',
+            'Policies.restart_from', 'Policies.point_states',
             'Policies.external_hessian',
             'Policies.tda_t1_minimum', 'Declaration.hessian_numerics',
-            'Declaration.recipe')
+            'Declaration.recipe', 'Declaration.singlet_transition')
 
 
 class DeclarationRefused(ValueError):
@@ -144,6 +152,26 @@ class FarStart:
         """The digest every record of a walk from this start carries
         (`record_hash` of the atom string)."""
         return record_hash(self.atom)
+
+
+@dataclass(frozen=True)
+class RestartRecord:
+    """A walk restarted from another store's progress record: `stage`
+    ('s0', 's1' or 't1') read off the record's name, `path` the record (a
+    '<stage>_progress' JSON with its arrays beside it), `digest` the
+    `record_hash` of the geometry and optimizer Hessian it holds. The leg
+    starts at that geometry, on that Hessian, not nudged, on a surface built
+    there (`walks.restart_from`, `stages.restart_start`). geometry_hash: a
+    recorded step of that walk to restart from instead of its last one
+    (`walks.trajectory_step`), None for the last."""
+    path: str
+    stage: str
+    digest: str
+    geometry_hash: Optional[str] = None
+
+    def sha256(self):
+        """The digest every record of a walk from this restart carries."""
+        return self.digest
 
 
 @dataclass(frozen=True)
@@ -234,6 +262,8 @@ class Policies:
         (the R0 record holds the spectrum and the spin-orbit table, its
         derivatives withheld, `minimum.R0_DERIVATIVES_WITHHELD`); on for
         diagnostics.
+    point_states: the states of POINT_STATES the point stage evaluates
+        (energy-only scheme-B equilibrium loops at R0), None for all three.
     """
     nudge_bohr: float
     far_start: Optional[FarStart]
@@ -253,6 +283,8 @@ class Policies:
     hold_point_group: bool = False
     t1_far_start: Optional[FarStart] = None
     vert_derivatives: bool = False
+    restart_from: Optional[RestartRecord] = None
+    point_states: Optional[tuple] = None
 
 
 @dataclass(frozen=True)
@@ -328,6 +360,12 @@ class Declaration:
         density-fitted realization stands in the gas phase on a
         density-fitted mean field and fits in the basis's paired RI set; the
         identity leaves the default out.
+    singlet_transition: ((k, l, w), ...) or None, the scheme-B singlet chosen
+        by its character -- the root whose amplitudes overlap HOMO-k ->
+        LUMO+l (weighted w) most at its first evaluation
+        (`state_model.transition_anchor`) -- instead of by the index
+        `singlet`; refused outside scheme B and without root following;
+        None (the default) takes the index, and the identity leaves it out.
     """
     system: System
     ground: str
@@ -348,6 +386,7 @@ class Declaration:
     manifold_gaps: str
     recipe: Optional[str] = None
     realization: str = 'isdf'
+    singlet_transition: Optional[tuple] = None
 
     def __post_init__(self):
         refuse_missing(self)
@@ -356,6 +395,12 @@ class Declaration:
             raise DeclarationRefused(f'recipe {self.recipe!r} not in '
                                      f'{tuple(RECIPES)}')
         refuse_choices(self)
+        refuse_restart(self)
+        refuse_point_states(self)
+        if self.singlet_transition is not None and not self.scheme_b:
+            raise DeclarationRefused(
+                'singlet_transition chooses the scheme-B singlet by its character; '
+                f'solvent scheme {self.solvent_scheme!r} takes it by index')
         refuse_environment(self)
         refuse_states(self)
         refuse_grids(self)
@@ -412,11 +457,20 @@ class Declaration:
         fit = scf_fit(self.numerics)
         if fit is None:
             return f'ISDF-K {scf.grid_level}'
-        test_set, points = fit
+        test_set, points, per_atom = fit
         count = ('' if test_set != 'ao_products' else
                  ' on the default count of pivoted points' if points is None
+                 and per_atom is None else
+                 f' on {per_atom} pivoted points a atom' if points is None
                  else f' on {points} pivoted points')
         return f'ISDF-K {scf.grid_level}, {test_set} fit{count}'
+
+    @property
+    def mean_field_fit(self):
+        """The mean field named for a log line, with the fit its ISDF-K
+        exchange stands on (`scf_fit_text`); `mean_field_name` is the stamp's
+        and stays as it is."""
+        return scf_fit_text(self.numerics)
 
     def to_record(self):
         """The declaration as plain values (`record_io`), numerics by their
@@ -440,9 +494,18 @@ class Declaration:
         # the field existed
         if out.get('realization') == 'isdf':
             out.pop('realization')
+        # and a singlet taken by its index, the one before the field existed
+        if out.get('singlet_transition') is None:
+            out.pop('singlet_transition', None)
         # and a walk held in no point group, the one before the field existed
         if not out['policies'].get('hold_point_group'):
             out['policies'].pop('hold_point_group', None)
+        # and no restart from another store's record
+        if out['policies'].get('restart_from') is None:
+            out['policies'].pop('restart_from', None)
+        # and the point stage's states left at all of them
+        if out['policies'].get('point_states') is None:
+            out['policies'].pop('point_states', None)
         out['numerics'] = self.numerics.identity()
         out['hessian_numerics'] = (None if self.hessian_numerics is None
                                    else self.hessian_numerics.identity())
@@ -450,16 +513,70 @@ class Declaration:
 
 
 def scf_fit(numerics):
-    """(test_set, pivot_points) the ISDF-K mean field is fitted on, or None
-    for its level's tabulated fit (and for a density-fitted one): the mean
-    field's own declaration (`ScfNumerics.test_set`, `pivot_points`; the
-    parent is the --scf-grid level's), a pivot count alone meaning the
-    AO-product fit. The factors' fit (`IsdfNumerics`) never reaches it."""
+    """(test_set, pivot_points, pivot_points_per_atom) the ISDF-K mean field
+    is fitted on, or None for its level's tabulated fit (and for a
+    density-fitted one): the mean field's own declaration
+    (`ScfNumerics.test_set`, `pivot_points`, `pivot_points_per_atom`; the
+    parent is the --scf-grid level's), a pivot count or a per-atom count
+    alone meaning the AO-product fit. The factors' fit (`IsdfNumerics`)
+    never reaches it."""
     scf = numerics.scf
     if scf.route != 'isdf' or (scf.test_set is None
-                               and scf.pivot_points is None):
+                               and scf.pivot_points is None
+                               and scf.pivot_points_per_atom is None):
         return None
-    return (scf.test_set or ISDF_DEFAULT_TEST_SET, scf.pivot_points)
+    return (scf.test_set or ISDF_DEFAULT_TEST_SET, scf.pivot_points,
+            scf.pivot_points_per_atom)
+
+
+def scf_fit_record(numerics):
+    """The mean field's fit as resolved, for a stage record's body (not its
+    stamp, so no identity moves): route, grid level, the test set the
+    ISDF-K exchange stands on (the level's tabulated 'duchemin_blase' where
+    none is declared), the declared pivot count and per-atom count, and
+    whether the pivoted fit came from a count given alone ('implied')."""
+    scf = numerics.scf
+    out = {'route': scf.route, 'grid_level': scf.grid_level,
+           'test_set': None, 'pivot_points': None,
+           'pivot_points_per_atom': None, 'implied': False}
+    if scf.route != 'isdf':
+        return out
+    fit = scf_fit(numerics)
+    if fit is None:
+        out['test_set'] = ISDF_DUCHEMIN_BLASE
+        return out
+    out.update(test_set=fit[0], pivot_points=fit[1],
+               pivot_points_per_atom=fit[2], implied=scf.test_set is None)
+    return out
+
+
+def scf_fit_text(numerics):
+    """The mean field and its fit in words, for the header and the stage
+    logs: the tabulated Duchemin-Blase grid of the level, or the
+    ao_products pivoted fit with its count (or the per-atom rule it comes
+    from), and where a pivot count given alone chose that fit, the flag that
+    implied it."""
+    rec = scf_fit_record(numerics)
+    if rec['route'] != 'isdf':
+        return 'DF jkfit'
+    level = rec['grid_level']
+    if rec['test_set'] == ISDF_DUCHEMIN_BLASE:
+        return (f'ISDF-K {level} (SCF fit: tabulated Duchemin-Blase grid, '
+                f'level {level})')
+    points, per_atom = rec['pivot_points'], rec['pivot_points_per_atom']
+    count = (f'{points} points' if points is not None else
+             f'points by the per-atom rule, {per_atom} per atom'
+             if per_atom is not None else
+             f'points by the default rule, {ISDF_PIVOT_POINTS_PER_ATOM} per '
+             f'atom, {ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON} with an atom past '
+             f'neon, which counts {ISDF_HEAVY_PIVOT_WEIGHT}')
+    implied = ''
+    if rec['implied']:
+        flag = ('--scf-pivot-points' if points is not None
+                else '--scf-pivot-points-per-atom')
+        implied = f'; implied by {flag}'
+    return (f'ISDF-K {level} (SCF fit: {rec["test_set"]} pivoted fit, '
+            f'{count}{implied})')
 
 
 def refuse_missing(obj):
@@ -493,6 +610,57 @@ def refuse_environment(d):
         parse_medium(d.environment)
     except ValueError as err:
         raise DeclarationRefused(f'environment {d.environment!r}: {err}') from err
+
+
+def _atom_lines(atom):
+    """The atoms of a pyscf atom string, one entry each."""
+    return [p for p in (s.strip() for s in str(atom).replace('\n', ';').split(';'))
+            if p]
+
+
+def refuse_restart(d):
+    """Refuse a restart record that cannot start its leg: a stage other than
+    s0/s1/t1, an S1 or T1 restart beside that walk's own far start, an S0
+    restart where R0 is the input geometry (no S0 walk)."""
+    r = d.policies.restart_from
+    if r is None:
+        return
+    if r.stage not in ('s0', 's1', 't1'):
+        raise DeclarationRefused(f'restart_from: a {r.stage!r} record; a walk '
+                                 "restarts from an 's0', 's1' or 't1' progress record")
+    if r.stage == 's1' and d.policies.far_start is not None:
+        raise DeclarationRefused('restart_from an s1 record and far_start: the S1 '
+                                 'walk starts at one of them')
+    if r.stage == 't1' and d.policies.t1_far_start is not None:
+        raise DeclarationRefused('restart_from a t1 record and t1_far_start: the '
+                                 'T1 walk starts at one of them')
+    from src.photophysics.walks import refuse_foreign_molecule
+    try:
+        refuse_foreign_molecule(r.path, d.system.atom,
+                                len(_atom_lines(d.system.atom)))
+    except ValueError as exc:
+        raise DeclarationRefused(f'restart_from: {exc}') from exc
+    if r.stage == 's0' and d.policies.r0 == 'input':
+        raise DeclarationRefused("restart_from an s0 record under r0 'input': R0 is "
+                                 'the input geometry and no S0 walk runs')
+
+
+def refuse_point_states(d):
+    """Refuse point states outside POINT_STATES, repeated or none, and
+    any outside scheme B: the point stage's energies are its equilibrium
+    loops."""
+    states = d.policies.point_states
+    if states is None:
+        return
+    states = tuple(states)
+    if not states or len(set(states)) != len(states) or not set(states) <= set(
+            POINT_STATES):
+        raise DeclarationRefused(f'point_states {states!r}: one or more of '
+                                 f'{POINT_STATES}, each once')
+    if not d.scheme_b:
+        raise DeclarationRefused(
+            'point_states: the point stage evaluates scheme-B equilibrium '
+            f'loops; solvent scheme {d.solvent_scheme!r} has none')
 
 
 def refuse_choices(d):
@@ -578,8 +746,8 @@ def refuse_states(d):
 
 def refuse_realization(d):
     """Refuse a realization not in REALIZATIONS or closed
-    (`recipes.CLOSED_REALIZATIONS`), and a density-fitted one on the
-    dRPA ground state (it has no surface there), outside the gas phase, on a
+    (`recipes.CLOSED_REALIZATIONS`), and a density-fitted one outside the
+    gas phase, on a
     mean field of another route than
     SCF_OF_REALIZATION names, fitted in another auxiliary basis than the
     basis's paired RI set, declaring an ISDF grid it would not read, or
@@ -591,12 +759,6 @@ def refuse_realization(d):
         raise DeclarationRefused(CLOSED_REALIZATIONS[d.realization])
     if d.realization == 'isdf':
         return
-    if d.ground == 'rpa':
-        raise DeclarationRefused(
-            f"realization {d.realization!r} has no E_HF + E_c^dRPA ground "
-            "state (--ground rpa): the dRPA surface exists on the separable "
-            "chain (realization 'isdf') only. Pass --ground dft to stand on "
-            "E_KS, or take realization 'isdf'")
     if d.environment != GAS:
         raise DeclarationRefused(f'realization {d.realization!r} stands in '
                                  'the gas phase')
@@ -662,13 +824,16 @@ def refuse_hessian_numerics(d):
 
 def refuse_ground_hessian(d):
     """Refuse the analytic Hessian of a ground state that has none: only E_KS
-    ('dft') has one (pyscf's, of a density-fitted twin); E_HF + E_c^dRPA takes
-    the central differences of its force or an external file."""
+    ('dft') has one (pyscf's, of a density-fitted twin); E_HF + E_c^dRPA, on
+    the separable and on the density-fitted factor alike, takes the central
+    differences of its force or an external file."""
     if d.policies.hessian == 'analytic-df' and d.ground != 'dft':
         raise DeclarationRefused(
             f'policies.hessian analytic-df: E_0 is {d.ground}, which has no '
-            f'analytic Hessian; take the numerical route (central differences '
-            f'of its force) or an external file, or declare --ground dft')
+            f'analytic Hessian on any realization (realization '
+            f'{d.realization!r}); take the numerical route (central '
+            f'differences of its force) or an external file, or declare '
+            f'--ground dft')
 
 
 #: What scheme B does not run, each with the reason (`refuse_scheme`).

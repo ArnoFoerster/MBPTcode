@@ -20,7 +20,7 @@ What is gated:
     is what makes an all-reduce over ranks exact.
   * the gradient package's chi0 convenience IS the energy chi0.
 
-Random factors rather than a molecule, as in test_selfenergy_block_backward:
+Random factors rather than a molecule:
 this gates arithmetic identity, and a physical X, D would only make the same
 check slower. M is not naux, and the tile budget is set so the sweep runs five
 row tiles with a short last one, because the identity has to hold across tile

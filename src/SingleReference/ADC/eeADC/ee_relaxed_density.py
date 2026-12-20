@@ -154,7 +154,7 @@ def doubles_weight(H, HT, w, singlet, scaling):
         R = (c_os + c_ss) * G
         R -= c_ss * G.transpose(PAIR)
     else:
-        G = np.ascontiguousarray((H + HT).transpose(PAIR))          # S~
+        G = (H + HT).transpose(PAIR).copy()          # S~ (C order; a device array stays one)
         R = (c_os + c_ss) * H
         R += (c_ss - c_os) * HT
         R -= c_ss * G
@@ -298,22 +298,32 @@ def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB, doubles=True):
     Ky = op.k_apply(y.reshape(-1, 1))[:, 0].reshape(no, nv)
     roL = (ro @ L.reshape(no, -1)).reshape(no * nv, naux)     # sum_i ro_ki L_id
     tiles = tile_ranges(no, 8.0 * nv * no * nv * DF_FORCE_PIECES_TILE_ARRAYS, tile_gb, ranks)
+    gpu = getattr(op, 'gpu', None)
+    # where each tile is computed: the host, or the operator's device at every
+    # rank count (each tile's addends copied back and summed below in tile
+    # order on the host, so the bits do not depend on the rank count)
+    back = _HostTiles(op) if gpu is None else gpu.tile_backend()
+    up, down = back.up, back.down
     mine = [(t, kk) for t, kk in enumerate(tiles) if t % ranks == rank]
+    yd = up(np.ascontiguousarray(y))
     # T y: rows of the tiles, exact under any sum
-    Ty = np.zeros((no, nv))
+    Ty = back.xp.zeros((no, nv))
     for t, (k0, k1) in mine:
-        I = _tile_ints(op, k0, k1)
-        D = doubles_denominator(f.eo, f.ev, f.eo[k0:k1])
+        I = back.ints(k0, k1)
+        D = doubles_denominator(back.eo, back.ev, back.eo[k0:k1])
         T = (singlet_pairs if singlet else triplet_pairs)(I, I.transpose(PAIR),
                                                           op.scs) / D
-        Ty[k0:k1] = (T.reshape((k1 - k0) * nv, -1) @ y.ravel()).reshape(k1 - k0, nv)
+        Ty[k0:k1] = (T.reshape((k1 - k0) * nv, -1) @ yd.reshape(-1)).reshape(k1 - k0, nv)
+        del I, D, T
+    Ty = down(Ty)
     reduce_sum(Ty, comm)
-    # the doubles' dressed factor, every rank
-    BtT = op.dressed(y.ravel()) if doubles else None
-    BtR = None if BtT is None else np.ascontiguousarray(BtT.T)  # (no nv, naux)
+    # the doubles' dressed factor, every rank (a collective)
+    BtT = back.dressed(yd) if doubles else None
+    BtR = None if BtT is None else back.xp.ascontiguousarray(BtT.T)  # (no nv, naux)
+    args = [yd] + [up(np.ascontiguousarray(a)) for a in (ro, rv, Ty, Ky, roL)]
     # sums over the tiles, in tile order; rows of one tile each, any order
     fock = Pass(op, {'g_oo': (no, no), 'g_vv': (nv, nv)})
-    rows = {'Goo': np.zeros((no, no, naux)), 'Xvv': np.zeros((no * nv, naux))}
+    rows = {'Goo': back.xp.zeros((no, no, naux)), 'Xvv': back.xp.zeros((no * nv, naux))}
     # the GL terms that reach every row are summed in tile order a round of
     # ranks at a time, so a rank holds one tile's term, not all of its own
     running = np.zeros((no * nv, naux))
@@ -324,11 +334,14 @@ def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB, doubles=True):
             if t % ranks != rank:
                 continue
             k0, k1 = tiles[t]
-            terms[t - ids[0]], blk = _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky,
-                                                 roL, BtT, BtR, rows, doubles)
-            fock.add(t, blk)
+            term, blk = _tile_terms(op, k0, k1, args[0], omega, *args[1:], BtT, BtR,
+                                    rows, doubles, back)
+            terms[t - ids[0]] = down(term)
+            fock.add(t, {k: down(v) for k, v in blk.items()})
+            del term, blk
         running = ordered_chain_sum(terms, [t % ranks for t in ids], comm, running)
         del terms
+    rows = {k: down(v) for k, v in rows.items()}
     del BtT, BtR
     GL += running
     del running
@@ -340,33 +353,66 @@ def tiled_pieces(op, y, omega, tile_gb=EE_RI_TILE_GB, doubles=True):
                   GL, Goo + rows['Goo'], Xvv + rows['Xvv'], y, lr, q)
 
 
+class _HostTiles:
+    """Where one occupied tile of tiled_pieces is computed: the host, on the
+    operator's own factors. ee_ri_fold_device.DeviceFold.tile_backend is the
+    device's, with the same members on device arrays."""
+
+    def __init__(self, op):
+        self.op, self.xp, self.L = op, np, op.f.L
+        self.eo, self.ev = op.f.eo, op.f.ev
+        self.einsum = np.einsum
+
+    def ints(self, k0, k1):
+        return _tile_ints(self.op, k0, k1)
+
+    def pair(self, BtT, k0, k1):
+        return self.op.pair(BtT, k0, k1)
+
+    def dressed(self, y):
+        """The doubles' dressed factor (naux, no nv), op.dressed (a collective)."""
+        return self.op.dressed(y.ravel())
+
+    @staticmethod
+    def up(a):
+        return a
+
+    @staticmethod
+    def down(a):
+        return a
+
+
 def _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky, roL, BtT, BtR, rows,
-                doubles=True):
+                doubles=True, back=None):
     """(term, blk) of one occupied tile of tiled_pieces: its GL term, reaching
     every row, and its share of the Fock blocks; its own rows of Goo and Xvv are
-    added to rows; doubles=False stops before Phi_D."""
-    f, no, nv, naux = op.f, op.no, op.nv, op.f.naux
+    added to rows; doubles=False stops before Phi_D. back: where it is
+    computed (_HostTiles, the default, or the device's), every array argument
+    there."""
+    back = _HostTiles(op) if back is None else back
+    xp, einsum = back.xp, back.einsum
+    no, nv, naux = op.no, op.nv, op.f.naux
     singlet = op.spin == 'singlet'
-    L = f.L
+    L = back.L
     scale = 1.0 / (2.0 * np.sqrt(2.0))
-    blk = {'g_oo': np.zeros((no, no)), 'g_vv': np.zeros((nv, nv))}
+    blk = {'g_oo': xp.zeros((no, no)), 'g_vv': xp.zeros((nv, nv))}
     kt = k1 - k0
     r0, r1 = k0 * nv, k1 * nv
     scaling = op.scs
     c_os, c_ss = spin_weights(scaling)
-    I = _tile_ints(op, k0, k1)
-    D = doubles_denominator(f.eo, f.ev, f.eo[k0:k1])
+    I = back.ints(k0, k1)
+    D = doubles_denominator(back.eo, back.ev, back.eo[k0:k1])
     tau = singlet_pairs(I, I.transpose(PAIR), scaling) / D
     # explicit dPhi_2/dI and the amplitude adjoints (dense_pieces)
-    A = (np.einsum('kdjc,ij->kdic', tau, ro, optimize=True)
-         + np.einsum('kblc,ab->kalc', tau, rv, optimize=True))
+    A = (einsum('kdjc,ij->kdic', tau, ro, optimize=True)
+         + einsum('kblc,ab->kalc', tau, rv, optimize=True))
     LK = -Ty[k0:k1, :, None, None] * y[None, None]
     A += (2.0 * LK - LK.transpose(PAIR)) if singlet else -LK.transpose(PAIR)
     del LK
-    Lt = (np.einsum('kdic,ij->kdjc', I, ro, optimize=True)
-          + np.einsum('kalc,ab->kblc', I, rv, optimize=True)
+    Lt = (einsum('kdic,ij->kdjc', I, ro, optimize=True)
+          + einsum('kalc,ab->kblc', I, rv, optimize=True)
           + (roL[r0:r1] @ L.T).reshape(kt, nv, no, nv)
-          + np.einsum('kbla,ca->kblc', I, rv, optimize=True))
+          + einsum('kbla,ca->kblc', I, rv, optimize=True))
     LT = (-Ky[k0:k1, :, None, None] * y[None, None]
           - y[k0:k1, :, None, None] * Ky[None, None])
     if singlet:
@@ -374,27 +420,28 @@ def _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky, roL, BtT, BtR, rows,
     lam = 0.5 * Lt / D
     del Lt
     A += singlet_pairs(lam, lam.transpose(PAIR), scaling)
-    o, v = tile_amplitude_fock(lam, tau)
+    o, v = tile_amplitude_fock(lam, tau, einsum)
     blk['g_oo'] += o
     blk['g_vv'] += v
     del lam
     if not singlet:
         lt = 0.5 * LT / D
         A += triplet_pairs(lt, lt.transpose(PAIR), scaling)
-        o, v = tile_amplitude_fock(lt, triplet_pairs(I, I.transpose(PAIR), scaling) / D)
+        o, v = tile_amplitude_fock(lt, triplet_pairs(I, I.transpose(PAIR), scaling) / D,
+                                   einsum)
         blk['g_oo'] += o
         blk['g_vv'] += v
         del lt
     del LT, I, tau
     A2 = A.reshape(kt * nv, -1)
-    term = np.zeros((no * nv, naux))
+    term = xp.zeros((no * nv, naux))
     term[r0:r1] = A2 @ L
     term += A2.T @ L[r0:r1]
     del A, A2
     if not doubles:
         return term, blk
     # the doubles (ee_ri_fold._doubles_tile's R)
-    H, HT = op.pair(BtT, k0, k1)
+    H, HT = back.pair(BtT, k0, k1)
     w = 1.0 / (omega - D)
     R = doubles_weight(H, HT, w, singlet, scaling)
     R2 = R.reshape(kt * nv, -1)
@@ -402,7 +449,7 @@ def _tile_terms(op, k0, k1, y, omega, ro, rv, Ty, Ky, roL, BtT, BtR, rows,
     term += 2.0 * (R2.T @ BtR[r0:r1])
     del R, R2
     Gam3 = Gam.reshape(kt, nv, naux)
-    rows['Goo'][k0:k1] += 2.0 * np.einsum('kcP,ic->kiP', Gam3, y, optimize=True)
+    rows['Goo'][k0:k1] += 2.0 * einsum('kcP,ic->kiP', Gam3, y, optimize=True)
     rows['Xvv'][r0:r1] -= 2.0 * Gam
     del Gam, Gam3
     # the doubles' Fock block, ee_ri_density's oo_dd and vv_dd
@@ -555,8 +602,9 @@ def relaxed_density(pc, op, mf, mol, frozen, t1, Bc=None, back_vv=None,
 
     nocc_v = (nmo - nocc, nocc)
     e_ai = eps[nocc:, None] - eps[None, :nocc]
-    z = cphf.solve(fvind, e_ai, -X, numerics=numerics,
-                   flags=flags).reshape(nocc_v)
+    with cphf.kernel_on_device(kernel, numerics):      # layout.device
+        z = cphf.solve(fvind, e_ai, -X, numerics=numerics,
+                       flags=flags).reshape(nocc_v)
     G[nocc:, :nocc] += 0.5 * z
     G[:nocc, nocc:] += 0.5 * z.T
     return t1 * G

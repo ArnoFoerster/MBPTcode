@@ -52,6 +52,7 @@ from pyscf.lib import logger
 from pyscf.scf import hf
 from pyscf.soscf import newton_ah
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (SCF_GRAD_FLOOR_CYCLES,
                                          SCF_GRAD_FLOOR_DROP,
                                          SCF_GRAD_FLOOR_FACTOR,
@@ -154,6 +155,49 @@ class SCFHistory:
                 'grad_floor': run.get('grad_floor'),
                 'history': [[c[0], c[2], c[3], c[4], c[5]] for c in cycles]})
         return out
+
+
+class SCFNotConverged(RuntimeWarning):
+    """A mean field of a run whose SCF stopped short of convergence (out of
+    cycles): the stage that built it carries 'scf_not_converged'."""
+
+
+def report_scf_outcome(mf, history=None, where='SCF'):
+    """After an SCF of a run: warn about and flag how it ended, the same on
+    every route (a serial kernel, `distributed_mean_field`).
+
+    A floor stop that ended it (`GradientFloorStop` as the mean field's
+    `check_convergence`, `fired`): 'scf_grad_floor' with the cycle, |g| and
+    |dE| it accepted, the |g| on `history`'s last run ('grad_floor'). Out of cycles
+    (`mf.converged` False): 'scf_not_converged' (`SCFNotConverged`),
+    `history.not_converged` set. A converged SCF says nothing. Returns the
+    names flagged."""
+    floor = getattr(mf, 'check_convergence', None)
+    fired = getattr(floor, 'fired', None) if isinstance(floor, GradientFloorStop) \
+        else None
+    out = []
+    if fired is not None:
+        cycle, g, d_e = fired
+        # the run's |g| at the floor, which the stage record counts
+        # (`Run` 'scf_grad_floor', as `state_models.HFState` records it)
+        if history is not None and getattr(history, 'runs', None):
+            history.runs[-1]['grad_floor'] = float(g)
+        flag('scf_grad_floor',
+             f'{where}: the orbital gradient stalled at a floor (|g| {g:.2e}, '
+             f'|dE| {d_e:.1e}) within {floor.factor:g} x the tolerances for '
+             f'{floor.cycles} cycles without dropping by '
+             f'{100 * (1 - floor.drop):.0f}%; accepted at cycle {cycle}',
+             RuntimeWarning, stacklevel=3)
+        out.append('scf_grad_floor')
+    if not getattr(mf, 'converged', True):
+        if history is not None:
+            history.not_converged = True
+        flag('scf_not_converged',
+             f'{where}: SCF did not converge in {mf.max_cycle} cycles; the run '
+             'carries on and the stage record is flagged', SCFNotConverged,
+             stacklevel=3)
+        out.append('scf_not_converged')
+    return out
 
 
 class GradientFloorStop:

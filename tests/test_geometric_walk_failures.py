@@ -12,7 +12,8 @@ real optimization runs:
     `converged` False and a status naming the cap; an evaluation that
     raises `StepFailed` is reported the same way, with its message, and
     every other exception of the driver or an evaluation propagates;
-  - the refreeze stops cleanly on such a walk;
+  - the refreeze stops cleanly on such a walk, the converged minimum before
+    it standing;
   - the refrozen walk starts from the Hessian the walk before it ENDED with
     (not the first walk's starting guess) and writes under its own prefix.
 """
@@ -152,9 +153,13 @@ def test_refreeze_stops_cleanly_on_a_pass_that_hits_the_cap(monkeypatch,
     assert info['refreeze_converged'] is True
     assert info['refreeze_info']['converged'] is False
     assert 'without convergence' in info['refreeze_info']['status']
-    # the geometry returned is the last walk's, where it stopped
-    assert np.allclose(mol_opt.atom_coords(),
-                       water.atom_coords() + MOVE + STEP, atol=1e-10)
+    # the first walk's minimum stands, with its own convergence: the failed
+    # pass is named, not returned
+    assert np.allclose(mol_opt.atom_coords(), water.atom_coords() + MOVE,
+                       atol=1e-10)
+    assert info['converged'] is True
+    assert info['refreeze_failed']['pass'] == 1
+    assert 'refreeze_pass_failed' in [f['flag'] for f in info['walk_flags']]
 
 
 def test_the_refrozen_walk_starts_from_the_last_hessian_under_its_own_prefix(

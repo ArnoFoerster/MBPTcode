@@ -7,7 +7,9 @@ builds agree to 3e-12:
   for bit: the Gamma pair (real), the k = k' pairs (packed triangle) and the
   rest alike.
 * Built on one rank, the factors are those of the cderi file, and so are the
-  MO factors of PBCDFIntegrals.
+  MO factors of PBCDFIntegrals: two builds of one fit (the rank's lattice sums
+  and fit against pyscf's), to ONE_RANK_TOL on the recording BLAS and the
+  vector class bar under another (1.2e-11 on OpenBLAS).
 * Over three ranks, each building one AO-row slice, the rows assembled on the
   owners are the one-rank factors (`assert_same`: a few ulp under the
   recording BLAS, the vector class bar under another, where a slice's lattice
@@ -44,8 +46,11 @@ from src.SingleReference.Periodic.pbc_integrals import (PBCDFIntegrals,
                                                         gdf_pair_factors,
                                                         get_momentum_transfer_map)
 from src.SingleReference.Periodic.pbc_symmetry import KMeshSymmetry
-from tests.pins import assert_same
+from tests.pins import RECORDING_BLAS, assert_same, bar_under
 
+#: The one-rank build against the cderi file, measured on the recording
+#: workstation; under another BLAS the vector class bar holds instead.
+ONE_RANK_TOL = 1e-11
 SI_LATTICE = np.array([[0.0, 2.715, 2.715], [2.715, 0.0, 2.715],
                        [2.715, 2.715, 0.0]])
 
@@ -103,11 +108,14 @@ def test_row_slices_cover_the_rows_once(si):
 
 def test_one_rank_builds_the_file_factors(si):
     mf, kpts, kplus, ref, work = si
+    bar = bar_under(RECORDING_BLAS, ONE_RANK_TOL, unit='1', quantity='vector')
     one = _distributed(mf, kpts, kplus, np.arange(len(kpts)), work)
-    assert max(np.abs(one[q] - ref[q]).max() for q in ref) < 1e-11
+    gap = max(np.abs(one[q] - ref[q]).max() for q in ref)
+    assert gap < bar, (gap, bar)
     dfints = PBCDFIntegrals.from_scf(mf.cell, mf)
     built = PBCDFIntegrals.from_scf(mf.cell, mf, factors=DistributedGDF(mf.with_df, work))
-    assert max(np.abs(a - b).max() for a, b in zip(dfints.L, built.L)) < 1e-11
+    gap = max(np.abs(a - b).max() for a, b in zip(dfints.L, built.L))
+    assert gap < bar, (gap, bar)
     assert os.listdir(work) == []
 
 

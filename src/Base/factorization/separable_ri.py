@@ -96,7 +96,7 @@ import os
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 
 import numpy as np
 import scipy.linalg
@@ -112,11 +112,15 @@ from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB,
                                          FIT_TRANSPOSE_TILE, FRAME_TURNING_RATE_BAR,
                                          ISDF_DENSITY_RESIDUAL_TOL, ISDF_GRID_ACCURACY,
                                          ISDF_FITTED_DENSITY_ROWS, ISDF_GRID_N_START,
-                                         ISDF_HESSIAN_MIN_GRID,
+                                         ISDF_HESSIAN_MIN_GRID, ISDF_HEAVY_Z,
+                                         ISDF_CORE_R_INNER_Z,
+                                         ISDF_CORE_RATIO, ISDF_CORE_R_OUTER,
+                                         ISDF_HEAVY_ANALOG,
                                          ISDF_ORBITAL_RESIDUAL_TOL,
                                          ISDF_REFUSED_ORBITALS_NAMED,
                                          ISDF_RADII_MATCH_TOL, ISDF_SPAN_OVERLAP_FLOOR,
                                          ISDF_TILE_GB, THREE_CENTER_BLOCK_BYTES)
+from src.Base.geometry.body_frame import is_linear, normal_to, principal_axis
 from src.Base.geometry.geometry import elements_of, grid_key
 from src.Base.numerics.numerics import numerics_or_default
 from src.Base.basis.ri_fallback import (element_auxbasis, element_basis_name,
@@ -130,7 +134,8 @@ from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (agreement, allgather_ranges, broadcast,
                                               broadcast_rows, contiguous_block, current_comm,
                                               cyclic_tiles_to_blocks, distributed, lockstep,
-                                              on_root_with_node_cpus, partition, reduce_max,
+                                              exchange_blocks, on_root_with_node_cpus, partition,
+                                              reduce_max,
                                               reduce_sum)
 from src.Base.utils.parallel.threads import (blas_single_threaded, openmp_threads,
                                              row_map)
@@ -607,21 +612,66 @@ def second_factor_columns(mol, l_max):
     return second, np.array([ANGULAR_WEIGHTS.get(l_ao[j], 1.0) for j in second])
 
 
-def _screening_reference(ao, second, w):
-    """Global scale for the pair-screening threshold, computed once.
+def ao_shells(mol):
+    """(nao,) the shell index of every AO."""
+    return np.repeat(np.arange(mol.nbas), np.diff(mol.ao_loc_nr()))
 
-    A per-block `col_max.max()` would be the largest pair density in that
-    block, so the same pair would be kept or dropped depending on what it was
-    batched with (a block of diffuse AOs sets a low bar, one holding a core
-    function a high one): 1e-4 relative at pair_tol=1e-6, making the fit
-    depend on `block_memory_gb`, a memory knob.
 
-    max_k |chi_mu chi_j| w_j <= (max_k|chi_mu|)(w_j max_k|chi_j|), and the bound
-    is tight for the pair that sets the scale, whose two maxima sit at the same
-    point. One O(n_k nao) reduction over an array already in hand.
-    """
-    s_ao = np.abs(ao).max(axis=0)
-    return float(s_ao.max() * (w * s_ao[second]).max())
+def shell_pair_peaks(mol, X, second, w):
+    """(peaks, norms): of the points whose AO values are the rows of `X`,
+    peaks[I, J] = max_k n_I(r_k) n_J(r_k) w_J for every shell I and every
+    shell J of the second factor (`second`, its weights `w`, `shell_pair_mask`
+    for the order), and norms[I] = max_k n_I(r_k), where n_I(r) is the norm
+    of shell I's components at r, sqrt(sum_m chi_m(r)^2): the same for any
+    orientation of the shell, so a function of the geometry alone where the
+    points turn with the molecule. A maximum: exact over tiles of points,
+    in any order (`reduce_max`)."""
+    X = np.asarray(X)
+    if not len(X):
+        nsec = len(np.unique(ao_shells(mol)[second]))
+        return np.zeros((mol.nbas, nsec)), np.zeros(mol.nbas)
+    loc = mol.ao_loc_nr()
+    sec_sh, first = np.unique(ao_shells(mol)[second], return_index=True)
+    w_sec = np.asarray(w)[first]
+    peaks = np.zeros((mol.nbas, len(sec_sh)))
+    norms = np.zeros(mol.nbas)
+    step = _chunk_rows(mol.nbas * len(sec_sh))
+    for c0 in range(0, len(X), step):
+        sq = X[c0:c0 + step] ** 2
+        n = np.sqrt(np.add.reduceat(sq, loc[:-1], axis=1))       # (k, nbas)
+        np.maximum(norms, n.max(axis=0), out=norms)
+        prod = n[:, :, None] * (n[:, sec_sh] * w_sec)[:, None, :]
+        np.maximum(peaks, prod.max(axis=0), out=peaks)
+    return peaks, norms
+
+
+def shell_pair_mask(mol, peaks, norms, second, w, numerics=None):
+    """(nao * n2,) bool, pair rho = (mu, j) at mu * n2 + j: every component
+    pair of a shell pair (I, J) kept where peaks[I, J] (`shell_pair_peaks`)
+    exceeds pair_tol (`fit_settings` of `numerics`) x the reference
+    max_I norms[I] x max_J w_J norms[J].
+    A whole shell pair is kept or dropped, and on norms, so a rotation of the
+    molecule, which mixes a shell's components, keeps the same pairs; an s-s
+    pair is the per-AO test it replaces."""
+    pair_tol, = fit_settings(numerics, 'pair_tol')
+    sh = ao_shells(mol)
+    sec_sh, first = np.unique(sh[second], return_index=True)
+    w_sec = np.asarray(w)[first]
+    ref = float(norms.max() * (w_sec * norms[sec_sh]).max())
+    keep = peaks > pair_tol * ref
+    col = np.searchsorted(sec_sh, sh[second])
+    return np.ascontiguousarray(keep[sh][:, col]).ravel()
+
+
+def shell_pair_screen(mol, X, second, w, numerics=None, comm=None):
+    """`shell_pair_mask` of the points whose AO values are `X` (this rank's
+    rows; the peaks max-reduced over `comm`, so the mask is the same at every
+    rank count and block size)."""
+    peaks, norms = shell_pair_peaks(mol, X, second, w)
+    if comm is not None:
+        reduce_max(peaks, comm)
+        reduce_max(norms, comm)
+    return shell_pair_mask(mol, peaks, norms, second, w, numerics)
 
 
 def ao_blocks(mol, nk, n2, naux, block_memory_gb):
@@ -662,14 +712,15 @@ def build_D_F(mol, auxmol, coords, numerics=None):
     to the localization properties of the atomic orbitals, the number of atomic
     orbital products scales linearly with system size". Delesma et al. implement
     it as "only include pairs ij where the atomic orbitals have a significant
-    overlap". Screening on the pair density the grid actually samples,
-    max_k |chi_mu(r_k) chi_nu(r_k)|, is exact to the tolerance.
+    overlap". The screen is on the pair density the grid actually samples,
+    taken a whole shell pair at a time on the norms of its components
+    (`shell_pair_mask`), so a rotation of the molecule keeps the same pairs.
 
     Blocked over the first AO index, because the unscreened intermediates do
     not fit: D_ao is n_k x n_ao x n_second and the three-centre array
-    naux x n_ao x n_second. Only one block of each exists at a time, and
-    screening is applied per block so the surviving columns are all that
-    accumulate. Column order is preserved (blocks in ascending mu), so D and F
+    naux x n_ao x n_second. Only one block of each exists at a time, and the
+    screen, taken once over the whole grid, is read per block so the
+    surviving columns are all that accumulate. Column order is preserved (blocks in ascending mu), so D and F
     stay aligned.
 
     The fit's choices are `numerics`' (`fit_settings`: l_max_second,
@@ -695,7 +746,8 @@ def build_D_F(mol, auxmol, coords, numerics=None):
 
     V = auxmol.intor('int2c2e', aosym='s1')
     lu = scipy.linalg.lu_factor(V)
-    screen_ref = _screening_reference(ao, second, w)
+    # whole shell pairs, on component norms (`shell_pair_mask`)
+    screen = shell_pair_screen(mol, ao, second, w, numerics)
 
     ao_loc = mol.ao_loc_nr()
     blocks = ao_blocks(mol, nk, n2, naux, block_memory_gb)
@@ -708,8 +760,7 @@ def build_D_F(mol, auxmol, coords, numerics=None):
         # Column maxima without materializing |D_blk|: two reductions over the
         # existing array allocate nothing, where np.abs would make two
         # n_k x n_rho temporaries.
-        col_max = np.maximum(D_blk.max(axis=0), -D_blk.min(axis=0))
-        keep = col_max > pair_tol * screen_ref
+        keep = screen[a0 * n2:a1 * n2]
         if not keep.any():
             continue
         with blas_single_threaded():                     # libcint's OpenMP only
@@ -842,7 +893,6 @@ def fit_M_streaming(mol, auxmol, coords, numerics=None,
 
     V = auxmol.intor('int2c2e', aosym='s1')
     lu = scipy.linalg.lu_factor(V)
-    screen_ref = _screening_reference(ao, second, w)
     if timings is not None:
         timings['fit_collocation'] = time.time() - _t
 
@@ -905,6 +955,9 @@ def fit_M_streaming(mol, auxmol, coords, numerics=None,
          f'element-wise work on {threads} thread(s)')
     _t_blocks = time.time()
     _n_kept = [0]
+    # the frozen layout, else whole shell pairs on component norms
+    screen = (frozen if frozen is not None
+              else shell_pair_screen(mol, ao, second, w, numerics))
     integrals = KeptIntegrals(mol, auxmol)
     product = np.empty_like(FD)
     for _done, _ib in enumerate(mine):
@@ -914,9 +967,7 @@ def fit_M_streaming(mol, auxmol, coords, numerics=None,
             _say(f'  block {_done}/{len(mine)}  {_el:.0f} s elapsed, '
                  f'~{_el * (len(mine) - _done) / _done:.0f} s left')
         a0, a1 = ao_loc[sh0], ao_loc[sh1]
-        keep = (frozen[a0 * n2:a1 * n2] if frozen is not None
-                else _pair_peaks(A, a0, a1, second, w, threads)
-                > pair_tol * screen_ref)
+        keep = screen[a0 * n2:a1 * n2]
         if not keep.any():
             continue
         kept = np.flatnonzero(keep)
@@ -1124,7 +1175,7 @@ def fit_rows(mol, auxmol, coords, numerics=None,
 
     # Gram tiles, lower triangle, the collocation streamed by column tile.
     _t = time.time()
-    S, d, X_own, B_own, P_own, X_ext, screen_ref = gram_tiles(
+    S, d, X_own, B_own, P_own, X_ext, _ = gram_tiles(
         mol, auxmol, coords, tiles, owners, rank, second, w,
         regularization, (e0, e1), comm, hold)
     del B_own, P_own
@@ -1151,27 +1202,28 @@ def fit_rows(mol, auxmol, coords, numerics=None,
     n_mine = n_kept = 0
     # the co-densities in `row_map`'s threads, as in the replicated pass
     threads = openmp_threads()
+    # the frozen layout, else whole shell pairs on component norms over every
+    # rank's tiles (`shell_pair_screen`), one reduction
+    if frozen is not None:
+        screen = frozen
+    else:
+        sec = len(np.unique(ao_shells(mol)[second]))
+        peaks, norms = np.zeros((mol.nbas, sec)), np.zeros(mol.nbas)
+        for i in mine:
+            pk, nm = shell_pair_peaks(mol, X_own[i], second, w)
+            np.maximum(peaks, pk, out=peaks)
+            np.maximum(norms, nm, out=norms)
+        _tc = time.time()
+        reduce_max(peaks, comm)
+        reduce_max(norms, comm)
+        t_comm += time.time() - _tc
+        screen = shell_pair_mask(mol, peaks, norms, second, w, numerics)
     for c0 in range(0, len(order), nranks):
         batch = order[c0:c0 + nranks]
         spans = [(ao_loc[blocks[ib][0]], ao_loc[blocks[ib][1]])
                  for ib in batch]
-        if frozen is not None:
-            keeps = [frozen[a0 * n2:a1 * n2] for a0, a1 in spans]
-        else:
-            keeps = []
-            for a0, a1 in spans:
-                peak = np.zeros((a1 - a0) * n2)
-                for i in mine:
-                    np.maximum(peak, _pair_peaks(X_own[i], a0, a1, second, w,
-                                                 threads), out=peak)
-                keeps.append(peak)
-            col_max = np.concatenate(keeps)
-            _tc = time.time()
-            reduce_max(col_max, comm)
-            t_comm += time.time() - _tc
-            offsets = np.cumsum([0] + [len(k) for k in keeps])
-            keeps = [col_max[offsets[p]:offsets[p + 1]] > pair_tol * screen_ref
-                     for p in range(len(batch))]
+        keeps = [screen[a0 * n2:a1 * n2] for a0, a1 in spans]
+        if frozen is None:
             for (a0, a1), keep in zip(spans, keeps):
                 kept_mask[a0 * n2:a1 * n2] = keep
         F_own = None
@@ -1327,7 +1379,8 @@ def gram_tiles(mol, auxmol, coords, tiles, owners, rank, second, w,
                 S[i][:, k0:k1] = G
         del X_k, B_k, P_k
     hold('S_rows', total_bytes(S.values()))
-    # `_screening_reference` over the whole grid: a maximum, exact by tile.
+    # the per-AO reference of the screen before shell pairs, kept in the
+    # return for the adjoint's call shape; the screen is `shell_pair_mask`.
     screen_ref = float(s_ao.max() * (w * s_ao[second]).max())
     diag = np.zeros(nk)
     for i in mine:
@@ -1836,11 +1889,13 @@ def fit_test_set_layout(mol, coords, numerics=None):
     """(mu, nu, weight) of the AO-pair columns `build_D_F` keeps, in its order.
 
     The test set is (all AOs) x (AOs with l <= l_max_second), angular-weighted
-    on the second index and screened on the pair density the grid samples,
-    max_k |chi_mu(r_k) chi_nu(r_k)| > pair_tol x a global reference. The
-    reference is global and the screen is per column, so the column set does
-    not depend on how `build_D_F` blocks the first index, and the order is
-    ascending mu then ascending position in the second set.
+    on the second index and screened a whole shell pair at a time on the
+    pair density the grid samples, max_k n_I(r_k) n_J(r_k) w_J > pair_tol x a
+    global reference, n_I the norm of shell I's components
+    (`shell_pair_mask`). The screen is taken over the whole grid, so the
+    column set does not depend on how `build_D_F` blocks the first index nor
+    on the molecule's orientation, and the order is ascending mu then
+    ascending position in the second set.
 
     The auxiliary block that follows carries F = identity, so it
     contributes nothing through F and only a collocation through D.
@@ -1852,24 +1907,16 @@ def fit_test_set_layout(mol, coords, numerics=None):
     l_max_second, pair_tol = fit_settings(numerics, 'l_max_second', 'pair_tol')
     ao = ao_values(mol, coords)
     second, w = second_factor_columns(mol, l_max_second)
-    ref = _screening_reference(ao, second, w)
-    mu_keep, nu_keep, w_keep = [], [], []
-    for mu in range(mol.nao_nr()):
-        blk = ao[:, mu][:, None] * ao[:, second] * w[None, :]
-        col_max = np.maximum(blk.max(axis=0), -blk.min(axis=0))
-        keep = np.flatnonzero(col_max > pair_tol * ref)
-        mu_keep.append(np.full(len(keep), mu, dtype=int))
-        nu_keep.append(second[keep])
-        w_keep.append(w[keep])
-    return (np.concatenate(mu_keep), np.concatenate(nu_keep),
-            np.concatenate(w_keep))
+    kept = np.flatnonzero(shell_pair_screen(mol, ao, second, w, numerics))
+    n2 = len(second)
+    return kept // n2, second[kept % n2], w[kept % n2]
 
 
 def screened_layout(mol, coords, numerics=None,
                     comm=None, block=None):
     """`fit_test_set_layout` from each rank's grid tiles, the whole collocation
-    never formed: the pair maxima of `fit_rows`' own screen over this rank's
-    tiles of `block` points (tile t on rank t % size), max-reduced, which is
+    never formed: the shell-pair maxima of `fit_rows`' own screen
+    (`shell_pair_peaks`) over this rank's tiles of `block` points (tile t on rank t % size), max-reduced, which is
     exact, so the layout is the same arrays at every rank count."""
     l_max_second, pair_tol = fit_settings(numerics, 'l_max_second', 'pair_tol')
     comm = current_comm() if comm is None else comm
@@ -1881,20 +1928,19 @@ def screened_layout(mol, coords, numerics=None,
     nao, nk = mol.nao_nr(), len(coords)
     second, w = second_factor_columns(mol, l_max_second)
     n2 = len(second)
-    threads = openmp_threads()
-    s_ao = np.zeros(nao)
-    peaks = np.zeros(nao * n2)
+    sec = len(np.unique(ao_shells(mol)[second]))
+    peaks, norms = np.zeros((mol.nbas, sec)), np.zeros(mol.nbas)
     for t in partition(-(-nk // block), rank, nranks):
         X_t = tile_collocation(mol, coords[t * block:min((t + 1) * block,
                                                           nk)])
-        np.maximum(s_ao, np.abs(X_t).max(axis=0), out=s_ao)
-        np.maximum(peaks, _pair_peaks(X_t, 0, nao, second, w, threads),
-                   out=peaks)
+        pk, nm = shell_pair_peaks(mol, X_t, second, w)
+        np.maximum(peaks, pk, out=peaks)
+        np.maximum(norms, nm, out=norms)
         del X_t
-    reduce_max(s_ao, comm)
     reduce_max(peaks, comm)
-    ref = float(s_ao.max() * (w * s_ao[second]).max())
-    kept = np.flatnonzero(peaks > pair_tol * ref)
+    reduce_max(norms, comm)
+    kept = np.flatnonzero(shell_pair_mask(mol, peaks, norms, second, w,
+                                          numerics))
     return kept // n2, second[kept % n2], w[kept % n2]
 
 
@@ -2157,26 +2203,56 @@ def metric_spectrum(w, dressed):
 
 def _ri_density_projections(mol, auxmol, orbitals, comm=None):
     """(P|pp) of the density |phi_p|^2 of each column of `orbitals`, the
-    three-centre integrals streamed over auxiliary shell blocks; over the
-    ranks of `comm` each rank takes every size-th block and the blocks are
-    summed (`reduce_sum`). Each row is one rank's, the others add zeros, so
-    the sum is the same bits at any rank count."""
+    three-centre integrals streamed over auxiliary shell blocks. Over the
+    ranks of `comm` each rank takes every size-th block, makes its rows and
+    sends them to rank 0, which alone holds the whole (naux, n) and returns
+    it; every other rank holds its own rows only and returns None (the one
+    rank that solves the fit reads it, `orbital_density_residual`). Each row
+    is made on one rank and travels verbatim, so rank 0 holds the
+    one-process bits at any rank count."""
     nao, n = orbitals.shape
     offs = auxmol.ao_loc_nr()
     per_function = max(1, THREE_CENTER_BLOCK_BYTES // (8 * nao * nao))
     many = comm is not None and comm.Get_size() > 1
     rank, size = (comm.Get_rank(), comm.Get_size()) if many else (0, 1)
-    out = np.zeros((auxmol.nao_nr(), n))
-    for block, (s0, s1) in enumerate(shell_runs(offs, per_function)):
-        if block % size == rank:
-            g = df.incore.aux_e2(mol, auxmol, intor='int3c2e', aosym='s1',
-                                 shls_slice=(0, mol.nbas, 0, mol.nbas, s0, s1))
-            g = g.reshape(nao, nao, -1)
-            for q in range(g.shape[2]):
-                out[offs[s0] + q] = np.einsum('mp,mp->p', orbitals,
-                                              g[:, :, q] @ orbitals)
-    if many:
-        reduce_sum(out, comm)
+    runs = list(shell_runs(offs, per_function))
+    owner = [block % size for block in range(len(runs))]
+    mine = [block for block in range(len(runs)) if owner[block] == rank]
+    rows = sum(int(offs[runs[b][1]] - offs[runs[b][0]]) for b in mine)
+    own = np.zeros((rows, n))
+    r0 = 0
+    for block in mine:
+        s0, s1 = runs[block]
+        g = df.incore.aux_e2(mol, auxmol, intor='int3c2e', aosym='s1',
+                             shls_slice=(0, mol.nbas, 0, mol.nbas, s0, s1))
+        g = g.reshape(nao, nao, -1)
+        for q in range(g.shape[2]):
+            own[r0 + q] = np.einsum('mp,mp->p', orbitals,
+                                    g[:, :, q] @ orbitals)
+        r0 += g.shape[2]
+        g = None
+    if not many:
+        return own
+    width = [sum(int(offs[runs[b][1]] - offs[runs[b][0]])
+                 for b in range(len(runs)) if owner[b] == r)
+             for r in range(size)]
+    empty = np.empty((0, n))
+    send = [own if r == 0 else empty for r in range(size)]
+    shapes = [(width[r], n) if rank == 0 else (0, n) for r in range(size)]
+    got = exchange_blocks(send, shapes, comm)
+    own = send = None
+    if rank != 0:
+        return None
+    out = np.empty((auxmol.nao_nr(), n))
+    for r in range(size):
+        r0 = 0
+        for block in range(len(runs)):
+            if owner[block] != r:
+                continue
+            s0, s1 = runs[block]
+            c0, c1 = int(offs[s0]), int(offs[s1])
+            out[c0:c1] = got[r][r0:r0 + c1 - c0]
+            r0 += c1 - c0
     return out
 
 
@@ -2291,6 +2367,21 @@ def represented_span(mol, auxmol, X_ao, D, root=None,
     return phi[:, keep], record
 
 
+def unrepresented_remedy(solvent):
+    """What applies where the factors miss orbital densities: in the gas
+    phase the density-fitted route in the full basis (a DF mean field and
+    solve_bse_df), which has no such directions to miss; in a solvent, whose
+    run has no density-fitted realization (it is refused there), a finer
+    parent grid (a larger `pivot_points`, or a denser radii row)."""
+    if solvent:
+        return ('In a solvent the density-fitted realization is not '
+                'available (it is gas-phase only): use a finer parent grid '
+                '(a larger pivot_points, or a denser radii row).')
+    return ('In the gas phase run the density-fitted route in the full '
+            'basis (a DF mean field and solve_bse_df), which has no such '
+            'directions to miss.')
+
+
 def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
                                   tol=ISDF_ORBITAL_RESIDUAL_TOL, fitted=None,
                                   nocc=None, comm=None, environment=None):
@@ -2331,6 +2422,8 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
                           for p in bad[:ISDF_REFUSED_ORBITALS_NAMED])
         more = ('' if bad.size <= ISDF_REFUSED_ORBITALS_NAMED else
                 f' and {bad.size - ISDF_REFUSED_ORBITALS_NAMED} more')
+        dressed = root is not None or (
+            environment is not None and getattr(environment, 'screens', True))
         raise UnrepresentedOrbitals(
             f'the separable-RI factors do not represent {bad.size} of '
             f'{rel.size} orbital densities (relative Coulomb residual above '
@@ -2339,10 +2432,9 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
             f'{absolute[bad].sum():.3g} Ha). Refused orbitals (residual, '
             f'coefficient norm): {named}{more}. Their near-null AO '
             f'combinations are beyond the fit, and a BSE on them binds '
-            f'spurious pairs. Run the density-fitted route in the full basis '
-            f'(a DF mean field and solve_bse_df), which has no such '
-            f'directions to miss; the basis is never cut by refusal. The '
-            f'bound ISDF_ORBITAL_RESIDUAL_TOL is a bar, not a keyword.',
+            f'spurious pairs. {unrepresented_remedy(dressed)} The basis is '
+            f'never cut by refusal. The bound ISDF_ORBITAL_RESIDUAL_TOL is a '
+            f'bar, not a keyword.',
             [int(p) for p in bad], rel)
     return rel, absolute
 
@@ -2786,6 +2878,92 @@ def shipped_radii_lookup(element, basis, auxbasis, counts):
             row['fit_error'], bool(row.get('origin', False)))
 
 
+#: The table row a grid lookup reads, as the resolved grid names it: the
+#: basis, its auxiliary set and the shell counts. Built once by the caller
+#: that resolved the grid from the run's `Numerics` (`resolve_grid`,
+#: `atomic_grid`, ...), so the counts never travel apart from their row.
+GridKey = namedtuple('GridKey', 'basis auxbasis counts')
+
+
+def core_filled(z, shell_radii):
+    """One sub-shell's radii `shell_radii` with the core of an element of charge `z`
+    filled in: an innermost radius ISDF_CORE_R_INNER_Z / z, and inside
+    ISDF_CORE_R_OUTER every gap between neighbours wider than a factor
+    ISDF_CORE_RATIO split into equal log steps no wider than it. The row's
+    own radii are kept (the shipped Br def2-TZVPP row has no radius between
+    0.057 and 0.22 Bohr on A1, where its n = 2 shell is)."""
+    r = np.sort(np.atleast_1d(np.asarray(shell_radii, dtype=float)))
+    r_in = ISDF_CORE_R_INNER_Z / float(z)
+    knots = np.unique(np.concatenate([[r_in], r[r > r_in]]))
+    out = [knots[:1]]
+    for a, b in zip(knots[:-1], knots[1:]):
+        if a < ISDF_CORE_R_OUTER and b / a > ISDF_CORE_RATIO * (1 + 1e-12):
+            n = int(np.ceil(np.log(b / a) / np.log(ISDF_CORE_RATIO)))
+            out.append(np.exp(np.linspace(np.log(a), np.log(b), n + 1))[1:])
+        else:
+            out.append([b])
+    return np.concatenate(out)
+
+
+def analog_row(analog, key):
+    """(radii, fit_error, origin) of `analog`'s row at the counts of `key`
+    (a `GridKey`): at its basis (with that basis's paired auxiliary set, not
+    the key's) where the table holds one, else at another basis with the
+    same counts -- the same augmentation first, then by name
+    -- since the counts set the grid's resolution and the basis only tunes
+    it; None where no basis holds the analog at these counts."""
+    basis, counts = key.basis, key.counts
+    want = ','.join(str(int((counts or {}).get(n, 0))) for n in SHELL_ORDER)
+    held = sorted({key.split('|')[1] for key in shipped_radii()
+                   if key.split('|')[0] == analog and key.split('|')[3] == want})
+    aug = basis.startswith('aug-')
+    order = sorted(held, key=lambda b: (b != basis, b.startswith('aug-') != aug, b))
+    for b in order:
+        hit = shipped_radii_lookup(analog, b, paired_auxbasis(b), counts)
+        if hit is not None:
+            return hit
+    return None
+
+
+def heavy_element_grid(element, key):
+    """(radii, fit_error, origin) of an element past argon (Z >
+    ISDF_HEAVY_Z), or None where neither it nor its analog has a row: the
+    table's row at `key` (a `GridKey`), else its analog's (ISDF_HEAVY_ANALOG) scaled by
+    the ratio of their Bragg radii. Its core is filled in the pivot parent
+    (`core_filled`, `ao_product_fit.parent_layout`), not here: on a fit over
+    every point of the grid the core shells make the fit ill-conditioned
+    (selenoformaldehyde collapses, CBr2S +187 mHa), where the pivot keeps a
+    well-conditioned subset of them."""
+    from pyscf.data import elements as pyscf_elements
+    from pyscf.data.radii import BRAGG
+    el = pure_element(element)
+    z = pyscf_elements.charge(el)
+    hit = shipped_radii_lookup(element, *key)
+    if hit is None:
+        analog = ISDF_HEAVY_ANALOG.get(el)
+        if analog is None:
+            return None
+        base = analog_row(analog, key._replace(
+            basis=element_basis_name(key.basis, element)))
+        if base is None:
+            return None
+        scale = BRAGG[z] / BRAGG[pyscf_elements.charge(analog)]
+        hit = ({k: scale * np.asarray(v, dtype=float) for k, v in base[0].items()},
+               base[1], base[2])
+    return hit
+
+
+def grid_row(element, key):
+    """(radii, fit_error, origin) of the atomic grid an element takes at
+    `key` (a `GridKey`: basis, auxbasis, counts), or None: the table's row up to argon, the
+    core-extended grid of `heavy_element_grid` past it. Every grid builder
+    reads this; `shipped_radii_lookup` is the table alone."""
+    from pyscf.data import elements as pyscf_elements
+    if pyscf_elements.charge(pure_element(element)) > ISDF_HEAVY_Z:
+        return heavy_element_grid(element, key)
+    return shipped_radii_lookup(element, *key)
+
+
 def atomic_grid(element, basis, auxbasis=None, counts=None):
     """The one lookup for a tabulated atomic grid. Returns (radii, origin).
 
@@ -2794,7 +2972,7 @@ def atomic_grid(element, basis, auxbasis=None, counts=None):
     whether the nuclear cusp is sampled, which together are the grid.
     """
     auxbasis = auxbasis or paired_auxbasis(basis)
-    hit = shipped_radii_lookup(element, basis, auxbasis, counts)
+    hit = grid_row(element, GridKey(basis, auxbasis, counts))
     if hit is None:
         raise KeyError(
             f'no tabulated grid for {element}/{basis}/{auxbasis} at counts '
@@ -2826,7 +3004,7 @@ def runtime_atomic_radii(element, basis, auxbasis, counts, n_start=1,
     diffuse-valence elements (lithium, magnesium) the 5 Bohr box cuts the
     density off. The real remedy is a row in the table.
     """
-    hit = shipped_radii_lookup(element, basis, auxbasis, counts)
+    hit = grid_row(element, GridKey(basis, auxbasis, counts))
     if hit is not None:
         return hit
     if not runtime_radii:
@@ -3168,7 +3346,7 @@ def resolve_isdf_grid(grid, basis, elements=(), auxbasis=None,
     shape = ','.join(str(counts[name]) for name in SHELL_ORDER)
     missing = []
     for element in sorted(set(elements)):
-        if shipped_radii_lookup(element, basis, auxbasis, counts) is None:
+        if grid_row(element, GridKey(basis, auxbasis, counts)) is None:
             held = _tabulated_counts(element, basis, auxbasis)
             missing.append(f'{element}: '
                            + (held if isinstance(held, str) else ', '.join(held)))
@@ -3212,7 +3390,7 @@ def grid_identity(level, basis, elements, auxbasis=None, counts=None,
     else:
         rows = {}
         for el in elements:
-            hit = shipped_radii_lookup(el, basis, auxbasis, counts)
+            hit = grid_row(el, GridKey(basis, auxbasis, counts))
             rows[el] = (None if hit is None else
                         [{k: np.asarray(v).tolist()
                           for k, v in sorted(hit[0].items())}, hit[2]])
@@ -3289,7 +3467,7 @@ def resolve_grid(mol, isdf, where='resolve_grid'):
     origins = {el: False for el in radii}
     against_table = sorted(set(elements) & set(radii)) if counts is not None else []
     for el in against_table:
-        hit = shipped_radii_lookup(el, mol.basis, auxbasis, counts)
+        hit = grid_row(el, GridKey(mol.basis, auxbasis, counts))
         if hit is None:
             continue                 # no row at these counts: nothing to contradict
         table_radii, _, origins[el] = hit
@@ -3431,9 +3609,24 @@ def atomic_frames(mol, decay=FRAME_DECAY, degeneracy_tol=_FRAME_DEGEN):
     signs come from fixed generic references, so the frame is a deterministic
     function of the geometry (reproducible across LAPACK builds) but not a
     continuous one, and no convention could be.
+
+    A linear molecule (`body_frame.is_linear`: second principal spread at
+    most BODY_FRAME_LINEAR_BEND of the first) takes one frame for every atom,
+    its principal axis u first, then `body_frame.normal_to(u)` and their
+    cross product, every atom flagged degenerate (its twist about the axis
+    is a convention, not a function of the environment): the clouds then
+    carry the rotations by 90 degrees about the axis that the pivot closes
+    its points under (`ao_product_fit.pivot_orbits`) and the body frame
+    reads its twist modulo (`body_frame.BodyFrame`).
     """
     coords = np.asarray(mol.atom_coords())
     natm = len(coords)
+    if natm >= 2 and is_linear(coords):
+        u = principal_axis(coords)
+        e1 = normal_to(u)
+        axial = np.array([u, e1, np.cross(u, e1)])
+        return (np.repeat(axial[None], natm, axis=0),
+                np.ones(natm, dtype=bool))
     frames = np.zeros((natm, 3, 3))
     degenerate = np.zeros(natm, dtype=bool)
 

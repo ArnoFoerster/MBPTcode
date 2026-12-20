@@ -158,8 +158,11 @@ def held_point_group(mol):
             f'the start has no point-group symmetry within {tol} Bohr: there '
             'is no group to hold')
     table = geom.symm_ops(group)
-    rotations = np.array([table[name] for name in geom.OPERATOR_TABLE[group]],
-                         float)
+    # pyscf gives the inversion 'i' as the scalar -1, every other operation
+    # as a 3x3 matrix
+    rotations = np.array([np.asarray(table[name], float) * np.eye(3)
+                          if np.ndim(table[name]) == 0 else table[name]
+                          for name in geom.OPERATOR_TABLE[group]], float)
     origin = np.asarray(origin, float)
     axes = np.asarray(axes, float)
     coords = (np.array([c for _, c in atoms]) - origin) @ axes.T

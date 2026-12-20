@@ -68,8 +68,8 @@ from tests.molecules import WATER_ROUNDED
 
 # --------------------------------------------------------- the reference code
 # Verbatim reference implementations: a gate that recomputed the reference
-# through production would gate nothing. The retired guard's floor, from the
-# constants it was removed from with it.
+# through production would gate nothing. The floor of the guard that the
+# gate covers.
 QP_POLE_OFFSET_MIN = 1e-9
 
 def _old_f_imaginary(d, nu):

@@ -24,6 +24,7 @@ upgrade of the operating system replaces it and moved quasiparticle energies
 on one workstation by up to 9e-13 eV with no other change, so a pin recorded
 under another release is read as recorded under another BLAS.
 """
+import contextlib
 import ctypes
 import functools
 import json
@@ -140,9 +141,33 @@ def _identity():
             ('machine', platform.machine()), ('os', os_release()))
 
 
+#: The device identity (`Base.utils.device.Device.identity`) the comparisons
+#: of an `on_device` block run under; None on the host.
+_DEVICE = [None]
+
+
 def blas_identity():
-    """The BLAS identity of this process, as a pin file records it."""
-    return dict(_identity())
+    """The BLAS identity of this process, as a pin file records it; inside an
+    `on_device` block on a GPU its device identity joins as 'device', so a pin
+    recorded on the host is read under the cross-BLAS bars there."""
+    out = dict(_identity())
+    if _DEVICE[0] is not None:
+        out['device'] = _DEVICE[0]
+    return out
+
+
+@contextlib.contextmanager
+def on_device(device):
+    """A block whose numbers were computed on `device` (a
+    `Base.utils.device.Device`): on a GPU every pin comparison inside it is
+    one against another BLAS; on 'cpu' nothing changes. Pins are recorded on
+    the host, never inside such a block."""
+    held = _DEVICE[0]
+    _DEVICE[0] = device.identity() if device.on_gpu else None
+    try:
+        yield device
+    finally:
+        _DEVICE[0] = held
 
 
 def recorded_blas(path):

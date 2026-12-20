@@ -185,6 +185,17 @@ walked again from this one. A checkpoint of the earlier form beside the
 record (`<out>.walk.<medium>.<state>.json`) is refused: remove it, and that
 walk starts again.
 
+ADC(2) runs its folded operator's doubles on --device ('cpu', the default, or
+'gpu': CuPy, one GPU per rank, refused up front where the process has
+neither): numerics.layout.device, which every solve of the run reads, the
+force's own included, so a walk never changes device. The device is not part
+of the settings a record or a progress record is compared under; the record
+names it (`device`: 'cpu', or the GPU, its CUDA runtime, cuBLAS and CuPy), and
+so does each progress record. A walk's progress written on another device is
+resumed only where it holds nothing in an orbital gauge (an ADC(2) walk's
+geometry, Hessian and history: `walks.device_resume_check`); its
+`restarted_from` then names that device.
+
 A Kohn-Sham reference is integrated on --xc-grid (pyscf's grid level; omitted
 is the Numerics default, XC_GRID_LEVEL). GW-BSE reads the frozen shift
 beyond the explicit quasiparticle set (--outside-scissor) and the residue
@@ -241,6 +252,7 @@ from src.Base.numerics.constants import (ADC2_SPIN_SCALING, BOHR_TO_ANGSTROM,
                                          START_NUDGE_BOHR, XC_GRID_LEVEL)
 from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import Numerics
+from src.Base.utils.device import DEVICES, DeviceUnavailable, device_of
 from src.Base.utils.parallel.memory import allocation_max_memory_mb
 from src.Base.utils.parallel.mpi_grid import distributed, grid_comm, is_root
 from src.environments import solvation_loop as sl
@@ -272,12 +284,13 @@ SOLVENT_ARMS = ('ss', 'ss+lr')
 #: loop tied to the gradient runs to its tolerances (module docstring).
 WALK_GRAD_MAX = resolved_conv(None)['opt_grad_max']
 #: The ADC(2) options' values when not given (GW-BSE takes none of them).
-ADC2_DEFAULTS = dict(auxbasis='cc-pvdz-ri', nroots=3, solvent_arm=SOLVENT_ARMS[0])
+ADC2_DEFAULTS = dict(auxbasis='cc-pvdz-ri', nroots=3, solvent_arm=SOLVENT_ARMS[0],
+                     device='cpu')
 #: The options of one method only, refused with the other.
-ADC2_ONLY = ('auxbasis', 'nroots', 'frozen', 'spin_scaling', 'solvent_arm')
+ADC2_ONLY = ('auxbasis', 'nroots', 'frozen', 'spin_scaling', 'solvent_arm', 'device')
 GWBSE_ONLY = ('reference', 'ground', 'grid_accuracy', 'bse_solver', 'bse_kernel', 'refreeze',
               'outside_scissor', 'residues', 'xc_grid', 'isdf_test_set',
-              'pivot_points')
+              'pivot_points', 'pivot_points_per_atom', 'pivot_threshold')
 
 
 def _parse_args(argv=None):
@@ -331,6 +344,10 @@ def _parse_args(argv=None):
     p.add_argument('--solvent-arm', choices=SOLVENT_ARMS, default=None,
                    help="adc2: 'ss' (default) the state-specific loop alone, "
                         "'ss+lr' the loop with the singlet's LR term")
+    p.add_argument('--device', choices=DEVICES, default=None,
+                   help="adc2: where the folded operator's doubles run, 'cpu' "
+                        "(default) or 'gpu' (CuPy, one GPU per rank); the whole run "
+                        'stays on it')
     p.add_argument('--maxiter', type=int, default=100)
     p.add_argument('--states', nargs='+', default=['singlet', 'triplet'])
     p.add_argument('--walk-start', action='append', default=None, metavar='STATE=PATH',
@@ -488,8 +505,12 @@ def _start_record(args):
                              f'run): {differ}; write to another --out')
     # an unnamed test set is the AO-product fit (ISDF_DEFAULT_TEST_SET)
     test_set = getattr(args, 'isdf_test_set', None) or ISDF_DEFAULT_TEST_SET
+    threshold = getattr(args, 'pivot_threshold', None)
     fit = (f', {test_set} fit'
            + ('' if test_set != 'ao_products' else
+              f' on the points pivoted down to {threshold:g} of the largest '
+              'diagonal (the count is chosen at the reference and at each '
+              'refreeze)' if threshold is not None else
               ' on the default count of pivoted points'
               if getattr(args, 'pivot_points', None) is None else
               f' on {args.pivot_points} pivoted points'))
@@ -560,11 +581,20 @@ def adc2_numerics(args):
     SCF_OPTIMIZATION_CONV_TOL, the orbital gradient a state model needs at
     most, STATE_MODEL_SCF_GRAD_TOL, SCF_MAX_CYCLE cycles; a cap reached is
     warned about and flagged by the state model); the ADC roots converged
-    below the loop's charge tolerance (`Numerics.solved_for_the_loop`)."""
-    return Numerics(solvent=_loop_settings(args),
-                    scf={'conv_tol': SCF_OPTIMIZATION_CONV_TOL,
-                         'conv_tol_grad': STATE_MODEL_SCF_GRAD_TOL,
-                         'max_cycle': SCF_MAX_CYCLE}).solved_for_the_loop('adc')
+    below the loop's charge tolerance (`Numerics.solved_for_the_loop`); the
+    device of --device (layout.device, 'cpu' where not given), refused up
+    front where it is 'gpu' and this process has no CuPy or GPU."""
+    numerics = Numerics(solvent=_loop_settings(args),
+                        scf={'conv_tol': SCF_OPTIMIZATION_CONV_TOL,
+                             'conv_tol_grad': STATE_MODEL_SCF_GRAD_TOL,
+                             'max_cycle': SCF_MAX_CYCLE},
+                        layout={'device': getattr(args, 'device', None) or 'cpu'}
+                        ).solved_for_the_loop('adc')
+    try:
+        device_of(numerics)
+    except DeviceUnavailable as err:
+        raise SystemExit(f'--device gpu: {err}') from err
+    return numerics
 
 
 def _resolve_basis(args):
@@ -655,7 +685,9 @@ def gwbse_numerics(args, mol0):
           if getattr(args, name, None) is not None}
     scf_ = {} if getattr(args, 'xc_grid', None) is None else {'xc_grid': args.xc_grid}
     isdf = {'counts': counts}
-    isdf.update({key: getattr(args, key) for key in ('isdf_test_set', 'pivot_points')
+    isdf.update({key: getattr(args, key) for key in ('isdf_test_set', 'pivot_points',
+                                                'pivot_points_per_atom',
+                                                'pivot_threshold')
                  if getattr(args, key, None) is not None})
     if 'isdf_test_set' in isdf:
         isdf['test_set'] = isdf.pop('isdf_test_set')
@@ -811,12 +843,15 @@ def _minimum(args, surf, start, nudge, kind, progress=None):
     if progress is not None:
         store, name = progress
         stamp = _walk_stamp(args, kind)
-        first['checkpoint'] = progress_writer(store, name, stamp, start)
-        state = walk_progress(store, name, stamp, start)
+        device = getattr(args, 'device', None) or 'cpu'
+        first['checkpoint'] = progress_writer(store, name, stamp, start, device)
+        state = walk_progress(store, name, stamp, start, device)
         if state is not None:
             template = start
             start, first['hess_init'], restarted = restart_from(
                 state, lambda coords: molecule_at(template, coords))
+            if 'resumed_from_device' in state:
+                restarted['device'] = state['resumed_from_device']
             nudge = 0
 
     def walk(s, at, nudge=0, **kw):
@@ -1096,6 +1131,7 @@ def main(argv=None):
         rec = _start_record(args)
         _refuse_retired_checkpoints(args)
     rec.update(max_memory_mb=args.max_memory, numerics=loop_kw['numerics'].to_record(),
+               device=device_of(loop_kw['numerics']).identity(),
                run_flags=sorted({f['flag'] for f in run_flags}))
     media = ((['gas'] if 'gas' in args.media else [])
              + ([args.solvent] if args.solvent and 'solvent' in args.media else []))

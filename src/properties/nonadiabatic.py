@@ -90,9 +90,9 @@ intersection.
 """
 import numpy as np
 
-from src.Base.numerics.constants import (EXCITED_SPIN_FACTOR, GROUND_SPIN_FACTOR,
-                                         NUCLEAR_FD_STEP)
+from src.Base.numerics.constants import EXCITED_SPIN_FACTOR, GROUND_SPIN_FACTOR
 from src.Base.geometry.geometry import displaced
+from src.properties.hessian import fd_step
 from src.Base.utils.finite_difference import (central_difference,
                                               displaced_values)
 from src.Base.orbital_spaces import occupied_count
@@ -210,8 +210,8 @@ def spectrum_solve(source):
     return solve
 
 
-def derivative_couplings(source, mol=None, states=(0, 1), step=NUCLEAR_FD_STEP,
-                         map_fn=None):
+def derivative_couplings(source, mol=None, states=(0, 1), step=None,
+                         map_fn=None, numerics=None):
     """`DerivativeCouplings` over the ground state and the BSE roots `states`.
 
     `source` is an `ExcitedStateChain`, a composed surface or a `StateManifold`
@@ -231,7 +231,12 @@ def derivative_couplings(source, mol=None, states=(0, 1), step=NUCLEAR_FD_STEP,
     which makes d_IJ + d_JI a measurement rather than a tautology.
 
     Costs 6 natm + 1 solves, and every state pair comes off the same ones.
+
+    step: Bohr; None takes `walk.fd_step` of `numerics`, else of the `Numerics`
+    `source` stands on, else of the default one (`hessian.fd_step`).
     """
+    step = fd_step(step, holder=None if callable(source) else source,
+                   numerics=numerics)
     solve = source if callable(source) else spectrum_solve(source)
     states = tuple(sorted({int(n) for n in states}))
     mf0, omega0, x0, y0 = solve(mol)

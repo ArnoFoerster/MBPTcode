@@ -27,7 +27,7 @@ import numpy as np
 
 from src.SingleReference.ADC.isr_engine import lowdin_sqrt_inv_series
 from src.SingleReference.ADC.precursor_classes import class_configs
-from src.SingleReference.CC.determinant_space import apply_ops
+from tests.determinant_space import apply_ops
 
 NORD = 6          # default series orders 0 .. NORD-1
 

@@ -155,8 +155,49 @@ def test_a_checkpoint_of_slow_charges_is_not_an_equilibrium(tmp_path):
         sl.equilibrate(s1, f1, slow=slow, checkpoint=path, log=stop_after(1),
                        **SOLVATION_TIGHT)
     f2, s2 = build('hf')
-    with pytest.raises(ValueError, match='another loop'):
+    with pytest.raises(ValueError, match='other slow charges'):
         sl.equilibrate(s2, f2, checkpoint=path, **SOLVATION_TIGHT)
+
+
+def stopped_on_slow(path):
+    """(slow, tol_q): a loop of 'hf' in S0's slow charges killed after one
+    cycle, its checkpoint at path."""
+    field, state = build('hf')
+    slow = sl.slow_charges(field, sl.equilibrate(state, field, **SOLVATION_TIGHT).dm_eff)
+    f1, s1 = build('hf')
+    with pytest.raises(Stop):
+        sl.equilibrate(s1, f1, slow=slow, checkpoint=path, log=stop_after(1),
+                       **SOLVATION_TIGHT)
+    return slow, SOLVATION_TIGHT_LOOP['loop_tol_q']
+
+
+def test_slow_charges_within_the_loops_tol_q_resume_and_are_stamped(tmp_path):
+    """Slow charges are the same solution within the tol_q of the loop that
+    made them: a finished loop solved once more returns them only to that.
+    A resume on charges 0.1 x tol_q away goes on, says so in its log and
+    carries the flag."""
+    path = str(tmp_path / 'neq.json')
+    slow, tol_q = stopped_on_slow(path)
+    near = (np.asarray(slow[0]) + 0.1 * tol_q, slow[1])
+    f2, s2 = build('hf')
+    lines = []
+    r = sl.equilibrate(s2, f2, slow=near, checkpoint=path, log=lines.append,
+                       **SOLVATION_TIGHT)
+    assert any('resumed on slow charges' in t for t in lines)
+    assert 'solvation_loop_resumed_on_nearby_slow_charges' in {
+        f['flag'] for f in r.flags}
+
+
+def test_slow_charges_beyond_the_loops_tol_q_are_refused(tmp_path):
+    """Charges 10 x tol_q away are another solution: refused, the message
+    naming the slow charges, the max|dq| found and the bar."""
+    path = str(tmp_path / 'neq.json')
+    slow, tol_q = stopped_on_slow(path)
+    far = (np.asarray(slow[0]) + 10 * tol_q, slow[1])
+    f2, s2 = build('hf')
+    with pytest.raises(ValueError, match=r'other slow charges.*max\|dq\| '
+                       r'[0-9.]+e-\d+ \(bar, the loop.s own tol_q: 1\.000e-10\)'):
+        sl.equilibrate(s2, f2, slow=far, checkpoint=path, **SOLVATION_TIGHT)
 
 
 if __name__ == '__main__':

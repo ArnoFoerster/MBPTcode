@@ -43,6 +43,7 @@ from pyscf import dft, gto, lib, scf
 
 import src.gradients.gwbse.adaptive_selection as adaptive_selection_module
 import src.gradients.gwbse.qp_set as qp_set_module
+from src.Base.numerics.constants import QP_MODE_A_RESUMED
 from src.gradients.rpa.chain_settings import with_setting
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import (ISDF_TILE_GB,
@@ -118,6 +119,8 @@ def chain(factory=rhf, qp_hamiltonian=False, solver='dense',
                          ('qp.hamiltonian', qp_hamiltonian),
                          # the groups alone (scheme A) or diagonal (D)
                          ('qp.switch', None),
+                         # the groups are solved only on a mode A record
+                         ('qp.offdiagonal_at', QP_MODE_A_RESUMED),
                          ('bse.solver', solver)):
         numerics = with_setting(numerics, field, value)
     return ExcitedStateChain(
@@ -247,7 +250,8 @@ def solvated(qp_hamiltonian=False):
         mol, rhf, mf=rhf(mol),
         environment=SolventScreening(mol, solvent='toluene'),
         numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop',
-                                               'hamiltonian': qp_hamiltonian, 'switch': None},
+                                               'hamiltonian': qp_hamiltonian, 'switch': None,
+                                               'offdiagonal_at': QP_MODE_A_RESUMED},
                                            bse={'solver': 'dense'})))
 
 
@@ -315,7 +319,8 @@ def test_sliced_factors_over_ranks_are_the_whole_layout(environment, coupled):
             ch = ExcitedStateChain(
                 mol, factory, mf=factory(mol), environment=env,
                 numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop',
-                                                       'hamiltonian': coupled, 'switch': None},
+                                                       'hamiltonian': coupled, 'switch': None,
+                                                       'offdiagonal_at': QP_MODE_A_RESUMED},
                                                    bse={'solver': 'davidson', 'nroots': 4, 'conv_tol': 1e-9},
                                                    layout={'sliced': sliced})))
             grad, diags = ch.excitation_gradient()

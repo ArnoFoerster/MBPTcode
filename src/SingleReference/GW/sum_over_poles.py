@@ -47,14 +47,18 @@ import scipy.linalg
 import scipy.sparse.linalg
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (QP_ROOT_TOL, QP_SUBSPACE_DENSE_MAX,
+from src.Base.utils.parallel.threads import blas_single_threaded
+from src.Base.numerics.constants import (QP_MODEL_CENSUS_HA, QP_ROOT_TOL,
+                                         QP_SUBSPACE_DENSE_MAX,
                                          QP_SUBSPACE_GMRES_MAXITER,
                                          QP_SUBSPACE_GMRES_RESTART,
                                          QP_SUBSPACE_GMRES_RTOL,
                                          QP_SUBSPACE_POLE_CHUNK,
                                          QP_SUBSPACE_MAX_ITER, QP_SUBSPACE_TOL,
-                                         SOP_CLEARANCE_MIN, SOP_FIT_RCOND,
-                                         SOP_FIT_STRIDE, SOP_GROUP_MERGE_STEP,
+                                         SOP_CLEARANCE_MIN, SOP_FIT_BLOCK_TOL,
+                                         SOP_FIT_RCOND, SOP_FIT_STRIDE,
+                                         SOP_GROUP_MERGE_STEP,
+                                         SOP_NNLS_MAXITER_PER_POLE,
                                          SOP_N_POLES, SOP_POLE_MERGE_TOL)
 from src.SingleReference.GW.real_screening import residue_set
 from src.Base.orbital_spaces import ov_energies
@@ -107,6 +111,165 @@ def pole_amplitudes(wc, poles, nu_points, rcond=SOP_FIT_RCOND):
     a matrix product -- the linearity that makes the derivative a transpose.
     """
     return pole_pseudoinverse(nu_points, poles, rcond) @ np.asarray(wc, float)
+
+
+def nonnegative_support(wc, poles, nu_points, eps):
+    """active[s, m]: the poles each column m of wc keeps residue on, from a
+    fit whose residues are all >= 0, a block of degenerate columns at a time.
+
+    Every residue of a diagonal correlation self-energy is >= 0,
+    Sigma^c_pp(w) = sum_s |w_ps|^2 / (w - Om_s), and so is every residue of
+    a sum of diagonals; a least squares of unconstrained sign can place a
+    close pair of poles with residues of alternating sign, whose root then
+    carries a pole strength outside (0, 1] and loses the quasiparticle to a
+    satellite. Each block of columns whose energies chain within
+    SOP_FIT_BLOCK_TOL is summed (`degenerate_column_sums`: invariant under a
+    rotation of the block) and fitted by non-negative least squares on the
+    poles (`_nonnegative_fit`); the poles it keeps are the block's
+    active set, shared by every column of the block. On its active set the
+    unconstrained least squares of the sum IS the constrained fit (the NNLS
+    optimality conditions), so `PoleSupport.amplitudes` reproduces it there,
+    linearly in wc. wc: (nfreq, norb), the data the active sets are fitted
+    to (an orbital's contraction, or the sum over a degenerate block of
+    orbitals); eps: the reference's orbital energies."""
+    wc = np.asarray(wc, float)
+    basis = pole_basis(nu_points, poles)
+    e = np.asarray(eps, float)
+    order = np.argsort(e, kind='stable')
+    cut = np.flatnonzero(np.diff(e[order]) > SOP_FIT_BLOCK_TOL) + 1
+    active = np.zeros((len(poles), wc.shape[1]), bool)
+    for g in np.split(order, cut):
+        x = _nonnegative_fit(basis, wc[:, g].sum(axis=1))
+        active[:, g] = (x > 0.0)[:, None]
+    return active
+
+
+def _nonnegative_fit(basis, rhs):
+    """argmin |basis x - rhs| over x >= 0: scipy's Lawson-Hanson NNLS, with
+    SOP_NNLS_MAXITER_PER_POLE iterations a pole; where its active-set loop
+    does not settle in those (close poles of a nearly dependent basis can
+    cycle it), the bounded-variable least squares (`lsq_linear`, BVLS) on
+    the same problem, warned about and flagged 'sop_nnls_fallback'."""
+    from scipy.optimize import lsq_linear, nnls
+    try:
+        return nnls(basis, rhs,
+                    maxiter=SOP_NNLS_MAXITER_PER_POLE * basis.shape[1])[0]
+    except RuntimeError as exc:
+        flag('sop_nnls_fallback',
+             f'non-negative residue fit: NNLS stopped ({exc}) on a '
+             f'{basis.shape} pole basis; solved by bounded-variable least '
+             f'squares instead', RuntimeWarning, stacklevel=3)
+        x = lsq_linear(basis, rhs, bounds=(0.0, np.inf), method='bvls').x
+        return np.where(x > 0.0, x, 0.0)
+
+
+class PoleSupport:
+    """The frozen realization of one orbital's pole model: its poles and,
+    for every column m of the data (an orbital of the convolution), the
+    poles m's residues sit on.
+
+    A[:, m] = embed(F_a(m)^+ wc[:, m]), F_a the pole basis restricted to the
+    active poles a of m: a fixed LINEAR map of wc, as F^+ was, so the adjoint
+    is its transpose (`transpose`). active None: every pole on every column,
+    the map F^+ itself (`pole_amplitudes`), which is what conventions frozen
+    before the active sets were kept carry. The pseudoinverses are kept per
+    frequency grid and distinct active set, so a walk factors each once."""
+
+    def __init__(self, poles, active=None):
+        self.poles = np.asarray(poles, float)
+        self.active = None if active is None else np.asarray(active, bool)
+        self._maps = {}
+
+    def __len__(self):
+        return len(self.poles)
+
+    def __array__(self, dtype=None, copy=None):
+        # the positions wherever a pole set is read as numbers
+        return self.poles if dtype is None else self.poles.astype(dtype)
+
+    def copy(self):
+        return PoleSupport(self.poles.copy(), None if self.active is None
+                           else self.active.copy())
+
+    @property
+    def size(self):
+        return self.poles.size
+
+    @property
+    def shape(self):
+        return self.poles.shape
+
+    def _groups(self, nu_points, cols):
+        """[(column positions within cols, embedded pseudoinverse (M, nfreq))]
+        over the distinct active sets of the columns cols (a slice)."""
+        # without active sets the map is one for every column: kept once
+        # per grid, not once per column slice
+        key = (np.asarray(nu_points, float).tobytes(),) + (
+            () if self.active is None else (cols.start, cols.stop))
+        if key in self._maps:
+            return self._maps[key]
+        if self.active is None:
+            out = [(None, pole_pseudoinverse(nu_points, self.poles))]
+        else:
+            act = self.active[:, cols]
+            patterns, inverse = np.unique(act.T, axis=0, return_inverse=True)
+            out = []
+            for k, a in enumerate(patterns):
+                pinv = np.zeros((len(self.poles), len(nu_points)))
+                if a.any():
+                    pinv[a] = pole_pseudoinverse(nu_points, self.poles[a])
+                out.append((np.flatnonzero(inverse.ravel() == k), pinv))
+        self._maps[key] = out
+        return out
+
+    def amplitudes(self, wc, nu_points, cols=None):
+        """A (M, ncols) of the columns `cols` (a slice of the orbitals, all
+        where None), wc holding just those columns."""
+        wc = np.asarray(wc, float)
+        cols = slice(0, wc.shape[1]) if cols is None else cols
+        out = np.zeros((len(self.poles), wc.shape[1]))
+        for at, pinv in self._groups(nu_points, cols):
+            if at is None:
+                return pinv @ wc
+            out[:, at] = pinv @ wc[:, at]
+        return out
+
+    def transpose(self, amp_bar, nu_points, cols=None):
+        """wc_bar (nfreq, ncols) of <amp_bar, A>: the map transposed."""
+        amp_bar = np.asarray(amp_bar, float)
+        cols = slice(0, amp_bar.shape[1]) if cols is None else cols
+        out = np.zeros((len(nu_points), amp_bar.shape[1]))
+        for at, pinv in self._groups(nu_points, cols):
+            if at is None:
+                return pinv.T @ amp_bar
+            out[:, at] = pinv.T @ amp_bar[:, at]
+        return out
+
+    def union(self, other):
+        """The support on the same poles whose columns keep a pole either
+        keeps: an off-diagonal element of a pair on one set of poles."""
+        if other is self or self.active is None:
+            return self
+        if other.active is None:
+            return other
+        if not np.array_equal(self.poles, other.poles):
+            raise ValueError('a union of supports needs one set of poles')
+        return PoleSupport(self.poles, self.active | other.active)
+
+    def reindexed(self, perm):
+        """The support with its columns in another geometry's orbital order,
+        perm[slot] the index there (`ResolvedConventions.perm`)."""
+        if self.active is None or perm is None:
+            return self
+        act = np.zeros_like(self.active)
+        act[:, np.asarray(perm, int)] = self.active
+        return PoleSupport(self.poles, act)
+
+
+def support_of(poles):
+    """`poles` as a `PoleSupport` (itself where it is one; every pole on
+    every column for an array)."""
+    return poles if isinstance(poles, PoleSupport) else PoleSupport(poles)
 
 
 class VectorFitFallback(RuntimeWarning):
@@ -189,9 +352,11 @@ def fit_poles(wc, nu_points, poles, n_iter=5, stride=1, bounds=None,
     The amplitudes of f are eliminated before each solve, so the least
     squares has M unknowns whatever the number of columns.
 
-    stride: fit every stride-th column of wc. The poles are common to all
-            orbitals, so they need only enough columns to be determined, and
-            the least-squares problem grows linearly in the number kept.
+    stride: fit every stride-th column of wc; the least-squares problem
+            grows linearly in the number kept. A stride above 1 is not
+            invariant under a rotation of degenerate orbitals into each
+            other (SOP_FIT_STRIDE), nor are columns that are not summed
+            over each degenerate block (`degenerate_column_sums`).
     state:  the orbital whose self-energy wc is, named by a refusal.
     merge_tol: `merge_poles`'s tolerance; None keeps every pole.
     """
@@ -207,31 +372,50 @@ def fit_poles(wc, nu_points, poles, n_iter=5, stride=1, bounds=None,
     lo, hi = bounds if bounds is not None else (om[0], om[-1])
     u_s = -np.asarray(nu_points, float) ** 2
     f = wc[:, ::max(int(stride), 1)].T
-    for _ in range(int(n_iter)):
-        if merge_tol is not None:
-            om = merge_poles(om, merge_tol)
-        n_poles = om.size
-        kern = 1.0 / (u_s[:, None] - (om ** 2)[None, :])
-        # Column j's rows are K a_j - diag(f_j) K b = f_j. The a_j are free,
-        # so the residual is least over them where it is orthogonal to the
-        # range of K: with P = 1 - Q Q^T, Q K's left singular vectors above
-        # lstsq's rank cut, the weight's b alone solves P diag(f_j) K b =
-        # -P f_j over every column, (n_col * nfreq) x M instead of
-        # (n_col * nfreq) x (n_col + 1) M. It is the full problem's b where
-        # that block has full numerical rank; where the spread between the
-        # K and f K columns puts it below the cut, this b is the one of
-        # smaller residual. The cut keeps a coalesced pair's null direction
-        # out of Q.
-        q, sv, _ = np.linalg.svd(kern, full_matrices=False)
-        q = q[:, sv > sv[0] * np.finfo(float).eps * max(kern.shape)]
-        fk = f[:, :, None] * kern[None]
-        fk -= q[None] @ (q.T[None] @ fk)
-        pf = f - (f @ q) @ q.T
-        b = _vector_fit_lstsq(fk.reshape(-1, n_poles), -pf.reshape(-1))
-        zeros = np.linalg.eigvals(np.diag(om ** 2)
-                                  - np.ones((n_poles, 1)) @ b[None, :])
-        om = np.sqrt(np.sort(np.clip(np.real(zeros), lo ** 2, hi ** 2)))
+    # One BLAS thread: the relocation magnifies rounding, so a threaded
+    # GEMM's summation order moved the poles placed -- their count too --
+    # with the thread count. Its blocks are (columns * frequencies) x poles:
+    # 90 ms per orbital at 32 x 999 either way.
+    with blas_single_threaded(min_threads=2):
+        for _ in range(int(n_iter)):
+            if merge_tol is not None:
+                om = merge_poles(om, merge_tol)
+            n_poles = om.size
+            kern = 1.0 / (u_s[:, None] - (om ** 2)[None, :])
+            # Column j's rows are K a_j - diag(f_j) K b = f_j. The a_j are free,
+            # so the residual is least over them where it is orthogonal to the
+            # range of K: with P = 1 - Q Q^T, Q K's left singular vectors above
+            # lstsq's rank cut, the weight's b alone solves P diag(f_j) K b =
+            # -P f_j over every column, (n_col * nfreq) x M instead of
+            # (n_col * nfreq) x (n_col + 1) M. It is the full problem's b where
+            # that block has full numerical rank; where the spread between the
+            # K and f K columns puts it below the cut, this b is the one of
+            # smaller residual. The cut keeps a coalesced pair's null direction
+            # out of Q.
+            q, sv, _ = np.linalg.svd(kern, full_matrices=False)
+            q = q[:, sv > sv[0] * np.finfo(float).eps * max(kern.shape)]
+            fk = f[:, :, None] * kern[None]
+            fk -= q[None] @ (q.T[None] @ fk)
+            pf = f - (f @ q) @ q.T
+            b = _vector_fit_lstsq(fk.reshape(-1, n_poles), -pf.reshape(-1))
+            zeros = np.linalg.eigvals(np.diag(om ** 2)
+                                      - np.ones((n_poles, 1)) @ b[None, :])
+            om = np.sqrt(np.sort(np.clip(np.real(zeros), lo ** 2, hi ** 2)))
     return om if merge_tol is None else merge_poles(om, merge_tol)
+
+
+def pole_pattern(poles, bounds, n_asked):
+    """The discrete shape of a fitted pole set: {'count': poles kept,
+    'merged': n_asked - count, 'at_low': poles within SOP_POLE_MERGE_TOL of
+    the lower bound (the particle-hole gap the relocation clips onto),
+    'at_high': the same at the upper one}. Two fits of one W_c differ in it
+    only through a discrete step of the fit (`fit_poles`)."""
+    om = np.asarray(poles, float)
+    lo, hi = float(bounds[0]), float(bounds[1])
+    tol = SOP_POLE_MERGE_TOL
+    return {'count': int(om.size), 'merged': int(n_asked) - int(om.size),
+            'at_low': int(np.sum(om <= lo * (1.0 + tol))),
+            'at_high': int(np.sum(om >= hi * (1.0 - tol)))}
 
 
 def denominators(omega, poles, eps, nocc):
@@ -369,25 +553,97 @@ def qp_energy_sop(p, amplitudes, poles, eps, nocc, xc_correction=0.0,
                                    follow=follow, out=branch)
 
 
+def degenerate_column_sums(wc, eps):
+    """wc's columns (one per orbital m, (pm|W_c|pm) on the imaginary axis)
+    summed over each block of orbitals whose energies chain within
+    SOP_FIT_BLOCK_TOL, in the order of the energies: the data the poles are
+    placed on.
+
+    A rotation of degenerate orbitals into each other mixes their columns with
+    cross terms, which is no orthogonal map of the columns, so a fit to them
+    one by one depends on the basis the mean field hands over; their sum is
+    invariant, and so is the fit to it (SOP_FIT_BLOCK_TOL)."""
+    wc = np.asarray(wc, float)
+    e = np.asarray(eps, float)
+    order = np.argsort(e, kind='stable')
+    cut = np.flatnonzero(np.diff(e[order]) > SOP_FIT_BLOCK_TOL) + 1
+    return np.stack([wc[:, g].sum(axis=1) for g in np.split(order, cut)],
+                    axis=1)
+
+
 def sop_from_wc(wc, nu_points, eps, nocc, n_poles=SOP_N_POLES, relocate=True,
                 stride=SOP_FIT_STRIDE, e_max=None, pair_energies=None,
                 state=None):
-    """(poles, amplitudes) for one state, from its imaginary-axis data.
+    """(support, amplitudes) for one state, from its imaginary-axis data:
+    the `PoleSupport` (poles and active sets) and A on it.
 
-    The one entry point a caller needs: the poles are fitted here and are then
-    the frozen object a gradient differentiates through. pair_energies: the
+    The one entry point a caller needs: the poles and the active sets
+    (`nonnegative_support`) are fitted here and are then the frozen object a
+    gradient differentiates through. wc: the state's contraction, or the sum
+    over a degenerate block of states, whose members then share the support
+    (`PoleSupport.amplitudes` on each member's own wc). pair_energies: the
     screening's particle-hole energies, which bound the poles, when they are
     not the ones (eps, nocc) spans -- see `compressible`. state: the orbital,
     named if its wc is refused.
+
+    The poles are placed on wc's columns summed over each degenerate block of
+    eps (`degenerate_column_sums`), so they do not depend on how the mean
+    field rotates degenerate orbitals; the amplitudes are fitted to every
+    column. eps is the geometry's whose poles are then frozen, the reference.
+
+    The relocation keeps every pole through its passes and merges coalesced
+    ones once, after the last (SOP_POLE_MERGE_TOL): on every column a pass
+    can bring poles together that a later pass would part again, and a merge
+    before each pass takes them out for good, leaving a pole on the gap that
+    turns the quasiparticle into a satellite.
     """
     d = (ov_energies(eps, nocc) if pair_energies is None
          else np.asarray(pair_energies, float))
     gap, top = float(d.min()), float(e_max if e_max is not None else d.max())
     poles = initial_poles(n_poles, gap, top)
     if relocate:
-        poles = fit_poles(wc, nu_points, poles, stride=stride,
-                          bounds=(gap, top), state=state)
-    return poles, pole_amplitudes(wc, poles, nu_points)
+        poles = merge_poles(fit_poles(
+            degenerate_column_sums(wc, eps), nu_points, poles, stride=stride,
+            bounds=(gap, top), state=state, merge_tol=None))
+    support = PoleSupport(poles, nonnegative_support(wc, poles, nu_points, eps))
+    return support, support.amplitudes(wc, nu_points)
+
+
+def degenerate_state_blocks(positions, states, eps):
+    """`positions` (into `states`) in blocks of states whose orbital
+    energies chain within SOP_FIT_BLOCK_TOL, in order of their first member.
+
+    A degenerate block of states shares one `PoleSupport`: its poles and
+    active sets are fitted to the members' contractions summed, which a
+    rotation of the members into each other leaves unchanged, and each
+    member's amplitudes are then the linear map of its own contraction, so
+    the block's pole model rotates with its orbitals. A member alone in the
+    positions (its partner frozen already, or outside them) is a block of
+    one."""
+    e = np.asarray(eps, float)
+    pos = sorted(positions, key=lambda si: (e[int(states[si])], si))
+    blocks = []
+    for si in pos:
+        if blocks and (e[int(states[si])] - e[int(states[blocks[-1][-1]])]
+                       <= SOP_FIT_BLOCK_TOL):
+            blocks[-1].append(si)
+        else:
+            blocks.append([si])
+    return sorted((sorted(b) for b in blocks), key=lambda b: b[0])
+
+
+def degenerate_state_supports(states, wcs, nu_points, eps, nocc, **fit):
+    """[support of each of `states`]: one `sop_from_wc` per degenerate block
+    of states (`degenerate_state_blocks`), fitted to the block's
+    contractions summed (wcs[i] the contraction of states[i]) and shared by
+    its members. fit: `sop_from_wc`'s keywords."""
+    out = [None] * len(states)
+    for b in degenerate_state_blocks(range(len(states)), states, eps):
+        support = sop_from_wc(sum(np.asarray(wcs[i], float) for i in b),
+                              nu_points, eps, nocc, **fit)[0]
+        for i in b:
+            out[i] = support
+    return out
 
 
 def pole_basis_condition(nu_points, poles):
@@ -439,6 +695,48 @@ def group_poles(wcs, nu_points, eps, nocc, numerics=None):
     return poles
 
 
+def pole_model_census(amplitudes, poles, eps, nocc, p, xc_correction=0.0,
+                      half_width=QP_MODEL_CENSUS_HA, samples=12, steps=60):
+    """{'n', 'z_max', 'z_min', 'z_sum'} over every root of orbital p's pole
+    model w = eps_p + xc + sum A / (w - d) within `half_width` (Ha) of eps_p:
+    each interval between neighbouring pole denominators is sampled at
+    `samples` points crowded towards both ends and every sign change bisected
+    `steps` times; Z = 1 / (1 + sum A / (w - d)^2). An exact G0W0 self-energy
+    gives every Z in (0, 1] and a sum of at most one (`QP_MODEL_Z_SLACK`).
+    The amplitudes as `qp_energy_sop` takes them; the same on every rank."""
+    num = np.asarray(amplitudes, float).T.ravel()
+    pol = pole_denominators(poles, eps, nocc).ravel()
+    keep = num != 0.0
+    num, pol = num[keep], pol[keep]
+    e0 = float(eps[p]) + float(xc_correction)
+    lo, hi = float(eps[p]) - half_width, float(eps[p]) + half_width
+    edges = np.concatenate([[lo], np.sort(pol[(pol > lo) & (pol < hi)]), [hi]])
+    a, b = edges[:-1], edges[1:]
+    k = np.arange(samples)
+    t = 0.5 - 0.5 * np.cos(np.pi * (k + 0.5) / samples)        # towards both ends
+    w = a[:, None] + (b - a)[:, None] * t[None, :]
+
+    def f(x):
+        return x - e0 - np.sum(num / (x[..., None] - pol), axis=-1)
+    fw = f(w)
+    i, j = np.nonzero(np.sign(fw[:, :-1]) * np.sign(fw[:, 1:]) < 0)
+    x0, x1, f0 = w[i, j], w[i, j + 1], fw[i, j]
+    for _ in range(steps):
+        mid = 0.5 * (x0 + x1)
+        fm = f(mid)
+        same = np.sign(fm) == np.sign(f0)
+        x0, f0 = np.where(same, mid, x0), np.where(same, fm, f0)
+        x1 = np.where(same, x1, mid)
+    root = 0.5 * (x0 + x1)
+    # a sign change through a pole is no root: |f| stays large there
+    real = np.abs(f(root)) < 1e-6
+    z = 1.0 / (1.0 + np.sum(num / (root[real][:, None] - pol) ** 2, axis=-1))
+    if not z.size:
+        return {'n': 0, 'z_max': None, 'z_min': None, 'z_sum': 0.0}
+    return {'n': int(z.size), 'z_max': float(z.max()), 'z_min': float(z.min()),
+            'z_sum': float(z.sum())}
+
+
 def pole_denominators(poles, eps, nocc):
     """d[s, m], where each auxiliary pole of Sigma^c sits on the real axis:
     eps_s - Om_m for occupied s, eps_s + Om_m for virtual s, so that
@@ -452,16 +750,17 @@ def subspace_residues(wc, poles, nu_points):
     """A[x, a, b], x = (s, m) s-major, of a subspace on ONE set of poles.
 
     wc: {(a, b): wc_ab} for a <= b positions in the subspace, each (nfreq,
-    norb), B_a^T [W(i.nu) - I] B_b column by column. The amplitudes are the
-    fixed linear map F^+ of every element, so A is the pole model of the
-    subspace's Sigma^c as an operator: rotating the orbitals rotates A.
+    norb), B_a^T [W(i.nu) - I] B_b column by column. poles: the subspace's
+    poles or `PoleSupport`; its map onto them is one fixed linear map of every
+    element, so A is the pole model of the subspace's Sigma^c as an operator:
+    rotating the orbitals rotates A.
     """
+    support = support_of(poles)
     n = 1 + max(b for _, b in wc)
-    pinv = pole_pseudoinverse(nu_points, poles)
     first = next(iter(wc.values()))
-    out = np.zeros((first.shape[1] * len(poles), n, n))
+    out = np.zeros((first.shape[1] * len(support), n, n))
     for (a, b), w in wc.items():
-        amp = (pinv @ np.asarray(w, float)).T.ravel()
+        amp = support.amplitudes(w, nu_points).T.ravel()
         out[:, a, b] = amp
         out[:, b, a] = amp
     return out

@@ -9,7 +9,7 @@ output is compared byte for byte with the committed file. A deliberate change
 regenerates the committed file in the same commit.
 
 KNOWN_STALE: committed modules written by an older emitter that their generator
-no longer reproduces -- the MP3/MP4 Laplace pieces predate laplace_codegen's
+does not reproduce -- the MP3/MP4 Laplace pieces predate laplace_codegen's
 flatten-p emission (one einsum per term with the quadrature as a batch axis;
 the committed files loop over tau). Regenerating them changes the summation
 order, so it is a numerics decision of its own; they are strict xfails here, so
@@ -69,7 +69,7 @@ pytestmark = [
                        reason='this pdaggerq build orders factors unlike the recording build'),
 ]
 
-_CC = os.path.join(ROOT, 'src', 'SingleReference', 'CC')
+_CC = os.path.join(ROOT, 'src', 'SingleReference', 'CC', 'ccsdt', 'generated')
 _DM = os.path.join(ROOT, 'src', 'SingleReference', 'DensityMatrix')
 _QDPT = os.path.join(ROOT, 'src', 'EffectiveHamiltonian', 'QDPT')
 
@@ -96,12 +96,18 @@ def _with_global(module, name, value, run):
 
 def _run_eom(out):
     from src.CodeGeneration import generate_eom_ccsdt as gen
-    _with_global(gen, 'OUT_DIR', os.path.join(out, 'generated_eom'), gen.generate)
+    _with_global(gen, 'OUT_DIR', os.path.join(out, 'spin_orbital'), gen.generate)
+
+
+def _run_eom_rhf(out):
+    from src.CodeGeneration import generate_eom_ccsdt_rhf as gen
+    for sector in gen.SECTORS:
+        gen.write_sector(sector, os.path.join(out, 'ip_ea_rhf'))
 
 
 def _run_ccsdt(out):
     from src.CodeGeneration import generate_restricted_ccsdt as gen
-    _with_global(gen, 'OUT_DIR', os.path.join(out, 'generated_restricted'), gen.generate)
+    _with_global(gen, 'OUT_DIR', os.path.join(out, 'restricted'), gen.generate)
 
 
 def _run_mpn(out):
@@ -124,11 +130,14 @@ def _run_qdpt(out):
 
 # (generator, committed directory, files it writes relative to that directory)
 CASES = {
-    'eom_ccsdt': (_run_eom, _CC, ['generated_eom/ip_sigma.py', 'generated_eom/ea_sigma.py',
-                                  'generated_eom/ee_sigma.py', 'generated_eom/ee_density.py']),
-    'restricted_ccsdt': (_run_ccsdt, _CC, ['generated_restricted/amplitudes_restricted.py',
-                                          'generated_restricted/lambda_residual_restricted.py',
-                                          'generated_restricted/d1_blocks_restricted.py']),
+    'eom_ccsdt': (_run_eom, _CC, ['spin_orbital/ip_sigma.py', 'spin_orbital/ea_sigma.py',
+                                  'spin_orbital/ee_sigma.py', 'spin_orbital/ee_density.py',
+                                  'spin_orbital/sd_density_terms.py']),
+    'eom_ccsdt_rhf': (_run_eom_rhf, _CC, ['ip_ea_rhf/ip_eom_ccsdt_terms.py',
+                                          'ip_ea_rhf/ea_eom_ccsdt_terms.py']),
+    'restricted_ccsdt': (_run_ccsdt, _CC, ['restricted/amplitudes_restricted.py',
+                                          'restricted/lambda_residual_restricted.py',
+                                          'restricted/d1_blocks_restricted.py']),
     'mpn': (_run_mpn, _DM, ['generated_mpn/mpn_density_pieces.py',
                             'generated_mpn_restricted/mpn_density_pieces_restricted.py',
                             'generated_mpn_restricted/mpn_density_pieces_restricted_df.py',

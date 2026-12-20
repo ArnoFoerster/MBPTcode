@@ -5,20 +5,22 @@ discrete choice. Screened again at every geometry, the ground-state energy
 steps wherever a pair crosses the threshold, while the force differentiates
 the fit on one column set and cannot see the step: a central difference
 across the crossing then grows as the step shrinks instead of falling as
-h^2. Formaldehyde/cc-pVDZ Hartree-Fock on the G1 grid drops one pair (27, 35)
-of the SCF's screen when a hydrogen moves 0.0106110 Bohr along y; the
-reference sits 3.7e-5 Bohr short of that, so every stencil below straddles it.
-The shift was found by scanning the displacement of that hydrogen along y in
-steps of 4e-3 Bohr and bisecting the first change of the screen to 1e-13
-Bohr; the next change, which adds the pair back, is at 0.0315804 Bohr.
+h^2. The screen keeps or drops whole shell pairs on their components' norms
+(`separable_ri.shell_pair_mask`); at the default tolerance it keeps every
+pair of formaldehyde/cc-pVDZ within 0.3 Bohr of this geometry, so the test
+runs at pair_tol 1e-4 (PAIR_TOL), where Hartree-Fock on the G1 grid changes
+its screen (1276 -> 1271 columns) when hydrogen 2 moves 0.007638883423279
+Bohr along y; the reference sits 3.7e-5 Bohr short of that, so every stencil
+below straddles it. Found by scanning that displacement over +-0.1 Bohr in
+steps of 5e-3 and bisecting each change to 1e-13 Bohr; the neighbouring
+changes are at -0.0093215 and +0.0477277 Bohr, outside every stencil.
 
 Measured (diff = analytic - central difference, Ha/Bohr): re-screened, the
-difference grows as h shrinks; on the frozen layout it falls as h^2, 1.46e-6,
-3.66e-7, 9.09e-8, 2.30e-8 at h = 4e-3, 2e-3, 1e-3, 5e-4 (G1), and a
-Richardson extrapolation of the two largest steps leaves 1.3e-11. Below
-h = 2.5e-4 the difference floors at 3e-9, the SCF's energy noise (conv_tol
-1e-12) over 2h, so the stencil stays above it. Every step still straddles the
-crossing, which lies 3.7e-5 Bohr away, far inside the next one (0.021 Bohr).
+difference grows as h shrinks; on the frozen layout it falls as h^2,
+5.82e-7, 1.47e-7, 3.54e-8 at h = 4e-3, 2e-3, 1e-3 (G1), and a Richardson
+extrapolation of the two largest steps leaves 1.7e-9. Below h = 1e-3 the
+difference reaches the SCF's energy noise (conv_tol 1e-12) over 2h, a few
+1e-9, so the stencil stays above it.
 """
 import os
 import sys
@@ -42,10 +44,14 @@ from tests.isdf_test_grid import g1, DUCHEMIN_BLASE_FIT, duchemin_blase
 
 ATOM = 'C 0 0 0; O 0 0 1.205; H 0 0.94 -0.58; H 0 -0.94 -0.58'
 AUXBASIS = 'cc-pvdz-ri'
-#: Bohr, hydrogen 2 along y: 3.7e-5 short of the pair crossing at 0.0106110.
-SHIFT = 0.010574
+#: The screen's tolerance here: at the default the shell-pair screen keeps every pair of this molecule within
+#: 0.3 Bohr, so no stencil could straddle a crossing.
+PAIR_TOL = 1e-4
+#: Bohr, hydrogen 2 along y: 3.7e-5 short of the shell-pair crossing at 0.007638883423279.
+SHIFT = 0.007601883
 MOVED = (2, 1)
-STEPS = (2e-3, 1e-3, 5e-4)
+STEPS = (4e-3, 2e-3, 1e-3)
+NUMERICS = duchemin_blase(Numerics(isdf={'pair_tol': PAIR_TOL}))
 
 
 def _at(mol, d):
@@ -62,13 +68,23 @@ def _reference():
 
 
 def _unrun(mol):
-    mf = isdf_jk_with_force(scf.RHF(mol), auxbasis=AUXBASIS, counts=g1(scf.RHF(mol)), numerics=duchemin_blase())
+    mf = isdf_jk_with_force(scf.RHF(mol), auxbasis=AUXBASIS, counts=g1(scf.RHF(mol)), numerics=NUMERICS)
     mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-12, 1e-11, 200
     return mf
 
 
 def _factory(mol):
     mf = _unrun(mol)
+    mf.kernel()
+    assert mf.converged
+    return mf
+
+
+def _factory_default(mol):
+    """`_factory` at the default screen tolerance."""
+    mf = isdf_jk_with_force(scf.RHF(mol), auxbasis=AUXBASIS, counts=g1(scf.RHF(mol)),
+                            numerics=duchemin_blase())
+    mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-12, 1e-11, 200
     mf.kernel()
     assert mf.converged
     return mf
@@ -84,7 +100,8 @@ def _screen(mol):
 
 
 def _layout(mol):
-    return separable_ri.fit_test_set_layout(mol, isdf_grid(mol, auxbasis=AUXBASIS, counts=g1(mol)))
+    return separable_ri.fit_test_set_layout(mol, isdf_grid(mol, auxbasis=AUXBASIS, counts=g1(mol)),
+                                            numerics=NUMERICS)
 
 
 def test_every_stencil_straddles_a_pair_crossing():
@@ -137,8 +154,12 @@ def test_refreeze_takes_the_layout_at_the_new_reference():
 
 def test_the_chain_mean_field_keeps_the_reference_layout():
     mol0 = _reference()
-    chain = RPAGroundStateChain(mol0, _factory, numerics=Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'counts': g1(mol0)}))
-    assert _pairs(chain.scf_layout()) == _screen(mol0)
+    # a chain differentiates the default fit only, so it runs at the default
+    # tolerance: what is tested is that it keeps its reference layout
+    chain = RPAGroundStateChain(mol0, _factory_default,
+                                numerics=Numerics(isdf={'test_set': DUCHEMIN_BLASE_FIT, 'counts': g1(mol0)}))
+    default = separable_ri.fit_test_set_layout(mol0, isdf_grid(mol0, auxbasis=AUXBASIS, counts=g1(mol0)))
+    assert _pairs(chain.scf_layout()) == _pairs(default)
     mf = chain.mean_field(_at(mol0, STEPS[0]))[1]
     assert mf.with_df.pair_layout is chain.scf_layout()
 

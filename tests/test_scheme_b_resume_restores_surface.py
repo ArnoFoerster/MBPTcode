@@ -10,10 +10,13 @@ before its first evaluation (`stages.Run.scheme_b_restored`), so its
 conventions are those the walk froze, never decided again where it resumes.
 
   * a walk stopped after its refreeze pass's first accepted step: the
-    surface the relaunch restores gives, at the uninterrupted walk's next
+    surface the relaunch restores gives, at the stopped walk's next
     geometry, the energy and force that walk took there within the resume
     bar (RESUME_DG, RESUME_DGRAD: a restore across processes, not the 8 ulp
-    of one process on its recording machine), and
+    of one process on its recording machine); at the stop the stopped walk
+    agrees with the uninterrupted one to the bar of two runs (RUN_DG: two
+    launches of one walk in one process part in the last bits of their SCFs,
+    1.1e-9 Ha at the stop on an AMD Genoa node), and
     the relaunch reaches the same minimum (a resumed walk is a new geomeTRIC
     run from the stored point, so its later steps are its own);
   * stopped at the state between the two passes instead (which holds the
@@ -43,35 +46,33 @@ from src.photophysics.stages import Run, StageRefused, run_tadf
 from src.photophysics.store import Store
 from tests.photophysics_cases import FORMALDEHYDE_B, Stop, declaration, scf_route
 
-ULP = 8
 #: Ha and Ha/Bohr: a surface restored from its record (in another process,
 #: on other ranks) gives the energy and force the walk took to these; the
 #: 8 ulp pin bar holds for one process on its recording machine only
 RESUME_DG, RESUME_DGRAD = 1e-10, 1e-8
+#: Ha: two launches of one walk in one process agree to this at the same
+#: accepted step (their SCFs part in the last bits: 1.1e-9 Ha at the stop on
+#: an AMD Genoa node)
+RUN_DG = 1e-8
 WALK = ('s0', 'vert', 's1')
 #: Ha: two walks that converged to GEOM_OPT_CONV on one surface reach one
 #: minimum to this (|Delta-E| < 1e-6 is the walk's own energy criterion)
 MINIMUM_TOL = 2e-6
 
 
-def within_ulp(a, b, n=ULP):
-    """Every element of a and b within n units in the last place of the
-    larger of the two."""
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    return bool(np.all(np.abs(a - b)
-                       <= n * np.spacing(np.maximum(np.abs(a), np.abs(b)))))
-
-
 def walk_declaration():
     return declaration(*FORMALDEHYDE_B, *scf_route('isdf', 900))
 
 
-def recorded(monkeypatch, stop_at=None):
+def recorded(monkeypatch, stop_at=None, after=False):
     """(the 's1_progress' states the run writes, every evaluation of its
     walks as (coords, energy, gradient)), each state with the count of
     evaluations made before it was written; with `stop_at` (pass, accepted
-    steps) the launch stops right after writing that state."""
+    steps) the launch stops right after writing that state, or with `after`
+    right after the walk's next evaluation (the checkpoint on disk is still
+    that state's)."""
     states, evals = [], []
+    armed = []
     write, evaluate = stages.Run.write, optimize.walk_evaluate
 
     def kept(self, name, record):
@@ -80,12 +81,18 @@ def recorded(monkeypatch, stop_at=None):
             state = dict(record['state'], evaluations=len(evals))
             states.append(state)
             if stop_at is not None and key(state) == stop_at:
-                raise Stop
+                if not after:
+                    raise Stop
+                armed.append(True)
 
-    def seen(surface, mol, trial=True):
-        g, e, d = evaluate(surface, mol, trial=trial)
+    def seen(surface, mol, trial=True, stood=None):
+        # walk_evaluate's signature, `stood` included (the refreeze's own
+        # evaluation, `optimize.refreeze_walk`)
+        g, e, d = evaluate(surface, mol, trial=trial, stood=stood)
         evals.append((np.array(mol.atom_coords(), float), float(e),
                       np.array(g, float)))
+        if armed:
+            raise Stop
         return g, e, d
     monkeypatch.setattr(stages.Run, 'write', kept)
     monkeypatch.setattr(optimize, 'walk_evaluate', seen)
@@ -105,9 +112,9 @@ def quiet(call, *a, **k):
 def test_a_walk_stopped_after_its_refreeze_resumes_on_its_surface(
         tmp_path, monkeypatch):
     """The surface a relaunch restores is the surface the walk stood on: at
-    the walk's next geometry it gives the energy and force the walk that was
-    never stopped took there, within the resume bar; and the relaunch reaches the
-    same minimum. A resumed walk is a new geomeTRIC run from the stored point
+    the walk's next geometry it gives the energy and force the stopped walk
+    took there, within the resume bar; and the relaunch reaches the minimum
+    of the walk never stopped. A resumed walk is a new geomeTRIC run from the stored point
     (`optimize.optimize_geometric`), so its own later steps are not the
     uninterrupted walk's and are not compared."""
     d = walk_declaration()
@@ -119,9 +126,10 @@ def test_a_walk_stopped_after_its_refreeze_resumes_on_its_surface(
     assert refrozen, 'the walk ran no refreeze pass'
     stop = refrozen[0]
     assert stop['evaluations'] < len(evals), 'nothing evaluated after the stop'
-    coords, e_next, g_next = evals[stop['evaluations']]
     monkeypatch.undo()
-    stopped, _ = recorded(monkeypatch, stop_at=key(stop))
+    # the stopped launch: its checkpoint at the stop, and the evaluation its
+    # walk took next on the live surface
+    stopped, part_evals = recorded(monkeypatch, stop_at=key(stop), after=True)
     part = tmp_path / 'part'
     with pytest.raises(Stop):
         quiet(run_tadf, d, Store(part, d), max_memory=4000, stages=WALK)
@@ -130,7 +138,12 @@ def test_a_walk_stopped_after_its_refreeze_resumes_on_its_surface(
     # the run's SCF guess rides with the state (None where the run keeps none)
     assert 'scf_warm_start' in held
     assert (held['scf_warm_start'] is not None) == bool(d.policies.scf_warm_start)
-    assert within_ulp(held['energy'], stop['energy'])
+    assert len(part_evals) == held['evaluations'] + 1
+    coords, e_next, g_next = part_evals[-1]
+    # the two launches walked one walk, to the bar of two runs, up to the
+    # stop; their next steps are geomeTRIC's from gradients that differ in
+    # the last bits, ~1e-5 Bohr apart (gate 30211335), and are not compared
+    assert abs(held['energy'] - stop['energy']) <= RUN_DG
     monkeypatch.undo()
     # the relaunch's surface, as `s1_minimum` takes it, at the walk's next point
     run = Run(d, Store(part, d), 4000)

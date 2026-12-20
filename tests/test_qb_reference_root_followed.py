@@ -1,6 +1,6 @@
 """The dense QB reference: the largest-weight root is decided at the reference
-geometry and followed from there, and a near-degenerate block of the set
-carries one shared correction.
+geometry and followed from there, also where the coupled modes put the
+couplings at mu beside each root.
 
 `DenseBSESurface` must not take each orbital's root of largest pole strength
 afresh at every geometry. For a continuum virtual no
@@ -12,26 +12,23 @@ geometry (and again at each refreeze) and every geometry follows each from
 its frozen root through the interval between the poles that bracket it
 (`QPqb.solve_diag` with a seed, the one root rule of `find_qp_root`).
 
-Orbitals closer than QP_DEGENERACY_TOL at the reference whose own
-corrections agree within QP_BLOCK_CORRECTION_TOL form blocks frozen with
-the set; each member keeps its own eps_p and takes the mean of
-the block's eps^QP_q - eps_q, and the force differentiates exactly that.
+The diagonal mode keeps every orbital on its own root, and an orbital with
+no quasiparticle at the reference on that root as a shift on its mean-field
+energy (`qp_frozen_shift`). 'A_sw' keeps every root on the diagonal too and couples the near-degenerate pairs by
+<a|Sigma_x - v_xc|b> + Sigma^c_ab(mu) through the switch, and the force
+differentiates exactly that.
 
 NH3/6-31g, HF, dense QB on every orbital, T1. Near C3v its E pairs are split
-by 6e-6 to 3e-5 Ha, so four blocks form; distorted further, none does.
-Orbital 13, 4.7e-4 Ha from 12, is not degenerate and stays out of them.
+by 6e-6 to 3e-5 Ha and orbital 13 lies 4.7e-4 Ha from 12.
 """
 import numpy as np
 import pytest
 from pyscf import gto
 
-from src.Base.numerics.constants import (QP_BLOCK_CORRECTION_TOL,
-                                         QP_DEGENERACY_TOL)
+from src.Base.numerics.constants import QP_SWITCH
 from src.Base.numerics.numerics import Numerics
 from src.gradients.gwbse import dense_surfaces
 from src.gradients.gwbse.dense_surfaces import DenseBSESurface
-from src.gradients.gwbse.diagnostics import qp_bookkeeping
-from tests.blas_bar import bar_with_drift
 
 NEAR_C3V = ('N 0 0 0.1173; H 0 0.9377 -0.2738; H 0.8121 -0.4689 -0.2738; '
             'H -0.8121 -0.4689 -0.2738')
@@ -45,16 +42,13 @@ FD_STEP = 1e-5
 FD_TOL = 1e-6
 #: Ha: a root resolved by two solvers, each to QB_QP_ROOT_TOL.
 ROOT_TOL = 1e-10
-#: Ha: (eps_p + c) - eps_p is c to this.
-ROUND_OFF = 1e-14
-#: The same bar on another BLAS than the pin files': ROUND_OFF plus its drift.
-ROUND_BAR = bar_with_drift(ROUND_OFF)
 
 
-def surface(atom):
+def surface(atom, qp_mode='diagonal'):
     mol = gto.M(atom=atom, basis='6-31g', verbose=0)
     return mol, DenseBSESurface(mol, spin='triplet',
-                                qp_orbs=list(range(mol.nao)), filter_z=False, numerics=Numerics())
+                                qp_orbs=list(range(mol.nao)), filter_z=False,
+                                numerics=Numerics(), qp_mode=qp_mode)
 
 
 def displaced(mol, atom, axis, step):
@@ -82,7 +76,7 @@ def spy(monkeypatch):
 
 def test_the_largest_weight_root_is_decided_at_the_reference_only(spy):
     mol, surf = surface(DISTORTED)
-    assert surf.qp_blocks == ()
+    assert surf.qp_coupled == ()
     probe_seeds, probe = spy[0]
     # the set and its roots are decided once, unseeded, at the reference ...
     assert probe_seeds is None
@@ -119,30 +113,46 @@ def test_a_refreeze_decides_the_roots_again_at_its_geometry(spy):
         assert abs(at_ref.qp_roots[p] - again.seeds[p]) < ROOT_TOL, p
 
 
-def test_near_degenerate_orbitals_share_one_correction():
+def test_the_diagonal_mode_keeps_each_orbital_on_its_own_root():
     mol, surf = surface(NEAR_C3V)
-    eps = surf.scf_factory(mol).mo_energy
-    assert len(surf.qp_blocks) == 4
-    kept = surf.qp_block_record['kept']
-    assert [tuple(k['members']) for k in kept] == list(surf.qp_blocks)
-    assert qp_bookkeeping(surf, mol)['blocks'] is surf.qp_block_record
-    for b in surf.qp_blocks:
-        assert np.ptp(eps[list(b)]) < QP_DEGENERACY_TOL
-        own = np.array([surf.seeds[p] for p in b]) - eps[list(b)]
-        assert np.ptp(own) < QP_BLOCK_CORRECTION_TOL
+    assert surf.qp_mode == 'diagonal' and surf.qp_coupled == ()
+    mf = surf.scf_factory(mol)
+    b, _, _, _, _ = surf._solve(mol, mf)
+    assert set(b.qp_frozen) == set(surf.qp_frozen)
+    for p in surf.qp_set:
+        if p in surf.qp_frozen:
+            assert p not in b.qp_roots
+            assert b.eps_qp[p] == mf.mo_energy[p] + surf.qp_frozen[p]
+        else:
+            assert b.eps_qp[p] == b.qp_roots[p]
+
+
+def test_near_degenerate_pairs_are_coupled_beside_their_roots():
+    mol, surf = surface(NEAR_C3V, qp_mode='A_sw')
+    assert surf.qp_coupled == tuple(surf.qp_set) and surf.qp_dropped == []
     b, _, _, _, _ = surf._solve(mol, surf.scf_factory(mol))
-    for block in surf.qp_blocks:
-        block = list(block)
-        shift = b.eps_qp[block] - eps[block]
-        assert np.ptp(shift) < ROUND_BAR, f'block {block}: {shift}'
-        raw = np.array([b.qp_roots[p] for p in block]) - eps[block]
-        assert abs(shift[0] - raw.mean()) < ROUND_BAR
-        # the members' own corrections differ by far more than that
-        assert np.ptp(raw) > 1e3 * ROUND_OFF
+    record = surf.qp_hamiltonian_record
+    assert record['offdiagonal_at'] == 'mu'
+    h = b.qp_coupling.h
+    # a frozen orbital's diagonal is its reference root moved with eps
+    roots = {**b.qp_roots, **b.qp_frozen}
+    pairs = [tuple(link['orbitals']) for link in record['links']]
+    assert pairs
+    for a, c in pairs:
+        assert abs(roots[a] - roots[c]) < QP_SWITCH[1]
+        assert h[a, c] != 0.0 and h[a, c] == h[c, a]
+    # a Kohn-Sham near-degenerate pair takes the pair rule's correction on its
+    # diagonal (`qp_ks_block`); every other orbital sits on its own root
+    in_pair = {x for r in record['ks_block'] for x in r['pair']}
+    assert in_pair and not in_pair & set(b.qp_frozen)
+    for p in surf.qp_set:
+        assert b.eps_qp[p] == h[p, p]
+        if p not in in_pair:
+            assert h[p, p] == roots[p]
 
 
-def test_the_force_is_the_derivative_of_the_shared_correction():
-    mol, surf = surface(NEAR_C3V)
+def test_the_force_is_the_derivative_of_the_coupled_hamiltonian():
+    mol, surf = surface(NEAR_C3V, qp_mode='A_sw')
     grad = surf.total_gradient(mol)[0]
     for atom, axis in ((3, 1), (1, 2)):
         err = []

@@ -23,6 +23,8 @@ import math
 import numpy as np
 import torch
 
+from src.Base.geometry.body_frame import BodyFrame
+
 from src.autograd_oracle import torch_chain as tc
 from src.autograd_oracle import torch_integrals as ti
 
@@ -53,9 +55,11 @@ class Constants:
         self.pt_owner = np.asarray(z['pt_owner'], int)
         self.frames = g('frames')                       # (natm, 3, 3), rows are axes
         # the geometry the frames were frozen at, which they turn with
+        # (`body_frame.BodyFrame` of it: Kabsch, the axis and twist of a
+        # linear reference, or their blend; `body_rotation`)
         self.ref_coords = g('ref_coords') if 'ref_coords' in z.files else None
-        # a linear reference's axis, which its frames turn with instead
-        self.ref_axis = g('ref_axis') if 'ref_axis' in z.files else None
+        self.body = (None if self.ref_coords is None
+                     else BodyFrame(self.ref_coords.detach().numpy()))
         self.regularization = float(z['regularization'])
         self.D_ref = g('D_ref')
 
@@ -234,31 +238,74 @@ def kabsch(ref, coords):
 
 
 def axis_rotation(u0, coords):
-    """Q with u0 Q = u, u the principal axis of `coords` signed toward u0:
-    the body frame of a linear reference (`body_frame.axis_rotation`)."""
+    """(Q with u0 Q = u, u) for u the principal axis of `coords` signed
+    toward u0: the axis rotation of a linear reference
+    (`body_frame.axis_rotation`)."""
     x = coords - coords.mean(0)
     _, w = torch.linalg.eigh(x.T @ x)
     u = w[:, -1]
     u = u if float(u @ u0) >= 0.0 else -u
     c = u0 @ u
     v = torch.linalg.cross(u0, u)
+    m = c * torch.eye(3, dtype=v.dtype) + cross_matrix(v) + torch.outer(v, v) / (1.0 + c)
+    return m.T, u
+
+
+def cross_matrix(v):
     z = torch.zeros((), dtype=v.dtype)
-    vx = torch.stack([torch.stack([z, -v[2], v[1]]),
-                      torch.stack([v[2], z, -v[0]]),
-                      torch.stack([-v[1], v[0], z])])
-    m = c * torch.eye(3, dtype=v.dtype) + vx + torch.outer(v, v) / (1.0 + c)
-    return m.T
+    return torch.stack([torch.stack([z, -v[2], v[1]]),
+                        torch.stack([v[2], z, -v[0]]),
+                        torch.stack([-v[1], v[0], z])])
+
+
+def body_rotation(body, coords):
+    """The body frame Q of `coords` (`body_frame.BodyFrame.rotation`), as
+    torch: Kabsch, A T(theta) of a linear reference (theta read modulo 90
+    degrees from Gamma = sum_i beta_i^2), or the polar factor of the blend."""
+    ref = torch.tensor(body.reference)
+    if body.mode == 'kabsch':
+        return kabsch(ref, coords)
+    u0 = torch.tensor(body.axis)
+    a, u = axis_rotation(u0, coords)
+    x = coords - coords.mean(0)
+    if body.mode == 'axial':
+        e1 = torch.tensor(body.e1) @ a
+        e2 = torch.linalg.cross(u, e1)
+        b1, b2 = x @ e1, x @ e2
+        pr, pi = (b1 * b1 - b2 * b2).sum(), (2.0 * b1 * b2).sum()
+        k = complex(body.gamma0).conjugate() ** 2
+        # arg(Gamma^2 conj(gamma0)^2 + Gamma_0^2) / 4
+        cr, ci = pr * pr - pi * pi, 2.0 * pr * pi
+        theta = torch.atan2(ci * k.real + cr * k.imag,
+                            cr * k.real - ci * k.imag + body.width ** 2) / 4.0
+    else:
+        ap = torch.tensor(body.a_perp) @ a
+        pr = (ap * x).sum()
+        pi = u @ torch.linalg.cross(ap, x, dim=1).sum(0)
+        theta = torch.atan2(pi, pr)
+    n2 = pr * pr + pi * pi
+    w = 1.0 if body.mode == 'axial' else n2 / (n2 + body.width ** 2)
+    k = cross_matrix(u)
+    phi = w * theta
+    q = a @ (torch.eye(3, dtype=k.dtype) - torch.sin(phi) * k + (1.0 - torch.cos(phi)) * (k @ k))
+    if body.mode == 'axial':
+        return q
+    m = (1.0 - body.blend) * q + body.blend * kabsch(ref, coords)
+    # the polar factor by Newton's iteration X <- (X + X^-T) / 2: the blend
+    # is close to a rotation, where an SVD's backward pass divides by the
+    # differences of nearly equal singular values
+    for _ in range(30):
+        m = 0.5 * (m + torch.linalg.inv(m).T)
+    return m
 
 
 def isdf_points(coords, c):
     """r_g = p_g F_i Q + R_i on the frozen local clouds and frames, Q the body
     frame of `coords` against the reference (`body_frame.BodyFrame`)."""
-    if c.ref_coords is None:
+    if c.ref_coords is None or c.body.fixed:
         frames = c.frames
-    elif getattr(c, 'ref_axis', None) is not None:
-        frames = c.frames @ axis_rotation(c.ref_axis, coords)
     else:
-        frames = c.frames @ kabsch(c.ref_coords, coords)
+        frames = c.frames @ body_rotation(c.body, coords)
     fr = frames[c.pt_owner]                          # (M, 3, 3)
     return torch.einsum('gk,gkl->gl', c.pts_local, fr) + coords[c.pt_owner]
 

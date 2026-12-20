@@ -41,12 +41,16 @@ small gaps (sign(d) max(|d|, shift)) speeds a hard case up without changing
 the answer: the operator itself always carries the exact diag.
 """
 
+import contextlib
+
 import numpy as np
 from pyscf import lib, scf
 
 from src.Base.numerics.constants import (ORBITAL_MULTIPLIER_STALL_RATIO,
-                                         SCF_KERNEL_AUX_BLOCK)
+                                         SCF_KERNEL_AUX_BLOCK,
+                                         SCF_KERNEL_DEVICE_GB)
 from src.Base.numerics.numerics import required_numerics
+from src.Base.utils.device import device_of
 from src.Base.numerical_flags import flag
 from src.Base.utils.linear_algebra.krylov import lgmres_root_driven
 from src.Base.utils.parallel.mpi_grid import lockstep, ordered_sum
@@ -116,10 +120,19 @@ class ResponseKernel:
     (nao, nocc)), the shape of every orbital-rotation density without a
     virtual-virtual block: its exchange from the occupied half-transforms
     (L_Q Co)(L_Q P)^T, nocc / nao of the cost of a general x. Without a fit,
-    pyscf's exact get_jk, serial on every rank."""
+    pyscf's exact get_jk, serial on every rank.
+
+    `on_device(dev)` runs the calls inside it on the device (a GPU `Device`
+    of `src.Base.utils.device`): each of this rank's auxiliary blocks goes to
+    the device once, kept there up to SCF_KERNEL_DEVICE_GB (the rest is sent
+    again on every call), the half-transforms are built there, every J and K
+    is a device GEMM, and each block's result returns to the host to be summed
+    in block order as before. On the host device, and outside the context,
+    nothing changes."""
 
     def __init__(self, mf, comm=None, block=SCF_KERNEL_AUX_BLOCK):
         self.mf, self.comm, self.block = mf, comm, int(block)
+        self._device = None
         self.with_df = getattr(mf, 'with_df', None)
         nocc = mf.mol.nelectron // 2
         self.Co = np.ascontiguousarray(np.asarray(mf.mo_coeff)[:, :nocc])
@@ -136,12 +149,39 @@ class ResponseKernel:
     def _nblocks(self):
         return -(-self.with_df.get_naoaux() // self.block)
 
-    def _blocks(self):
-        """(b, L_b (nb, nao, nao)) of this rank's auxiliary blocks."""
+    def _blocks(self, skip=()):
+        """(b, L_b (nb, nao, nao)) of this rank's auxiliary blocks, those in
+        `skip` left out."""
         nao = self.mf.mol.nao
         for b, blk in enumerate(self.with_df.loop(self.block)):
-            if b in self.mine:
+            if b in self.mine and b not in skip:
                 yield b, lib.unpack_tril(blk).reshape(-1, nao, nao)
+
+    @contextlib.contextmanager
+    def on_device(self, dev):
+        """The calls inside run on `dev` (class docstring); its blocks are
+        dropped and its memory released when the context ends, by error or
+        not. A context inside one on the same device joins it. Refused for a
+        kernel with no JK fit (it has no blocks to send) and for a second
+        device."""
+        if not dev.on_gpu:
+            yield self
+            return
+        if self.with_df is None:
+            raise ValueError("numerics.layout.device='gpu': this kernel is "
+                             "pyscf's exact get_jk, which has no density fit "
+                             'to send to the device')
+        if self._device is not None:
+            if self._device.dev.index != dev.index:
+                raise ValueError('a response kernel runs on one device at a time')
+            yield self
+            return
+        self._device = _DeviceBlocks(self, dev)
+        try:
+            yield self
+        finally:
+            self._device = None
+            dev.release()
 
     def _total(self, parts):
         nao = self.mf.mol.nao
@@ -155,6 +195,8 @@ class ResponseKernel:
             return vj - 0.5 * vk
         nao = x.shape[0]
         parts = []
+        if self._device is not None:
+            return self._total(self._device.general(x))
         for b, L in self._blocks():
             Lf = L.reshape(len(L), -1)
             J = (Lf @ x.ravel()) @ Lf
@@ -170,6 +212,8 @@ class ResponseKernel:
             return self(self.Co @ P.T + P @ self.Co.T)
         nao = P.shape[0]
         parts = []
+        if self._device is not None:
+            return self._total(self._device.factored(P))
         for b, L in self._blocks():
             X = self._half.get(b)
             if X is None:
@@ -181,3 +225,86 @@ class ResponseKernel:
                  @ Y.transpose(1, 0, 2).reshape(nao, -1).T)
             parts.append((b, np.stack([J, K + K.T])))
         return self._total(parts)
+
+
+class _DeviceBlocks:
+    """The device side of a `ResponseKernel.on_device` context: this rank's
+    auxiliary blocks L_b on the device, in block order, as many as fit within
+    SCF_KERNEL_DEVICE_GB (the half-transform L_b Co kept beside each), the
+    others sent again on every call. Every product is the host's formula on
+    device arrays; what returns to the host is each block's (J, K) pair."""
+
+    def __init__(self, kernel, dev):
+        self.kernel, self.dev = kernel, dev
+        self.budget = SCF_KERNEL_DEVICE_GB * 1e9
+        self.used = 0
+        self.held = {}                    # b -> [L_b, L_b Co or None]
+        self.Co = dev.to_device(np.ascontiguousarray(kernel.Co))
+
+    def _entries(self):
+        """(b, entry) of this rank's blocks in block order, an entry the list
+        [L_b on the device, its half-transform or None] that is kept where
+        the budget allows."""
+        k = self.kernel
+        fresh = k._blocks(skip=set(self.held))      # one block on the host at a time
+        for b in k.mine:
+            ent = self.held.get(b)
+            if ent is None:
+                _, L = next(fresh)
+                L = self.dev.to_device(np.ascontiguousarray(L))
+                ent = [L, None]
+                size = L.nbytes + L.nbytes * k.Co.shape[1] // L.shape[1]
+                if self.used + size <= self.budget:
+                    self.held[b] = ent
+                    self.used += size
+            yield b, ent
+
+    def general(self, x):
+        dev, nao = self.dev, x.shape[0]
+        xd = dev.to_device(np.ascontiguousarray(x))
+        parts = []
+        for b, (L, _) in self._entries():
+            Lf = L.reshape(len(L), -1)
+            J = (Lf @ xd.reshape(-1)) @ Lf
+            T = L @ xd
+            K = T.transpose(1, 0, 2).reshape(nao, -1) @ L.reshape(-1, nao)
+            parts.append((b, np.stack([np.asarray(dev.to_host(J)).reshape(nao, nao),
+                                       np.asarray(dev.to_host(K))])))
+        return parts
+
+    def factored(self, P):
+        dev, nao = self.dev, P.shape[0]
+        Pd = dev.to_device(P)
+        parts = []
+        for b, ent in self._entries():
+            L = ent[0]
+            X = ent[1]
+            if X is None:
+                X = L @ self.Co
+                if b in self.held:
+                    ent[1] = X
+            Y = L @ Pd
+            rho = 2.0 * (X.reshape(len(X), -1) @ Pd.reshape(-1))
+            J = (rho @ L.reshape(len(L), -1)).reshape(nao, nao)
+            K = (X.transpose(1, 0, 2).reshape(nao, -1)
+                 @ Y.transpose(1, 0, 2).reshape(nao, -1).T)
+            parts.append((b, np.stack([np.asarray(dev.to_host(J)),
+                                       np.asarray(dev.to_host(K + K.T))])))
+        return parts
+
+
+def kernel_on_device(kernel, numerics):
+    """A context in which `kernel` runs on the device of `numerics`
+    (layout.device; `ResponseKernel.on_device`): nothing on 'cpu'. A device
+    run whose kernel cannot go there (not a `ResponseKernel`: a continuum or
+    exchange-correlation response, a distributed one) is refused, never run
+    on the host."""
+    dev = device_of(numerics)
+    if not dev.on_gpu:
+        return contextlib.nullcontext(kernel)
+    if not isinstance(kernel, ResponseKernel):
+        raise ValueError("numerics.layout.device='gpu': this orbital-response "
+                         f'kernel ({type(kernel).__name__}) is not the density-'
+                         'fitted J - K/2 kernel, the only one with a device '
+                         'build')
+    return kernel.on_device(dev)

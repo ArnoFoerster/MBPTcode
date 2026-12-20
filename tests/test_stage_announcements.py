@@ -62,8 +62,32 @@ def test_none_stops_the_announcements():
     assert lines == []
 
 
-def test_the_driver_announces_the_excited_state_parts():
-    assert set(photophysics_stages.PROGRESS_STAGES) == {
-        'loop_scf', 'chain_factorization', 't_factors', 't_screening', 't_qp',
-        't_casida', 'ground_forward', 'ground_assembly',
-        'ground_reference_force'}
+def test_the_driver_announces_every_clocked_stage():
+    """Every wall a record carries has its start and done lines in the log."""
+    from src.Base.utils import timing
+    assert tuple(photophysics_stages.PROGRESS_STAGES) == timing.CLOCKED_STAGES
+
+
+def test_a_stage_inside_one_of_its_own_key_counts_once():
+    """A clock around a function that clocks itself under the same key adds
+    the seconds once and announces once; the inner one's own timer still
+    gets its seconds."""
+    from src.Base.utils import timing
+    lines, inner = [], {}
+    timing.reset_stage_walls()
+    announce_stages(lines.append, ('t_scf',))
+    try:
+        with stage(None, 't_scf'):
+            with stage(inner, 't_scf'):
+                pass
+    finally:
+        announce_stages(None, ())
+    assert [x.split(',')[0] for x in lines] == ['t_scf started', 't_scf done']
+    assert 0.0 <= inner['t_scf'] <= timing.stage_walls()['t_scf']
+    # closed again: the next stage of that key clocks on its own
+    assert 't_scf' not in timing._OPEN
+
+
+def test_every_announced_stage_is_clocked():
+    from src.Base.utils import timing
+    assert set(photophysics_stages.PROGRESS_STAGES) <= set(timing.CLOCKED_STAGES)

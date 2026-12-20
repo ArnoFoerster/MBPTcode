@@ -5,7 +5,13 @@ WHAT EACH GATE IS FOR:
 
 - eps_static = eps_inf makes the equilibrium object the non-equilibrium one,
   bit for bit, in the energy AND the force: the switch moves one constant and
-  nothing else;
+  nothing else. Both chains read ONE mean field: a separately converged SCF,
+  differing only in its last bits, can change the number of poles the
+  pole-model fit keeps for an orbital, which moves the S1 force by ~1.4e-6
+  Ha/Bohr (water/cc-pVDZ); that is the pole fit's, not the switch's, so the
+  gate is not tightened back onto two SCFs. It runs at one thread: a
+  threaded library repeats no sum bit for bit, which the pole fit amplifies
+  the same way;
 - the equilibrium excitation gradient is the derivative of its own energy
   (water in water, eps_static = 78.4 in the response): the force needs no new
   code because every adjoint is the continuum's own.
@@ -20,6 +26,7 @@ from pyscf import gto
 from src.environments.solvent_screening import SolventScreening
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.Base.numerics.numerics import numerics_of
+from src.Base.utils.parallel import threads
 from tests.blas_bar import assert_same
 from tests.isdf_test_grid import g1
 from tests.reference_scf import rhf_tight
@@ -33,19 +40,33 @@ def water():
     return gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
 
 
+@pytest.fixture
+def one_thread():
+    """The BLAS and OpenMP pools at one thread for one test: a library that
+    splits a sum over threads adds the pieces in arrival order, and the pole
+    fit turns a last-bit difference into a different pole count."""
+    if threads.threadpool_limits is None:
+        yield
+        return
+    with threads.threadpool_limits(limits=1):
+        yield
+
+
 @pytest.mark.parametrize('spin', ('singlet', 'triplet'))
-def test_equal_constants_are_the_non_equilibrium_object(water, spin):
+def test_equal_constants_are_the_non_equilibrium_object(water, spin, one_thread):
     eps = 1.7764
     kw = dict(eps=eps, eps_static=eps)
+    # one mean field for both chains (module docstring)
+    mf = rhf_tight(water)
     out = []
     for equilibrium in (False, True):
         env = SolventScreening(water, equilibrium=equilibrium, **kw)
-        chain = ExcitedStateChain(water, rhf_tight, environment=env, spin=spin, numerics=numerics_of({'solver': 'dense', 'counts': g1(water)}))
+        chain = ExcitedStateChain(water, rhf_tight, environment=env, spin=spin, mf=mf, numerics=numerics_of({'solver': 'dense', 'counts': g1(water)}))
         out.append(chain.excitation_gradient(water)[0])
         out.append(np.atleast_1d(chain.excitation(water)))
-    # The same object: bitwise on the recording BLAS (two chains, two SCF
-    # solves); on another BLAS the gradient and the excitation energy each hold
-    # to their class bar.
+    # The same object on one mean field: bitwise on the recording BLAS; on
+    # another the gradient and the excitation energy each hold to their class
+    # bar.
     for a, b, quantity in zip(out[:2], out[2:], ('gradient', 'energy')):
         assert_same(a, b, quantity=quantity, label=quantity)
 

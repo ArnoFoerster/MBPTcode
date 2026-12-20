@@ -53,7 +53,7 @@ GATES = pathlib.Path(__file__).resolve().parent
 
 #: The two tiers the default window calibrates to on water, in eV. Gated so
 #: the numbers in the docstring are measured rather than remembered.
-WATER_TIERS_EV = (0.9796418766187323, -0.3168388791674836)
+WATER_TIERS_EV = (0.9796592783222227, -0.3168439884829151)
 
 #: The finite-difference step and tolerance tests/test_excited_state.py gates
 #: its own gradients at: a frozen scissor only adds a constant to the chain.

@@ -148,8 +148,8 @@ def filter_connected(raw_terms, free_indices):
     density_matrix.py's independently-derived t2_2 by O(1) (not roundoff);
     filtering it out (this function) reproduces t2_2/t1_3 to 1e-12.
 
-    Deliberately NOT "drop any term with >1 connected component" (an earlier,
-    WRONG version of this function did exactly that): t_numerator_terms(4, 2)
+    Deliberately NOT "drop any term with >1 connected component" (that would be
+    WRONG): t_numerator_terms(4, 2)
     (T4^(2), first needed for MP4) has a raw term where pdaggerq's own V
     factor and the t2 factor share NO index at all, yet BOTH factors carry
     only free_indices letters (v's 4 legs -> 4 of T4's own 8 external

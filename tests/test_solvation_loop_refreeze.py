@@ -18,7 +18,12 @@ surface's at its first geometry) call the model's `refreeze_here(exc)`:
   its events recorded; nothing is raised;
 - an exception the model does not know (refreeze_here None), a model with
   no refreeze_here, or a loop not asked to refreeze: raised as before;
-- refreeze with a checkpoint is refused.
+- a loop with a checkpoint keeps its events and the model's rebuilt surface
+  in it, so a loop stopped before or after a rebuild and resumed is the
+  uninterrupted one, its events and flags included; `vertical_energies`
+  takes a checkpoint per loop and a relaunch iterates no finished loop
+  again. Before, refreeze with a checkpoint was refused, and a vertical's
+  loops kept none.
 
 `GWBSEState.refreeze_here` absorbs the orbitals the refusal names into the
 frozen conventions, drops the chain for the next call to build afresh with
@@ -32,7 +37,7 @@ none added ('grew' False).
 The toy: one site, q = -k d; one state of energy E0 + q d whose surface is
 frozen in the charges of the call that builds it and refuses any call whose
 charges differ from those by more than `reach`; each rebuild moves E0 by
-JUMP. Before the fix the loop raised the toy's refusal.
+JUMP. The loop does not raise the toy's refusal.
 
 Run: python -m pytest -q tests/test_solvation_loop_refreeze.py
 """
@@ -47,7 +52,9 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.factorization.separable_ri import UnrepresentedOrbitals
 from src.Base.numerics.numerics import Numerics
+from src.Base.stability_record import record_min_eig_amb
 from src.Base.step_failed import StepFailed
 from src.environments import solvation_loop as sl
 from src.gradients.gwbse.conventions import ConventionsLost, FrozenConventions
@@ -142,6 +149,44 @@ def test_a_rebuilt_surface_that_raises_again_ends_the_loop_flagged():
     assert names(r) == ['solvation_loop_refreeze_failed']
 
 
+def test_a_rebuild_refused_for_unrepresented_orbitals_ends_the_loop_flagged():
+    """The rebuilt surface's factors miss an orbital density and cannot grow
+    (`UnrepresentedOrbitals`, not a `StepFailed`): the loop ends at its last
+    cycle with a record, as for a rebuilt surface that raises again."""
+    class Unrepresented(Frozen):
+        def __call__(self, h, e):
+            if self.built:
+                raise UnrepresentedOrbitals('missed', [3], np.full(8, 0.1))
+            return super().__call__(h, e)
+
+    r, _ = loop(Unrepresented(), refreeze=True)
+    assert not r.converged and np.isfinite(r.energy)
+    event = r.refreezes[0]
+    assert event['refrozen'] is False
+    assert event['failed'].startswith('UnrepresentedOrbitals:')
+    assert names(r) == ['solvation_loop_refreeze_failed']
+
+
+def test_the_history_carries_min_eig_amb_of_each_cycle():
+    """The lowest min eig(A - B) of a cycle's BSE solves (Ha) is the fourth
+    entry of its history row; None where the cycle measured none."""
+    class Measuring(Frozen):
+        def __call__(self, h, e):
+            out = super().__call__(h, e)
+            record_min_eig_amb(0.30 + float(h[0, 0]))
+            record_min_eig_amb(0.25)
+            return out
+
+    r, _ = loop(Measuring(), refreeze=True)
+    assert r.converged and len(r.history) > 2
+    assert all(len(row) == 4 for row in r.history)
+    # the first cycle's charges are -0.02: min(0.25, 0.28)
+    assert r.history[0][3] == pytest.approx(0.25)
+    assert all(row[3] <= 0.25 for row in r.history)
+    plain, _ = loop(Frozen(), refreeze=True)
+    assert [row[3] for row in plain.history] == [None] * len(plain.history)
+
+
 def test_without_refreeze_the_loss_is_raised():
     with pytest.raises(Lost):
         loop(Frozen())
@@ -167,16 +212,145 @@ def test_an_exception_the_model_does_not_know_is_raised():
         loop(NoRebuild(), refreeze=True)
 
 
-def test_refreeze_with_a_checkpoint_is_refused(tmp_path):
-    with pytest.raises(ValueError, match='keeps no checkpoint'):
-        sl.equilibrate(Frozen(), Field(), q0=np.array([-0.02]), refreeze=True,
-                       checkpoint=str(tmp_path / 'loop.json'))
+#: The nuclei a toy checkpoint is keyed by.
+TOY_MOL = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+
+
+class Kept(Frozen):
+    """The toy with a checkpoint: where its surface froze and how often it
+    was rebuilt."""
+
+    mol = TOY_MOL
+
+    def checkpoint(self):
+        return {'frozen_at': self.frozen_at, 'built': self.built}
+
+    def restore(self, saved):
+        self.frozen_at, self.built = saved['frozen_at'], int(saved['built'])
+
+    def identity(self):
+        return {'model': 'toy', 'd': self.d, 'reach': self.reach}
+
+
+class KeptField(Field):
+    def identity(self):
+        return {'medium': 'toy'}
+
+
+class Stop(Exception):
+    """The stand-in for a job killed at its walltime."""
+
+
+def stopped_at(n, seen=None):
+    """A loop log that stops the run as cycle n is logged (before its
+    checkpoint is written: the relaunch starts at cycle n)."""
+    def log(text):
+        if seen is not None:
+            seen.append(text)
+        if text.startswith('solvation cycle ') and int(
+                text.split()[2].rstrip(':')) == n:
+            raise Stop
+    return log
+
+
+def kept_loop(model, **kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return sl.equilibrate(model, KeptField(), q0=np.array([-0.02]),
+                              refreeze=True, **kw)
+
+
+@pytest.mark.parametrize('when', ['before', 'after'])
+def test_a_loop_stopped_around_a_rebuild_resumes_on_its_surface(tmp_path, when):
+    whole_model = Kept()
+    whole = kept_loop(whole_model)
+    rebuilt = whole.refreezes[0]['cycle']
+    # stopped as the rebuild's cycle starts, or the cycle after it
+    stop = rebuilt if when == 'before' else rebuilt + 1
+    path = str(tmp_path / 'loop.json')
+    with pytest.raises(Stop):
+        kept_loop(Kept(), checkpoint=path, log=stopped_at(stop))
+    resumed_model = Kept()
+    seen = []
+    part = kept_loop(resumed_model, checkpoint=path, log=stopped_at(0, seen))
+    # the relaunch starts at the cycle it stopped in, on the surface the
+    # stopped loop stood on
+    assert seen[0].startswith(f'solvation cycle {stop}:')
+    assert part.history == whole.history
+    assert part.refreezes == whole.refreezes
+    assert names(part) == names(whole)
+    assert part.energy == whole.energy and np.array_equal(part.q, whole.q)
+    assert part.converged and resumed_model.built == whole_model.built
+
+
+def test_vertical_energies_resume_by_loop(tmp_path):
+    """Stopped in the non-equilibrium loop of the state, a relaunch solves
+    the finished loops (S0's and the state's equilibrium) once each in
+    their last charges and resumes the stopped one at its cycle."""
+    class Ground:
+        numerics = NUMERICS
+        mol = TOY_MOL
+
+        def __call__(self, h, e):
+            return Result(float(h[0, 0]) * 0.1 + e, np.array([[0.1]]))
+
+        def checkpoint(self):
+            return {}
+
+        def restore(self, saved):
+            pass
+
+        def identity(self):
+            return {'model': 'toy ground'}
+
+    calls = []
+
+    class Counted(Ground):
+        def __call__(self, h, e):
+            calls.append(1)
+            return super().__call__(h, e)
+
+    def run(log=None):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return sl.vertical_energies(
+                Counted, Kept, KeptField(), numerics=NUMERICS, log=log,
+                checkpoint_of=lambda loop: str(tmp_path / f'{loop}.json'))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        whole = sl.vertical_energies(Ground, Kept, KeptField(),
+                                     numerics=NUMERICS)
+    n_eq = len(whole['loops']['eq_ground'].history)
+    n_x = len(whole['loops']['eq_state'].history)
+    n_neq = len(whole['loops']['neq_state'].history)
+    assert n_eq >= 2 and n_x > 2 and n_neq > 2
+    # stopped in the second cycle of the state's non-equilibrium loop
+    lines = []
+
+    def stop(text):
+        lines.append(text)
+        if len(lines) == n_eq + n_x + 2:
+            raise Stop
+    with pytest.raises(Stop):
+        run(stop)
+    calls.clear()
+    again = run()
+    for loop in ('eq_ground', 'eq_state', 'neq_state', 'neq_ground'):
+        assert again['loops'][loop].history == whole['loops'][loop].history
+    assert again['G'] == whole['G'] and again['refreezes'] == whole['refreezes']
+    assert again['flags'] == whole['flags']
+    # S0's: S0's equilibrium loop, finished, solved once in its last
+    # charges; its loop in the state's slow charges, not reached before the
+    # stop, runs whole: its gas-phase start and every cycle
+    n_neq0 = len(whole['loops']['neq_ground'].history)
+    assert len(calls) == 1 + (1 + n_neq0)
 
 
 def test_vertical_energies_rebuild_the_states_surface():
     """The equilibrium loop of the state (and its non-equilibrium loop)
-    rebuild; the vertical's result says so by loop. Before the fix the
-    toy's refusal left vertical_energies."""
+    rebuild; the vertical's result says so by loop, and the toy's refusal
+    does not leave vertical_energies."""
     class Ground:
         numerics = NUMERICS
 
@@ -315,7 +489,7 @@ def test_a_walks_first_evaluation_rebuilds_its_surface_there():
     """The walk's first loop (at R0, S1's own field) loses the surface
     frozen in S0's charges: rebuilt there, flagged in the surface's log, and
     every later geometry stands on the rebuilt surface (its surface_key).
-    Before the fix the first evaluation raised."""
+    The first evaluation does not raise."""
     surf, first = walk_surface()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')

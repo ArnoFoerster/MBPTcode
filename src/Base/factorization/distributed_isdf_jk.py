@@ -629,6 +629,17 @@ class DistributedISDFJK(InstalledWithDF, df.df.DF):
             'DistributedISDFJK stores no three-index tensor, and a slice of '
             'one would be read as the whole: it answers J and K only.')
 
+    def release_kernels(self):
+        """Drop every operator's interaction rows (and the K partials made
+        beside a request), keeping the fit: `interaction` builds a kernel
+        again on its first request, every rank at the same point, from the
+        same tiles and slabs, so the same bits. For a caller that holds the
+        mean field through a stretch that asks no K (the excited-state
+        force's reverse pass) and wants the rows' memory back for it."""
+        self.omega_kernels = {}
+        self._forget_exchange()
+        return self
+
     def release(self):
         """Drop this rank's tiles and interaction rows."""
         self.uninstall()
@@ -715,6 +726,16 @@ def distributed_isdf_jk(mf, comm=None, timings=None, tile=None, build=True):
     if build:
         dist.build()
     return dist
+
+
+def release_interaction_kernels(mf):
+    """The distributed ISDF-K handle of `mf`, if it has one, with its
+    interaction rows dropped (`DistributedISDFJK.release_kernels`); every
+    rank calls it together. Nothing for any other mean field."""
+    with_df = getattr(mf, 'with_df', None)
+    if isinstance(with_df, DistributedISDFJK):
+        with_df.release_kernels()
+    return with_df
 
 
 def distributed_isdf_storage(mf, comm=None):

@@ -41,6 +41,7 @@ import pytest
 from pyscf import dft, gto
 
 from tests.pins import assert_same
+from src.Base.utils.parallel import threads
 from src.Base.numerics.numerics import Numerics, numerics_of
 from src.Base.numerics.constants import BSE_DENSE_MAX_GB, ISDF_GRID_ACCURACY
 from src.Base.declaration import (ChargedExcitation, Excitation, GroundState,
@@ -143,17 +144,17 @@ def test_a_combination_with_no_class_lists_the_ones_that_have_one(mol):
     assert 'MeanFieldSurface' in str(exc.value)
 
 
-def test_the_dense_bse_surface_refuses_a_mean_field_ground_state(mol):
-    """`GroundState('dft', xc)` has no dense realization, and is not approximated.
-
-    The dense quasi-boson BSE surface puts E_HF + E_c^dRPA under every
-    excitation, so answering a 'dft' declaration with it would hand back a
-    surface 6.3 eV of E_c away from the one asked for.
+def test_the_dense_bse_surface_stands_on_a_mean_field_ground_state(mol):
+    """`GroundState('dft', xc)` has a dense realization: the quasi-boson BSE
+    surface with the mean field's own energy under every excitation
+    (`ground='dft'`), not E_HF + E_c^dRPA.
     """
-    with pytest.raises(ValueError, match='refused'):
-        potential_energy_surface(mol, rhf_tight, ground_state=DFT_HF,
-                                 excitation=Excitation('singlet'),
-                                 chi0='dense-qb', factorization='four-index', numerics=Numerics())
+    surface = potential_energy_surface(mol, rhf_tight, ground_state=DFT_HF,
+                                       excitation=Excitation('singlet'),
+                                       chi0='dense-qb', factorization='four-index',
+                                       numerics=Numerics())
+    assert isinstance(surface, DenseBSESurface)
+    assert surface.ground == 'dft'
 
 
 def test_the_physics_survives_a_change_of_realization(mol):
@@ -364,13 +365,27 @@ def test_the_qp_set_is_a_sequence_admitted_or_all(mol):
         QuasiparticleSet.resolve_qp_set(eps, 5, 2, 1e-4)
 
 
-def test_the_dispatcher_adds_nothing_to_the_excited_state_energy(mol):
+@pytest.fixture
+def one_thread():
+    """The BLAS and OpenMP pools at one thread for one test: a library that
+    splits a sum over threads adds the pieces in arrival order, and the pole
+    fit turns a last-bit difference into a different pole count."""
+    if threads.threadpool_limits is None:
+        yield
+        return
+    with threads.threadpool_limits(limits=1):
+        yield
+
+
+def test_the_dispatcher_adds_nothing_to_the_excited_state_energy(mol, one_thread):
     """E_KS + Omega through the entry point is the chain's own to a few ulp.
 
     The entry point declares and records; it may not move a number. A few
     ulp, not a method tolerance: a dispatcher that resolved one grid point or
     one tau differently would pass a tolerance and still be a different
-    functional.
+    functional. At one thread (`one_thread`): two SCFs on a threaded library
+    differ in their last bits, which the pole fit can turn into a different
+    pole count and a 1e-9 Ha move.
     """
     surface = potential_energy_surface(mol, pbe0, ground_state=DFT_PBE0,
                                        excitation=Excitation('singlet'), numerics=Numerics())

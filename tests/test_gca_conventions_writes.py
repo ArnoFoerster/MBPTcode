@@ -16,9 +16,8 @@ Planted: six orbitals, slots 2 and 3 held by each other's index (`perm`).
 import numpy as np
 import pytest
 
-from src.Base.numerics.numerics import Numerics
 from src.gradients.gwbse.conventions import FrozenConventions, ResolvedConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
+from tests.chain_standin import chain_standin
 
 NORB, NOCC = 6, 3
 #: slot -> index here: the HOMO and LUMO slots traded places
@@ -29,12 +28,9 @@ def planted(perm=PERM):
     """A chain with nothing built but the conventions and their view."""
     conv = FrozenConventions(key_mo=np.eye(NORB), nocc=NOCC,
                              qp_set=np.array([2, 3]))
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.settings = Numerics()
-    chain.conventions = conv
-    chain.resolved_view = ResolvedConventions(conv, perm, {})
-    chain.scissor, chain.residue_route = None, 'cd'
-    return chain
+    return chain_standin(conventions=conv,
+                         resolved_view=ResolvedConventions(conv, perm, {}),
+                         scissor=None, residue_route='cd')
 
 
 def test_a_first_seed_at_a_permuted_geometry_is_refused_not_lost():

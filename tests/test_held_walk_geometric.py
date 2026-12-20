@@ -12,8 +12,8 @@ Formaldehyde, STO-3G, Hartree-Fock (`MeanFieldSurface`), held in C2v:
      (CO 1.28 A, HCH opened), on geomeTRIC, and from the input on the
      Cartesian engine, all end in C2v (asymmetry below 1e-10 Bohr) at one
      minimum: every atom within WALK_GEOMETRY_TOL Bohr, the energies within
-     WALK_ENERGY_TOL Ha. Before the fix the geomeTRIC walk from the stretched
-     start ended 0.044 Bohr off C2v, 5.3e-4 Ha above the Cartesian minimum.
+     WALK_ENERGY_TOL Ha. A geomeTRIC walk from the stretched
+     start that ends 0.044 Bohr off C2v, 5.3e-4 Ha above the Cartesian minimum, fails.
   2. a held walk whose last geometry lies off its group by more than
      HOLD_POINT_GROUP_TOL_BOHR is warned about (`HeldWalkLeftGroup`) and
      flagged 'held_walk_left_group' in its walk_flags and, in a stage, in the

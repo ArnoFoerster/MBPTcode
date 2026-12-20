@@ -30,7 +30,7 @@ from src.SingleReference.ADC import (build_density_static_correction_restricted,
 from src.SingleReference.ADC.cc_amplitudes import brueckner_reference
 from src.SingleReference.ADC.static_correction import (
     _dgamma_spatial_from_ao_density, _static_correction_from_dgamma_restricted)
-from src.SingleReference.CC.pipeline import compute_ccsd_density_matrix
+from src.SingleReference.CC.ccsdt.density.pipeline import compute_ccsd_density_matrix
 from tests.molecules import WATER
 
 

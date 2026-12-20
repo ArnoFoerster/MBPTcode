@@ -35,7 +35,7 @@ def fit_points():
 
 
 def reference_elementwise(z, F, z_query, symmetric):
-    """The element-by-element continuation pade_continue_elementwise used to do."""
+    """The element-by-element continuation, the reference for pade_continue_elementwise."""
     floor = 1e-10 * np.abs(F).max()
     out = np.zeros((len(z_query), D, D), dtype=complex)
     for p in range(D):

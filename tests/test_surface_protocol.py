@@ -152,6 +152,9 @@ DISPATCHED = {
         pbe0, dict(ground_state=GroundState('dft', 'pbe0'),
                    excitation=Excitation('singlet', kernel='bse-tda'),
                    chi0='imagfrequency', factorization='df')),
+    'density-fitted dRPA ground state': (
+        rhf_tight, dict(ground_state=GroundState('rpa', 'hf'),
+                        chi0='space-time', factorization='df')),
 }
 
 #: What `potential_energy_surface` attaches on top of the protocol.
@@ -162,7 +165,7 @@ DECLARED = ('physics', 'realization', 'numerics', 'describe')
 #: derived, so that a row whose class gained no declaration shows up as a
 #: missing case instead of as nothing at all.
 DIRECT_NAMES = ('DenseBSESurface', 'DenseRPASurface', 'DFExcitedStateChain',
-                'ExcitedStateChain',
+                'DFRPAGroundStateChain', 'ExcitedStateChain',
                 'MeanFieldQPSurface', 'MeanFieldSurface',
                 'QuasiparticleSurface', 'RPABSESurface',
                 'RPAGroundStateChain', 'RPAQPSurface')
@@ -207,6 +210,7 @@ def direct_surfaces(mol, hf, ks):
     from src.gradients.gwbse.excited_state import ExcitedStateChain
     from src.gradients.gwbse.rpa_bse_surface import (MeanFieldQPSurface,
                                                RPABSESurface, RPAQPSurface)
+    from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
     from src.gradients.rpa.ground_state import RPAGroundStateChain
     from src.gradients.mean_field_surface import MeanFieldSurface
 
@@ -221,6 +225,9 @@ def direct_surfaces(mol, hf, ks):
             SurfacePhysics(ks_pbe0, ChargedExcitation(homo, -1))),
         'RPAGroundStateChain': (
             RPAGroundStateChain(mol, rhf_tight, mf=hf, numerics=Numerics(isdf={'counts': g1(mol)})),
+            SurfacePhysics(rpa_hf, None)),
+        'DFRPAGroundStateChain': (
+            DFRPAGroundStateChain(mol, rhf_tight, mf=hf, numerics=Numerics()),
             SurfacePhysics(rpa_hf, None)),
         'ExcitedStateChain': (
             ExcitedStateChain(mol, pbe0, mf=ks, spin='triplet', state=1,

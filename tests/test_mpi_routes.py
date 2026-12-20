@@ -119,9 +119,8 @@ Checks (path; standard):
   * `rpa_energy_and_adjoint` (context): energy and adjoints (reduced)
   * `qp_gradient_space_time`: contour deformation (context) root, Z and
     adjoints (reduced); pole model (explicit) (anchored)
-  * `static_screening` (explicit) (reduced); `screened_interaction_tau`,
-    `selfenergy_diag` and its backward pass (context), `selfenergy_block` and
-    its backward pass (explicit) (reduced, `SIGMA_REL`)
+  * `static_screening` (explicit) (reduced); `screened_interaction_tau`
+    (context) (reduced, `SIGMA_REL`)
   * the finite-difference Hessian of an ISDF-K force, `numerical_hessian`
     with its displaced SCFs striped by `mpi_map` (explicit): one rank
     converges the reference, every displaced mean field on every rank fits
@@ -238,12 +237,11 @@ from src.Base.factorization.sliced_factors import (GridTileRows, SlicedFactors,
 from src.Base.utils.grids.time_frequency import (COSINE_WT, TimeFrequencyGrid,
                                                  minimax_transform_weights,
                                                  sigma_fit_ranges)
-from src.SingleReference.GW.imaginary_time import (SigmaPairs,
-                                                   screened_interaction_rows,
+from src.SingleReference.GW.imaginary_time import (screened_interaction_rows,
                                                    screening_frequency_grid,
-                                                   self_energy_branch_sums,
+                                                   self_energy_mo_tiles,
                                                    screened_interaction_tau,
-                                                   selfenergy_block)
+                                                   sigma_factor_tiles)
 from src.SingleReference.GW.qp_states import resolve_qp_states
 from src.Base.numerics.constants import DEFAULT_NPADE, QP_DEGENERACY_TOL
 from src.SingleReference.GW.space_time import (_dyson_owned,
@@ -271,11 +269,8 @@ from src.gradients.gwbse.qp_space_time import (qp_gradient_space_time,
                                                qp_set_gradient)
 from src.gradients.gwbse.reaction_field_adjoint import static_screening
 from src.gradients.rpa.space_time_adjoint import (polarizability_tau,
-                                                  rpa_energy_and_adjoint,
-                                                  selfenergy_block_backward,
-                                                  selfenergy_diag_backward)
+                                                  rpa_energy_and_adjoint)
 from src.Base.utils.grids.time_frequency import sigma_transforms
-from src.SingleReference.GW.imaginary_time import selfenergy_diag
 from src.properties.hessian import numerical_hessian
 from tests.reduction_bounds import reduced_sum_verdict
 from tests.isdf_test_grid import DUCHEMIN_BLASE_FIT, g1, g1_numerics
@@ -444,8 +439,7 @@ class HeldCensus:
                 self.visit(v, found, depth + 1)
         elif depth < 3 and isinstance(obj, ProjRows):
             self.visit(getattr(obj, 'rows', None), found, depth + 1)
-        elif depth < 3 and type(obj).__name__ in ('SigmaPairs',
-                                                  'SlicedFactors'):
+        elif depth < 3 and type(obj).__name__ in ('SlicedFactors',):
             self.visit(vars(obj), found, depth + 1)
 
     def take(self, frame):
@@ -1069,22 +1063,6 @@ def proj_tile_addends(X_o, X_v, e_o, e_v, D, tau):
                                                     ROW_TILE_GB)]
 
 
-def branch_pair_addends(pairs, Wk, tau):
-    """The serial branch sums (Sigma^<, Sigma^>)_pp(tau) of `pairs`
-    (`SigmaPairs`) on Wt(tau) = Wk, (2, nstates), and their addends, one per
-    block pair in pair order: `SigmaPairs.add` of that pair alone onto
-    zeros."""
-    shape = (2, pairs.X_s.shape[1])
-    whole = np.zeros(shape)
-    pairs.add(whole, Wk, tau, range(len(pairs.pairs)))
-    each = []
-    for j in range(len(pairs.pairs)):
-        one = np.zeros(shape)
-        pairs.add(one, Wk, tau, [j])
-        each.append(one)
-    return whole, each
-
-
 def recording(comm):
     """`comm` with its sums recorded (`sums`), simulated or mpi4py."""
     if isinstance(comm, SimulatedComm):
@@ -1114,19 +1092,19 @@ def bounded_sum_checks(gate, name, item, verdicts, recorded):
 
 
 def grid_row_sums(gate, mf, mol, F, w0_route):
-    """The grid-row route's two reduced sums on their rounding bound, and
-    W(0) on them bitwise.
+    """The grid-row route's reduced sum on its rounding bound, W(0) on it,
+    and the self-energy's one build per tau point.
 
-    proj(tau) through `chi0_frequency_rows` and the branch sums of Sigma
-    through `self_energy_branch_sums` on this run's communicator, recorded:
-    the serial kernel's addends (one per grid-row tile, one per block pair)
-    in its order are its result, bitwise; this rank's partial of every
-    tau point is its own items' addends in that order, bitwise; and what it
-    receives lies within `join_bound` of the exact sum of the ranks'
-    partials at every element, floored at one ulp of the serial sum's
-    largest element (tests/reduction_bounds.py). The branch sums are those
-    of the Wt(tau) this chi0 screens. The route's W(0) is the one static
-    build over these ranks and serially, bitwise.
+    proj(tau) through `chi0_frequency_rows` on this run's communicator,
+    recorded: the serial kernel's addends (one per grid-row tile) in its
+    order are its result, bitwise; this rank's partial of every tau point is
+    its own items' addends in that order, bitwise; and what it receives lies
+    within `join_bound` of the exact sum of the ranks' partials at every
+    element, floored at one ulp of the serial sum's largest element
+    (tests/reduction_bounds.py). The route's W(0) is the one static build
+    over these ranks and serially, bitwise. The self-energy on the Wt(tau)
+    this chi0 screens (`self_energy_mo_tiles`): each tau point built whole
+    on one rank, every rank's the one-rank build's bitwise.
     """
     gate.section('the grid-row GW sums on their rounding bound')
     if gate.size == 1:
@@ -1168,25 +1146,24 @@ def grid_row_sums(gate, mf, mol, F, w0_route):
                "the route's W(0) this one, to a few ulp",
                f'{np.abs(w0_route - w0).max():.2e} apart')
 
-    ntau = len(ax['tau'])
     Wt = screened_interaction_rows(owned, ax['Ctw'], naux, gate.comm)
-    pairs = SigmaPairs(X_ao, D, mf.mo_coeff, eps, nocc, np.arange(len(eps)),
-                       mu, block_memory_gb=ROW_TILE_GB)
-    slabs = [slab.copy() for _, slab in Wt.gather_slices(range(ntau))]
-    rec = recording(gate.comm)
-    self_energy_branch_sums(pairs, ProjRows(Wt.rows, naux, rec), ax['tau'])
-    recorded = [s[0] for s in rec.sums] == ['allreduce']
-    verdicts = []
-    if recorded:
-        shape = (2, ntau, len(eps))
-        sent, got = (a.reshape(shape) for a in rec.sums[0][1:])
-        for k, tau in enumerate(ax['tau']):
-            whole, adds = branch_pair_addends(pairs, slabs[k], tau)
-            verdicts.append(reduced_sum_verdict(
-                whole, adds, sweep_owners(k, ntau, len(adds), gate.size),
-                gate.rank, sent[:, k], got[:, k]))
-    bounded_sum_checks(gate, 'the branch sums of Sigma [explicit]',
-                       'block pair', verdicts, recorded)
+    slabs = np.stack([slab.copy() for _, slab in
+                      Wt.gather_slices(range(len(ax['tau'])))])
+    num = Numerics(layout={'tile_gb': ROW_TILE_GB})
+
+    def diagonal(s_l, s_g):
+        return np.stack([np.diagonal(s_l), np.diagonal(s_g)])
+    tiled = sigma_factor_tiles(X_ao, D, mf.mo_coeff, eps, nocc, mu, gate.comm,
+                               numerics=num)[0]
+    sums = np.stack(self_energy_mo_tiles(tiled, Wt, ax['tau'], diagonal),
+                    axis=1)
+    one = serial(lambda: np.stack(self_energy_mo_tiles(
+        sigma_factor_tiles(X_ao, D, mf.mo_coeff, eps, nocc, mu, None,
+                           numerics=num)[0],
+        ProjRows(slabs, naux), ax['tau'], diagonal), axis=1))
+    gate.check(np.array_equal(sums, one),
+               "the self-energy's branch sums, one build per tau point, the "
+               'one-rank build bitwise', f'{np.abs(sums - one).max():.2e} apart')
 
 
 def planted_whole_slice(kernel):
@@ -1353,29 +1330,17 @@ def single_state_qp(gate, X_mo, D, eps, nocc, grid, nu, wt, mu):
 
 
 def screening_and_sigma(gate, X_mo, D, eps, nocc, grid, mu):
-    """Static W and the self-energy matrix and diagonal with their adjoints."""
-    gate.section('static W and the self-energy from the gradient package')
+    """Static W and the screened interaction in imaginary time."""
+    gate.section('static W and the screened interaction from the gradient package')
     w_grid = static_screening_grid(eps, nocc)
     ref_ss = serial(static_screening, X_mo, D, eps, nocc, w_grid)
     transforms = sigma_transforms(eps, nocc, grid.tau_points, grid.omega_points,
                                   grid.omega_points, mu=mu)
-    sigma_states = [nocc - 1, nocc]
-    sig_args = (X_mo, D, eps, nocc, grid, sigma_states, transforms, mu)
     proj = serial(polarizability_tau, X_mo, D, eps, nocc, grid, mu=mu)
     ref_wt = serial(screened_interaction_tau, proj, grid, transforms[0])
-    ref_blk, cache_blk = serial(selfenergy_block, *sig_args)
-    ref_dg, cache_dg = serial(selfenergy_diag, *sig_args)
-    rng = np.random.default_rng(11)
-    shape_b = (len(grid.omega_points), len(sigma_states), len(sigma_states))
-    b_re, b_im = rng.normal(size=shape_b), rng.normal(size=shape_b)
-    shape_d = (len(sigma_states), len(grid.omega_points))
-    d_re, d_im = rng.normal(size=shape_d), rng.normal(size=shape_d)
-    ref_blk_bar = serial(selfenergy_block_backward, b_re, b_im, *sig_args,
-                         cache_blk)
-    ref_dg_bar = serial(selfenergy_diag_backward, d_re, d_im, *sig_args, cache_dg)
     if gate.size == 1:
         gate.info(f'serial reference |W(0)| max {np.abs(ref_ss[1]).max():.6f}, '
-                  f'|Sigma_pp| max {np.abs(ref_dg).max():.3e} Ha')
+                  f'|Wt(tau)| max {np.abs(ref_wt).max():.3e}')
         return
     n = gate.size
     d = worst_rel(ref_ss, static_screening(X_mo, D, eps, nocc, w_grid,
@@ -1385,26 +1350,6 @@ def screening_and_sigma(gate, X_mo, D, eps, nocc, grid, mu):
     d = worst_rel([ref_wt], [screened_interaction_tau(proj, grid, transforms[0])])
     gate.check(d < SIGMA_REL,
                f'screened_interaction_tau [context] over {n} ranks == serial',
-               f'rel = {d:.2e}')
-    blk, cache = selfenergy_block(*sig_args, comm=gate.comm)
-    d = worst_rel([ref_blk.real, ref_blk.imag], [blk.real, blk.imag])
-    gate.check(d < SIGMA_REL,
-               f'selfenergy_block [explicit] over {n} ranks == serial',
-               f'rel = {d:.2e}')
-    d = worst_rel(ref_blk_bar, selfenergy_block_backward(b_re, b_im, *sig_args,
-                                                         cache, comm=gate.comm))
-    gate.check(d < SIGMA_REL,
-               f'selfenergy_block_backward [explicit] over {n} ranks == serial',
-               f'rel = {d:.2e}')
-    dg, cache = selfenergy_diag(*sig_args)
-    d = worst_rel([ref_dg.real, ref_dg.imag], [dg.real, dg.imag])
-    gate.check(d < SIGMA_REL,
-               f'selfenergy_diag [context] over {n} ranks == serial',
-               f'rel = {d:.2e}')
-    d = worst_rel(ref_dg_bar, selfenergy_diag_backward(d_re, d_im, *sig_args,
-                                                       cache))
-    gate.check(d < SIGMA_REL,
-               f'selfenergy_diag_backward [context] over {n} ranks == serial',
                f'rel = {d:.2e}')
 
 
@@ -1927,9 +1872,14 @@ def grid_adjoint_routes(gate, mol):
             if seeds and 'ref' in seeds[-1]:
                 # the same fold of the serial kernel's seeds, handed in whole;
                 # first, so that it reads the tape the probed fold may release
+                # with the call's own other inputs (the quasiparticle
+                # Hamiltonian's off-diagonal seed `h_bar`), a copy
+                again_kw = {k: (np.array(v, copy=True)
+                                if isinstance(v, np.ndarray) else v)
+                            for k, v in fold_kw.items()}
+                again_kw['release_tape'] = False
                 again = fold(shared, *[np.array(a, copy=True)
-                                       for a in seeds[-1]['ref']],
-                             release_tape=False)
+                                       for a in seeds[-1]['ref']], **again_kw)
             result = fold(shared, *seeds_in, **fold_kw)
             if again is not None:
                 seeds[-1]['refold'] = (np.asarray(result[0]),

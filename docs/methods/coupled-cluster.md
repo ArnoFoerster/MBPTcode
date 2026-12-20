@@ -1,11 +1,35 @@
 # Coupled cluster
 
-**Coupled cluster** — CCSDT amplitudes and Lambda equations, restricted and
-spin-orbital, and the CCSDT one-particle density, plus EOM-CCSDT (IP/EA/EE).
-Generated with pdaggerq. CCSD and EOM-CCSD are not implemented here: use
-pyscf's (`pyscf.cc.CCSD`, `pyscf.cc.eom_rccsd` / `eom_gccsd`); the CCSD
-density wrappers in `CC/pipeline.py` call pyscf, and `EOMCC` refuses
-`level='ccsd'` with a pointer to pyscf.
+The coupled-cluster code (`src/SingleReference/CC/`) has one folder per method:
+
+| folder | what it holds |
+| --- | --- |
+| `drivers/` | the entry points: `ee.excitation_energies` (singlet and triplet excitation energies on density-fitted integrals) and `ip_ea.ionization_energies` / `ip_ea.electron_affinities` |
+| `dfbase/` | what the density-fitted models share: the space of one spin, the Hamiltonian built from the factors B[Q,p,q], arrays on a GPU, vector packing, checkpoints, frozen natural virtuals |
+| `cc2/` | RI-CC2 with the doubles folded onto the singles, and the CC2 amplitudes that CC2 forces and properties need |
+| `ccsd/` | the density-fitted CCSD ground state and EOM-CCSD, on the RI-CCSD kernel |
+| `cc3/` | CC3 ground state and roots, its triples, and the triples corrections T(CC2), T(CCSD) and CCSDR(3) |
+| `mlcc/` | multilevel CC3: CC3 triples in a small space, CCSD doubles in a larger one, CC2 outside |
+| `ccsdt/` | CCSDT on four-index integrals: the ground state (`ground/`), Lambda (`lambdas/`), EOM-CCSDT (`eom/`), the one-particle density (`density/`) and the pdaggerq terms (`generated/`) |
+| `ucc/` | the IP-UCC ladder (IP-UCC2, IP-UCC3) |
+
+Imports go one way: `drivers` -> `mlcc` -> `cc3` -> `ccsd` -> `cc2` -> `dfbase`. `ccsdt` and `ucc` import nothing
+from that chain, and the chain (all but `drivers`) imports nothing from them. `tests/test_layering.py` checks this.
+
+## Density-fitted CC2, EOM-CCSD, CCSDR(3), CC3 and multilevel CC3
+
+`drivers/ee.py` computes closed-shell singlet and triplet excitation energies of large molecules from density-fitted
+integrals. CC2 always runs first. On top of it the caller names any of: the triples correction of the CC2 state
+(`t_cc2`, `t_ccsd`), EOM-CCSD (`eom_ccsd`), CCSDR(3) (`ccsdr3`), CC3 (`cc3`) and multilevel CC3 (`mlcc3`). The
+settings, frozen natural virtuals among them, are in the `cc3` section of `Numerics`. `tools/ee_cc3/run_cc2_triples.py`
+runs it from an xyz file, on the CPU or a GPU.
+
+## CCSDT and EOM-CCSDT
+
+CCSDT amplitudes and Lambda equations, restricted and spin-orbital, the CCSDT one-particle density and EOM-CCSDT
+(IP/EA/EE), generated with pdaggerq. For CCSD and EOM-CCSD on four-index integrals use pyscf's (`pyscf.cc.CCSD`,
+`pyscf.cc.eom_rccsd` / `eom_gccsd`); the CCSD density wrappers in `CC/ccsdt/density/pipeline.py` call pyscf, and
+`EOMCC` refuses `level='ccsd'` and points to pyscf or to `drivers/ee.py`.
 
 The CCSDT density and EOM-CCSDT take an RHF reference; a UHF one is refused.
 An amplitude or Lambda solve that runs out of iterations warns
@@ -23,6 +47,42 @@ eigenvector is not found warns (`UnpairedEOMStates`), is listed in
 densities: the polarizability and the G0W@CC self-energy. The G0W@CC
 self-energy is the Lehmann sum over the `nroots` states it is given; the
 paper's numbers need all of them.
+
+The right roots of the IP and EA sectors are solved on spin blocks
+(`CC/ccsdt/eom/ip_ea_restricted.py`): the same matrix restricted to the cation with
+an alpha hole or the anion with an alpha electron added, which holds every spin
+state once. `kernel('ip', nroots=4)` returns the four lowest distinct states
+(a doublet once, not twice as in the spin-orbital problem), and
+`EOMResult.amplitudes(n)` gives the spin blocks (`r1_a`, `r2_aaa`, ...).
+
+```python
+from pyscf import gto, scf
+from src.SingleReference.CC.ccsdt.eom.eom import EOMCC
+
+mol = gto.M(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='sto-3g')
+eom = EOMCC(scf.RHF(mol).run(), level='ccsdt')
+print(eom.kernel('ip', nroots=3).omega)      # three lowest IPs, Hartree
+```
+
+## Ionization energies and electron affinities
+
+`drivers/ip_ea.py` gives ionization energies (`ionization_energies`) and electron affinities (`electron_affinities`)
+of a closed-shell molecule, one per orbital: the root with the largest weight on that orbital's 1h (IP) or 1p (EA)
+determinant. With no orbitals named it takes the `nstates` highest occupied orbitals (IP) or lowest virtual ones (EA),
+so every method answers for the same orbitals. The methods are `eom_ccsdt` (IP and EA) and `ip_ucc2`, `ip_ucc3` (IP
+only). EOM-CCSDT runs on the CPU, or on a GPU with `Numerics.ccsdt.device='gpu'`. There, a large EA sector can hold
+its 3p2h block sliced over several GPUs (`Numerics.ccsdt.ea_sliced=True`). The driver never makes that choice from the
+free memory: if the whole EA sector does not fit the GPU, it stops and says so. All electrons are correlated.
+
+```python
+from pyscf import gto, scf
+from src.SingleReference.CC.drivers.ip_ea import electron_affinities, ionization_energies
+
+mf = scf.RHF(gto.M(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='sto-3g')).run()
+for row in ionization_energies(mf, 2, 'eom_ccsdt')['roots']:
+    print(row['orbital'], row['energy_ev'])        # the two highest occupied orbitals, eV
+print(electron_affinities(mf, 1, 'eom_ccsdt')['roots'][0]['energy_ev'])
+```
 
 ## High-order coupled cluster in an active space
 

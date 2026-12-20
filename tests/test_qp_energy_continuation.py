@@ -68,6 +68,7 @@ BASELINE_RECORD = (pathlib.Path(__file__).resolve().parent
                    / 'baseline_forward_routes.json')
 BASELINE = json.loads(BASELINE_RECORD.read_text())['qp_routes']
 #: The record's rows re-recorded through the one fit.
+#: thioformaldehyde re-recorded after sulfur's pivot parent gained core shells.
 PINS = json.loads((pathlib.Path(__file__).resolve().parent
                    / 'one_fit_pins.json').read_text())['qp_routes']
 #: The BLAS each file was recorded on: bitwise there, the bar of each

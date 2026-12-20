@@ -39,8 +39,10 @@ from src.Base.numerics.constants import AB_RCOND
 from src.SingleReference.LinearResponse.casida import CasidaSolver
 
 
-def _drpa_bosons(a, b):
-    """(Om, X+Y) for factor-2 singlet blocks (A, B), from the production Casida solve.
+def drpa_bosons(a, b):
+    """(Om, X+Y) for RPA blocks (A, B) (factor-2 singlet blocks here; the
+    unrestricted STEOM bosons pass their spin-summed blocks), from the
+    production Casida solve.
 
     The quasi-boson amplitude of Eq. (28) is Casida's X+Y in the standard RPA
     normalization (X+Y)^T (A+B) (X+Y) = Om, so no separate eigenproblem is
@@ -79,7 +81,7 @@ def ab_bosons(c_ov, d, c_ab):
     cc = np.asarray(c_ov, float) @ c_ab                     # (naux, N_AB)
     v = cc.T @ cc
     a = (c_ab * np.asarray(d, float)[:, None]).T @ c_ab + 2.0 * v
-    return _drpa_bosons(a, 2.0 * v)
+    return drpa_bosons(a, 2.0 * v)
 
 
 def ab_couplings(bp, c_ov, c_ab, xy):
@@ -110,7 +112,7 @@ def exact_bosons(c_ov, d):
     What the AB expansion approximates. n_ov is quadratic in system size.
     """
     v = np.asarray(c_ov, float).T @ np.asarray(c_ov, float)
-    return _drpa_bosons(np.diag(np.asarray(d, float)) + 2.0 * v, 2.0 * v)
+    return drpa_bosons(np.diag(np.asarray(d, float)) + 2.0 * v, 2.0 * v)
 
 
 def exact_from_factors(bp, c_ov, d):

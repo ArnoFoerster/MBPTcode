@@ -53,6 +53,8 @@ def test_every_choice_moves_the_identity(section, name):
     other = OTHER.get(type(value), lambda v: 'other')(value)
     if (section, name) == ('bse', 'solver'):
         other = 'dense'
+    if (section, name) == ('cc3', 'diis_dir'):
+        other = 'diis-history'
     if (section, name) == ('bse', 'adjoint'):
         other = 'grid'
     if (section, name) == ('bse', 'track'):
@@ -65,6 +67,8 @@ def test_every_choice_moves_the_identity(section, name):
         other = 'explicit'
     if (section, name) == ('qp', 'window'):
         other = 'all'
+    if (section, name) == ('qp', 'offdiagonal_at'):
+        other = 'roots_resumed'          # the one other legal value
     if (section, name) == ('isdf', 'fit'):
         other = 'rows'
     if (section, name) == ('isdf', 'subspace'):
@@ -97,18 +101,49 @@ def test_every_choice_moves_the_identity(section, name):
         other = 2.0
     if (section, name) == ('qp', 'switch'):
         other = None
+    if (section, name) == ('qp', 'ks_block'):
+        other = None
     if (section, name) == ('qp', 'curve_core'):
         other = -2.0
     if (section, name) == ('qp', 'f_ov'):
         other = 'rotated'
     if (section, name) == ('qp', 'static_update'):
         other = 'dlin'
+    if (section, name) == ('cc3', 'device'):
+        other = 'gpu'
+    if (section, name) == ('cc3', 'folded_pole_margin'):
+        other = 0.7
+    if (section, name) == ('ucc', 'fold_check_nu'):
+        other = (0.02, 50.0, 12)
+    if (section, name) == ('ccsdt', 't3_dtype'):
+        other = 'float32'
+    if (section, name) == ('ccsdt', 'device'):
+        other = 'gpu'
+    if (section, name) == ('ccsdt', 'ea_sliced'):
+        # the sliced EA sector is the device route's
+        base = base.derive('the device route', ccsdt={'device': 'gpu'})
+    if (section, name) == ('cc3', 'device_doubles'):
+        other = 'host'
+    if (section, name) == ('cc3', 'cc2_route'):
+        other = 'folded'
+    if (section, name) == ('cc3', 'mlcc3_counts'):
+        other = (6, 4)
+    if section == 'cc3' and name in ('fno_threshold', 'fno_fraction', 'vir_block', 'occ_block'):
+        other = {'fno_threshold': 1e-4, 'fno_fraction': 0.5, 'vir_block': 3, 'occ_block': 2}[name]
     if section == 'gwdensity':
         other = {'nfreq': 24, 'grid': 'gauss_legendre', 'w0_gl': 0.3}[name]
         if name == 'w0_gl':
             # w0_gl is the Gauss-Legendre scale alone; a minimax grid refuses it
             base = base.derive('a Gauss-Legendre outer grid',
                                gwdensity={'grid': 'gauss_legendre'})
+    if (section, name) == ('isdf', 'pivot_threshold'):
+        # a threshold is the AO-product fit's too: a grid is named beside it
+        other = 1e-3
+        base = base.derive('a named grid', isdf={'level': 'GH'})
+    if (section, name) == ('isdf', 'pivot_points_per_atom'):
+        # a per-atom pivot count is the AO-product fit's: a grid is named
+        # beside it, or no default count resolves
+        base = base.derive('a named grid', isdf={'level': 'GH'})
     changed = base.derive('test', **{section: {name: other}})
     assert record_hash(changed.values()) != record_hash(base.values())
     if section in ('layout', 'properties') or (section, name) in IDENTITY_EXCLUDED:

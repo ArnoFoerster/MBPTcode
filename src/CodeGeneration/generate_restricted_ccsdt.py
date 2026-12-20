@@ -29,7 +29,7 @@ assumed) to vanish identically for this target/ops combination -- see
 `_check_order6_vanishes` in this module.
 
 Spin-block storage convention (closed-shell Ms=0 symmetry -- see
-src/SingleReference/CC/restricted_solver.py):
+src/SingleReference/CC/ccsdt/ground/restricted.py):
   T1/L1:  only '_aa' stored ('_bb' is numerically identical, not generated)
   T2/L2:  '_aaaa' and '_abab' stored ('_bbbb' == '_aaaa')
   T3/L3:  '_aaaaaa', '_aabaab', '_abbabb' stored ('_bbbbbb' == '_aaaaaa')
@@ -50,7 +50,7 @@ Bra/ket conventions:
     PLUS (rank 3 only) the hand-built order-5 correction terms described
     above, added alongside every existing add_st_operator call with the
     same coefficient/targets. Validated when written: reproduces this repo's
-    checked-in lambda1_residual.py/lambda2_residual.py to ~1e-9 relative
+    checked-in src/SingleReference/CC/ccsdt/lambdas/lambda1.py and lambda2.py to ~1e-9 relative
     (float-roundoff level) on random amplitudes for ranks 1/2.
   Rank-3 (Lambda3) projector: 'e3(d,e,f,n,m,l)' -- vir d,e,f in normal
     (alphabetical) order, occ n,m,l in REVERSED (alphabetical) order,
@@ -75,7 +75,7 @@ from src.CodeGeneration.codegen_common import (
     CC_OUT_DIR, DENSITY_BLOCKS, EINSUM_IMPORTS, density_insert, density_out_idx, density_shape,
     density_spin_labels, generated_header, write_module)
 
-OUT_DIR = os.path.join(CC_OUT_DIR, 'generated_restricted')
+OUT_DIR = os.path.join(CC_OUT_DIR, 'ccsdt', 'generated', 'restricted')
 
 
 def _spin_grouped_order(spin_labels, type_order=('vir', 'occ')):
@@ -110,7 +110,7 @@ def _spin_grouped_order(spin_labels, type_order=('vir', 'occ')):
 # produces terms with a same-spin-but-beta leaf, e.g. a bb-loop diagram) --
 # NOT something under our control. For a closed-shell reference these are
 # numerically IDENTICAL to their '_aa'/'_aaaa'/'_aaaaaa' counterparts (see
-# generate_restricted_ccsdt.py's module docstring), so restricted_solver.py
+# generate_restricted_ccsdt.py's module docstring), so ground/restricted.py
 # passes the same array in twice at call time rather than storing/solving a
 # redundant duplicate.
 T_ARGS = ['t1_aa', 't1_bb', 't2_aaaa', 't2_abab', 't2_bbbb',
@@ -204,7 +204,7 @@ def _lambda_residual_terms(proj, spin_labels, l_ops=('l1', 'l2', 'l3'), rank=Non
     # has no official template -- the 'e3(d,e,f,n,m,l)' bra with pairing
     # (d,l),(e,m),(f,n) was extended by direct analogy to LAMBDA_PROJ[2]'s
     # 'e2(e,f,n,m)'. Cross-checked numerically against the trusted
-    # generalized lambda3_residual.py on random spin-consistent amplitudes
+    # generalized lambdas/lambda3.py on random spin-consistent amplitudes
     # (see tests/test_ccsdt_lambda.py-style validation harness): the
     # analogy reproduces the correct residual up to a clean, uniform
     # overall factor of -1 (max abs diff ~1e-13 after negating), consistent

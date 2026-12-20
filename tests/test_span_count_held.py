@@ -1,12 +1,13 @@
 """A full-basis run keeps one orbital count along a walk where an overlap
-eigenvalue crosses the cut pyscf takes inside every SCF.
+eigenvalue crosses the cut pyscf would take inside every SCF.
 
 pyscf >= 2.13 drops the overlap eigenvectors below
 `scf.hf.overlap_zero_eigenvalue_threshold` (1e-6) in every SCF, at that SCF's
 own geometry; an eigenvalue crossing it along a walk changes the number of
-orbitals, and the chain refuses the second surface (2CzPN and TPAPh2CN
-aug-cc-pVDZ died at their first S1 step). The run now counts that cut once
-at its input geometry (`chain.span_choice`, {'by': 'pyscf'}) and every
+orbitals, and the chain refused the second surface (2CzPN and TPAPh2CN
+aug-cc-pVDZ died at their first S1 step). MBPTcode turns pyscf's cut off and
+takes it itself, counted once at the run's input geometry
+(`chain.span_choice`, {'by': 'mbpt'}; `test_overlap_cut_owned`), and every
 geometry keeps the count, on the span the chain froze at its reference.
 
 Pinned on water aug-cc-pVDZ (ISDF-K G3, LRC-wPBEh, gas, TDA BSE on the
@@ -25,9 +26,9 @@ eigenvalue at the input geometry (2.67e-3) and the one 0.05 Bohr along H y
     its threshold), and every held geometry carries its reference's;
   - a count whose smallest kept eigenvalue lies more than SPAN_COUNT_STRAIN
     under its cut is warned about and flagged, one within it is not;
-  - on pyscf >= 2.13, with pyscf's own cut at the same value: the mean field
-    at the input geometry is pyscf's own (energy within 1e-10 Ha, same
-    orbital count), and the chain no longer refuses across the crossing.
+  - on pyscf >= 2.13, with pyscf's own cut at the same value: an MBPTcode SCF
+    in the full basis keeps every orbital (pyscf's cut is off), the run
+    counts the cut itself, and the chain holds it across the crossing.
 """
 import warnings
 
@@ -90,7 +91,7 @@ def s1_chain(run):
 
 
 def check_held(run):
-    assert run.span == {'cut': CUT, 'n_kept': 40, 'nao': 41, 'by': 'pyscf'}
+    assert run.span == {'cut': CUT, 'n_kept': 40, 'nao': 41, 'by': 'mbpt'}
     check_smooth(s1_chain(run), run.mol_in)
 
 
@@ -111,7 +112,7 @@ def check_smooth(surface, mol0):
 
 def test_the_count_is_held_across_the_crossing(tmp_path, monkeypatch):
     warnings.simplefilter('ignore')
-    monkeypatch.setattr(chain, 'pyscf_overlap_cut', lambda: CUT)
+    monkeypatch.setattr(chain, 'mbpt_overlap_cut', lambda: CUT)
     check_held(run_of(tmp_path, *WATER_AUG, *G3, qp_states='admitted'))
 
 
@@ -181,11 +182,13 @@ def test_pyscf_s_own_cut_is_counted_once(tmp_path, monkeypatch):
     warnings.simplefilter('ignore')
     monkeypatch.setattr(scf_hf, 'remove_overlap_zero_eigenvalue', True)
     monkeypatch.setattr(scf_hf, 'overlap_zero_eigenvalue_threshold', CUT)
+    monkeypatch.setattr(chain, 'mbpt_overlap_cut', lambda: CUT)
     run = run_of(tmp_path, *WATER_AUG, *G3, qp_states='admitted')
-    # pyscf's own cut at the input geometry, which the count reproduces
+    # an MBPTcode SCF in the full basis does not take pyscf's own cut, and
+    # leaves pyscf's setting as it found it
     own = run.mean_field_factory(run.declaration.numerics,
                                  span=(None, None))(run.mol_in)
-    held = run.factory(run.mol_in)
-    assert own.mo_coeff.shape[-1] == held.mo_coeff.shape[-1] == 40
-    assert abs(own.e_tot - held.e_tot) < 1e-10
+    assert own.mo_coeff.shape[-1] == 41
+    assert scf_hf.overlap_zero_eigenvalue_threshold == CUT
+    assert run.factory(run.mol_in).mo_coeff.shape[-1] == 40
     check_held(run)

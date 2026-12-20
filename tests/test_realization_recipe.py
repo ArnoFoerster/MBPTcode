@@ -20,10 +20,12 @@ walk recipe's one realization choice.
     ignored there with a note and required only by isdf, a declaration
     naming a level is refused, so is the ISDF-vs-DF check, and the run's
     header and memory estimate name the density-fitted factor, not a grid;
-  * a density-fitted realization on the dRPA ground state (--ground rpa) is
-    refused at declaration with a message that names --ground dft, the dRPA
-    surface existing on the separable chain only, and so is one that names
-    no --ground (the default E_0 is dRPA); --ground dft declares;
+  * a density-fitted realization declares on the dRPA ground state
+    (--ground rpa, and the default E_0, which is dRPA) and on E_KS: E_0 and
+    the excited surface on it are the density-fitted rows of the surface
+    table (`DFRPAGroundStateChain`, `RPABSESurface` on a `DFFactorization`),
+    and its analytic Hessian is refused as on isdf, the message naming the
+    realization;
   * the help text says df_tau exists to benchmark ISDF.
 """
 from dataclasses import replace
@@ -33,7 +35,9 @@ from pyscf import gto
 
 from src.Base.numerics.constants import MB_PER_GB
 from src.photophysics import cli
-from src.photophysics.chain import chain_spec
+from src.Base.declaration import Excitation
+from src.gradients.gwbse.surface_factory import find_row
+from src.photophysics.chain import chain_spec, ground_row
 from src.photophysics.declaration import DeclarationRefused
 from src.photophysics.rank_memory import excited_step_estimate
 from src.photophysics.stages import Stamps, factors_line
@@ -137,14 +141,27 @@ def test_chi0_summed_in_frequency_is_closed(recipe):
 
 @pytest.mark.parametrize('recipe', [('--recipe', 'walk'),
                                     ('--recipe', 'none', '--scf', 'df')])
-def test_a_density_fitted_run_on_the_drpa_ground_state_is_refused(recipe):
-    with pytest.raises(DeclarationRefused, match='Pass --ground dft'):
-        declared(*recipe, '--realization', 'df_tau', '--ground', 'rpa')
-    no_ground = argv(*recipe, '--realization', 'df_tau')
+def test_a_density_fitted_run_declares_on_the_drpa_ground_state(recipe):
+    numerical = ('--hessian', 'numerical', '--hessian-grid', 'G3')
+    d = declared(*recipe, '--realization', 'df_tau', '--ground', 'rpa',
+                 *numerical)
+    assert (d.ground, d.realization) == ('rpa', 'df_tau')
+    no_ground = argv(*recipe, '--realization', 'df_tau', *numerical)
     i = no_ground.index('--ground')
     del no_ground[i:i + 2]
     assert '--ground' not in no_ground
-    with pytest.raises(DeclarationRefused, match='Pass --ground dft'):
-        cli.declaration_of(cli.parser().parse_args(no_ground))
+    assert cli.declaration_of(
+        cli.parser().parse_args(no_ground)).ground == 'rpa'
+    assert ground_row(d).cls.__name__ == 'DFRPAGroundStateChain'
+    spec = chain_spec(d, None)
+    assert (spec.chi0, spec.factorization) == ('space-time', 'df')
+    assert find_row(spec.ground_state, Excitation('singlet'), spec.chi0,
+                    spec.factorization).cls.__name__ == 'RPABSESurface'
+    # the tests' command line takes the analytic Hessian, which E_c^dRPA
+    # has on no realization
+    with pytest.raises(DeclarationRefused,
+                       match="no analytic Hessian on any realization "
+                             "\\(realization 'df_tau'\\)"):
+        declared(*recipe, '--realization', 'df_tau', '--ground', 'rpa')
     d = declared(*recipe, '--realization', 'df_tau', '--ground', 'dft')
     assert (d.ground, d.realization) == ('dft', 'df_tau')

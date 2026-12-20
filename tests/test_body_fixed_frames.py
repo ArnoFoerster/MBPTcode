@@ -37,7 +37,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from src.Base.geometry import body_frame
 from src.Base.geometry.body_frame import BodyFrame, aligned_displacement, kabsch_rotation
 from src.Base.numerical_flags import collecting
-from src.Base.numerics.constants import (BODY_FRAME_LINEAR_BEND,
+from src.Base.numerics.constants import (BODY_FRAME_KABSCH_BEND,
+                                         BODY_FRAME_LINEAR_BEND,
                                          SCF_DIFFERENTIABLE_GRAD_TOL,
                                          SCF_TIGHT_CONV_TOL)
 from src.Base.declaration import Excitation, GroundState, QPStates
@@ -67,6 +68,10 @@ ENERGY_TOL = 1e-10
 RIGID_TOL = 1e-10
 #: Step and five-point stencil of the finite differences, Bohr.
 FD_STEP = 1e-4
+#: Step of the finite difference along a rotation generator, Bohr: the energy
+#: is flat there to within its noise, so the step is set by that noise and
+#: not by the curvature.
+RIGID_FD_STEP = 2e-4
 
 
 def rhf(mol):
@@ -192,13 +197,21 @@ def test_a_linear_reference_turns_with_its_axis():
     x = turned + 0.05 * rng.normal(size=ref.shape)
     q_bar = rng.normal(size=(3, 3))
     g = frame.rotation_adjoint(x, q_bar)
-    h, fd = 1e-5, np.zeros_like(x)
-    for i in range(len(x)):
-        for a in range(3):
-            d = np.zeros_like(x)
-            d[i, a] = h
-            fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
-                        - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+    # the twist is read from bends of a few thousandths of a Bohr, so its
+    # third derivatives are large: a central difference at 1e-6 misses by its
+    # h^2 term (about 1e-6 here); Richardson at 1e-6 and 5e-7 by 5e-10
+
+    def central(h):
+        fd = np.zeros_like(x)
+        for i in range(len(x)):
+            for a in range(3):
+                d = np.zeros_like(x)
+                d[i, a] = h
+                fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
+                            - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+        return fd
+
+    fd = (4 * central(5e-7) - central(1e-6)) / 3
     assert np.abs(g - fd).max() < 1e-8
     assert np.abs(g.sum(axis=0)).max() < 1e-12
 
@@ -220,27 +233,65 @@ def bent_chain(ratio, plane=0.0):
     return x
 
 
-@pytest.mark.parametrize('ratio', [0.0, 1e-5, 2e-3, 5e-3, 3e-2])
-def test_a_nearly_linear_reference_takes_the_axis_frame(ratio):
+@pytest.mark.parametrize('ratio, mode', [
+    (0.0, 'axial'), (1e-5, 'axial'), (2e-3, 'axial'), (3e-2, 'axial'),
+    (0.999 * BODY_FRAME_LINEAR_BEND, 'axial'), (0.15, 'blend'),
+    (BODY_FRAME_KABSCH_BEND, 'kabsch'), (0.3, 'kabsch')])
+def test_a_reference_takes_its_frame_by_its_bend(ratio, mode):
     """A walk's minimum on a linear molecule is linear only to its
     convergence: a reference bent by at most BODY_FRAME_LINEAR_BEND of its
-    length is turned by its axis, and a bent one among them is flagged; a
-    clearly bent one keeps the Kabsch rotation."""
+    length takes the axial frame, one bent by at least BODY_FRAME_KABSCH_BEND
+    Kabsch, and the band between their blend; none is flagged, and each is
+    the identity at its reference with a finite adjoint there."""
     ref = bent_chain(ratio)
     s = body_frame.principal_spreads(ref)
     assert s[1] == pytest.approx(ratio * s[0], rel=1e-2, abs=1e-14)
     flags = []
-    with collecting(flags), warnings.catch_warnings():
-        warnings.simplefilter('ignore')
+    with collecting(flags):
         frame = BodyFrame(ref)
-    assert frame.linear == (ratio <= BODY_FRAME_LINEAR_BEND)
-    assert [f['flag'] for f in flags] == (
-        ['bent_reference_on_axis_frame']
-        if 1e-3 < ratio <= BODY_FRAME_LINEAR_BEND else [])
+    assert frame.mode == mode and frame.linear == (mode == 'axial')
+    assert flags == []
+    assert frame.rotation(ref) is None
     q_bar = np.random.default_rng(5).normal(size=(3, 3))
     g = frame.rotation_adjoint(ref, q_bar)
     assert np.all(np.isfinite(g))
     assert np.abs(g.sum(axis=0)).max() < 1e-12
+
+
+def test_a_kabsch_reference_is_the_kabsch_rotation_bit_for_bit():
+    """A reference bent by at least BODY_FRAME_KABSCH_BEND keeps the frame it
+    had: kabsch_rotation itself, the same bits."""
+    ref = bent_chain(0.3)
+    x = ref @ rotation().T + SHIFT + 0.02 * np.random.default_rng(2).normal(size=ref.shape)
+    assert np.array_equal(BodyFrame(ref).rotation(x), body_frame.kabsch_rotation(ref, x))
+
+
+@pytest.mark.parametrize('ratio, plane', [(0.0, 45.0), (3e-2, 70.0), (0.15, 60.0)])
+def test_the_twist_turns_with_a_rigid_motion_modulo_its_clouds(ratio, plane):
+    """The axial frame turns with a rigid motion up to a twist about the
+    axis by a multiple of 90 degrees (which its C4-closed clouds do not
+    see) and by the untracked (1 - w) theta, w near 1 at a clear bend; the
+    blend's winding twist turns with it outright, and both adjoints are the
+    derivatives, across the 90-degree jump of the axial reading too."""
+    frame = BodyFrame(bent_chain(ratio))
+    x = bent_chain(3e-2, plane=plane) + 0.01 * np.random.default_rng(4).normal(size=CHAIN.shape)
+    moved = x @ rotation().T + SHIFT
+    u = body_frame.principal_axis(moved, toward=frame.axis)
+    target = frame.rotation(x) @ rotation().T
+    turns = range(4) if frame.mode == 'axial' else range(1)
+    miss = min(np.abs(frame.rotation(moved) @ body_frame._twist(u, k * np.pi / 2) - target).max()
+               for k in turns)
+    assert miss < 2.0 * np.pi * (1.0 - frame.twist_weight(x)) + 1e-12
+    q_bar = np.random.default_rng(6).normal(size=(3, 3))
+    g = frame.rotation_adjoint(x, q_bar)
+    h, fd = 1e-6, np.zeros_like(x)
+    for i in range(len(x)):
+        for a in range(3):
+            d = np.zeros_like(x)
+            d[i, a] = h
+            fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
+                        - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+    assert np.abs(g - fd).max() < 1e-8
 
 
 @pytest.mark.parametrize('bend', [1e-3, 1e-4])
@@ -260,13 +311,21 @@ def test_a_nearly_linear_reference_differentiates_where_its_bend_turned(bend):
     assert frame.linear
     q_bar = np.random.default_rng(5).normal(size=(3, 3))
     g = frame.rotation_adjoint(x, q_bar)
-    h, fd = 1e-5, np.zeros_like(x)
-    for i in range(len(x)):
-        for a in range(3):
-            d = np.zeros_like(x)
-            d[i, a] = h
-            fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
-                        - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+    # the twist is read from bends of a few thousandths of a Bohr, so its
+    # third derivatives are large: a central difference at 1e-6 misses by its
+    # h^2 term (about 1e-6 here); Richardson at 1e-6 and 5e-7 by 5e-10
+
+    def central(h):
+        fd = np.zeros_like(x)
+        for i in range(len(x)):
+            for a in range(3):
+                d = np.zeros_like(x)
+                d[i, a] = h
+                fd[i, a] = (np.sum(q_bar * frame.rotation(x + d))
+                            - np.sum(q_bar * frame.rotation(x - d))) / (2 * h)
+        return fd
+
+    fd = (4 * central(5e-7) - central(1e-6)) / 3
     assert np.abs(g - fd).max() < 1e-8
     assert np.abs(g.sum(axis=0)).max() < 1e-12
 
@@ -276,6 +335,7 @@ def kabsch_frame(ref):
     frame = BodyFrame.__new__(BodyFrame)
     frame.reference = np.array(ref, float)
     frame.fixed, frame.linear, frame.axis = False, False, None
+    frame.mode = 'kabsch'
     return frame
 
 
@@ -346,7 +406,11 @@ def test_the_cd_chain_is_invariant_and_its_force_exact(spin):
 @pytest.mark.parametrize('factory', [rhf, isdf_rhf], ids=['df', 'isdf-k'])
 def test_the_production_surface_is_invariant(factory):
     """S0, S1 and T1 of the production declaration, on a DF and on an ISDF-K
-    mean field."""
+    mean field. The force is invariant where its components along the six
+    translation and rotation generators vanish (RIGID_TOL); the one finite
+    difference along a rotation is taken at RIGID_FD_STEP, because at
+    FD_STEP the five-point stencil amplifies the energies' 1e-12 Ha noise to
+    about 1e-8 Ha/Bohr, the bar itself."""
     warnings.simplefilter('ignore')
     mol, surface = production_surface(factory)
     here = evaluated(surface, mol)
@@ -359,11 +423,15 @@ def test_the_production_surface_is_invariant(factory):
         assert force < RIGID_TOL and torque < RIGID_TOL, (name, force, torque)
         assert abs(e2 - e0) < ENERGY_TOL, (name, e2 - e0)
         assert np.abs(g2 - g0 @ rot.T).max() < isdf_gradient_bar(), name
+        generators = translation_rotation_basis(m2.atom_coords())
+        along = generators @ np.ravel(g2)
+        assert np.abs(along).max() < RIGID_TOL, (name, along)
     # the force at the rotated geometry is the derivative of its energy
     g2 = there['S1'][1]
     fd, d = five_point(
         lambda m: evaluated(surface, m, gradients=())['S1'][0], m2,
-        translation_rotation_basis(m2.atom_coords())[5].reshape(-1, 3))
+        translation_rotation_basis(m2.atom_coords())[5].reshape(-1, 3),
+        h=RIGID_FD_STEP)
     assert abs(fd - float((g2 * d).sum())) < isdf_gradient_bar()
 
 
@@ -425,3 +493,26 @@ def test_lab_frames_fail_the_invariance_gate(monkeypatch):
 
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q', '-p', 'no:cacheprovider']))
+
+
+def test_a_blended_frame_warns_where_its_twist_is_near_degenerate():
+    """A moderately bent reference (blend) read at a geometry bent in a
+    pattern nearly orthogonal to its own (the end atoms to opposite sides, the
+    reference's to the same side, mixed with 1e-4 of the reference's) has
+    |Z| about 9 Z_0, below BODY_FRAME_NEAR_DEGENERATE Z_0: its force warns
+    (BodyFrameNearDegenerate) and stays finite (below about 5 Z_0 the Kabsch
+    half refuses first); at its own bend turned by 90 degrees about the axis
+    the twist is clear and it does not warn."""
+    frame = BodyFrame(bent_chain(0.15))
+    assert frame.mode == 'blend'
+    a = bent_chain(0.15)
+    x = a.copy()
+    x[3, :2] *= -1.0
+    x += 1e-4 * (a - x)
+    q_bar = np.random.default_rng(7).normal(size=(3, 3))
+    with pytest.warns(body_frame.BodyFrameNearDegenerate, match='force bound'):
+        g = frame.rotation_adjoint(x, q_bar)
+    assert np.isfinite(g).all()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', body_frame.BodyFrameNearDegenerate)
+        frame.rotation_adjoint(bent_chain(0.15, plane=90.0), q_bar)

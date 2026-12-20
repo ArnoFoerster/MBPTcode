@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 
 #: Version of the generated equations: raised whenever the generator or the commutator engine changes what a module
 #: holds, so every module written before is refused until it is rewritten.
-GENERATOR_VERSION = 6
+GENERATOR_VERSION = 9
 
 GENERATED_PACKAGE = 'src.SingleReference.CC.ucc.generated'
 GENERATED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'generated')
@@ -27,7 +27,7 @@ SECTORS = ('ip',)
 SPINS = ('so', 'restricted')
 #: 'full': every term of Hbar_M; 'ucc3': IP-UCC3, the terms of UCCSDT[M=4] through the perturbation order each block of
 #: a fourth-order IP needs (src/CodeGeneration/ucc/generate.py, UCC3_*), singles as an orbital rotation (no t1)
-TRUNCATIONS = ('full', 'ucc3')
+TRUNCATIONS = ('full', 'ucc3', 'bare33')
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,9 @@ class UCCSpec:
             the non-Dyson module of the same rank, bch and kmax (restricted only, kmax >= 2)
     spin    'so', spin orbitals; 'restricted', the spin blocks of a closed-shell reference (spin_blocks)
     truncation  'full', or 'ucc3' (IP-UCC3: rank 3, bch 4, kmax 3, every term filtered by perturbation order, no
-            singles amplitude; the module holds energy0/2/4 and residual1, the singles condition of the rotation)
+            singles amplitude; the module holds energy0/2/4 and residual1, the singles condition of the rotation),
+            or 'bare33' (restricted, kmax 3, non-Dyson: only the 3h2p-3h2p block of the bare Hamiltonian,
+            <I| H |J> without the transform, sigma33_<pattern>; rank and bch are nominal, 2 and 2)
     """
     rank: int
     bch: int
@@ -75,6 +77,11 @@ class UCCSpec:
         if self.truncation == 'ucc3' and (self.rank, self.bch, self.kmax, self.dyson) != (3, 4, 3, False):
             raise ValueError(f'truncation=ucc3 with rank={self.rank}, bch={self.bch}, kmax={self.kmax}, '
                              f'dyson={self.dyson}: IP-UCC3 is rank 3, bch 4, kmax 3, non-Dyson')
+        if self.truncation == 'bare33' and (self.rank, self.bch, self.kmax, self.dyson, self.spin) != \
+                (2, 2, 3, False, 'restricted'):
+            raise ValueError(f'truncation=bare33 with rank={self.rank}, bch={self.bch}, kmax={self.kmax}, '
+                             f'dyson={self.dyson}, spin={self.spin!r}: the bare 3h2p block is rank 2, bch 2, kmax 3, '
+                             "non-Dyson, restricted")
         if self.bch >= 4 and self.kmax >= 3 and self.truncation == 'full':
             raise ValueError(f'bch={self.bch} with kmax={self.kmax}: not built. The 3h2p blocks of four or more nested '
                              'commutators share almost no contraction prefixes (every amplitude chain on the 3h2p '

@@ -9,8 +9,8 @@ general MPn density recursion:
     c^(0)=1, c^(n) = -sum_{k=1}^n N^(k) c^(n-k)
     Delta_gamma^(n) = sum_{k=0}^n c^(k) M^(n-k)
 
-Analogous to how src/SingleReference/CC/restricted_solver.py wires together
-generated_restricted/*.py -- this module is plain Python, not generated
+Analogous to how src/SingleReference/CC/ccsdt/ground/restricted.py wires together
+ccsdt/generated/restricted/*.py -- this module is plain Python, not generated
 output, and is safe to hand-edit.
 
 Scope: n=2, n=3 and n=4. n=5 needs more work (rank-5 amplitudes, letter budget).
@@ -351,9 +351,9 @@ class MPnDensityDriver:
             # and M^(1) = <Phi0|op|Psi1> + <Psi1|op|Phi0> = 0 identically
             # (Psi1 is pure rank-2; a 1-body op can't bridge rank 0 <-> rank 2)
             # -- so only the M^(3) and c^(3)*M^(0) terms survive; NOT c^(2)*M^(2)
-            # (an earlier version of this driver wrongly used c^(2)*M^(2) here,
-            # which is off by O(1e-5) relative to density_matrix.py's oracle --
-            # c^(2) only ever multiplies M^(1), never M^(2), in the n=3 recursion).
+            # (c^(2)*M^(2) here would be off by O(1e-5) relative to
+            # density_matrix.py's oracle -- c^(2) only ever multiplies M^(1), never
+            # M^(2), in the n=3 recursion).
             m3_12 = getattr(gen, f'm3_{block}_12')(**args, l2=to_l(t2_1, 2), t1=t1_2, t2=t2_2, t3=t3_2)
             m3_21 = getattr(gen, f'm3_{block}_21')(**args, l1=to_l(t1_2, 1), l2=to_l(t2_2, 2), l3=to_l(t3_2, 3), t2=t2_1)
             m3_30 = getattr(gen, f'm3_{block}_30')(**args, l1=to_l(t1_3, 1))

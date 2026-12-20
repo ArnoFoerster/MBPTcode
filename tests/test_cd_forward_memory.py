@@ -43,6 +43,7 @@ from src.gradients.gwbse.qp_space_time import qp_set_gradient
 from tests.isdf_test_grid import g1
 from tests.pins import CROSS_PATH_RTOL
 from tests.molecules import WATER
+from tests.threads_helper import one_blas_thread
 
 #: the synthetic screening: auxiliary size, orbitals, slices, frequencies
 NAUX, NORB, NSLICE, NFREQ_SYNTH = 40, 300, 24, 3
@@ -181,11 +182,15 @@ def test_no_rank_holds_the_set(water, size, monkeypatch):
         return real(run)
 
     monkeypatch.setattr(qp_space_time.QPSetPass, 'direct_terms', counted)
-    with distributed(None):
-        serial = census(water, {})
-    seen[0].clear()
-    ranks = run_simulated(lambda comm: census(water, seen[comm.Get_rank()],
-                                              comm), size)
+    # serial and ranks at one BLAS thread: the sop census places its poles at
+    # one thread on the main thread and at the pool's count on a simulated
+    # rank; see `one_blas_thread`
+    with one_blas_thread():
+        with distributed(None):
+            serial = census(water, {})
+        seen[0].clear()
+        ranks = run_simulated(lambda comm: census(water, seen[comm.Get_rank()],
+                                                  comm), size)
     for rank, out in enumerate(ranks):
         start, stop = contiguous_block(n, rank, size)
         held = {k: seen[rank].get(k) for k in ('B_p_bar', 'B_p', 'tape')}

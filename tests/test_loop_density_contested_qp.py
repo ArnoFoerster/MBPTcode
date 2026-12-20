@@ -94,7 +94,7 @@ def test_a_light_or_distant_contest_is_not_flagged():
 
 
 def test_the_state_model_hands_the_flag_out_with_its_call():
-    """Before the fix the call's flags were the reference's alone."""
+    """The call's flags include the state model's, not the reference's alone."""
     c = chain([entry(1)])
     c.excitation = lambda mol, mf: 0.1
     c.excitation_density = lambda mol, mf, relaxed, frozen_field: np.zeros((2, 2))

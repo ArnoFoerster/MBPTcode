@@ -36,6 +36,19 @@ GPU, `gpu` always does, at any size, and raises where it cannot. The served rank
 stay idle through a GPU solve.
 `tests/test_eigh_device.py` pins the device solve to the host's.
 
+`numerics.layout.device` (`cpu` by default, or `gpu`) puts array work on one GPU
+per rank through `src/Base/utils/device.py`: the rank takes the GPU of its local
+index among the node's ranks, `gpu` is refused where CuPy or a GPU is missing,
+and a sum that feeds a result is fixed-order, so one device gives the same bits
+at every rank count. The ADC(2) walk driver takes it as `--device`; the folded
+operator's products then run on the GPU, in the call and in the force alike:
+the whole column (singles, dressed factor, doubles, both back-transformations)
+with the factors resident on the device and one copy back per product batch.
+An operator whose factors and one tile's working set do not fit the GPU's free
+memory is refused; more ranks, one GPU each, split the largest factor.
+The rank counts are checked on simulated ranks only; MPI ranks sharing a GPU are
+not yet checked, so a GPU walk runs on one rank.
+
 Rank 0 runs the script alone; the other ranks wait to serve its eigensolves.
 Open and close the script with
 

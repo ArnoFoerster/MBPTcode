@@ -6,6 +6,8 @@ every mean field the chain reads is measured (`check_scf_quality`) and a
 force on one above `scf_force_tol` warns and is flagged (`scf_flags`). A mean field returned
 built but not run is converged over the ranks (`converged_factory`).
 """
+import contextlib
+import contextvars
 import gc
 import time
 
@@ -17,13 +19,52 @@ from src.Base.numerics.constants import (EVALUATION_CACHE_SIZE, SCF_GRAD_TOL,
 from src.Base.factorization.distributed_df import distributed_fock, distributed_mean_field
 from src.Base.numerics.numerics import required_numerics
 from src.Base.factorization.isdf_exchange_guard import guard_exchange
-from src.Base.pyscf.scf_convergence import SCFHistory
+from src.Base.pyscf.scf_convergence import SCFHistory, report_scf_outcome
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
-from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout, frozen_span,
+from src.Base.factorization.isdf_jk import (FrozenFrames, frozen_frames,
+                                            frozen_pair_layout, frozen_span,
                                             held_in_span, own_cut_span,
-                                            reference_frames)
+                                            record_has_points,
+                                            keep_every_direction, reference_frames)
 from src.Base.utils.parallel.mpi_grid import lockstep_mean_field
 from src.gradients.evaluation import GeometryCache
+
+
+#: (frames, pair layout) of the ISDF-K mean field a rebuild holds
+#: (`held_scf_fit`), or None
+_HELD_SCF = contextvars.ContextVar('held_scf_fit', default=None)
+
+
+@contextlib.contextmanager
+def held_scf_fit(frames, layout):
+    """Every chain whose reference is converged inside places its ISDF-K
+    points on `frames` (a `FrozenFrames` with its pivoted points, frozen at
+    an earlier reference) and fits on `layout`, its pair layout, instead of
+    pivoting and screening again at its own reference: a refreeze loop's
+    pass 2 or later (`Base.curve_layout.fit_is_held`). With `frames` None
+    (no ISDF-K fit) every reference is its own."""
+    token = _HELD_SCF.set(None if frames is None else (frames, layout))
+    try:
+        yield
+    finally:
+        _HELD_SCF.reset(token)
+
+
+def recorded_scf_fit(record):
+    """(frames, context) for a chain read back from its record: the context
+    converges its reference SCF on the recorded frames, pivoted points and
+    pair layout (`held_scf_fit`), so a resume pivots nothing again. The
+    recorded frames may be frozen at an earlier reference than the chain's:
+    a refreeze loop's pass 2 or later rebuilt it on the fit it held, and the
+    record restores that surface, not one pivoted afresh at its reference.
+    A record without its frames and points (an older one, or no ISDF-K fit)
+    gives frames None and the context `frozen_frames(None)`: the reference
+    pivots its own, as before."""
+    held = record.get('scf_frames')
+    if not record_has_points(held):
+        return None, frozen_frames(None)
+    frames = FrozenFrames.from_record(held)
+    return frames, held_scf_fit(frames, record.get('scf_layout'))
 
 
 class ReferenceMeanField:
@@ -52,7 +93,14 @@ class ReferenceMeanField:
         freeze what every other geometry's SCF is solved in: its span, its
         atomic frames and (on the first displaced geometry) its pair layout."""
         t0 = time.perf_counter()
-        with self.phase('t_scf'):
+        held = _HELD_SCF.get()
+        # a held fit's frames and layout; else whatever the caller froze
+        # (a chain read back from its record) stands
+        with self.phase('t_scf'), \
+                (contextlib.nullcontext() if held is None
+                 else frozen_frames(held[0])), \
+                (contextlib.nullcontext() if held is None
+                 else frozen_pair_layout(held[1])):
             self.mf0 = self.environment.mean_field(
                 mol, converged_factory(
                     scf_factory if mf is None else (lambda _mol: mf),
@@ -73,8 +121,13 @@ class ReferenceMeanField:
         # (`isdf_jk.frozen_frames`): a covariant frame near a degenerate
         # neighbour tensor turns at 1/gap and dimples the surface between
         # refreezes (formaldehyde's carbon, 18.9 rad/Bohr). A refreeze takes
-        # its own at the new reference; None without an ISDF-K fit.
-        self.scf_frames = reference_frames(self.mf0)
+        # its own at the new reference (from a refreeze loop's pass 2 the
+        # surface's it is rebuilt from, `held_scf_fit`); None without an
+        # ISDF-K fit.
+        # A held fit (`held_scf_fit`) keeps the frames and points it was
+        # converged on.
+        self.scf_frames = (reference_frames(self.mf0) if held is None
+                           else held[0])
         self.construction_seconds['mean_field'] = time.perf_counter() - t0
         t0 = time.perf_counter()
         self.scf_residual = check_scf_quality(self.mf0, self.nocc)
@@ -90,7 +143,8 @@ class ReferenceMeanField:
         self.scf_flags = []
         # the reference mean field's ISDF-K pair layout, read on the first
         # displaced geometry and shared by every shallow copy (`scf_layout`)
-        self._scf_layout = {}
+        self._scf_layout = ({} if held is None or held[1] is None
+                            else {'layout': held[1]})
 
     def mean_field(self, mol=None, mf=None):
         """(mol, mf): the reference pair, or the SCF at another geometry,
@@ -254,7 +308,8 @@ class ReferenceMeanField:
         which the mean field at every other geometry of this chain fits on,
         so that E_0 and its force stay one function along a walk; None for a
         mean field without an ISDF-K fit. A `refreeze` takes its own at the
-        new reference, as it does every other convention."""
+        new reference, as it does every other convention; from a refreeze
+        loop's pass 2 it holds this one (`held_scf_fit`)."""
         if 'layout' not in self._scf_layout:
             self._scf_layout['layout'] = scf_pair_layout(self.mf0)
         return self._scf_layout['layout']
@@ -284,12 +339,18 @@ def converged_factory(scf_factory, numerics):
     numerics = required_numerics(numerics, 'converged_factory')
 
     def build(mol):
-        mf = scf_factory(mol)
+        # no SCF of the chain drops overlap directions by pyscf's own rule
+        mf = keep_every_direction(scf_factory(mol))
         if getattr(mf, 'mo_coeff', None) is None:
             distributed_mean_field(mf, numerics=numerics)
+            history = getattr(mf, 'callback', None)
+            # how it ended, as the serial factory reports its own SCF: a floor
+            # stop, or out of cycles (before, an SCF out of cycles over the
+            # ranks went on unflagged)
+            report_scf_outcome(mf, history if isinstance(history, SCFHistory)
+                               else None, 'the run\'s SCF over the ranks')
             # the exchange guard the serial factory runs after its own SCF
             # (`isdf_exchange_guard`), on the SCF the ranks converged
-            history = getattr(mf, 'callback', None)
             record = guard_exchange(
                 mf, first_dm=getattr(history, 'first_dm', None))
             if isinstance(history, SCFHistory):

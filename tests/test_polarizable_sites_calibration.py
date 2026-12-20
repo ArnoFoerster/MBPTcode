@@ -173,7 +173,7 @@ def test_the_common_scale_is_a_root_solve_not_a_division(monomer):
 
 
 def test_the_partner_is_the_same_molecule_qm_or_mm(monomer, dimer):
-    """The calibration T7 needs. Two waters 9 Bohr apart: with both QM the
+    """The calibration of a polarizable site. Two waters 9 Bohr apart: with both QM the
     finite-field polarizability is 9.955 Bohr^3, and replacing each by its own
     calibrated site gives 10.011 (one site per monomer, +0.6 %) or 9.967 (three
     sites per monomer, +0.1 %) -- inside the papers' 10 % model spread, so a

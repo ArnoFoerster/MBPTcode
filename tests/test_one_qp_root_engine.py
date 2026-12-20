@@ -8,7 +8,11 @@ periodic root scan all bracket, refine inside the bracket and keep the largest
 valid Z (or follow a reference root) through `Solvers.qp_equation.
 find_qp_root`; on a self-energy that is a sum of known poles they return the
 same root and Z, and they read the one start point (`qp_start`), weight test
-(`quasiparticle_weight`) and selection rule (`select_qp_root`).
+(`quasiparticle_weight`) and selection rule (`select_qp_root`). The one route
+that chooses otherwise, on purpose, is the BSE(2) paper's AMS quasiparticle
+sequences (`BSE.second_order_qp`): it brackets and bisects with
+`SampledEquation` and keeps AMS's choice, which test_second_order_qp checks on
+model self-energies.
 """
 import inspect
 import os
@@ -308,3 +312,110 @@ def test_qp_energy_general_follows_through_the_one_finder():
     assert 'bracketed_root' in src and 'largest_weight_root' in src
     assert 'QP_WINDOW_Z_MIN' in src and '0.2' not in src
     assert 'eigh(H)' not in src
+
+
+def _continuum(seed, n=2400, ties=0):
+    """A positive pole sum shaped like a continuum orbital's: n poles spread
+    over 40 Ha, weak couplings, the bare level among them, `ties` poles
+    stacked on one energy."""
+    rng = np.random.default_rng(seed)
+    pol = np.concatenate([rng.uniform(-20.0, 20.0, n - ties),
+                          np.full(ties, rng.uniform(-5.0, 5.0))])
+    num = rng.exponential(2e-4, n)
+    return num, pol, float(rng.uniform(-3.0, 3.0))
+
+
+@pytest.mark.parametrize('seed,ties', [(0, 0), (1, 0), (2, 90), (3, 300)])
+def test_the_enclosed_end_value_bounds_hold(seed, ties):
+    """The enclosure of the end values bounds Z from above wherever the end
+    values themselves do: g, f without the two bracketing poles, evaluated
+    pole by pole at both ends of every interval, gives a floor on |g| no
+    smaller than the enclosure's, and so a bound on Z no larger. It is also
+    no lower than `end_value_bounds`, the bound the search compares it with,
+    so an interval the enclosure passes over is one the search passes
+    over."""
+    num, pol, a = _continuum(seed, ties=ties)
+    ps = qpe.PoleSum(num, pol, a)
+    num, pol = ps.num, ps.pol
+    m = np.flatnonzero(np.diff(pol) > 0.0)
+    m = m[m < pol.size - 1]
+    prefix = np.concatenate([[0.0], np.cumsum(num)])
+    got = qpe.enclosed_end_value_bounds(num, pol, a, m, prefix)
+    for near, cells in ((1, 1), (4, 2)):
+        coarse = qpe.enclosed_end_value_bounds(num, pol, a, m, prefix,
+                                               near, cells)
+        assert (coarse >= _direct_bound(num, pol, a, m) * (1 - 1e-12)).all()
+    assert (got >= _direct_bound(num, pol, a, m) * (1 - 1e-12)).all()
+    assert (got >= qpe.end_value_bounds(num, pol, a, m)).all()
+    # and it passes over most intervals of a continuum by itself
+    assert (got < 0.05).mean() > 0.5
+
+
+def _direct_bound(num, pol, a, m):
+    """The end-value bound on Z with g summed pole by pole at each end."""
+    out = np.empty(m.size)
+    for k, j in enumerate(m):
+        keep = np.ones(pol.size, bool)
+        keep[[j, j + 1]] = False
+        with np.errstate(divide='ignore', invalid='ignore'):
+            g = [x - a - np.sum(num[keep] / (x - pol[keep]))
+                 for x in (pol[j], pol[j + 1])]
+        if not np.isfinite(g).all():
+            out[k] = 1.0                       # a coinciding pole: no bound
+            continue
+        floor = g[0] if g[0] > 0 else (-g[1] if g[1] < 0 else 0.0)
+        out[k] = 1.0 / (1.0 + floor ** 2 / (num[j] + num[j + 1]))
+    return out
+
+
+@pytest.mark.parametrize('seed', [0, 1, 2])
+def test_the_enclosure_changes_no_solve(monkeypatch, seed):
+    """The search solves the same intervals, in the same order, to the same
+    bits with the enclosure as with the full end-value sums alone."""
+    num, pol, a = _continuum(seed, ties=40 * seed)
+
+    def run():
+        solved = []
+        real = qpe.PoleSum.solve
+
+        def solve(self, m):
+            solved.append(int(m))
+            return real(self, m)
+        with monkeypatch.context() as patch:
+            patch.setattr(qpe.PoleSum, 'solve', solve)
+            got = largest_weight_root(num, pol, a)
+        return got, solved
+
+    fast, seen = run()
+    with monkeypatch.context() as patch:
+        patch.setattr(qpe, 'enclosed_end_value_bounds',
+                      lambda num, pol, a, m, prefix: np.ones(m.size))
+        full, seen_full = run()
+    assert fast == full and seen == seen_full and len(seen) > 0
+
+
+@pytest.mark.parametrize('seed', [0, 1])
+def test_a_followed_root_that_outweighs_the_rest_needs_no_search(monkeypatch,
+                                                                  seed):
+    """A followed root of a positive pole sum with Z above one half (plus the
+    weight slack) is the largest weight: it is returned with itself as the
+    largest, the same root and branch the search reports, without the
+    search."""
+    rng = np.random.default_rng(seed)
+    pol = np.sort(rng.uniform(-4.0, 4.0, 300))
+    num = rng.exponential(2e-5, 300)
+    a = float(rng.uniform(-0.5, 0.5))
+    w0, z0 = largest_weight_root(num, pol, a)
+    assert z0 > 0.6
+    labels = qpe.bracket_labels(num, pol, a, w0)
+    searched, seen = {}, {}
+    with monkeypatch.context() as patch:
+        patch.setattr(qpe.PoleSum, 'outweighs', lambda self, z: False)
+        ref = qpe.bracketed_root(num, pol, a, w0, labels, out=searched)
+
+    def no_search(*args, **kwargs):
+        raise AssertionError('searched for the largest weight')
+    monkeypatch.setattr(qpe, '_largest_root', no_search)
+    got = qpe.bracketed_root(num, pol, a, w0, labels, out=seen)
+    assert got == ref
+    assert seen == searched
