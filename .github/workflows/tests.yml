@@ -39,6 +39,17 @@ jobs:
           pip install openfermion geometric psutil
           pip install cppe pyscf-dispersion || true   # optional: tests skip without them
       - name: Fast tier, shard ${{ matrix.shard }} of 4
+        # One thread for every pool: with two, pyscf's and OpenBLAS's threaded
+        # sums add their parts in the order the threads finish, so one commit
+        # gives other last bits from run to run and a test comparing two
+        # computations in one process to the bit fails at random.
+        env:
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          VECLIB_MAXIMUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          NUMBA_NUM_THREADS: '1'
         run: python tools/ci/run_tier.py fast --shard ${{ matrix.shard }}/4 --timeout 600
 
   slow:

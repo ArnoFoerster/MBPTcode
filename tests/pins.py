@@ -28,6 +28,7 @@ import contextlib
 import ctypes
 import functools
 import json
+import os
 import pathlib
 import platform
 import re
@@ -75,8 +76,9 @@ SOP_FIT_STEP_MOVE_EV = 1e-5
 SOP_FIT_STEP_MOVE_Z = 2e-6
 #: The bar per pin unit.
 PIN_UNIT_SCALE = {'Ha': 1.0, 'eV': HARTREE_TO_EV, '1': 1.0}
-#: The thread caps of a subprocess gate: one thread count for every pool.
-THREAD_CAPS = {name: '2' for name in
+#: The thread caps of a subprocess gate: one thread count for every pool, the
+#: run's own OMP_NUM_THREADS (the CI's fast tier runs at 1), else 2.
+THREAD_CAPS = {name: os.environ.get('OMP_NUM_THREADS', '2') for name in
                ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
                 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS')}
 #: The same caps without OMP_NUM_THREADS, for a gate that sets it per probe.

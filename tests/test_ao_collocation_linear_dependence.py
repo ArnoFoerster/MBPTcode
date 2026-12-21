@@ -34,14 +34,6 @@ from tests.molecules import WATER
 ATOM = WATER
 #: Drops the four overlap eigenvalues of water/aug-cc-pVDZ below it.
 LINDEP = 3e-2
-#: How far a root that is no quasiparticle (Z outside (0, 1], warned
-#: QPWeightOutside) may move between the MO collocation and the AO fit: the
-#: analytic continuation is fitted on the imaginary axis and read far from
-#: it there, so round-off in the two reads of one self-energy grows. Measured
-#: 6.4e-9 Ha on water's 2.546 Ha root (Z 1.008) under the OpenBLAS of numpy
-#: 1.26.4; every quasiparticle root within 1e-12 Ha. The bar is the measured
-#: move with headroom, eight times.
-NON_QP_ROOT_MOVE = 5e-8
 
 
 def factory(mol):
@@ -99,10 +91,7 @@ def test_the_ac_reads_the_mo_collocation_as_the_fits(water):
         mf, mol, nocc, states, factors=(x_mo, d, x_ao), with_z=True,
         distribute=False)
     assert np.all(np.isfinite(left))
-    qp = (z_left > 0) & (z_left <= 1)
-    np.testing.assert_allclose(left[qp], fit[qp], rtol=0, atol=1e-12)
-    np.testing.assert_allclose(left[~qp], fit[~qp], rtol=0,
-                               atol=NON_QP_ROOT_MOVE)
+    np.testing.assert_allclose(left, fit, rtol=0, atol=1e-12)
     # Z is a central difference of the continuation: rounding amplified
     np.testing.assert_allclose(z_left, z_fit, rtol=0, atol=1e-8)
 

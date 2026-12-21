@@ -18,11 +18,16 @@ pytest tests/test_excited_state.py
 `tests/test_imports.py` is the cheap one to run first: it imports every module
 under `src/` in about a second. `tests/README.md` maps which tests cover what.
 
-Run the tests with two threads, as the CI does:
+Run the tests with two threads:
 
 ```bash
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
 ```
+
+The CI runs the fast tier with one thread. With two or more, the threaded sums
+add their parts in the order the threads finish, so two runs of one commit can
+differ in the last bits; with one, every run gives the same bits. To repeat a
+CI result, set the same variables to 1.
 
 ## What the tests hold the code to
 

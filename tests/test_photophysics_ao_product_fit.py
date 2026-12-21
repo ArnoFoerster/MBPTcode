@@ -39,6 +39,10 @@ AO_FIT = ('--isdf-test-set', 'ao_products', '--pivot-points', '250')
 #: recording BLAS (the gradient class bar elsewhere: 1.33e-9 measured on
 #: OpenBLAS at 2 and 3 ranks).
 ADJOINT_TOL = 1e-9
+#: Ha: omega of the two routes on the recording BLAS; elsewhere the root class
+#: bar (1.6e-10 measured on OpenBLAS). At two threads the gap moves from run to
+#: run (3.3e-10 seen); at one thread, where the CI runs, it is 6.7e-12.
+OMEGA_TOL = 1e-10
 
 
 def test_the_options_select_the_ao_product_fit():
@@ -79,7 +83,8 @@ def where_pivots_part(a, b):
     """One line on two routes' pivot selections: the counts and, where they
     part, the first differing position and the two pivots' scores there."""
     if len(a) != len(b):
-        return f'pivot calls {len(a)} against {len(b)}'
+        return (f'pivot calls {len(a)} against {len(b)}: no two selections '
+                'to compare')
     for k, ((oa, sa), (ob, sb)) in enumerate(zip(a, b)):
         n = min(len(oa), len(ob))
         part = np.flatnonzero(oa[:n] != ob[:n])
@@ -118,16 +123,17 @@ def test_the_declared_chain_runs_on_the_ao_product_fit(size, pyscf_one_thread,
         return out
 
     res = run_simulated(rank, size)
+    omega_bar = bar_under(RECORDING_BLAS, OMEGA_TOL, quantity='root')
     for r, out in enumerate(res):
         miss = float(np.abs(out['production'][0] - out['whole'][0]).max())
+        gap = abs(out['production'][1] - out['whole'][1])
         print(f'[info] {size} ranks, rank {r}: grid-sliced minus explicit-whole '
-              f'S1 force {miss:.2e} Ha/Bohr, omega {out["production"][1]:.10f}')
+              f'S1 force {miss!r} Ha/Bohr, omega {out["production"][1]!r} '
+              f'against {out["whole"][1]!r}, gap {gap!r} Ha')
         assert miss <= bar_under(RECORDING_BLAS, ADJOINT_TOL, quantity='gradient'), (
-            miss, where_pivots_part(out['production'][3], out['whole'][3]))
-        # omega: 1e-10 Ha on the recording BLAS, the root class bar elsewhere
-        # (1.6e-10 measured on OpenBLAS)
-        assert abs(out['production'][1] - out['whole'][1]) <= bar_under(
-            RECORDING_BLAS, 1e-10, quantity='root'), (
+            'S1 force', miss, where_pivots_part(out['production'][3], out['whole'][3]))
+        assert gap <= omega_bar, (
+            'omega', gap, omega_bar,
             where_pivots_part(out['production'][3], out['whole'][3]))
         assert out['production'][2] == out['whole'][2] == ('ao_products', 250)
         assert np.array_equal(out['production'][0], res[0]['production'][0])

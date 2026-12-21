@@ -24,6 +24,7 @@ import pytest
 from pyscf import gto, lib
 
 from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.constants import RANK_SPLIT_ENERGY_TOL
 from src.Base.declaration import QPStates
 from src.environments.solvent_screening import SolventScreening
 from src.Base.utils.parallel.mpi_grid import distributed
@@ -40,13 +41,6 @@ TARGETS = (('singlet', 0), ('triplet', 0))
 #: eV; a Pade continuation over re-associated sums. Measured 3e-15 eV; the
 #: double count it guards against is 0.13 eV.
 AC_SPLIT_TOL_EV = 1e-8
-#: Ha; S1 of this chain, serial against split over ranks. Its sum-over-poles
-#: chain carries the BLAS's round-off into S1: the thread count alone moves
-#: it by up to 7e-13 Ha on one machine, and a rank split moved it by 7.8e-12
-#: Ha on another, over the shared RANK_SPLIT_ENERGY_TOL. The bar is that
-#: measured move with headroom, six times; the double count it guards
-#: against is 0.13 eV.
-S1_SPLIT_TOL = 5e-11
 
 
 def selected(comm=None):
@@ -97,7 +91,11 @@ def test_sliced_continuation_screens_bare(serial, size):
         d_post = max(abs(post[p] - post0[p]) for p in post0)
         print(f'\n{size} ranks, rank {rank}: selection AC {d_ac:.2e} eV, '
               f'check AC {d_post:.2e} eV, S1 {abs(om - om0):.2e} Ha')
-        assert set(ac) == set(ac0) and d_ac < AC_SPLIT_TOL_EV, rank
-        assert set(post) == set(post0) and d_post < AC_SPLIT_TOL_EV, rank
-        assert part == part0, rank
-        assert abs(om - om0) < S1_SPLIT_TOL, rank
+        assert set(ac) == set(ac0), ('selection AC states', rank, sorted(ac),
+                                     sorted(ac0))
+        assert d_ac < AC_SPLIT_TOL_EV, ('selection AC', rank, d_ac)
+        assert set(post) == set(post0), ('check AC states', rank, sorted(post),
+                                         sorted(post0))
+        assert d_post < AC_SPLIT_TOL_EV, ('check AC', rank, d_post)
+        assert part == part0, ('partition', rank, part, part0)
+        assert abs(om - om0) < RANK_SPLIT_ENERGY_TOL, ('S1', rank, om, om0)
