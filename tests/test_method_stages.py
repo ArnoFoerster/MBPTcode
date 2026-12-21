@@ -79,6 +79,14 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      walk's, its record now carrying the check); t1 and rate are set aside
      into saddle_check/ and walk again; s0, hess and vert stay. The walk's
      progress is stamped without the check.
+  13. The same in a medium (toluene): the S1 walk seeded without the check
+     keeps the record of the surface it ended on in 's1_walked', and taken up
+     with the check it reaches the checked point of a fresh walk with the
+     check -- the same coordinates, energy, verdict and lowest Hessian
+     curvature, bit for bit at one thread -- nothing walked again. These
+     stages walk with no refreeze, so the loop is equilibrated again at every
+     geometry and the record only seeds where it starts. A medium 's1_walked'
+     written before it kept that record walks again (nothing held back).
 Run: python -m pytest tests/test_method_stages.py
 """
 import numpy as np
@@ -472,3 +480,64 @@ def test_a_store_seeded_without_the_check_is_checked_from_its_walk(done, tmp_pat
     assert s1['walk']['saddle_check']['status'] is not None
     assert s1['walk']['rechecked_from'] is False
     assert run.read('s1_walked')['walk']['saddle_check'] == s1['walk']['saddle_check']
+
+
+@pytest.fixture
+def one_thread():
+    """Every BLAS and OpenMP pool at one thread: two walks of one surface are
+    then the same bits (pyscf adds threaded partial sums in the order the
+    threads finish)."""
+    from src.Base.utils.parallel import threads
+    if threads.threadpool_limits is None:
+        yield
+        return
+    with threads.threadpool_limits(limits=1):
+        yield
+
+
+def test_a_medium_store_seeded_without_the_check_reaches_the_fresh_checked_point(tmp_path, monkeypatch,
+                                                                                   one_thread):
+    import shutil
+    medium = dict(environment='toluene')
+    # the check's own number: the lowest internal curvature of its Hessian
+    curvatures = []
+    checked = ms.checked_minimum
+
+    def kept(*args, **kwargs):
+        out = checked(*args, **kwargs)
+        curvatures.append(out[2]['first']['lowest_curvature'])
+        return out
+    monkeypatch.setattr(ms, 'checked_minimum', kept)
+    ms.run_stages(new_run(tmp_path / 'seeded', **medium), ('s0',))
+    shutil.copytree(tmp_path / 'seeded', tmp_path / 'fresh')
+    shutil.copytree(tmp_path / 'seeded', tmp_path / 'older')
+    fresh = ms.run_stages(new_run(tmp_path / 'fresh', saddle_check=True, **medium), ('s1',))['s1']['walk']
+    ms.run_stages(new_run(tmp_path / 'seeded', **medium), ('s1',))
+    seed = new_run(tmp_path / 'seeded', **medium)
+    held = seed.read('s1_walked')
+    assert held['surface'] is not None and held['surface']['loop']['q'] is not None
+    # a record written before 's1_walked' kept the surface
+    older = new_run(tmp_path / 'older', **medium)
+    older.write('s1_walked', {k: v for k, v in held.items() if k != 'surface'})
+
+    def walked_again(*args, **kwargs):
+        raise AssertionError('the seeded S1 walk was walked again')
+    monkeypatch.setattr(ms.MethodRun, 'walk', walked_again)
+    run = new_run(tmp_path / 'seeded', saddle_check=True, **medium)
+    assert set(run.rechecked(('s1',))) == {'s1'}
+    s1 = ms.flagged(run, 's1', ms.STAGES['s1'])['walk']
+    d_x = float(np.abs(np.asarray(s1['coords_bohr']) - np.asarray(fresh['coords_bohr'])).max())
+    print(f'taken up vs fresh: max |dR| {d_x:.3e} Bohr, dE {s1["energy"] - fresh["energy"]:.3e} Ha, '
+          f'lowest curvature {curvatures}, '
+          f'status {s1["saddle_check"]["status"]} / {fresh["saddle_check"]["status"]}')
+    assert s1['saddle_check'] == fresh['saddle_check']
+    # the check computed the same Hessian: its lowest curvature, bitwise
+    assert len(curvatures) == 2 and curvatures[0] == curvatures[1], curvatures
+    assert np.array_equal(np.asarray(s1['coords_bohr']), np.asarray(fresh['coords_bohr']))
+    assert s1['energy'] == fresh['energy'] and s1['rechecked_from'] is False
+    assert run.read('s1_walked')['surface'] is not None
+
+    again = new_run(tmp_path / 'older', saddle_check=True, **medium)
+    aside = again.rechecked(('s1',))
+    assert 's1' not in again.__dict__.get('_rechecked', {})
+    assert 's1_walked' in {n.split('.')[0] for n in aside['s1']}

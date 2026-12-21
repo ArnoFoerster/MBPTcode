@@ -64,8 +64,11 @@ The saddle check runs at the end of the S1 and T1 walks and its verdict is in
 walk's progress does not (`WALK_PROGRESS`). A store whose S1 walk differs from
 the declaration in the saddle check alone (a store seeded from a run without
 the check) is taken up (`rechecked`): its minimum is checked where the walk
-ended, nothing walked again, in the gas phase; in a medium, whose frozen field
-the record does not keep, it walks again. The T1 walk starts at the S1 minimum
+ended, nothing walked again, on the surface the walk ended on -- in a medium
+'<stage>_walked' keeps that surface's record (`SolvatedSurface.to_record`: the
+loop's carried charges, the followed root, the SCF frames), taken before the
+check, and the check stands on it restored. A medium store written before
+'<stage>_walked' kept it walks again, once. The T1 walk starts at the S1 minimum
 the check may move, so a T1 stored under another check walks again. Both set
 aside the stored stages built on that minimum into saddle_check/<stage>-<time>/.
 
@@ -444,6 +447,8 @@ class MethodRun:
                          numerics=self.plugin.loop_numerics(self.n_states), **kw)
         m, info = go(surf, at, nudge, **first)
         final = info.get('final_surface', surf)
+        # the surface the walk ended on, before the check moves its loop
+        ended = None if self.medium is None else final.to_record()
         out = relaxation_fields(info)
         if restarted is not None:
             out['restarted_from'] = restarted
@@ -458,23 +463,25 @@ class MethodRun:
                 out.update(relaxation_fields(again))
         out.update(coords_bohr=np.asarray(m.atom_coords(), float),
                    energy=float(final.total_energy(m)), wall_s=time.time() - t0)
-        return m, out, flags
+        return m, out, flags, ended
 
     def walked(self, stage, kind, start, nudge):
         """The stage's walk: '<stage>_walked' when held, else walked and
-        written; (molecule, walk record, flags)."""
+        written with the record of the surface it ended on ('surface', in a
+        medium; None in the gas phase); (molecule, walk record, flags)."""
         name = f'{stage}_walked'
         seed = self.__dict__.setdefault('_rechecked', {}).pop(stage, None)
         if seed is not None:
             m, out, flags = self.checked_seed(stage, kind, seed)
-            self.write(name, {'walk': out, 'flags': flags})
+            self.write(name, {'walk': out, 'flags': flags, 'surface': seed.get('surface')})
             return m, out, flags
         if self.reusable(name):
             held = self.read(name)
             log(f'{stage}: walk stored')
             return self.molecule(held['walk']['coords_bohr']), held['walk'], held['flags']
-        m, out, flags = self.walk(stage, kind, start, nudge)
-        self.write(name, {'walk': out, 'flags': {k: str(v) for k, v in flags.items()}})
+        m, out, flags, ended = self.walk(stage, kind, start, nudge)
+        self.write(name, {'walk': out, 'flags': {k: str(v) for k, v in flags.items()},
+                          'surface': ended})
         if out['converged']:
             self.store.set_aside([n for n in self.store.names()
                                   if n.split('.')[0] == f'{stage}_progress'], 'finished')
@@ -484,8 +491,9 @@ class MethodRun:
         """(molecule, walk record, flags) of a stored walk `seed` ({'walk',
         'flags'} of a '<stage>_walked' written under another saddle check):
         its minimum checked as this declaration asks, on the state's surface
-        there (`walks.checked_minimum`), the walk taken up, not walked again
-        (`rechecked`)."""
+        there (`walks.checked_minimum`), in a medium the one the walk ended
+        on, restored from the seed's 'surface' record; the walk taken up, not
+        walked again (`rechecked`)."""
         out = {k: v for k, v in seed['walk'].items()
                if k not in ('saddle_check', 'first_walk')}
         flags = {k: v for k, v in (seed.get('flags') or {}).items()
@@ -493,6 +501,8 @@ class MethodRun:
         m = self.molecule(out['coords_bohr'])
         if self.saddle_check and out.get('converged'):
             surf = self.surface(kind, m)
+            if self.medium is not None:
+                surf.restore(seed['surface'])
 
             def go(s, mol, nudge=0, **kw):
                 return relax(s, mol, nudge=nudge, refreeze=0,
@@ -515,9 +525,9 @@ class MethodRun:
         stage records computed under another saddle check alone, with every
         stage built on that minimum (`BUILT_ON`), so this launch checks
         again: the S1 walk ('s1_walked') is held back and checked where it
-        ended (`walked`, `checked_seed`) in the gas phase, and walked again
-        in a medium; a T1 walk walks again. Returns {stage: the names set
-        aside}."""
+        ended (`walked`, `checked_seed`), in a medium on the surface its
+        record keeps; one written before the record kept it walks again, as
+        a T1 walk does. Returns {stage: the names set aside}."""
         out = {}
         for stage in ('s1', 't1'):
             if stage not in stages:
@@ -533,7 +543,10 @@ class MethodRun:
                     seed = dict(record, saddle_check=held)
             if held is None:
                 continue
-            take_up = stage == 's1' and seed is not None and self.medium is None
+            # in a medium the check stands on the surface the record keeps
+            take_up = (stage == 's1' and seed is not None
+                       and (self.medium is None or not self.saddle_check
+                            or seed.get('surface') is not None))
             names = [n for n in self.store.names()
                      if n.split('.')[0] in BUILT_ON[stage] + tuple(
                          f'{s}_{k}' for s in BUILT_ON[stage]

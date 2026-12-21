@@ -32,6 +32,7 @@ pytest test_faddeev_barbieri_neon.py  # Barbieri FTDA/FRPA Ne aug-cc-pVTZ agains
 pytest test_adc4_scale_walls_full.py  # complete setting of the ADC(4) memory-wall checks (dense eigh poles on H2O/STO-3G, g-free pool on H2O/6-31G), about 2 hours on a workstation
 pytest test_photophysics_scheme_b_restart.py  # a scheme-B T1 walk stopped and resumed on formaldehyde/cc-pVDZ in toluene, about 41 minutes on a cluster node
 pytest test_scheme_b_resume_restores_surface.py  # a scheme-B walk resumed in another process restores its surface from the checkpoint record, about 58 minutes on a workstation
+pytest test_scheme_b_saddle_take_up.py  # a scheme-B S1 walk stored without the saddle check is checked on its restored surface, one walk and three checks at one thread
 pytest test_qp_offdiagonal_window_fd.py
 pytest test_qp_offdiagonal_mode_b_fd.py
 pytest test_qp_ks_block_fd.py
