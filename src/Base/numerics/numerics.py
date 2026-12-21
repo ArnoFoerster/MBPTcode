@@ -835,6 +835,9 @@ class BSENumerics:
 #: SolventNumerics.loop_density: the density a loop's excited state builds
 #: its charges on.
 LOOP_DENSITIES = ('relaxed', 'unrelaxed')
+#: SolventNumerics.loop_qp_branch: the quasiparticle roots a chain rebuilt
+#: inside a loop starts from.
+LOOP_QP_BRANCHES = ('refit', 'carried')
 
 
 @dataclass(frozen=True)
@@ -859,7 +862,14 @@ class SolventNumerics:
     none through the quasiparticle equation); G is then not stationary in the
     charges, so 'unrelaxed' serves energy-only loops (a vertical's) and is
     refused by name for a loop whose force or charges seed a walk
-    (`solvation_loop.equilibrate`, `GWBSEState.force`)."""
+    (`solvation_loop.equilibrate`, `GWBSEState.force`). loop_qp_branch: the
+    quasiparticle roots of a chain an excited state's loop rebuilds at the
+    same nuclei (a refreeze), 'refit' (the default: the rebuilt chain's
+    reference solve picks each root by the largest pole strength) or
+    'carried' (each explicit orbital follows, by energy, the root the chain
+    before kept, so the loop stays on one branch across rebuilds,
+    `GWBSEState.refreeze_here`); energy-only loops alone, refused by name as
+    loop_density 'unrelaxed' is."""
     cavity_scale: Optional[float] = None
     discretization: Optional[object] = None
     reaction_field: Optional[object] = None
@@ -871,11 +881,15 @@ class SolventNumerics:
     loop_multi_start: bool = False
     loop_start_spread: float = LOOP_START_SPREAD
     loop_density: str = 'relaxed'
+    loop_qp_branch: str = 'refit'
 
     def __post_init__(self):
         if self.loop_density not in LOOP_DENSITIES:
             raise ValueError(f'loop_density={self.loop_density!r}: one of '
                              f'{LOOP_DENSITIES}')
+        if self.loop_qp_branch not in LOOP_QP_BRANCHES:
+            raise ValueError(f'loop_qp_branch={self.loop_qp_branch!r}: one of '
+                             f'{LOOP_QP_BRANCHES}')
         f = self.loop_force_fraction
         if f is not None and not 0.0 < f < 1.0:
             raise ValueError(f'loop_force_fraction={f}: a fraction of the gradient '

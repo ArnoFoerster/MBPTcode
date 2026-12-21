@@ -24,7 +24,6 @@ import argparse
 import json
 import os
 import platform
-import subprocess
 import sys
 import time
 
@@ -38,6 +37,7 @@ from src.Base.numerics.constants import (EE_CC3_RES_TOL, EE_CC3_ROOT_RES_TOL, FN
                                          HARTREE_TO_EV, MLCC3_CUT_CCSD, MLCC3_CUT_T3)
 from src.Base.numerics.numerics import Numerics  # noqa: E402
 from src.Base.utils.parallel.mpi_grid import abort_on_exception, distributed, grid_comm, lockstep  # noqa: E402
+from src.Base.utils.record_io import code_id  # noqa: E402
 from src.SingleReference.CC.mlcc.multilevel import triples_virtual_density  # noqa: E402
 from src.SingleReference.CC.drivers.ee import METHODS, excitation_energies, refuse_methods  # noqa: E402
 
@@ -88,10 +88,11 @@ def ri_factors(mol, mf, ncore, auxbasis):
 
 
 def code_commit():
-    """The code's commit: git, else the COMMIT file a job writes next to an extracted `git archive`."""
-    out = subprocess.run(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True)
-    if out.returncode == 0 and out.stdout.strip():
-        return out.stdout.strip()
+    """The code's commit (`record_io.code_id`, with the digest of an edited tree), else the COMMIT file a job
+    writes next to an extracted `git archive`."""
+    code = code_id(ROOT)
+    if code != 'unknown':
+        return code
     path = os.path.join(ROOT, 'COMMIT')
     return open(path).read().strip() if os.path.exists(path) else 'unknown'
 
@@ -129,7 +130,8 @@ def main():
     ap.add_argument('--occ-block', type=int, default=None)
     ap.add_argument('--device', default='cpu', choices=('cpu', 'gpu'),
                     help='where the triples passes, CCSD and EOM-CCSD run (gpu: CuPy on a CUDA device, one device per MPI '
-                         'rank or several ranks per device under CUDA MPS; CC2 and the SCF stay on the host)')
+                         'rank or several ranks per device under CUDA MPS; the CC2 products run there too while their '
+                         'arrays fit, the SCF stays on the host)')
     ap.add_argument('--fno', type=float, default=None,
                     help=f'approximation: frozen natural virtuals for the increments beyond CC2: occupation cut (e.g. '
                          f'{FNO_OCCUPATION_THRESHOLD}); default: full virtual space')

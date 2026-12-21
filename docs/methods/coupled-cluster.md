@@ -5,7 +5,8 @@ The coupled-cluster code (`src/SingleReference/CC/`) has one folder per method:
 | folder | what it holds |
 | --- | --- |
 | `drivers/` | the entry points: `ee.excitation_energies` (singlet and triplet excitation energies on density-fitted integrals) and `ip_ea.ionization_energies` / `ip_ea.electron_affinities` |
-| `dfbase/` | what the density-fitted models share: the space of one spin, the Hamiltonian built from the factors B[Q,p,q], arrays on a GPU, vector packing, checkpoints, frozen natural virtuals |
+| `dfbase/` | what the density-fitted models share: the space of one spin, the Hamiltonian built from the factors B[Q,p,q], arrays on a GPU, vector packing, checkpoints |
+| `fno.py` | frozen natural virtuals for every truncated run: the virtual density of the ground state and of each target state (MP2, excited-state and electron-attachment densities), and the natural orbitals kept from it, with forced orbitals and irrep blocks; EE-CC3 uses it, and the CCSDT IP/EA runs take their increments from it |
 | `cc2/` | RI-CC2 with the doubles folded onto the singles, and the CC2 amplitudes that CC2 forces and properties need |
 | `ccsd/` | the density-fitted CCSD ground state and EOM-CCSD, on the RI-CCSD kernel |
 | `cc3/` | CC3 ground state and roots, its triples, and the triples corrections T(CC2), T(CCSD) and CCSDR(3) |
@@ -23,6 +24,17 @@ integrals. CC2 always runs first. On top of it the caller names any of: the trip
 (`t_cc2`, `t_ccsd`), EOM-CCSD (`eom_ccsd`), CCSDR(3) (`ccsdr3`), CC3 (`cc3`) and multilevel CC3 (`mlcc3`). The
 settings, frozen natural virtuals among them, are in the `cc3` section of `Numerics`. `tools/ee_cc3/run_cc2_triples.py`
 runs it from an xyz file, on the CPU or a GPU.
+
+On a GPU (`Numerics(cc3={'device': 'gpu'})`, or `--device gpu` of the runner; CuPy and a CUDA device are
+required, and a missing one is refused) the triples passes, the CCSD ground state and EOM-CCSD run on the device,
+and so do the CC2 products while their arrays fit (`cc2_on_device`); the SCF stays on the host. A run plans its device and page-locked host memory once, in
+`Base/utils/device_budget.py`, from the request of each part of the calculation, and never from a reading of the
+free memory at the time. What does not fit the device goes to host memory: the doubles stay on the host when they
+would not fit (`device_doubles`, `--device-doubles`: `auto`, `device` or `host`), and the triples batches that do not
+fit the device cache are kept in page-locked host memory up to `t3_host_cache_gb`. A spin's roots hand the device to
+the other spin's, and each space drops its RI-CCSD kernel when its roots are done. Every placement gives the same
+numbers to rounding. The contractions of these codes go through one entry point (`Base/utils/contract.py`), and
+`Base/utils/device_profile.py` reads the time of each when a profile is on.
 
 ## CCSDT and EOM-CCSDT
 

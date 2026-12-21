@@ -26,17 +26,13 @@ Batched passes (several triples per launch; the GEMM bits may differ from one cu
 """
 import numpy as np
 
+from src.Base.utils.device import is_device_array as is_cupy  # noqa: F401 -- cc3.triples reads it here
 from src.SingleReference.CC.dfbase.hamiltonian import accumulate, assemble, product, reciprocal
 
 _KERNELS = {}
 # the contravariant combination: (coefficient, axes) of t, in assemble's term order
 CONTRAVARIANT = ((4.0, (0, 1, 2)), (-2.0, (0, 2, 1)), (-2.0, (2, 1, 0)), (-2.0, (1, 0, 2)), (1.0, (1, 2, 0)),
                  (1.0, (2, 0, 1)))
-
-
-def is_cupy(x):
-    """x is a CuPy array."""
-    return type(x).__module__.split('.')[0] == 'cupy'
 
 
 def _cupy_float64(*arrays):

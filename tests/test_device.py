@@ -17,6 +17,12 @@
   5. tests/pins.py on_device: inside it on a GPU a recorded pin is read
      under the cross-BLAS bars (the device joins the identity); on the host,
      and after the block, the identity is the host's.
+  6. The helpers every device path shares: get_array_module / to_host /
+     to_device / is_device_array tell a CuPy array by its type alone
+     (collectives, cc3.triples_kernels and diagonalization read the same
+     ones), and free_bytes reads the device's free memory plus the pool's
+     unused blocks; ee_ri_fold_device hands the blocks back first, so its
+     reading is the device's free memory.
 
 With CuPy and a GPU the same sums run on the device: the bits of a
 fixed-order sum are the same on every call, and agree with the host's to a
@@ -148,6 +154,56 @@ def test_fixed_order_sum_on_the_gpu():
     with dev.stage('release'):
         dev.to_device(np.ones(1 << 20))
     assert dev.identity() != 'cpu'
+
+
+class _CupyLike:
+    """An object whose type CuPy would own: `get` is the copy to the host."""
+
+    def __init__(self, a):
+        self.a = np.asarray(a)
+
+    def get(self):
+        return self.a.copy()
+
+
+_CupyLike.__module__ = 'cupy._core.core'
+
+
+def test_the_shared_helpers_tell_a_device_array_by_its_type():
+    from src.Base.utils.parallel import collectives
+    from src.SingleReference.CC.cc3 import triples_kernels
+    a = np.arange(3.0)
+    assert dv.get_array_module(a) is np and not dv.is_device_array(a)
+    assert dv.to_host(a) is a and dv.to_host([1, 2]) == [1, 2]
+    assert dv.to_device(a) is a
+    d = _CupyLike(a)
+    assert dv.is_device_array(d) and triples_kernels.is_cupy(d)
+    h = dv.to_host(d)
+    assert isinstance(h, np.ndarray) and np.array_equal(h, a) and h is not d.a
+    assert (collectives.get_array_module, collectives.to_host, collectives.to_device) == (
+        dv.get_array_module, dv.to_host, dv.to_device)
+
+
+def test_free_bytes_counts_the_pools_unused_blocks():
+    xp = dv.NumPyStandIn()
+    xp.cuda.runtime.memGetInfo = lambda: (5 * 2 ** 30, 8 * 2 ** 30)
+    assert dv.free_bytes(xp) == 5 * 2 ** 30
+    xp.get_default_memory_pool().free_bytes = lambda: 2 ** 20
+    assert dv.free_bytes(xp) == 5 * 2 ** 30 + 2 ** 20
+
+
+def test_the_folded_adc2_reads_free_memory_after_handing_the_blocks_back():
+    from src.SingleReference.ADC.eeADC import ee_ri_fold_device
+    xp = dv.NumPyStandIn()
+    xp.cuda.runtime.memGetInfo = lambda: (3 * 2 ** 30, 8 * 2 ** 30)
+    dev = dv.device_of(ON_GPU, backend=xp)
+    assert ee_ri_fold_device.free_bytes(dev) == 3 * 2 ** 30
+    assert xp.get_default_memory_pool().freed == 1
+
+
+def test_the_eigensolver_looks_for_cupy_as_the_device_layer_does():
+    from src.Base.utils.linear_algebra import diagonalization
+    assert (diagonalization._cupy() is None) == (dv.cupy_module() is None)
 
 
 if __name__ == '__main__':

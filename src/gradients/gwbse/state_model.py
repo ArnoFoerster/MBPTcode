@@ -136,6 +136,18 @@ instead (`photophysics.state_specific.vertical`). A refusal naming no partner (a
 quasiparticle-Hamiltonian groups, scheme D, takes none in), or one whose
 absorption grows nothing, is rebuilt all the same: a chain built afresh in
 that cycle's charges, with the groups carried and none added.
+The rebuilt chain's reference solve picks each quasiparticle root by the
+largest pole strength in that cycle's charges, so a loop whose orbital has
+two roots of similar weight can change branch at each rebuild (benzene-TCNE
+in water, S2: the LUMO root moves by about 1 eV and the state's G with it).
+Under solvent.loop_qp_branch 'carried' (energy-only loops) each explicit
+orbital's last root on the chain before is carried with that chain's key
+orbital (`_carry_branch`); the rebuilt chain matches each key orbital to its
+own orbitals by overlap and its reference solve follows the carried root by
+energy (`FrozenConventions.qp_carried`), flagged 'loop_qp_branch_carried'
+where that is not the root of largest weight and 'loop_qp_branch_lost' where
+the branch has no quasiparticle left. A root the frozen model lost
+(`QuasiparticleModelLost`) is not carried.
 
 Which chain. By default the model builds `ExcitedStateChain` on its
 Numerics. `build_chain(mol, mf, spin, state, bse_tda, environment)` builds it
@@ -336,6 +348,10 @@ class GWBSEState:
     #: The reference's warm start before the call that builds the chain a
     #: refreeze asked for (`refreeze_here`), for `checkpoint`.
     _rebuilt_warm = None
+    #: The roots a refreeze carried from the chain before under
+    #: solvent.loop_qp_branch 'carried' (`_carry_branch`): {'roots': (n,),
+    #: 'mo': (nao, n) key orbitals}, or None.
+    _carried = None
 
     def __init__(self, mol, make_scf, spin=None, state=0, bse_tda=False,
                  lr_environment=None, numerics=None, chain=None,
@@ -505,6 +521,7 @@ class GWBSEState:
         grew = bool(exc.mixing) and bool(exc.conventions.absorb(
             exc.mixing, getattr(exc, 'links', ())))
         chain = self.chain
+        self._carried = self._carry_branch(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -535,6 +552,7 @@ class GWBSEState:
                 'the pivot count cannot grow: an explicit count, or the '
                 'whole parent grid')}
         chain = self.chain
+        self._carried = self._carry_branch(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -557,8 +575,12 @@ class GWBSEState:
         a new chain fits it afresh. The chain is built again at these nuclei
         on the conventions it carried (its absorbed groups, ties and links,
         none added), its first solve the reference that fits the poles here;
-        {'refrozen': True, 'refit': the orbitals}."""
+        {'refrozen': True, 'refit': the orbitals}. Under loop_qp_branch
+        'carried' the lost orbitals are not carried: their roots here are
+        no quasiparticle's."""
         chain = self.chain
+        self._carried = self._carry_branch(
+            chain, lost={int(e['orbital']) for e in exc.entries})
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -574,6 +596,46 @@ class GWBSEState:
         return {'refrozen': True, 'grew': False,
                 'absorbed': [[int(p) for p in g] for g in self._absorbed],
                 'refit': sorted(int(e['index']) for e in exc.entries)}
+
+    @property
+    def loop_qp_branch(self):
+        """The roots a chain this model rebuilds in a loop starts from: its
+        Numerics' solvent.loop_qp_branch for an excited state, 'refit' for
+        the reference (it has no quasiparticles)."""
+        if getattr(self, 'spin', None) is None:
+            return 'refit'
+        solvent = getattr(getattr(self, 'numerics', None), 'solvent', None)
+        return getattr(solvent, 'loop_qp_branch', 'refit')
+
+    def _carry_branch(self, chain, lost=()):
+        """Under loop_qp_branch 'carried': the root each explicit orbital
+        kept at these nuclei on `chain` (its last solve here,
+        `FrozenConventions.hold_qp_branch`) and that slot's key orbital,
+        {'roots': (n,), 'mo': (nao, n)}, the slots of `lost` left out; None
+        under 'refit' or where nothing was kept."""
+        if self.loop_qp_branch != 'carried':
+            return None
+        frozen = chain.conventions
+        held = frozen._held_branch.get(geometry_hash(self.mol)) or {}
+        slots = sorted(int(s) for s in held if int(s) not in set(lost))
+        if frozen.key_mo is None or not slots:
+            return None
+        return {'roots': np.array([float(held[s][0]) for s in slots]),
+                'mo': np.array(np.asarray(frozen.key_mo, float)[:, slots])}
+
+    def _carried_at(self, mf):
+        """{orbital of `mf`: carried root} (`_carry_branch`): each carried
+        key orbital matched to the orbital of `mf` it overlaps most, kept
+        where that weight exceeds one half (so no orbital is matched twice)."""
+        carried = self._carried
+        S = self.mol.intor_symmetric('int1e_ovlp')
+        t = (carried['mo'].T @ S @ np.asarray(mf.mo_coeff, float)) ** 2
+        out = {}
+        for k, w in enumerate(carried['roots']):
+            j = int(np.argmax(t[k]))
+            if t[k, j] > 0.5:
+                out[j] = float(w)
+        return out
 
     def _warm_now(self):
         """The reference's warm start as it stands (`HFState.checkpoint`,
@@ -655,6 +717,10 @@ class GWBSEState:
                                    ('links', getattr(self, '_links', ())))
                  if v}
         self.chain.absorb_groups(self._absorbed, **extra)
+        if self._carried is not None and self.loop_qp_branch == 'carried':
+            carried = self._carried_at(mf)
+            if carried:
+                self.chain.conventions.set_up(qp_carried=carried)
         if (self._transition is not None and self._handover is None
                 and getattr(self.chain, 'followed', None) is None):
             if getattr(self.chain, 'track', None) is None:
@@ -756,6 +822,11 @@ class GWBSEState:
                 f"solvent.loop_density={self.loop_density!r}: a force on a loop "
                 'built on the unrelaxed density is not dG/dR (G is not stationary '
                 "in the charges); 'unrelaxed' serves energy-only loops alone")
+        if self.loop_qp_branch != 'refit':
+            raise ValueError(
+                f"solvent.loop_qp_branch={self.loop_qp_branch!r}: a force on "
+                "a loop whose rebuilt chains carry their roots; 'carried' "
+                'serves energy-only loops alone')
         r = self(h, e)
         if self.ground == 'rpa' and self.spin is not None:
             # E_0 + Omega in the charges held, as one Lagrangian where it is
@@ -851,6 +922,8 @@ class GWBSEState:
             handover=(None if self._handover is None else
                       tuple(_held_record(held) for held in self._handover)),
             warm=self._rebuilt_warm,
+            carried=(None if self._carried is None else
+                     {k: np.array(v) for k, v in self._carried.items()}),
             frames=(None if not frames.captured else
                     {'frames': frames.frames, 'layout': frames.layout}))
 
@@ -875,6 +948,7 @@ class GWBSEState:
             self.scf_frames.layout = frames['layout']
             self.scf_frames.captured = True
         self._rebuilt_warm = record['warm']
+        self._carried = record.get('carried')
         self.reference.restore(record['warm'])
 
     def _held_state(self, held):

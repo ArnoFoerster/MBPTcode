@@ -89,6 +89,8 @@ def test_every_choice_moves_the_identity(section, name):
         other = 1.0 / 3.0
     if (section, name) == ('solvent', 'loop_density'):
         other = 'unrelaxed'
+    if (section, name) == ('solvent', 'loop_qp_branch'):
+        other = 'carried'
     if (section, name) == ('properties', 'soc_two_electron'):
         other = 'amfi'
     if (section, name) == ('properties', 'soc_auxbasis'):

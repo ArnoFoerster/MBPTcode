@@ -29,6 +29,7 @@ from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.surface_identity import frames_record
 from tests.molecules import WATER_ROUNDED
+from tests.pins import assert_same
 
 NUMERICS = Numerics(isdf={'level': 'G1', 'test_set': 'ao_products',
                           'pivot_points': 120},
@@ -80,11 +81,14 @@ def test_a_resume_reads_the_selection_and_is_the_uninterrupted_run(written,
     assert all(np.array_equal(x, y) for x, y in zip(a[0], b[0]))
     assert np.array_equal(a[1], b[1])
     assert np.array_equal(chain.scf_frames.frames, resumed.scf_frames.frames)
-    assert chain.mf0.e_tot == resumed.mf0.e_tot
+    # two SCFs on the same points: a few ulp on the recording BLAS, the energy
+    # class bar elsewhere (the selection and frames above are stored copies)
+    assert_same(chain.mf0.e_tot, resumed.mf0.e_tot, label='reference e_tot')
     away = mol.atom_coords().copy()
     away[1, 1] += 1e-2
     m1 = molecule_at(mol, away)
-    assert chain.total_energy(m1) == resumed.total_energy(m1)
+    assert_same(chain.total_energy(m1), resumed.total_energy(m1),
+                label='displaced total energy')
 
 
 def test_the_identity_of_the_frames_is_what_it_was(written):

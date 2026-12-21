@@ -768,7 +768,7 @@ def pivot_gb(n_parent, count, comm=None):
 
 def column_pivots(mol, coords, count, numerics=None, comm=None,
                   candidates=None, timings=None, stop_fraction=None, minimum=0,
-                  orbits=None):
+                  orbits=None, scores=None):
     """The first `count` pivots of the pivoted Cholesky factorization of the
     balanced AO-product Gram matrix G over `coords` (the largest remaining
     diagonal first, ties to the lowest index), stopping early where the
@@ -815,6 +815,10 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
     of a block are closed under the orbits, so the kept points are closed
     too. A count is then a floor: the last orbit is finished, up to m points
     past it. None is the plain pivot, bit for bit.
+
+    scores: a list, or None; given, each pivot's residual diagonal when it
+    was taken is appended in pivot order (for a report of where two
+    selections part; nothing reads it back).
     """
     regularization, = fit_settings(numerics, 'regularization')
     comm = current_comm() if comm is None else comm
@@ -1025,6 +1029,8 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
                 r[t] -= L[t][j0 + s] * L[t][j0 + s]
             r[t][p_pts[inside] - t0] = -np.inf
         order.extend(int(p) for p in p_pts)
+        if scores is not None:
+            scores.extend(float(v) ** 2 for v in roots)
         blocks += 1
         clock['pivot_update'] += time.time() - _t
     if timings is not None:

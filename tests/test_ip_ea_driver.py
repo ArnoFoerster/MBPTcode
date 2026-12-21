@@ -5,19 +5,23 @@ following); the device route on numpy in place of CuPy, one rank (pyscf's RCCSDT
 distributed Davidson), its EA sector sliced too, and the whole EA sector refused when the device cannot hold it;
 IP-UCC2 and IP-UCC3. Then the orbitals the driver picks, the sectors and methods it refuses, and the device route
 against the host route (the same roots up to the ground-state tolerances). The UCC3 terms are generated here (pure
-Python, about a minute).
+Python, about a minute). Driver and hand-built runs agree bit for bit at one thread; above it they agree to
+EOM_ROOT_THREADED_SUM_TOL, since pyscf's threaded sums already move the integrals (`same_numbers`).
 """
 import numpy as np
 import pytest
 from pyscf import gto, scf
 
+from src.Base.numerics.constants import EOM_ROOT_THREADED_SUM_TOL
 from src.Base.numerics.numerics import CCSDTNumerics, Numerics
+from src.Base.utils.parallel.threads import blas_threads, openmp_threads
 from src.Base.utils.record_compat import IDENTITY_AT_DEFAULT_OMITTED
 from src.CodeGeneration.ucc.generate import GenerateUCC
 from src.SingleReference.CC.ccsdt.eom.ea_sliced import SlicedEASector
 from src.SingleReference.CC.ccsdt.eom.eom import EOMCC
 from src.SingleReference.CC.ccsdt.eom.ip_ea_device import DeviceEOMSector
 from src.SingleReference.CC.ccsdt.eom.ip_ea_restricted import RestrictedGroundState
+from src.SingleReference.CC.ccsdt.ground import device as rd
 from src.SingleReference.CC.ccsdt.ground.device import DeviceRCCSDTGroundState
 from src.SingleReference.CC.drivers import ip_ea
 from src.SingleReference.CC.ucc.cache import UCCSpec
@@ -40,12 +44,23 @@ def water():
 @pytest.fixture
 def stand_in(monkeypatch):
     """numpy in place of CuPy, with room for every sector."""
+    if rd.MISSING_ROUTINES: pytest.skip('pyscf lacks rccsdt routines of the device route')  # noqa: E701
     monkeypatch.setattr(ip_ea, 'array_module', lambda device: np)
     monkeypatch.setattr(ip_ea, 'free_bytes', lambda xp: float('inf'))
 
 
 def energies(record):
     return [r['energy'] for r in record['roots']]
+
+
+def same_numbers(a, b):
+    """Two runs of the same calls in one process: the same bits at one BLAS and OpenMP thread; above it within
+    EOM_ROOT_THREADED_SUM_TOL, since pyscf adds threaded partial sums in the order the threads finish (H2O/STO-3G:
+    the integrals already a few 1e-15 apart, the roots up to 2.6e-11 Ha at 4 threads)."""
+    a, b = np.atleast_1d(np.asarray(a, float)), np.atleast_1d(np.asarray(b, float))
+    if blas_threads() == 1 and openmp_threads() == 1:
+        return np.array_equal(a, b)
+    return a.shape == b.shape and float(np.max(np.abs(a - b))) <= EOM_ROOT_THREADED_SUM_TOL
 
 
 @pytest.mark.parametrize('sector', ['ip', 'ea'])
@@ -58,9 +73,9 @@ def test_eom_ccsdt_on_the_host_is_the_hand_built_one(water, sector):
     targets = [no - 1, no - 2] if sector == 'ip' else [0, 1]
     sign = 1.0 if sector == 'ip' else -1.0
     hand = [sign * float(eom.kernel(sector, targets=[t]).omega[0]) for t in targets]
-    assert energies(record) == hand
+    assert same_numbers(energies(record), hand)
     assert [r['orbital'] for r in record['roots']] == ([no - 1, no - 2] if sector == 'ip' else [no, no + 1])
-    assert record['e_ground'] == gs.e_tot and all(r['converged'] for r in record['roots'])
+    assert same_numbers(record['e_ground'], gs.e_tot) and all(r['converged'] for r in record['roots'])
     assert all(r['weight_lead'] > 0.8 for r in record['roots'])
 
 
@@ -90,7 +105,7 @@ def test_eom_ccsdt_on_the_device_is_the_hand_built_one(water, stand_in, sector, 
     record = run(water, 2, 'eom_ccsdt', numerics=numerics)
     no = int(np.count_nonzero(water.mo_occ > 0))
     hand, e_ground = device_hand(water, sector, numerics, [no - 1, no - 2] if sector == 'ip' else [0, 1])
-    assert energies(record) == hand and record['e_ground'] == e_ground
+    assert same_numbers(energies(record), hand) and same_numbers(record['e_ground'], e_ground)
     assert record['settings']['device'] == 'gpu' and record['settings']['ea_sliced'] is numerics.ccsdt.ea_sliced
 
 
@@ -116,7 +131,7 @@ def test_ip_ucc_is_the_hand_built_one(water, name):
     solver = ip_ucc_preset(water, name)
     e_ground = solver.solve_ground()
     hand = [solver.principal_ip(h)[0] for h in (solver.homo(), solver.homo() - 1)]
-    assert energies(record) == hand and record['e_ground'] == e_ground
+    assert same_numbers(energies(record), hand) and same_numbers(record['e_ground'], e_ground)
     assert [r['orbital'] for r in record['roots']] == [solver.homo(), solver.homo() - 1]
     assert all(r['weight_orbital'] is None for r in record['roots'])
 

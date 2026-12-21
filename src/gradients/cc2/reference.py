@@ -43,11 +43,6 @@ class CC2RootWarning(RuntimeWarning):
     lost their overlap (a near-complex pair); kept and flagged."""
 
 
-def active_factors(B, nf):
-    """b[Q, p, q] of the active orbitals from the engine's B[p, q, Q]."""
-    return np.ascontiguousarray(B[nf:, nf:, :].transpose(2, 0, 1))
-
-
 def fitted_active_factors(mol, mf, nf, auxbasis):
     """b [Q, p, q] of the active orbitals (the nf lowest dropped) in the correlation fit auxbasis, the factors the
     tiled force engine reads (distributed_df.correlation_df, rank 0's metric factor over the current communicator),
@@ -127,7 +122,7 @@ class CC2Reference:
         if ri is None:
             self.b = fitted_active_factors(mol, mf, self.nf, auxbasis)
         else:
-            self.b = active_factors(ri.B, self.nf)
+            self.b = ri.active(self.nf)
         self.eps = np.asarray(mf.mo_energy, float)[self.nf:]
         self.f = np.diag(self.eps)
         self._kernel_numerics = kernel_numerics(self.numerics)

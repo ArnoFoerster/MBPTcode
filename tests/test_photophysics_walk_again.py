@@ -3,11 +3,13 @@ whose record, or whose '<stage>_walked', is flagged 'walk_not_converged' is
 set aside with every stage built on its minimum (`stages.walk_again`), into
 unconverged/<stage>-<time>/, and the stage walks again from its start. A
 converged walk, a stage this launch does not ask for and a far start's chain
-stay. Records written by hand; no walk runs.
+stay. Records written by hand; no walk runs. The rule is `walk_policy`'s,
+which the method stages read too: a plain unconverged walk before a refreeze
+loop that did not converge, both before a walk out of steps descending.
 """
 import numpy as np
 
-from src.photophysics import stages
+from src.photophysics import stages, walk_policy
 from tests.photophysics_cases import run_of
 
 FLAGGED = {'numerical_flags': {'walk_not_converged': 'max cycles'}}
@@ -105,3 +107,20 @@ def test_a_refreeze_loop_that_did_not_converge_is_walked_again(tmp_path):
     assert not run.store.has('s1') and not run.store.has('t1_walked')
     assert not run.store.has('rate')
     assert run.store.has('s0') and run.store.has('vert')
+
+
+def test_the_one_rule_orders_the_three_flags():
+    verdict = walk_policy.walk_verdict
+    out_of_steps = {walk_policy.BUDGET_EXHAUSTED: True}
+    refreeze = {walk_policy.REFREEZE_NOT_CONVERGED: 2.5}
+    plain = {walk_policy.NOT_CONVERGED: 'max cycles'}
+    assert verdict([None, {}]) == (None, None)
+    assert verdict([out_of_steps]) == (walk_policy.RESUME, None)
+    again, status = verdict([refreeze, out_of_steps])
+    assert again == walk_policy.AGAIN and '+2.500 meV' in status
+    assert verdict([refreeze, plain]) == (walk_policy.AGAIN, 'max cycles')
+    assert 'pass 1 raised' in walk_policy.refreeze_status('pass 1 raised: X')
+    assert walk_policy.kept_stems('s1', walk_policy.AGAIN) == ()
+    assert 's1_progress' in walk_policy.kept_stems('s1', walk_policy.RESUME)
+    assert walk_policy.set_aside_under('t1', 'saddle_check').startswith('saddle_check/t1-')
+

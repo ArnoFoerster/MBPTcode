@@ -78,6 +78,7 @@ from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_BIN_EV,
                                          QP_WINDOW_Z_MIN)
 from src.Base.declaration import QPStates
 from src.Base.numerical_flags import flag
+from src.Base.utils.smoothstep import quintic_step
 from src.SingleReference.GW.sum_over_poles import compressible, pole_condition
 from src.Solvers.qp_equation import quasiparticle_weight
 
@@ -267,8 +268,8 @@ class OutsideCurve:
             lo, hi = left[1][0], right[0][0]
             gap = (e > lo) & (e < hi)
             t = np.clip((e - lo) / (hi - lo), 0.0, 1.0)
-            w = t ** 3 * (10.0 - 15.0 * t + 6.0 * t * t)
-            dw = 30.0 * t * t * (1.0 - t) ** 2 / (hi - lo)
+            w, dw = quintic_step(t)
+            dw = dw / (hi - lo)
             (vl, dl), (vr, dr) = tail(left[1]), tail(right[0])
             delta = np.where(gap, (1.0 - w) * vl + w * vr, delta)
             d = np.where(gap, (1.0 - w) * dl + w * dr + dw * (vr - vl), d)

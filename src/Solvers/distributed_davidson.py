@@ -1,5 +1,6 @@
 """The one distributed non-symmetric Davidson: one root of a non-Hermitian, possibly omega-dependent operator,
-followed by its weight on a target unit vector, with the trial space split by rows over the ranks.
+followed by its weight on a target unit vector or on a guess vector, with the trial space split by rows over the
+ranks.
 
 Problem-agnostic: the caller gives a matvec callback on plain arrays (numpy, or cupy for device arrays), the diagonal
 and a collectives object (`src.Base.utils.parallel.collectives`); nothing here knows what the operator is.
@@ -24,7 +25,8 @@ Rank r holds rows [r m, (r + 1) m) of every subspace vector V_i and of its image
 diagonal of DIST_DAVIDSON_PAD_DIAGONAL), or the rows a `LocalRows` assigns it. All ranks run in lockstep:
 
     P_n = V^T W_n, k x k per order, grown by one row and column per added vector (one sum of K+1 times 2k+1 numbers,
-        plus the target component of the new vector);
+        plus the target component of the new vector: its element at the target index, or its overlap with the
+        normalized guess vector);
     H(omega) = sum_n omega^n P_n; omega solved self-consistently inside the subspace (no new matvecs): the Ritz pair
         (e, c) of H(omega) with real e and the largest weight on the target vector (eigenvector following, the
         overlap in subspace coordinates), omega <- e, until omega stops moving (linear: one eigensolve);
@@ -36,12 +38,22 @@ stored matrices (V, every W_n, every P_n) with the orthonormal factor of their s
 no product of full vectors beyond the rotation. With store='device' the subspace lives in the array module of the
 collectives (on the GPU for cupy) and only k x k matrices reach the host; store='host' keeps it in numpy and copies
 each trial vector to the device and its images back (`stats` counts the bytes and time of those copies). The
-storage is one small rows object (`_Rows`), so a budget-driven choice between the two can be added there.
+storage is one rows object (`Solvers.rows.SlabRows`).
 
 Tolerance contract (as `Solvers.davidson`): `tol_residual` is a RESIDUAL NORM and binds; a root counts as converged
 when |r| <= tol_residual and its Ritz value moved by less than `tol_eig` in the last step. A root that does not
 converge in DIST_DAVIDSON_MAX_CYCLE steps, or whose correction became linearly dependent on the subspace, is
 returned with converged=False and the named flag 'distributed_davidson_not_converged'.
+
+Root identity: the followed root is the Ritz vector with the largest squared overlap with the target unit vector
+(`target=i`) or with a guess vector (`guess=g`, this rank's rows, normalized here). A guess that resembles the wanted
+state (a lower-level eigenvector, say) pins it where a single element does not: a strongly mixed state spreads its
+weight over many elements. At return, `FollowedRoot.weight` is the followed root's squared overlap and
+`competing_weight` / `competing_e` the largest one among the other real Ritz vectors of the final subspace (one
+nearly parallel to the followed root is the same state); when
+competing_weight exceeds DIST_DAVIDSON_FOLLOW_TIE_RATIO times weight, the named flag
+'distributed_davidson_follow_near_tie' says that the target does not pin the root. The `target=i` path is unchanged
+by these additions, bit for bit.
 
 Not a replacement for pyscf's davidson_nosym1 in CC/ccsdt/eom/eom.py (lowest roots, one process): this solver
 follows one root at a time and scales the subspace over the ranks' memory; on one rank with numpy it gives the same
@@ -52,7 +64,7 @@ kind (images F_n x of a polynomial in omega, the subspace problem solved at any 
 here every trial vector is split by rows over the ranks, so every inner product, norm and Gram-Schmidt pass is a
 collective sum, while FoldedSubspace takes them on whole host vectors; the subspace may live on the device (CuPy),
 which Rows (host memory or a mapped file) does not hold; and the root is followed by its weight on a target vector,
-not picked as the t-th lowest. The stored subspace (`_Rows`) is one preallocated (max_space x m) slab per kind,
+not picked as the t-th lowest. The stored subspace (`SlabRows`) is one preallocated (max_space x m) slab per kind,
 rotated in place on a thick restart; Rows grows by appends and would turn that rotation into one copy per row.
 """
 import time
@@ -66,7 +78,9 @@ from src.Base.numerics.constants import (DAVIDSON_TOL_RESIDUAL, DIST_DAVIDSON_DE
                                          DIST_DAVIDSON_MAX_SPACE, DIST_DAVIDSON_OMEGA_MAX_CYCLE,
                                          DIST_DAVIDSON_PAD_DIAGONAL, DIST_DAVIDSON_RITZ_IMAG_TOL,
                                          DIST_DAVIDSON_TOL_EIG)
+from src.Base.numerics.constants import DIST_DAVIDSON_FOLLOW_TIE_RATIO
 from src.Base.utils.parallel.collectives import to_host
+from src.Solvers.rows import SlabRows
 
 
 class LocalRows:
@@ -82,44 +96,24 @@ class LocalRows:
 @dataclass
 class FollowedRoot:
     """e: Ritz value (= omega at self-consistency); x: this rank's rows of the unit Ritz vector; residual: |r|;
-    n_iter: Davidson steps."""
+    n_iter: Davidson steps. weight: x's squared overlap with the target (or guess) vector; competing_weight and
+    competing_e: the largest such overlap among the other real Ritz vectors of the final subspace not nearly parallel
+    to x, and its Ritz value
+    (0 and nan when there is none)."""
     e: float
     x: object
     residual: float
     n_iter: int
     converged: bool
+    weight: float = float('nan')
+    competing_weight: float = float('nan')
+    competing_e: float = float('nan')
 
 
 def subspace_eig(h):
     """Eigenvalues and right eigenvectors of the small projected matrix (host numpy). One function, so a device or
     library eigensolver can take its place."""
     return np.linalg.eig(h)
-
-
-def fit_max_space(max_space, free_bytes, m, fraction, n_orders=1):
-    """The subspace size that keeps V and the W_n ((1 + n_orders) x max_space x m doubles) within `fraction` of
-    `free_bytes`, at least DIST_DAVIDSON_KEEP + 2 and at most max_space."""
-    return max(DIST_DAVIDSON_KEEP + 2, min(max_space, int(fraction * free_bytes / ((1 + n_orders) * 8 * m))))
-
-
-class _Rows:
-    """The stored subspace: V (max_space x m) and one W per order, in module `am` (numpy for 'host', the
-    collectives' module for 'device')."""
-
-    def __init__(self, store, xp, max_space, m):
-        if store not in ('device', 'host'):
-            raise ValueError(f"store must be 'device' or 'host', not {store!r}")
-        self.store = store
-        self.am = np if store == 'host' else xp
-        self.max_space, self.m = max_space, m
-        self.V = self.am.zeros((max_space, m))
-        self.W = None
-
-    def ensure_orders(self, n):
-        if self.W is None:
-            self.W = [self.am.zeros((self.max_space, self.m)) for _ in range(n)]
-        elif len(self.W) != n:
-            raise ValueError(f'the matvec returned {n} orders after {len(self.W)}')
 
 
 class DistributedDavidson:
@@ -148,13 +142,14 @@ class DistributedDavidson:
             self.hi = self.lo + local.n_local
             d = np.full(self.m, DIST_DAVIDSON_PAD_DIAGONAL)
             d[:local.n_local] = to_host(local.diag_local)
-        self.rows = _Rows(store, self.xp, max_space, self.m)
+        self.rows = SlabRows(store, self.xp, max_space, self.m)
         self.am = self.rows.am
         self.diag = self.am.asarray(d)
         self.precond = precond if precond is not None else self._diagonal_precond
         self.max_space = max_space
         self.P = None                              # per-order k x k projections, host
-        self.vh = np.zeros(max_space)              # target component of each V_i
+        self.vh = np.zeros(max_space)              # target component of each V_i (or its overlap with the guess)
+        self._guess = None                         # this rank's rows of the normalized guess vector, if following one
         self.k = 0
         self.stats = dict(n_matvec=0, matvec_s=0.0, davidson_s=0.0, restarts=0, dropped=0, max_space=max_space,
                           h2d_s=0.0, h2d_bytes=0, d2h_s=0.0, d2h_bytes=0)
@@ -167,7 +162,7 @@ class DistributedDavidson:
         return to_host(a)
 
     def _target_local(self, target):
-        return target - self.lo if self.lo <= target < self.hi else None
+        return target - self.lo if target is not None and self.lo <= target < self.hi else None
 
     def _diagonal_precond(self, r, omega, x):
         d = self.diag - omega
@@ -246,7 +241,10 @@ class DistributedDavidson:
         for W, w in zip(self.rows.W, ws):
             W[k] = w
             parts += [V[:k + 1] @ w, W[:k] @ v]
-        parts.append((v[tl] if tl is not None else self.am.zeros(())).reshape(1))
+        if self._guess is not None:
+            parts.append(self.am.dot(self._guess, v).reshape(1))
+        else:
+            parts.append((v[tl] if tl is not None else self.am.zeros(())).reshape(1))
         s = self._sum(self.am.concatenate(parts))
         for n, P in enumerate(self.P):
             off = n * (2 * k + 1)
@@ -323,14 +321,29 @@ class DistributedDavidson:
         self.stats['dropped'] += k - keep.size
 
     # -- driver ---------------------------------------------------------------------------------------------
-    def follow(self, target, tol_residual=DAVIDSON_TOL_RESIDUAL, tol_eig=DIST_DAVIDSON_TOL_EIG, x0=None,
-               omega0=None, rebuild=None, label='distributed Davidson'):
-        """The root following unit vector `target` (global index), started from it or from x0 (this rank's rows).
-        omega0: the first omega (default the target's diagonal entry); rebuild(omega): the caller's operator update
-        (module docstring)."""
+    def follow(self, target=None, tol_residual=DAVIDSON_TOL_RESIDUAL, tol_eig=DIST_DAVIDSON_TOL_EIG, x0=None,
+               omega0=None, rebuild=None, label='distributed Davidson', guess=None):
+        """The root following unit vector `target` (global index), or vector `guess` (this rank's rows, padded with
+        zeros to m; normalized here), by largest squared overlap. Started from x0 (this rank's rows), else from the
+        target or guess. omega0: the first omega (default the target's diagonal entry, or the guess's diagonal
+        expectation value); rebuild(omega): the caller's operator update (module docstring). Exactly one of target
+        and guess."""
+        if (target is None) == (guess is None):
+            raise ValueError('follow needs exactly one of target (an index) and guess (a vector)')
         t_start = time.perf_counter()
         self.k = 0
-        if x0 is None:
+        self._guess = None
+        if guess is not None:
+            g = self.am.zeros(self.m)
+            g[:np.size(guess)] = self.am.asarray(guess, dtype=np.float64).ravel()
+            nrm = float(np.sqrt(self._sum(self.am.dot(g, g).reshape(1))[0]))
+            if not nrm > 0.0:
+                raise ValueError('follow: the guess vector is zero')
+            self._guess = g / nrm
+            if omega0 is None:
+                omega0 = float(self._sum(self.am.dot(self.diag, self._guess ** 2).reshape(1))[0])
+            t = self._guess if x0 is None else self.am.asarray(x0)
+        elif x0 is None:
             t = self.am.zeros(self.m)
             tl = self._target_local(target)
             if tl is not None:
@@ -394,11 +407,44 @@ class DistributedDavidson:
             trials = [t]
             e_old, y_old = e, y
         self.stats['davidson_s'] += time.perf_counter() - t_start         # includes the matvecs (matvec_s)
+        what = f'index {target}' if guess is None else 'the guess vector'
         if not conv:
             flag('distributed_davidson_not_converged',
-                 f'{label}: the root following index {target} stopped at |r| = {rn:.2e} after {it + 1} steps '
+                 f'{label}: the root following {what} stopped at |r| = {rn:.2e} after {it + 1} steps '
                  f'(tolerance {tol_residual:g}); its value is the last Ritz value', RuntimeWarning, stacklevel=2)
-        return FollowedRoot(e=e, x=x, residual=rn, n_iter=it + 1, converged=conv)
+        weight, competing_weight, competing_e = self._identity(e)
+        if competing_weight > DIST_DAVIDSON_FOLLOW_TIE_RATIO * weight:
+            flag('distributed_davidson_follow_near_tie',
+                 f'{label}: the root at {e:.10g} following {what} has squared overlap {weight:.3g} with it, and the '
+                 f'root at {competing_e:.10g} has {competing_weight:.3g} (more than {DIST_DAVIDSON_FOLLOW_TIE_RATIO} '
+                 f'of it): the target does not pin which root is followed', RuntimeWarning, stacklevel=2)
+        self._guess = None
+        return FollowedRoot(e=e, x=x, residual=rn, n_iter=it + 1, converged=conv, weight=weight,
+                            competing_weight=competing_weight, competing_e=competing_e)
+
+    def _identity(self, e):
+        """(weight, competing_weight, competing_e) at Ritz value e: the squared overlaps with the target (or guess)
+        of the real Ritz vectors of H(e) in the final subspace, for the one at e and for the largest of the others
+        (0 and nan when there is none); a Ritz vector nearly parallel to the followed one does not compete. Host k x k
+        work only."""
+        if not self.k or not np.isfinite(e):
+            return float('nan'), 0.0, float('nan')
+        w, y = subspace_eig(self._h(e))
+        real = np.flatnonzero(np.abs(w.imag) < DIST_DAVIDSON_RITZ_IMAG_TOL)
+        if real.size == 0:
+            return float('nan'), 0.0, float('nan')
+        yr = y[:, real].real
+        yr = yr / np.linalg.norm(yr, axis=0)
+        ov = (self.vh[:self.k] @ yr) ** 2
+        own = int(np.argmin(np.abs(w[real].real - e)))
+        # a Ritz vector nearly parallel to the followed one (squared cosine above 1 - DIST_DAVIDSON_FOLLOW_TIE_RATIO;
+        # the right eigenvectors of a non-normal subspace matrix need not be orthogonal) is the same state
+        distinct = (yr.T @ yr[:, own]) ** 2 <= 1.0 - DIST_DAVIDSON_FOLLOW_TIE_RATIO
+        others = np.flatnonzero(distinct)
+        if others.size == 0:
+            return float(ov[own]), 0.0, float('nan')
+        j = others[np.argmax(ov[others])]
+        return float(ov[own]), float(ov[j]), float(w[real[j]].real)
 
     def weights(self, x, target, n_lead):
         """(sum of x^2 over the first n_lead global rows, x^2 on `target`) of a unit vector given by this rank's rows.

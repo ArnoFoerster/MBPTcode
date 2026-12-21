@@ -100,6 +100,43 @@ def device_of(numerics, backend=None):
     return Device('gpu', xp)
 
 
+def is_device_array(x):
+    """x is a CuPy array (its type is CuPy's), told without importing CuPy."""
+    return type(x).__module__.split('.')[0] == 'cupy'
+
+
+def get_array_module(x):
+    """cupy for a CuPy array, numpy for anything else (CuPy imported only for
+    a CuPy array)."""
+    if is_device_array(x):
+        import cupy
+        return cupy
+    return np
+
+
+def to_host(x):
+    """x as a NumPy array where it is a CuPy array (a copy); anything else
+    unchanged."""
+    if is_device_array(x):
+        return x.get()
+    return x
+
+
+def to_device(x, xp=np):
+    """x as an array of the module xp (a copy onto the device for CuPy; a
+    NumPy array unchanged for numpy)."""
+    return xp.asarray(x)
+
+
+def free_bytes(xp):
+    """The memory the current device of xp (CuPy, or a stand-in) can still
+    give, in bytes: its free memory plus the blocks the memory pool caches
+    but no array uses. A caller that wants those blocks handed back first
+    calls `Device.release` before."""
+    pool = getattr(xp, 'get_default_memory_pool', None)
+    return xp.cuda.Device().mem_info[0] + (pool().free_bytes() if pool is not None else 0)
+
+
 def array_module(a):
     """numpy for a NumPy array (or a number), else the array's own module
     (CuPy's, or a stand-in's)."""
@@ -271,6 +308,11 @@ class _Pool:
     def free_all_blocks(self):
         self.freed += 1
 
+    @staticmethod
+    def free_bytes():
+        """No cached blocks: the stand-in keeps none."""
+        return 0
+
 
 class _Runtime:
     def __init__(self, count):
@@ -295,6 +337,11 @@ class _CudaDevice:
 
     def use(self):
         self.cuda.current = self.index
+
+    @property
+    def mem_info(self):
+        """(free, total) bytes, the runtime's memGetInfo (a test sets it)."""
+        return self.cuda.runtime.memGetInfo()
 
     def synchronize(self):
         self.cuda.synchronized += 1

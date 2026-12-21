@@ -85,6 +85,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator, gmres
 
 from src.Base.numerics.constants import HARTREE_TO_EV
+from src.Base.utils.smoothstep import quintic_step
 
 #: Newton on the window stops below this max|residual| (Ha)
 BLOCH_CONV_TOL = 1e-12
@@ -141,8 +142,8 @@ class SmoothWindow:
         t = (self.distances(eps, nocc) - self.core) / self.buffer
         tc = np.clip(t, 0.0, 1.0)
         inside = (t > 0.0) & (t < 1.0)
-        slope = np.where(inside, -30.0 * tc ** 2 * (1.0 - tc) ** 2 / self.buffer, 0.0)
-        return 1.0 - tc ** 3 * (10.0 - 15.0 * tc + 6.0 * tc ** 2), slope
+        w, dw = quintic_step(tc)
+        return 1.0 - w, np.where(inside, -dw / self.buffer, 0.0)
 
 
 def window_weights(window, eps, nocc):
@@ -260,20 +261,6 @@ def static_fock(mf, mol):
     (`qp_solve.static_exchange_mean_field_matrix`, zero on HF)."""
     from src.SingleReference.GW.qp_solve import static_exchange_mean_field_matrix
     return np.diag(mf.mo_energy) + static_exchange_mean_field_matrix(mf, mol)
-
-
-def subspace_bosons(mf, mol, numerics, F=None, points_file=None):
-    """`ProjectedBosons` of a closed-shell mean field from the grid-subspace RPA
-    numerics.isdf names, on the mean field's own DF factors."""
-    from src.Base.pyscf.pyscf_interface import get_density_fitting_coefficients
-    from src.SingleReference.LinearResponse.space_time_subspace import subspace_solution
-    nocc = mol.nelectron // 2
-    eps = np.asarray(mf.mo_energy, float)
-    coeff = get_density_fitting_coefficients(mol, mf)
-    spectrum = subspace_solution(mol, mf.mo_coeff, eps, nocc, coeff, None, numerics,
-                                 points_file=points_file)
-    F = static_fock(mf, mol) if F is None else F
-    return ProjectedBosons.from_subspace(eps, nocc, F, coeff, spectrum)
 
 
 # --------------------------------------------------------------------- outside the window

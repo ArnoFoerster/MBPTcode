@@ -307,7 +307,7 @@ def old_identity(numerics):
                  'pivot_threshold', 'runtime_radii', 'subspace'):
         values['isdf'].pop(name)
     for name in ('loop_force_fraction', 'loop_multi_start', 'loop_start_spread',
-                 'loop_density'):
+                 'loop_density', 'loop_qp_branch'):
         values['solvent'].pop(name)                # left out at their default
     for name in ('test_set', 'pivot_points', 'pivot_points_per_atom'):  # at their default
         values['scf'].pop(name)

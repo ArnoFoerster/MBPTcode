@@ -213,15 +213,37 @@ def _same_bits(a, b):
     return sorted(a) == sorted(b) and all(np.array_equal(a[k], b[k]) for k in a)
 
 
+def _quantity(key):
+    """The class bar of one output of `device_run`: the force a gradient, the
+    Davidson vectors a vector, every other (products, images, dots, roots)
+    roots and matrix elements in Ha."""
+    if key.endswith('_force'):
+        return 'gradient'
+    return 'vector' if key.endswith('_y') else 'root'
+
+
 def test_rank_counts_are_bitwise_on_the_device(system, on_device):
+    """Bitwise on a real GPU and on the recording BLAS. On the stand-in under
+    another host BLAS the ranks are threads of one process whose GEMMs run
+    at another thread count and call shape than the serial run's, so each
+    output is held to the cross-BLAS bar of its quantity class instead."""
     mol, mf = system
+    exact = (pins.blas_identity() == pins.RECORDING_BLAS
+             or not isinstance(dv.cupy_module(), dv.NumPyStandIn))
     serial = device_run(None, mol, mf)
     for size in RANKS[1:]:
         outs = run_simulated(device_run, size, mol, mf)
-        differ = [r for r, o in enumerate(outs) if not _same_bits(o, serial)]
-        assert not differ, (size, differ, [k for k in serial
-                                           if not np.array_equal(outs[differ[0]][k],
-                                                                 serial[k])])
+        if exact:
+            differ = [r for r, o in enumerate(outs) if not _same_bits(o, serial)]
+            assert not differ, (size, differ, [k for k in serial
+                                               if not np.array_equal(outs[differ[0]][k],
+                                                                     serial[k])])
+            continue
+        for r, out in enumerate(outs):
+            assert sorted(out) == sorted(serial), (size, r, sorted(out))
+            for key in serial:
+                pins.assert_within_class(out[key], serial[key], quantity=_quantity(key),
+                                         label=(size, r, key))
 
 
 # ------------------------------------------------------- 5. progress

@@ -188,12 +188,12 @@ def test_outside_slurm_both_unset_still_returns_the_default():
 
 @pytest.fixture(scope='module')
 def water_df():
-    """Water/cc-pVDZ DF-RHF at pyscf's own default max_memory (4000 MB):
+    """Water/cc-pVDZ DF-RHF at max_memory 4000 MB, pyscf's default, set on
+    the molecule so a PYSCF_MAX_MEMORY in the environment does not move it:
     far too small a system for the 900-MB-per-.9 threshold `DF.build` gates
     on, so this is the in-core branch."""
     warnings.simplefilter('ignore')
-    mol = gto.M(atom=WATER,
-               basis='cc-pvdz', verbose=0)
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0, max_memory=4000)
     mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-ri')
     mf.kernel()
     return mf

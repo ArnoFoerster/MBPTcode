@@ -155,6 +155,31 @@ def test_the_remedy_names_what_applies():
     assert 'solve_bse_df' not in solvent
 
 
+def test_a_gas_phase_refusal_with_a_metric_root_names_the_gas_remedy(
+        monkeypatch):
+    """The remedy follows the environment, never the metric root: a gas
+    phase run handing its bare root gets the density-fitted route, one whose
+    environment screens (or that says it is solvated) the finer grid."""
+    import src.Base.factorization.separable_ri as sri
+    rel = np.array([0.5, 1e-6])
+    monkeypatch.setattr(sri, 'orbital_density_residual',
+                        lambda *a, **kw: (rel, rel))
+    C = np.eye(2)
+
+    def refusal(**kw):
+        with pytest.raises(UnrepresentedOrbitals) as refused:
+            sri.refuse_unrepresented_orbitals(None, None, C, None, None,
+                                              tol=1e-3, **kw)
+        return str(refused.value)
+
+    for gas in (refusal(root=np.eye(3)), refusal(),
+                refusal(environment=type('Gas', (), {'screens': False})())):
+        assert 'density-fitted route' in gas and 'finer parent grid' not in gas
+    for solvated in (refusal(root=np.eye(3), solvent=True),
+                     refusal(environment=type('Pcm', (), {'screens': True})())):
+        assert 'finer parent grid' in solvated
+
+
 @pytest.mark.parametrize('solver', ['dense', 'davidson'])
 def test_a_measuring_block_records_min_eig_amb_and_moves_nothing(water,
                                                                  solver):

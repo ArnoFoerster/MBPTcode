@@ -43,6 +43,7 @@ from collections import defaultdict
 import numpy as np
 
 from src.Base.numerics.constants import QP_KS_BLOCK_POLE_GATE
+from src.Base.utils.smoothstep import quintic_step
 from src.gradients.gwbse.quasi_boson_tangent import (OmegaTangent,
                                                      divided_differences,
                                                      frechet2, pole_atoms)
@@ -148,8 +149,8 @@ def quintic(x, d1, d2):
     u = (float(x) - d1) / w
     if u <= 0.0 or u >= 1.0:
         return (1.0 if u <= 0.0 else 0.0), 0.0, 0.0
-    s = 1.0 - u ** 3 * (10.0 - 15.0 * u + 6.0 * u * u)
-    ds = -30.0 * u * u * (1.0 - u) ** 2 / w
+    rise, drise = quintic_step(u)
+    s, ds = 1.0 - rise, -drise / w
     d2s = -60.0 * u * (1.0 - u) * (1.0 - 2.0 * u) / (w * w)
     return s, ds, d2s
 

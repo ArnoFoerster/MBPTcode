@@ -622,6 +622,14 @@ def add_loop_options(ap):
                          'its charges on: relaxed dOmega/dh (the default) or the '
                          'unrelaxed amplitude density, for energy-only stages '
                          '(vert) alone; a walk\'s or force\'s loop refuses it')
+    ap.add_argument('--loop-qp-branch', default=None,
+                    choices=('refit', 'carried'),
+                    help='the quasiparticle roots of a chain an excited '
+                         'state\'s solvation loop rebuilds at the same nuclei: '
+                         'picked again by the largest pole strength (refit, '
+                         'the default) or following the roots the chain '
+                         'before kept (carried), for energy-only stages (vert) '
+                         'alone; a walk\'s or force\'s loop refuses it')
     ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
                     help='a vertical\'s equilibrium loop in a solvent from '
                          'S0\'s charges and the other spin\'s equilibrium '
@@ -720,8 +728,8 @@ def loop_numerics_of(args):
     --loop-starts single), else nothing:
     another scheme runs no loop, and a tolerance given to it is refused."""
     given = [o for o in ('loop_tol_q', 'loop_tol_energy', 'loop_tolerance',
-                         'loop_starts', 'loop_density')
-             if getattr(args, o) is not None]
+                         'loop_starts', 'loop_density', 'loop_qp_branch')
+             if getattr(args, o, None) is not None]
     if args.solvent_scheme not in SCHEME_B:
         if given:
             raise SystemExit(', '.join('--' + o.replace('_', '-')
@@ -738,7 +746,8 @@ def loop_numerics_of(args):
                                 if args.loop_tolerance == 'gradient-tied'
                                 else None),
         'loop_multi_start': getattr(args, 'loop_starts', None) != 'single',
-        'loop_density': getattr(args, 'loop_density', None) or 'relaxed'}}
+        'loop_density': getattr(args, 'loop_density', None) or 'relaxed',
+        'loop_qp_branch': getattr(args, 'loop_qp_branch', None) or 'refit'}}
 
 
 def scf_conv_tol_of(args):

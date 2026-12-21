@@ -471,17 +471,18 @@ def lagrangian(t, w, f, B, no, energy_weight=1.0):
     return energy_weight * fw.energy() + _dot(w, fw.residual())
 
 
-def reverse(t, w, f, B, no, energy_weight=1.0):
+def reverse(t, w, f, B, no, energy_weight=1.0, forward=None):
     """(dS/dt (Amplitudes, every stored element), dS/df (n, n; a pair for a pair f), dS/dB (naux, n, n)) of
     S = energy_weight E_c + w . Omega at fixed w. Real or complex alike, no conjugation; dS/dt is not projected
-    (Amplitudes.project restricts it to the stored manifold)."""
+    (Amplitudes.project restricts it to the stored manifold). forward(t, f, B): the Forward the tape records
+    (default this module's, on `no` occupied orbitals; the multilevel oracle passes its own)."""
     tape = tp.Tape()
     tl = [tape.leaf(x) for x in t.blocks()]
     tv = Amplitudes.from_list(tl)
     pair = isinstance(f, (tuple, list))
     fl = [tape.leaf(x) for x in f] if pair else [tape.leaf(f)]
     Bl = tape.leaf(B)
-    fw = Forward(tv, tuple(fl) if pair else fl[0], Bl, no)
+    fw = (forward or (lambda t_, f_, B_: Forward(t_, f_, B_, no)))(tv, tuple(fl) if pair else fl[0], Bl)
     terms = [_dot(w, fw.residual())]
     if energy_weight != 0.0:
         terms.append(scale(fw.energy(), energy_weight))

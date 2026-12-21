@@ -60,7 +60,7 @@ class CC3Reference:
         self.numerics = required_numerics(numerics, 'CC3Reference')
         self.mol, self.mf, self.nf, self.auxbasis = mol, mf, int(frozen), auxbasis
         self.ri = dcf.RIFactors(mol, mf, auxbasis, self.numerics)
-        self.b = np.ascontiguousarray(self.ri.B[self.nf:, self.nf:, :].transpose(2, 0, 1))
+        self.b = self.ri.active(self.nf)
         self.eps = np.asarray(mf.mo_energy, float)[self.nf:]
         self.f = np.diag(self.eps)
         self.no = mol.nelectron // 2 - self.nf

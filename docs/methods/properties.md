@@ -30,7 +30,12 @@ with the next pass. A
 property takes any surface that provides the ingredients it reads
 ([Gradients](gradients.md)). An excited-state walk starts from a tiny fixed
 random displacement of the input geometry, so a symmetric start can still reach
-a minimum of lower symmetry. `vibronic` gives normal modes and Huang-Rhys
+a minimum of lower symmetry. A walk whose state drops below the closed-shell
+ground state it stands on ends there for a singlet (the single-reference ground
+state is no longer the lowest, and the record names the geometry); a triplet
+walk goes on to its minimum, since a triplet below the closed-shell state is
+the molecule's physics (a carbene), and flags it
+([Warnings](../warnings.md)). `vibronic` gives normal modes and Huang-Rhys
 factors by two independent routes; `conformers` the Boltzmann-weighted average
 over torsional minima a soft emitter has (chiral minima counted twice), with
 the ring puckers and nitrogen inversions of `ring_conformers` as extra starts,

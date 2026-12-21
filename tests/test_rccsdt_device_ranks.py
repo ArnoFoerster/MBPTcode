@@ -34,6 +34,8 @@ from src.Base.numerics.numerics import CCSDTNumerics, Numerics  # noqa: E402
 from src.SingleReference.CC.ccsdt.eom.eom import EOMCC  # noqa: E402
 from src.SingleReference.CC.ccsdt.eom.ip_ea_restricted import RestrictedEOMSector  # noqa: E402
 
+pytestmark = pytest.mark.skipif(bool(rd.MISSING_ROUTINES), reason='pyscf lacks rccsdt routines of the device route')
+
 SYSTEMS = {
     'h2o_sto3g': dict(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='sto-3g'),
     'h2o_631g': dict(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='6-31g'),

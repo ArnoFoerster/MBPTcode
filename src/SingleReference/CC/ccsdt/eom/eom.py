@@ -47,7 +47,7 @@ from src.SingleReference.CC.ccsdt.eom.ip_ea_restricted import (RestrictedEOMSect
                                    spin_blocks_from_spinorbital)
 from src.Base.numerics.constants import (EOM_IMAG_TOL, EOM_PAIR_CLUSTER_TOL, EOM_PAIR_MATCH_TOL, EOM_PAIR_RANK_TOL,
                                          EOM_ZERO_NORM, PRECONDITIONER_SHIFT)
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import NumericsMismatch, differing_fields, numerics_or_default
 
 _SIGMA_MODULE = {'ip': ip_sigma, 'ea': ea_sigma, 'ee': ee_sigma}
 _RANKS = (1, 2, 3)
@@ -458,8 +458,17 @@ class EOMCC:
         and 'ee' use the spin-orbital realization.
 
         The Davidson converges the eigenvalues to Numerics.ccsdt.eom_tol (Ha) within eom_max_cycle
-        iterations on eom_max_space vectors, of `numerics` (None: the object's)."""
-        c = (self.numerics if numerics is None else numerics).ccsdt
+        iterations on eom_max_space vectors, of the object's Numerics (the one it was constructed
+        with). `numerics` is that same object or None: a different one is refused
+        (`NumericsMismatch`, a ValueError naming the fields), since the restricted sectors are
+        built once on the construction Numerics and would silently keep its settings."""
+        if numerics is not None and numerics.identity() != self.numerics.identity():
+            raise NumericsMismatch(
+                f'EOMCC.kernel(numerics=...) differs from the Numerics this EOMCC was constructed '
+                f'with ({", ".join(differing_fields(numerics, self.numerics))}); construct '
+                f'EOMCC(..., numerics=...) with it instead: a sector is built once, on the '
+                f'construction Numerics')
+        c = self.numerics.ccsdt
         tol, max_cycle, max_space = c.eom_tol, c.eom_max_cycle, c.eom_max_space
         davidson = dict(tol=tol, max_cycle=max_cycle, max_space=max_space, verbose=verbose)
         restricted = sector in self._restricted_sectors and not left

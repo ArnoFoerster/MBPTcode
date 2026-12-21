@@ -98,6 +98,7 @@ import numpy as np
 
 from src.Base.numerics.constants import EE_GW_LAPLACE_TARGET, EE_RI_TILE_GB
 from src.Base.numerics.numerics import required_numerics
+from src.Base.utils.device import free_bytes
 from src.Base.utils.grids.grids import minimax_time_grid
 from src.Base.utils.parallel.mpi_grid import (allgather_ranges, ordered_chain_sum,
                                              ordered_sum)
@@ -645,9 +646,7 @@ class _DoublesDBSE2GPU:
                              'mode node and the fallback mode tile')
         self.need = need
         if hasattr(xp, 'cuda'):
-            free = (xp.cuda.Device().mem_info[0]
-                    + xp.get_default_memory_pool().free_bytes())
-            device_memory_check(need, free, ' and '.join(parts))
+            device_memory_check(need, free_bytes(xp), ' and '.join(parts))
         self.eo, self.ev = xp.asarray(op.f.eo), xp.asarray(op.f.ev)
         if has71:
             self.L2 = xp.asarray(op.L2)

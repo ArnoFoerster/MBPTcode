@@ -4,8 +4,9 @@
 
 - [Installation](installation.md) — dependencies, required and optional
 - [Quick start](getting-started.md) — a first ADC(3) run
-- [Threads and MPI](parallel.md) — thread settings, the distributed ELPA
-  eigensolve, and the routes that divide their work over MPI ranks
+- [Threads, MPI and GPUs](parallel.md) — thread settings, the distributed ELPA
+  eigensolve, the routes that divide their work over MPI ranks, the device of a
+  run, and the memory a SLURM job hands the code
 - [Basis sets from CP2K](basis-sets.md) — the aug-MOLOPT families and their RI
   tiers
 - [Warnings, flags and refusals](warnings.md) — what the code does when a
@@ -18,7 +19,7 @@
 ## Methods
 
 - [ADC](methods/adc.md) — Dyson IP/EA-ADC(2) to ADC(5) and excitation-energy
-  ADC(2)/ADC(3)
+  ADC(2)/ADC(3), ADC(2) also on a GPU
 - [GW and linear response](methods/gw.md) — G0W0, evGW and qsGW on three routes
   from O(N⁶) to O(N³), Casida/RPA, RPA correlation energies, static screening
 - [BSE](methods/bse.md) — the Davidson Bethe-Salpeter equation on ISDF or
@@ -38,8 +39,9 @@
   photophysics command lines
 - [Density matrices](methods/density-matrices.md) — MPn, GW and CC correlated
   1-RDMs
-- [Coupled cluster](methods/coupled-cluster.md) — CCSDT and EOM-CCSDT, and
-  CCSDT/CCSDTQ as a solver for large active spaces
+- [Coupled cluster](methods/coupled-cluster.md) — density-fitted CC2, EOM-CCSD,
+  CCSDR(3), CC3 and multilevel CC3 excitation energies (CPU or GPU), CCSDT and
+  EOM-CCSDT, and CCSDT/CCSDTQ as a solver for large active spaces
 - [Downfolding](methods/downfolding.md) — static effective Hamiltonians of an
   active space from HF (CASCI) and RPA (bare, cRPA, cRPA_ph, mRPA) low-level
   methods on the casida, imaginary-frequency and space-time routes, optionally

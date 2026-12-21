@@ -1,6 +1,7 @@
 """GMRES for the linear systems of the solvers here: right-preconditioned by a diagonal, the Krylov vectors in host
 memory or, past the host budget, in Rows mapped to a file. `gmres` runs one cycle (the CC3 ground state's quasi-Newton
-step), `restarted_gmres` restarts it on the residual to an absolute tolerance (the CC2 multipliers)."""
+step), `restarted_gmres` restarts it on the residual to an absolute tolerance (the CC2 multipliers). A Krylov solve whose
+operator is a collective over the ranks is `Base.utils.linear_algebra.krylov` (rank 0 iterates, the others serve)."""
 import numpy as np
 
 from src.Base.numerics.constants import EE_CC3_SOLVER_HOST_GB

@@ -100,6 +100,7 @@ IDENTITY_AT_DEFAULT_OMITTED = (('isdf', 'test_set'), ('isdf', 'pivot_points'),
                                ('solvent', 'loop_multi_start'),
                                ('solvent', 'loop_start_spread'),
                                ('solvent', 'loop_density'),
+                               ('solvent', 'loop_qp_branch'),
                                ('scf', 'test_set'), ('scf', 'pivot_points'),
                                ('qp', 'offdiagonal'), ('qp', 'offdiagonal_eta'),
                                ('qp', 'beyond_reach'),
@@ -186,14 +187,16 @@ def numerics_sections_as_read(record, sections):
 #: apart); an scf section's own fit (test_set, pivot_points): undeclared;
 #: vert_derivatives: the vertical stage withholds R0's derivatives (a vert
 #: record from before the policy holds them, which no rate reads);
-#: loop_density: the scheme-B loop's relaxed density (SolventNumerics).
+#: loop_density: the scheme-B loop's relaxed density (SolventNumerics);
+#: loop_qp_branch: a rebuilt loop chain's roots by weight (SolventNumerics).
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
                       'pivot_points_per_atom': None,
                       'ground_state': None, 't1_start': 's1',
                       'realization': 'isdf', 'hold_point_group': False,
                       't1_far_start': None, 'vert_derivatives': False,
-                      'loop_density': 'relaxed', 'singlet_transition': None,
+                      'loop_density': 'relaxed', 'loop_qp_branch': 'refit',
+                      'singlet_transition': None,
                       'restart_from': None}
 
 

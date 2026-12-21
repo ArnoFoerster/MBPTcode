@@ -141,7 +141,7 @@ from src.photophysics.rate_models import aligned_minima
 from src.properties.curvilinear import huang_rhys_curvilinear
 from src.photophysics.minimum import (SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY, GroundModes,
                                       StateMinimum, withheld_at_r0)
-from src.photophysics.store import StoreRefused, commit as store_commit
+from src.photophysics.store import commit as store_commit
 from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.record_io import record_hash
 from src.photophysics.records import StageRefused, log
@@ -524,19 +524,13 @@ class MethodRun:
                 continue
             held, seed = None, None
             for n in (stage, f'{stage}_walked'):
-                if not self.store.has(n):
+                found = (walk_policy.saddle_check_held(self.store, n, self.stamp(n))
+                         if self.store.has(n) else None)
+                if found is None:
                     continue
-                stamp = self.stamp(n)
-                was = self.store.held(n)['stamp'].get('saddle_check')
-                if was is None or was == stamp['saddle_check']:
-                    continue
-                try:
-                    record = self.store.read(n, dict(stamp, saddle_check=was))
-                except StoreRefused:
-                    continue
-                held = was
+                held, record = found
                 if n == f'{stage}_walked':
-                    seed = dict(record, saddle_check=was)
+                    seed = dict(record, saddle_check=held)
             if held is None:
                 continue
             take_up = stage == 's1' and seed is not None and self.medium is None
@@ -545,8 +539,7 @@ class MethodRun:
                          f'{s}_{k}' for s in BUILT_ON[stage]
                          for k in ('walked', 'trajectory', 'forces'))
                      or (not take_up and n.split('.')[0] == f'{stage}_progress')]
-            under = (f'saddle_check/{stage}-'
-                     f'{time.strftime("%Y%m%dT%H%M%S", time.gmtime())}')
+            under = walk_policy.set_aside_under(stage, 'saddle_check')
             out[stage] = self.store.set_aside(names, under)
             if take_up:
                 self.__dict__.setdefault('_rechecked', {})[stage] = seed

@@ -119,22 +119,7 @@ def triples_source(t, f, B, no, spaces):
 
 
 def reverse(t, w, f, B, no, spaces, energy_weight=1.0):
-    """(dS/dt, dS/df, dS/dB) of S = energy_weight E_c + w . Omega at fixed w, as cc3.lagrangian_oracle.reverse; dS/dt
-    is zero on triples outside the triples space."""
-    tape = tp.Tape()
-    tl = [tape.leaf(x) for x in t.blocks()]
-    tv = c3.Amplitudes.from_list(tl)
-    pair = isinstance(f, (tuple, list))
-    fl = [tape.leaf(x) for x in f] if pair else [tape.leaf(f)]
-    Bl = tape.leaf(B)
-    fw = Forward(tv, tuple(fl) if pair else fl[0], Bl, no, spaces)
-    r = fw.residual()
-    terms = [contract('ai,ai->', w.t1, r.t1), contract('abij,abij->', w.t2, r.t2)]
-    terms += [contract('abcijk,abcijk->', w.t3[k], r.t3[k]) for k in c3.TRIPLES]
-    if energy_weight != 0.0:
-        terms.append(scale(fw.energy(), energy_weight))
-    grads = tape.gradients(add(*terms), tl + fl + [Bl])
-    nt = len(tl)
-    dt = c3.Amplitudes.from_list(grads[:nt])
-    df = tuple(grads[nt:nt + 2]) if pair else grads[nt]
-    return dt, df, grads[-1]
+    """(dS/dt, dS/df, dS/dB) of S = energy_weight E_c + w . Omega at fixed w: cc3.lagrangian_oracle.reverse on this
+    module's Forward; dS/dt is zero on triples outside the triples space."""
+    return c3.reverse(t, w, f, B, no, energy_weight,
+                      forward=lambda t_, f_, B_: Forward(t_, f_, B_, no, spaces))

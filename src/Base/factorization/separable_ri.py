@@ -2384,7 +2384,8 @@ def unrepresented_remedy(solvent):
 
 def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
                                   tol=ISDF_ORBITAL_RESIDUAL_TOL, fitted=None,
-                                  nocc=None, comm=None, environment=None):
+                                  nocc=None, comm=None, environment=None,
+                                  solvent=None):
     """Refuse orbitals whose densities the separable-RI factors miss by more
     than `tol` (relative, `orbital_density_residual`); returns the residuals
     (relative, absolute) when every orbital passes.
@@ -2400,7 +2401,10 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
     The refusal (`UnrepresentedOrbitals`) names the refused orbitals, worst
     first (occupied or virtual where `nocc` is given), with each one's
     residual and coefficient norm. fitted, comm, environment:
-    `orbital_density_residual`'s.
+    `orbital_density_residual`'s. solvent: whether the run screens, which
+    picks the remedy the refusal names (`unrepresented_remedy`); None reads
+    it from `environment` (gas where there is none). A metric root says
+    nothing about it: the bare root of a gas-phase run is a root too.
     """
     rel, absolute = orbital_density_residual(mol, auxmol, mo_coeff, X_ao, D,
                                              root, fitted=fitted, comm=comm,
@@ -2422,8 +2426,9 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
                           for p in bad[:ISDF_REFUSED_ORBITALS_NAMED])
         more = ('' if bad.size <= ISDF_REFUSED_ORBITALS_NAMED else
                 f' and {bad.size - ISDF_REFUSED_ORBITALS_NAMED} more')
-        dressed = root is not None or (
-            environment is not None and getattr(environment, 'screens', True))
+        dressed = (bool(solvent) if solvent is not None else
+                   environment is not None
+                   and getattr(environment, 'screens', True))
         raise UnrepresentedOrbitals(
             f'the separable-RI factors do not represent {bad.size} of '
             f'{rel.size} orbital densities (relative Coulomb residual above '
@@ -2441,7 +2446,7 @@ def refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, X_ao, D, root=None,
 
 def refuse_unrepresented_factors(mol, auxmol, mo_coeff, x_mo, d, root=None,
                                  tol=ISDF_ORBITAL_RESIDUAL_TOL, nocc=None,
-                                 comm=None, environment=None):
+                                 comm=None, environment=None, solvent=None):
     """`refuse_unrepresented_orbitals` on the factors as a chain or a front
     end holds them: X_mo = X_ao C of `mo_coeff` and D in the gauge of the
     metric root `root` (bare when None), whole (replicated over `comm`), or
@@ -2451,7 +2456,7 @@ def refuse_unrepresented_factors(mol, auxmol, mo_coeff, x_mo, d, root=None,
     the RI densities is divided over `comm` (the factors' own where they are
     rows); the verdict is rank 0's on every rank. environment: in place of
     root, as `orbital_density_residual` takes it (the dressed root formed on
-    rank 0 alone).
+    rank 0 alone). solvent: `refuse_unrepresented_orbitals`'.
     """
     rows = is_sliced(x_mo)
     if rows:
@@ -2470,7 +2475,8 @@ def refuse_unrepresented_factors(mol, auxmol, mo_coeff, x_mo, d, root=None,
     return refuse_unrepresented_orbitals(mol, auxmol, mo_coeff, None, None,
                                          root=root, tol=tol, fitted=fitted,
                                          nocc=nocc, comm=comm,
-                                         environment=environment)
+                                         environment=environment,
+                                         solvent=solvent)
 
 
 def fit_error_coulomb(mol, auxmol, coords, M=None, numerics=None):

@@ -77,6 +77,7 @@ from pyscf.lib import logger
 from src.Base.factorization.test_sets import is_ao_products, replicated_fit
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.orbital_spaces import occupied_count
+from src.Base.environment_seam import environment_of
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB, ISDF_HEAVY_Z,
                                          ISDF_HEAVY_TABULATED_FIX_PER_ATOM,
@@ -956,7 +957,8 @@ def separable_factors_from_jk(mf):
            with_df.coords)
     refuse_unrepresented_factors(
         mf.mol, aux, np.asarray(mf.mo_coeff, float), out[0],
-        out[1], root=root, nocc=occupied_count(mf))
+        out[1], root=root, nocc=occupied_count(mf),
+        solvent=getattr(environment_of(mf), 'screens', True))
     return out
 
 

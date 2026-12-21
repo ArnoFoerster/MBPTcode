@@ -29,6 +29,7 @@ from src.Base.numerics.constants import (CC2_TILE_ELEMENTS, EE_CC3_CC2_DEVICE_FR
                                          EE_CC3_DEVICE_DOUBLES_FRACTION,
                                          EE_CC3_HOST_DOUBLES_CACHE_FRACTION, EE_CC3_T3_DEVICE_CACHE_FRACTION,
                                          EE_CC3_T3_FREE_FRACTION)
+from src.Base.utils.device import free_bytes  # the one free-memory reading; its importers read it here
 from src.SingleReference.CC.dfbase.hamiltonian import DFHamiltonian
 
 try:
@@ -111,14 +112,16 @@ def on_device(obj, xp, memo=None, keep_doubles=False):
 
 
 def to_host(x):
-    """A device array as a numpy array; anything else unchanged (a numpy array is returned as is)."""
+    """A device array as a numpy array; anything else unchanged (a numpy array is returned as is). Keyed to this
+    module's `cp`, which the CC tests replace by a strict stand-in; `src.Base.utils.device.to_host` is the general
+    one."""
     if cp is not None and isinstance(x, cp.ndarray):
         return cp.asnumpy(x)
     return x
 
 
 def module_of(x):
-    """The array module of x: cupy for a device array, else numpy."""
+    """The array module of x: cupy for a device array, else numpy (keyed to this module's `cp`, as `to_host`)."""
     if cp is not None and isinstance(x, cp.ndarray):
         return cp
     return np
@@ -265,13 +268,6 @@ def host_doubles(device_doubles, no, nv, xp, count=EE_CC3_DEVICE_DOUBLES_COUNT):
 def device_bytes(xp):
     """The total memory of the current device, in bytes."""
     return xp.cuda.Device().mem_info[1]
-
-
-def free_bytes(xp):
-    """The memory the current device can still give, in bytes: its free memory plus the blocks CuPy's memory pool
-    holds unused."""
-    pool = getattr(xp, 'get_default_memory_pool', None)
-    return xp.cuda.Device().mem_info[0] + (pool().free_bytes() if pool is not None else 0)
 
 
 class SliceCache:

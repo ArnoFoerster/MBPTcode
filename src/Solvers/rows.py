@@ -3,7 +3,8 @@ when the subspace would pass the host budget (host_budget_gb: what the job has f
 the temporary directory mapped into memory (the operating system keeps the pages it has room for; aug-cc-pVDZ CC3
 roots at o ~ 50-56 hold ~2 GB per packed vector). The values, and the operations on them, are the same either way.
 DeviceRows holds such a stack in the memory of a CUDA device. Users: the folded Davidson, GMRES and DIIS of this
-package (the EE-CC3 roots and ground states)."""
+package (the EE-CC3 roots and ground states). SlabRows is the distributed Davidson's subspace: one preallocated slab
+per kind of this rank's rows, on the host or in the collectives' array module, rotated in place on a thick restart."""
 import os
 import tempfile
 
@@ -171,3 +172,24 @@ class DeviceRows:
             out.append(self.xp.asnumpy(self.data[k]))
         self.data, self.n = None, 0
         return out
+
+
+class SlabRows:
+    """The stored subspace of the distributed Davidson: V (max_space x m) and one W per order, preallocated and
+    rotated in place on a thick restart, in module `am` (numpy for 'host', the collectives' module xp for
+    'device')."""
+
+    def __init__(self, store, xp, max_space, m):
+        if store not in ('device', 'host'):
+            raise ValueError(f"store must be 'device' or 'host', not {store!r}")
+        self.store = store
+        self.am = np if store == 'host' else xp
+        self.max_space, self.m = max_space, m
+        self.V = self.am.zeros((max_space, m))
+        self.W = None
+
+    def ensure_orders(self, n):
+        if self.W is None:
+            self.W = [self.am.zeros((self.max_space, self.m)) for _ in range(n)]
+        elif len(self.W) != n:
+            raise ValueError(f'the matvec returned {n} orders after {len(self.W)}')

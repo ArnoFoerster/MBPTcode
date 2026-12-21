@@ -746,16 +746,6 @@ class FrozenFactorization:
         pivots."""
         return PIVOT_ORBIT_GROUP if self.body.linear else None
 
-    def pivot_line(self):
-        """The mode, the threshold, the count and the orbit group, as a run
-        header names them."""
-        threshold = ('' if self.pivot_threshold is None
-                     else f' {self.pivot_threshold:g}')
-        group = self.pivot_orbits()
-        closed = '' if group is None else f', closed under {group} orbits'
-        return (f'ISDF pivots: {self.pivot_mode()}{threshold}, {self.M} '
-                f'points{closed}')
-
     def resolved_per_atom(self):
         """The per-atom count of the default rule this factorization holds:
         its own, else the constant's."""

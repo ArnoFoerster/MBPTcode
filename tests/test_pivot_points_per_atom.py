@@ -251,12 +251,13 @@ def _numerics(**isdf):
 
 
 def test_a_record_written_before_the_field_resumes_at_the_default_and_is_refused_at_200():
-    """tests/main_3b12dd30_factorization_record.json is the record main
-    wrote for water/cc-pVDZ on G1 (1200 points, 400 a atom) before the field
-    existed: it holds no per-atom count and means the constant's. (A store
+    """tests/data/factorization_record_before_per_atom_count/water_g1.json is
+    the record the code wrote for water/cc-pVDZ on G1 (1200 points, 400 a
+    atom) before the field existed: it holds no per-atom count and means the constant's. (A store
     written before the rule entered the identity is refused by the rule
     whatever count is asked, so no older record needs a path of its own.)"""
-    path = os.path.join(os.path.dirname(__file__), 'main_3b12dd30_factorization_record.json')
+    path = os.path.join(os.path.dirname(__file__), 'data', 'factorization_record_before_per_atom_count',
+                        'water_g1.json')
     with open(path) as f:
         record = {k: _decoded(v) for k, v in json.load(f).items()}
     assert 'pivot_points_per_atom' not in record

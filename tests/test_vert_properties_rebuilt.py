@@ -254,7 +254,10 @@ def vertical_run(store):
         manifold=lambda *keys, chain=None: Manifold(chain),
         s_key=('singlet', 0), t_key=('triplet', 0), couplings=(),
         write=store.__setitem__, read=store.__getitem__,
-        store=SimpleNamespace(has=lambda name: name in store))
+        store=SimpleNamespace(has=lambda name: name in store),
+        # no loop checkpoints: the loops run as on a stage without them
+        loop_checkpoints=lambda prefix: None,
+        drop_loop_checkpoints=lambda prefix: None)
 
 
 @pytest.fixture

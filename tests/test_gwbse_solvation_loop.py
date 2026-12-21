@@ -113,6 +113,7 @@ from tests.adc_common import (FD_STEP_DENSITY, FD_STEP_SOLVATION, Stop, central,
                               stop_after)
 from tests.isdf_test_grid import g1
 from tests.pins import RECORDING_BLAS, assert_same, blas_identity
+from tests.threads_helper import one_blas_thread
 
 ATOMS = [('O', (0.02, -0.01, 0.1173)), ('H', (0.0, 0.7672, -0.4592)),
          ('H', (0.01, -0.7472, -0.4792))]
@@ -618,9 +619,31 @@ def _on_rank(comm, scheme='D'):
             sl.force(state, field, r))
 
 
+#: {scheme: (Ha, Ha/Bohr)}: what every energy and force bar of the rank test
+#: is at least under a BLAS other than the recording one, about four times the
+#: largest gap measured on OpenBLAS at one thread (serial, two and three
+#: ranks). There the serial and chunked sums put the orbital energy range of
+#: the minimax grid 1e-14 apart, and the grid's unregularized cosine-transform
+#: fit moves its weights by 2e-7 along a direction that keeps the fit error.
+#: D carries that at round-off (energies within 6e-14, forces 2.3e-10). A_sw
+#: refits its SOP poles from it, and the fit can change a pole set (an
+#: orbital of 10 poles serial has 11 on three ranks): serial against two ranks
+#: 1.34e-8 Ha and 8.4e-8 Ha/Bohr, two against three 8.0e-11 and 3.8e-10.
+RANK_COUNT_OFF_RECORDING = {'D': (1e-9, 1e-9), 'A_sw': (5e-8, 4e-7)}
+
+
+def rank_count_bar(tight, scheme, quantity):
+    """`tight`, measured on the recording workstation, under `RECORDING_BLAS`;
+    under any other BLAS at least the scheme's RANK_COUNT_OFF_RECORDING for
+    `quantity` ('energy' or 'force')."""
+    if RECORDING_BLAS == blas_identity():
+        return tight
+    return max(tight, RANK_COUNT_OFF_RECORDING[scheme][quantity == 'force'])
+
+
 #: Ha/Bohr: the force of S1 on two ranks against three where both stop the
 #: loop on the same cycle (each rank count sums the distributed SCF's partials
-#: in its own pieces)
+#: in its own pieces), on the recording BLAS (`rank_count_bar`)
 RANK_COUNT_FORCE = 1e-12
 
 #: Ha: the energy of S1 on two ranks against three on the same cycle. Bitwise
@@ -642,12 +665,24 @@ def test_ranks_reproduce_one_rank(mol, scheme):
     never further; one rank's serial kernels sum in one piece where the ranks
     sum in chunks, so the distributed answer is held to 1e-10 against serial,
     the cycle count to one (measured 19 vs 18: the round-off of the chunked
-    sums tips the last cycle at tol_energy 1e-12)."""
-    field0, state0 = setup(mol, 'singlet', num=rank_numerics(mol, scheme))
-    serial = loop(state0, field0)
-    assert serial.converged
-    f_serial = sl.force(state0, field0, serial)
-    runs = {size: run_simulated(_on_rank, size, scheme) for size in (2, 3)}
+    sums tips the last cycle at tol_energy 1e-12). Those are the recording
+    workstation's bars; under another BLAS each is at least the scheme's
+    RANK_COUNT_OFF_RECORDING.
+
+    The serial run and the simulated ranks run at one BLAS thread
+    (`one_blas_thread`). The simulated ranks are threads of one process: a
+    BLAS pool shared by rank threads that call it at once does not hold one
+    thread count, and the SOP pole placement of A_sw moves with it (on
+    OpenBLAS at two threads the S1 excitation energy at fixed charges moved by
+    up to 7.9e-9 Ha between serial, two and three ranks, while the reference
+    energy agreed to 6e-14). A real MPI rank is a main thread, where
+    `blas_single_threaded` places the poles at one thread as serial does."""
+    with one_blas_thread():
+        field0, state0 = setup(mol, 'singlet', num=rank_numerics(mol, scheme))
+        serial = loop(state0, field0)
+        assert serial.converged
+        f_serial = sl.force(state0, field0, serial)
+        runs = {size: run_simulated(_on_rank, size, scheme) for size in (2, 3)}
     for size, out in runs.items():
         for rank in out[1:]:
             assert rank[0] == out[0][0] and rank[3] == out[0][3]
@@ -662,18 +697,21 @@ def test_ranks_reproduce_one_rank(mol, scheme):
     cycles = abs(two[3] - three[3])
     assert cycles <= 1, (two[3], three[3])
     force = np.abs(two[4] - three[4]).max()
+    gap = abs(two[0] - three[0])
     if cycles == 0:
-        assert abs(two[0] - three[0]) < RANK_COUNT_ENERGY
-        assert force < RANK_COUNT_FORCE, force
+        assert gap < rank_count_bar(RANK_COUNT_ENERGY, scheme, 'energy'), gap
+        assert force < rank_count_bar(RANK_COUNT_FORCE, scheme, 'force'), force
     else:
-        assert abs(two[0] - three[0]) < 1e-10
-        assert force < RANK_COUNT_FORCE_CYCLE, force
-    assert abs(two[0] - serial.energy) < 1e-10
+        assert gap < rank_count_bar(1e-10, scheme, 'energy'), gap
+        assert force < rank_count_bar(RANK_COUNT_FORCE_CYCLE, scheme, 'force'), force
+    gap = abs(two[0] - serial.energy)
+    assert gap < rank_count_bar(1e-10, scheme, 'energy'), gap
     # both loops start from the same charges (S0's, bitwise equal) and stop
     # within loop_tol_q = 1e-10 of the fixed point, at charges that differ
     # by up to 3e-11 between chunked and serial sums; the force follows the
     # charges, by 1e-11 to 1.7e-10 depending on the BLAS
-    assert np.abs(two[4] - f_serial).max() < 5e-10
+    gap = np.abs(two[4] - f_serial).max()
+    assert gap < rank_count_bar(5e-10, scheme, 'force'), gap
     # the chunked sums' round-off can tip the last cycle at tol_energy 1e-12
     assert abs(two[3] - len(serial.history)) <= 1
 

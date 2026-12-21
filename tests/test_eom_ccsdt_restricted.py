@@ -44,13 +44,23 @@ ROOT_BAR = 1e-8
 # restricted vs spin-orbital CCSDT ground state, both converged to 1e-11: E_CC and spectra, Ha
 GROUND_BAR = 1e-9
 _CACHE = {}
+_MEAN_FIELD = {}
 
 
 def eomcc(name):
     if name not in _CACHE:
         mf = scf.RHF(gto.M(verbose=0, **SYSTEMS[name])).run(conv_tol=1e-12)
         _CACHE[name] = EOMCC(mf, level='ccsdt', numerics=TIGHT_GROUND)
+        _MEAN_FIELD[name] = mf
     return _CACHE[name]
+
+
+def eomcc_on(name, numerics):
+    """An EOMCC of `name` on the cached one's amplitudes, constructed with
+    `numerics` (an EOMCC keeps the Numerics it was constructed with)."""
+    eom = eomcc(name)
+    return EOMCC(_MEAN_FIELD[name], level='ccsdt', t_amps=(eom.t1, eom.t2, eom.t3),
+                 numerics=numerics)
 
 
 def spin_orbital_spectrum(eom, sector):
@@ -78,7 +88,7 @@ def check_kernel_and_principal(name, sector):
     eom = eomcc(name)
     solver = eom._restricted_sector(sector)
     w_r, _, _ = solver.dense_roots()
-    res = eom.kernel(sector, nroots=3, numerics=TIGHT_EOM)
+    res = eomcc_on(name, TIGHT_EOM).kernel(sector, nroots=3)
     d_low = float(np.max(np.abs(res.omega - w_r[:3])))
     # HOMO (IP, the last occupied orbital) or LUMO (EA, the first virtual)
     orbital = solver.ham.no - 1 if sector == 'ip' else 0
@@ -123,10 +133,9 @@ def test_spin_blocks(name):
 
 
 def check_caller_settings_reach_solver(monkeypatch):
-    """kernel's Numerics.ccsdt eom_tol, eom_max_cycle, eom_max_space and its verbose reach the restricted
+    """The construction Numerics.ccsdt eom_tol, eom_max_cycle, eom_max_space and kernel's verbose reach the restricted
     Davidson unchanged, for
     the lowest roots and for targets=."""
-    eom = eomcc('h2o_sto3g')
     seen = []
     real = eom_ccsdt_restricted.lib.davidson_nosym1
 
@@ -136,8 +145,9 @@ def check_caller_settings_reach_solver(monkeypatch):
     monkeypatch.setattr(eom_ccsdt_restricted.lib, 'davidson_nosym1', recording)
     caller = dict(tol=3.7e-11, max_cycle=91, max_space=37, verbose=0)
     num = Numerics().derive('the caller settings', ccsdt={'eom_tol': 3.7e-11, 'eom_max_cycle': 91, 'eom_max_space': 37})
-    eom.kernel('ip', nroots=2, verbose=0, numerics=num)
-    eom.kernel('ea', targets=[0], verbose=0, numerics=num)
+    eom = eomcc_on('h2o_sto3g', num)
+    eom.kernel('ip', nroots=2, verbose=0)
+    eom.kernel('ea', targets=[0], verbose=0)
     ok = len(seen) == 2 and all(d == caller for d in seen)
     print(f'caller settings at the Davidson: {seen}: {"OK" if ok else "FAIL"}')
     return ok
@@ -186,7 +196,7 @@ def check_targets(name, sector):
     solver = eom._restricted_sector(sector)
     n_space = solver.ham.no if sector == 'ip' else solver.ham.nv
     targets = [n_space - 1, 0] if sector == 'ip' else [0, 1]
-    res = eom.kernel(sector, targets=targets, numerics=TIGHT_EOM)
+    res = eomcc_on(name, TIGHT_EOM).kernel(sector, targets=targets)
     ref = [solver.principal(t)[1] for t in targets]
     d = float(np.max(np.abs(res.omega - ref)))
     refused = 0

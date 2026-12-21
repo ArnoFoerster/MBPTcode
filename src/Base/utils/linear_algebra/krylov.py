@@ -9,7 +9,9 @@ broadcasts each vector before applying it, the others apply the same vector
 with it, and rank 0's solution is replicated to every rank.
 `lgmres_root_driven` drives scipy's lgmres this way; `root_driven_solve`
 drives any solver on blocks of vectors, or a serial step with no operator
-whose stop or refusal must be rank 0's.
+whose stop or refusal must be rank 0's. The single-process GMRES of the
+coupled-cluster solvers, with its Krylov vectors in host or file-mapped
+rows, is `Solvers.gmres`.
 
 An operator whose round-off floor lies above the requested tolerance stalls
 lgmres there: each outer cycle restarts on a residual it cannot lower, and

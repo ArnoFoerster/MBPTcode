@@ -4611,3 +4611,17 @@ SD_DENSITY_TILE_BYTES = 2 ** 30
 # The CC2 Lagrangian of the forces, whole doubles ('dense', the reference) or singles only with the doubles
 # made per occupied tile ('folded'); Numerics.cc3.cc2_route
 CC2_ROUTES = ('dense', 'folded')
+# DistributedDavidson.follow flags a near tie ('distributed_davidson_follow_near_tie'): another real Ritz vector of the
+# final subspace whose squared overlap with the target (or guess) vector exceeds DIST_DAVIDSON_FOLLOW_TIE_RATIO times
+# that of the followed root, and whose squared cosine with the followed root is at most 1 - that ratio (a nearly
+# parallel Ritz vector is the same state). Then the target does not pin which root is followed, and the outcome can
+# change with differences of 1e-11 in the vectors (CH2O/STO-3G EE-EOM-CCSDT, third singlet: target weight 0.14).
+DIST_DAVIDSON_FOLLOW_TIE_RATIO = 0.5
+# How far two IP/EA-EOM-CCSDT runs of the same calls in one process may put a root energy or the ground-state energy
+# apart (Ha) above one thread; at one thread they agree bit for bit. pyscf's integral transform and threaded GEMM
+# (lib.ddot) add their partial sums in the order the threads finish, so the integrals already differ by a few 1e-15 and
+# every later stage inherits it; the solves themselves repeat bit for bit on one ground state. Measured on H2O/STO-3G
+# at 2 and 4 threads: ground-state energy 1e-14 to 6e-14, host roots 1e-15 to 7e-14, device roots 3e-15 to 2e-14,
+# except the device IP root of HOMO-1 at 1.6e-11 (2 threads) to 2.6e-11 (4 threads). 1e-10 with headroom; a defect
+# moves a root by whole mHa.
+EOM_ROOT_THREADED_SUM_TOL = 1e-10

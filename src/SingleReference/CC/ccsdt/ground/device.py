@@ -55,6 +55,7 @@ import types
 from math import comb
 
 import numpy as np
+import pyscf
 import pyscf.lib
 from pyscf.lib import logger
 from pyscf.cc import rccsdt
@@ -66,10 +67,35 @@ from src.Base.numerics.constants import (RCCSDT_DEVICE_DIIS_CHUNK, RCCSDT_DEVICE
 from src.Base.utils.parallel.collectives import to_host
 from src.Solvers.diis import DIIS
 
-# pyscf's own routines: the numpy path, and the reference of the kernel check
-ORIG = {k: getattr(rccsdt, k) for k in ('unpack_t3_tri2block_', 'unpack_t3_tri2single_pair_',
-                                        'unpack_t3_tri2block_pair_', 'accumulate_t3_block2tri_',
-                                        'accumulate_t3_single2tri_', 't3_spin_summation_inplace_')}
+# pyscf's own routines: the numpy path, and the reference of the kernel check. The route follows pyscf 2.13's
+# compute_r3_tri, which calls all six; pyscf 2.14 removed the single-pair two and rewrote compute_r3_tri around
+# them, so there the module still imports and the route refuses, naming them (`require_pyscf_routines`).
+PYSCF_ROUTINES = ('unpack_t3_tri2block_', 'unpack_t3_tri2single_pair_', 'unpack_t3_tri2block_pair_',
+                  'accumulate_t3_block2tri_', 'accumulate_t3_single2tri_', 't3_spin_summation_inplace_')
+ORIG = {k: getattr(rccsdt, k) for k in PYSCF_ROUTINES if hasattr(rccsdt, k)}
+#: The routines of PYSCF_ROUTINES this pyscf lacks (empty on the pyscf the route follows).
+MISSING_ROUTINES = tuple(k for k in PYSCF_ROUTINES if k not in ORIG)
+
+
+class PyscfRoutinesMissing(RuntimeError):
+    """The installed pyscf lacks routines of pyscf.cc.rccsdt that the device RCCSDT route calls."""
+
+
+def require_pyscf_routines(names=None):
+    """Refuse (`PyscfRoutinesMissing`) where this pyscf lacks any of `names` (None: every routine the route calls,
+    PYSCF_ROUTINES), naming them; the route follows pyscf 2.13's compute_r3_tri."""
+    missing = [k for k in (PYSCF_ROUTINES if names is None else names) if k not in ORIG]
+    if missing:
+        raise PyscfRoutinesMissing(
+            f'pyscf {pyscf.__version__} has no pyscf.cc.rccsdt.{", ".join(missing)}: the device RCCSDT route follows '
+            f'pyscf 2.13\'s compute_r3_tri, which calls them (pyscf 2.14 inlined them into a rewritten one); run it '
+            f'with pyscf 2.13')
+
+
+def _orig(name):
+    """pyscf's routine `name`, refused by name where this pyscf lacks it."""
+    require_pyscf_routines((name,))
+    return ORIG[name]
 
 # the array module of the active device_mode (process-wide, so one at a time)
 _ACTIVE = {'xp': np}
@@ -351,9 +377,9 @@ def _host_accumulate(name, t3, rows, *args):
     dropped)."""
     w = _host_whole(t3)
     if w.dtype == np.float64:
-        return ORIG[name](w, *args)
+        return _orig(name)(w, *args)
     w64 = w.astype(np.float64)
-    ORIG[name](w64, *args)
+    _orig(name)(w64, *args)
     w[rows] = w64[rows]
     return t3
 
@@ -368,7 +394,7 @@ def _block_rows(map_, i0, i1, j0, j1, k0, k1):
 # ---- pyscf's signatures --------------------------------------------------------------------------------------
 def unpack_t3_tri2block_(t3, t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, nvir, blk_i, blk_j, blk_k):
     if not _on_device():
-        return ORIG['unpack_t3_tri2block_'](_host_read(t3), t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, nvir,
+        return _orig('unpack_t3_tri2block_')(_host_read(t3), t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, nvir,
                                             blk_i, blk_j, blk_k)
     tab, slab = _pointer_table(t3)
     _contiguous(t3_blk, 'T3 block')
@@ -380,7 +406,7 @@ def unpack_t3_tri2block_(t3, t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, n
 
 def unpack_t3_tri2block_pair_(t3, t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, nvir, blk_i, blk_j, blk_k):
     if not _on_device():
-        return ORIG['unpack_t3_tri2block_pair_'](_host_read(t3), t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, nvir,
+        return _orig('unpack_t3_tri2block_pair_')(_host_read(t3), t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, nocc, nvir,
                                                  blk_i, blk_j, blk_k)
     tab, slab = _pointer_table(t3)
     _contiguous(t3_blk, 'T3 block')
@@ -392,7 +418,7 @@ def unpack_t3_tri2block_pair_(t3, t3_blk, map_, mask, i0, i1, j0, j1, k0, k1, no
 
 def unpack_t3_tri2single_pair_(t3, t3_blk, map_, mask, i0, j0, k0, nocc, nvir):
     if not _on_device():
-        return ORIG['unpack_t3_tri2single_pair_'](_host_read(t3), t3_blk, map_, mask, i0, j0, k0, nocc, nvir)
+        return _orig('unpack_t3_tri2single_pair_')(_host_read(t3), t3_blk, map_, mask, i0, j0, k0, nocc, nvir)
     tab, slab = _pointer_table(t3)
     _contiguous(t3_blk, 'T3 block')
     _launch('r_unpack_single_pair', nvir ** 3,
@@ -431,7 +457,7 @@ _PATTERNS = {'P3_full': (1., 1., 1., 1., 1.), 'P3_422': (2., -1., -1., 2., -1.),
 
 def t3_spin_summation_inplace_(A, nocc3, nvir, pattern, alpha=1.0, beta=0.0):
     if not _on_device():
-        return ORIG['t3_spin_summation_inplace_'](A, nocc3, nvir, pattern, alpha, beta)
+        return _orig('t3_spin_summation_inplace_')(A, nocc3, nvir, pattern, alpha, beta)
     _contiguous(A, 'spin-summed array')
     _launch('r_spin_sum', nocc3 * nvir ** 3, (A, _ll(nocc3), _ll(nvir), *map(np.float64, _PATTERNS[pattern]),
                                               np.float64(alpha), np.float64(beta)))
@@ -517,6 +543,7 @@ def _check_kernels(nocc=4, nvir=3, seed=11):
     with its source written out in python (`_spin_sum_reference`), because pyscf's C code may fuse or reassociate
     them. Run once per device, when its kernels are first compiled."""
     import cupy
+    require_pyscf_routines()
     rng = np.random.default_rng(seed)
     mycc = rccsdt.RCCSDT.__new__(rccsdt.RCCSDT)
     mycc.nocc, mycc.nmo = nocc, nocc + nvir
@@ -530,12 +557,12 @@ def _check_kernels(nocc=4, nvir=3, seed=11):
     shape = blk + (nvir,) * 3
     for name in ('unpack_t3_tri2block_', 'unpack_t3_tri2block_pair_'):
         ref = np.zeros(shape)
-        ORIG[name](t3h, ref, tri_map, tri_mask, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk)
+        _orig(name)(t3h, ref, tri_map, tri_mask, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk)
         out = cupy.zeros(shape)
         globals()[name](t3d, out, tri_map, tri_mask, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk)
         bad += [name] if not np.array_equal(out.get(), ref) else []
     ref = np.zeros((nvir,) * 3)
-    ORIG['unpack_t3_tri2single_pair_'](t3h, ref, tri_map, tri_mask, 1, 2, 3, nocc, nvir)
+    _orig('unpack_t3_tri2single_pair_')(t3h, ref, tri_map, tri_mask, 1, 2, 3, nocc, nvir)
     out = cupy.zeros((nvir,) * 3)
     unpack_t3_tri2single_pair_(t3d, out, tri_map, tri_mask, 1, 2, 3, nocc, nvir)
     bad += ['unpack_t3_tri2single_pair_'] if not np.array_equal(out.get(), ref) else []
@@ -543,10 +570,10 @@ def _check_kernels(nocc=4, nvir=3, seed=11):
     b1 = rng.standard_normal((nvir,) * 3)
 
     def block2tri(x, alpha, beta):
-        ORIG['accumulate_t3_block2tri_'](x, b, tri_map, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk, alpha, beta)
+        _orig('accumulate_t3_block2tri_')(x, b, tri_map, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk, alpha, beta)
 
     def single2tri(x, alpha, beta):
-        ORIG['accumulate_t3_single2tri_'](x, b1, tri_map, 0, 1, 3, nocc, nvir, alpha, beta)
+        _orig('accumulate_t3_single2tri_')(x, b1, tri_map, 0, 1, 3, nocc, nvir, alpha, beta)
     ref = _separate_steps(block2tri, t3h, 0.5, 0.7)
     out = t3d.copy()
     accumulate_t3_block2tri_(out, cupy.asarray(b), tri_map, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk, 0.5, 0.7)
@@ -569,12 +596,12 @@ def _check_kernels(nocc=4, nvir=3, seed=11):
         return out
     for name in ('unpack_t3_tri2block_', 'unpack_t3_tri2block_pair_'):
         ref = np.zeros(shape)
-        ORIG[name](t3s.astype(np.float64), ref, tri_map, tri_mask, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk)
+        _orig(name)(t3s.astype(np.float64), ref, tri_map, tri_mask, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk)
         out = cupy.zeros(shape)
         globals()[name](slabs32(t3s), out, tri_map, tri_mask, i0, i1, j0, j1, k0, k1, nocc, nvir, *blk)
         bad += [name + ' float32'] if not np.array_equal(out.get(), ref) else []
     ref = np.zeros((nvir,) * 3)
-    ORIG['unpack_t3_tri2single_pair_'](t3s.astype(np.float64), ref, tri_map, tri_mask, 1, 2, 3, nocc, nvir)
+    _orig('unpack_t3_tri2single_pair_')(t3s.astype(np.float64), ref, tri_map, tri_mask, 1, 2, 3, nocc, nvir)
     out = cupy.zeros((nvir,) * 3)
     unpack_t3_tri2single_pair_(slabs32(t3s), out, tri_map, tri_mask, 1, 2, 3, nocc, nvir)
     bad += ['unpack_t3_tri2single_pair_ float32'] if not np.array_equal(out.get(), ref) else []
@@ -1403,6 +1430,7 @@ class DeviceRCCSDTGroundState:
         else RCCSDT_DEVICE_SPLIT_BLKSIZE). host_integrals: the bare <pq|rs> stays in host memory and only the T1-dressed
         copy is on the device; None (default) = True with more than one rank, False with one. The integrals and
         the RestrictedHamiltonian are held once per node (`_node_integrals`)."""
+        require_pyscf_routines()
         s = (numerics if numerics is not None else Numerics()).ccsdt
         split = RankSplit(comm, xp) if comm is not None and comm.Get_size() > 1 else None
         mycc = RCCSDT(mf, frozen=frozen)

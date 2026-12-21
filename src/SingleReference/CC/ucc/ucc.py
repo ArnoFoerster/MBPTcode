@@ -34,6 +34,7 @@ from pyscf import ao2mo, lib, scf
 from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import numerics_or_default
 from src.Base.pyscf.pyscf_interface import spin_orbital_chemist
+from src.SingleReference.CC.antisymmetric import perm_sign
 from src.SingleReference.CC.ccsdt.integrals import refuse_environment
 from src.SingleReference.CC.ucc.cache import UCCSpec, equations, same_spin_groups, spin_blocks
 from src.Solvers.davidson import overlap_pick, solve_symmetric
@@ -143,7 +144,7 @@ class AntisymmetricBlock:
         self.combos = [np.array(list(combinations(range(self.shape[g[0]]), len(g))), dtype=int).reshape(-1, len(g))
                        for g in self.groups]
         self.size = int(np.prod([len(c) for c in self.combos]))
-        self.perms = [[(p, _perm_sign(p)) for p in permutations(range(len(g)))] for g in self.groups]
+        self.perms = [[(p, perm_sign(p)) for p in permutations(range(len(g)))] for g in self.groups]
 
     def _index(self, choice):
         idx = [None] * len(self.shape)
@@ -504,15 +505,8 @@ def antisymmetrize(x, groups=None):
             axes = list(range(x.ndim))
             for src, dst in zip(g, p):
                 axes[src] = dst
-            out += _perm_sign([g.index(k) for k in p]) * x.transpose(axes)
+            out += perm_sign([g.index(k) for k in p]) * x.transpose(axes)
         x = out / len(perms)
     return x
 
 
-def _perm_sign(p):
-    s = 1
-    for i in range(len(p)):
-        for j in range(i + 1, len(p)):
-            if p[i] > p[j]:
-                s = -s
-    return s

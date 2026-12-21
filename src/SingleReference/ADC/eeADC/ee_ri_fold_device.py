@@ -61,7 +61,7 @@ import numpy as np
 from src.Base.numerics.constants import (BYTES_PER_GB, DEVICE_SUM_BLOCK,
                                          EE_RI_DEVICE_FREE_FRACTION, EE_RI_EXCHANGE_ARRAYS,
                                          EE_RI_FOLD_TILE_ARRAYS)
-from src.Base.utils.device import device_of
+from src.Base.utils.device import device_of, free_bytes as device_free_bytes
 from src.Base.utils.parallel.mpi_grid import (allgather_ranges, exchange_blocks,
                                               ordered_chain_sum, ordered_sum, reduce_sum)
 
@@ -171,10 +171,11 @@ def _kernels(xp):
 
 
 def free_bytes(dev):
-    """The device's free memory in bytes, its pools' cached blocks handed back
-    first (Device.release)."""
+    """The device's free memory in bytes (`device.free_bytes`), its pools'
+    cached blocks handed back first (`Device.release`): the factors placed
+    next are large and stay."""
     dev.release()
-    return int(dev.xp.cuda.runtime.memGetInfo()[0])
+    return int(device_free_bytes(dev.xp))
 
 
 class DeviceFold:

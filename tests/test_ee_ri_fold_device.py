@@ -7,7 +7,8 @@ the CPU path of ee_ri_fold. Water 6-31G (DF-RHF), cc-pvdz-ri.
      relative: singlet and triplet, ADC(2) and spin-component scaled, one
      tile and one tile per occupied index; with a reaction field too.
   2. 1, 2 and 4 ranks (simulated), the factors split into auxiliary chunks:
-     every product the same bits at every rank count and on every rank.
+     every product the same bits at every rank count and on every rank, the
+     rank counts folding one correlation fit (`one_correlation_fit`).
   3. Frequencies taken in groups where Gam of all of them does not fit:
      the same bits as all at once.
   4. One copy back per product batch: nothing of doubles size (Gam, the
@@ -286,6 +287,27 @@ def test_density_tiles_on_the_device(factors, on_device, spin, doubles, tile_gb)
         assert _rel(getattr(b, name), getattr(a, name)) < 1e-12, name
 
 
+@pytest.fixture
+def one_correlation_fit(monkeypatch):
+    """Every rank count of a rank test folds one correlation fit, the first one
+    built (on the serial path). The fit is a construction of its own per rank
+    count (distributed_df.build_by_spectrum: pyscf's incore.cholesky_eri, column
+    blocks by free memory, on one process; fixed column blocks over the ranks),
+    and the two differ in the last bits where the BLAS depends on the block
+    width: on some BLAS and CPU combinations by up to 1.1e-14 in |B|, on others
+    not at all. The fold's own rank split is what these tests check; on one fit
+    it is bitwise on both kinds."""
+    real, held, lock = ee_ri_fold.correlation_df, {}, threading.Lock()
+
+    def one_fit(mol, auxbasis, max_memory, comm=None):
+        with lock:
+            if 'fit' not in held:
+                held['fit'] = real(mol, auxbasis, max_memory, None)
+            return held['fit']
+
+    monkeypatch.setattr(ee_ri_fold, 'correlation_df', one_fit)
+
+
 def _rank_run(comm, mol, mf):
     f = ee_ri_fold.bare_factors(mol, mf, frozen=NF, auxbasis=AUX, comm=comm,
                                 aux_chunk=AUX_CHUNK)
@@ -297,7 +319,7 @@ def _rank_run(comm, mol, mf):
     return out
 
 
-def test_rank_counts_are_bitwise(water, on_device):
+def test_rank_counts_are_bitwise(water, on_device, one_correlation_fit):
     mol, mf = water
     serial = _rank_run(None, mol, mf)
     for size in RANKS[1:]:
@@ -329,9 +351,10 @@ def _grouped_run(comm, mol, mf):
             op.fold_images(U, w, derivative=[False, True, False])[1])
 
 
-def test_ranks_take_the_same_frequency_groups(water, on_device, monkeypatch):
+def test_ranks_take_the_same_frequency_groups(water, on_device, monkeypatch, one_correlation_fit):
     """Ranks holding unequal tile counts (3 ranks, 4 tiles) and so room for
-    unequal frequency counts take the fewest, together."""
+    unequal frequency counts take the fewest, together; on one correlation
+    fit (`one_correlation_fit`)."""
     mol, mf = water
     room, serial, whole = _grouped_run(None, mol, mf)
     _free(monkeypatch, (serial['working'] + 1.2 * serial['gam_node'])

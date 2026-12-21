@@ -43,6 +43,7 @@ from src.Base.pyscf.scf_convergence import (GradientFloorStop, SCFHistory,
 from src.gradients.reference_mean_field import converged_factory
 from src.photophysics import chain
 from tests.photophysics_cases import run_of
+from tests.pins import assert_same
 
 
 def factory_of(tmp_path, finish=None, **scf):
@@ -129,7 +130,10 @@ def test_an_scf_that_meets_its_own_test_is_unchanged(tmp_path):
             mf.kernel()
     assert with_stop.converged and without.converged
     assert with_stop.check_convergence.fired is None
-    assert with_stop.e_tot == without.e_tot
-    assert np.array_equal(with_stop.mo_energy, without.mo_energy)
-    assert np.array_equal(with_stop.mo_coeff, without.mo_coeff)
+    # two SCFs of one molecule: a few ulp on the recording BLAS, the energy
+    # and vector class bars elsewhere (two DF builds round by free memory)
+    assert_same(with_stop.e_tot, without.e_tot, label='e_tot')
+    assert_same(with_stop.mo_energy, without.mo_energy, label='mo_energy')
+    assert_same(with_stop.mo_coeff, without.mo_coeff, quantity='vector',
+                label='mo_coeff')
     assert with_stop.cycles == without.cycles

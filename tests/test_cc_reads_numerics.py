@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from src.Base.numerics.numerics import CCSDTIteration, Numerics, SECTIONS
+from src.Base.numerics.numerics import CCSDTIteration, Numerics, NumericsMismatch, SECTIONS
 from src.Base.utils.record_compat import NUMERICS_ADDED_AT_DEFAULT
 
 #: An off-default value of each added field that its section accepts.
@@ -265,7 +265,8 @@ def h2():
 
 def test_eomcc_reads_its_ground_lambda_and_davidson_settings(h2, monkeypatch):
     """EOMCC's ground state, Lambda and both Davidsons (spin-orbital 'ee', restricted 'ip') take the iterations
-    and eom_* fields of its Numerics; a kernel's own numerics overrides the object's."""
+    and eom_* fields of its Numerics; a kernel handed other numerics is refused, the object's equal ones
+    go on."""
     from src.SingleReference.CC.ccsdt.eom import eom as eom_module
     num = Numerics().derive('test', ccsdt={'ref_tol': 1e-7, 'ref_diis_space': 3, 'lambda_tol': 1e-6,
                                            'lambda_max_cycle': 50, 'eom_tol': 1e-6, 'eom_max_cycle': 7,
@@ -301,8 +302,10 @@ def test_eomcc_reads_its_ground_lambda_and_davidson_settings(h2, monkeypatch):
     eom.kernel('ip', nroots=1)
     n, k = seen['davidson'][-1]
     assert n == 2 and (k['tol'], k['max_cycle'], k['max_space'], k['tol_residual']) == (1e-6, 7, 9, 1e-5)
-    eom.kernel('ee', nroots=1, numerics=Numerics().derive('test', ccsdt={'eom_max_cycle': 5}))
-    assert seen['davidson'][-1][1]['max_cycle'] == 5
+    with pytest.raises(NumericsMismatch, match='construct'):
+        eom.kernel('ee', nroots=1, numerics=Numerics().derive('test', ccsdt={'eom_max_cycle': 5}))
+    eom.kernel('ee', nroots=1, numerics=num)
+    assert seen['davidson'][-1][1]['max_cycle'] == 7
 
 
 class Stop(Exception):

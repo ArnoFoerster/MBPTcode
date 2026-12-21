@@ -31,7 +31,7 @@ from src.gradients import isdf_derivatives
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from tests.test_chain_sliced_factors import BASIS, H2O, chain_scf
 from tests.isdf_test_grid import g1_numerics, duchemin_blase
-from tests.pins import assert_same
+from tests.pins import RECORDING_BLAS, assert_same, blas_identity
 from tests.threads_helper import pyscf_one_thread  # noqa: F401  (fixture)
 
 #: Fixed draws of the one-ulp seed changes.
@@ -70,9 +70,10 @@ def two_solve_fit_adjoint(D, F, M_bar, numerics=None):
     return D_bar, F_bar
 
 
-def ulp_responses(**fit):
+def ulp_responses(refold=True, **fit):
     """(the force, [max |force moved| per draw]) of the water chain on the
-    fit `fit` names, its seeds moved one ulp per element."""
+    fit `fit` names, its seeds moved one ulp per element. refold: whether the
+    unmoved seeds, folded again, are gated against the force first."""
     mol = gto.M(atom=H2O, basis=BASIS, verbose=0)
     chain = ExcitedStateChain(
         mol, chain_scf, mf=chain_scf(mol),
@@ -93,8 +94,9 @@ def ulp_responses(**fit):
         return np.asarray(chain.reverse.fold_to_nuclei(
             rec['shared'], *[np.array(a, copy=True) for a in seeds])[0])
 
-    assert_same(fold(rec['seeds']), g, quantity='gradient',
-                label='the unmoved seeds refolded')
+    if refold:
+        assert_same(fold(rec['seeds']), g, quantity='gradient',
+                    label='the unmoved seeds refolded')
     eps = np.finfo(float).eps
     moved = []
     for draw in ULP_DRAWS:
@@ -121,10 +123,16 @@ def test_one_ulp_seeds_move_the_force_by_a_last_bit(pyscf_one_thread):
 
 
 def test_the_two_solve_form_fails_the_gate(pyscf_one_thread, monkeypatch):
-    """The same gate with the whole fit's G_bar by two more solves fails."""
+    """The same gate with the whole fit's G_bar by two more solves fails.
+
+    The refold check runs on the recording BLAS only: under another BLAS the
+    refold and the forward differ in their last bits, which this form carries
+    to the force by its own one-ulp response (about 1e-8 Ha/Bohr, measured
+    2.4e-8 on OpenBLAS), at the gradient class bar; the refold of the fold
+    itself is gated by the stable form above."""
     monkeypatch.setattr(isdf_derivatives, 'fit_adjoint',
                         two_solve_fit_adjoint)
-    _, moved = ulp_responses()
+    _, moved = ulp_responses(refold=blas_identity() == RECORDING_BLAS)
     print(f'[info] the two-solve form: one-ulp seeds move the force '
           f'{min(moved):.2e} to {max(moved):.2e} Ha/Bohr, '
           f'{max(moved) / FIT_ADJOINT_ULP_RESPONSE_MAX:.0f} x '

@@ -67,16 +67,16 @@ def check_ccsd_level_is_refused():
 def check_left_right_consistency():
     mol = gto.M(**LIH_STO3G)
     mf = scf.RHF(mol).run()
-    eom = EOMCC(mf, level='ccsdt')
+    # at CCSDT the EA roots need the tighter settings the determinant-space
+    # check uses (default tol/max_space leaves 4e-7 between the sides)
+    eom = EOMCC(mf, level='ccsdt', numerics=TIGHT_EOM)
     # the spin-orbital realization on both sides (right IP/EA roots otherwise come from the
     # restricted one, which holds each spin state once: test_eom_ccsdt_restricted.py)
     mp = spin_orbital_only(eom)
     all_ok = True
     for sector in ('ee', 'ip', 'ea'):
-        # at CCSDT the EA roots need the tighter settings the determinant-space
-        # check uses (default tol/max_space leaves 4e-7 between the sides)
-        res_r = eom.kernel(sector, nroots=4, left=False, numerics=TIGHT_EOM)
-        res_l = eom.kernel(sector, nroots=4, left=True, numerics=TIGHT_EOM)
+        res_r = eom.kernel(sector, nroots=4, left=False)
+        res_l = eom.kernel(sector, nroots=4, left=True)
         d = np.max(np.abs(np.sort(res_r.omega) - np.sort(res_l.omega)))
         ok = d < 1e-7
         all_ok &= ok
@@ -105,9 +105,16 @@ def check_ccsdt_vs_determinant_space():
     # default tol.
     nstates_ee = 6
     margin = 4
-    res_ee = eom.kernel('ee', nroots=nstates_ee + margin, numerics=WIDE_EOM)
+    # one EOMCC per Numerics (an EOMCC keeps the one it was constructed
+    # with), on the same amplitudes
+    wide, tight = (EOMCC(mf, level='ccsdt', t_amps=(t1, t2, t3), numerics=n)
+                   for n in (WIDE_EOM, TIGHT_EOM))
+    mps = [spin_orbital_only(e) for e in (wide, tight)]
+    res_ee = wide.kernel('ee', nroots=nstates_ee + margin)
     res_ip = eom.kernel('ip', nroots=4)
-    res_ea = eom.kernel('ea', nroots=4, numerics=TIGHT_EOM)
+    res_ea = tight.kernel('ea', nroots=4)
+    for m in mps:
+        m.undo()
 
     basis_ee = ds.SectorBasis(norb, no, no)
     Hbar_ee, _, _ = ds.build_hbar(basis_ee, eom.ints['soei'], eom.ints['g'], t1, t2, t3, no)

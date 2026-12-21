@@ -16,6 +16,9 @@ distributed_davidson.py holds the one distributed non-symmetric Davidson
 omega-dependent operator, followed by its weight on a target vector, with the
 trial space split by rows over the ranks (numpy or device arrays, collectives
 from Base/utils/parallel/collectives.py); the charged EOM-CC sectors use it.
-diis.py holds
-the DIIS extrapolation of the CC, GW and ADC fixed-point loops.
+folded_davidson.py holds the folded (frequency-dependent) Davidson of the
+coupled-cluster excited-state roots, gmres.py the GMRES of the coupled-cluster
+linear systems, and rows.py the storage of every subspace here (host,
+file-mapped or device rows). diis.py
+holds the DIIS extrapolation of the CC, GW and ADC fixed-point loops.
 """

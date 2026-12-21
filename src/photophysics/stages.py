@@ -274,7 +274,7 @@ from src.SingleReference.LinearResponse.davidson import CasidaBreakdown
 from src.gradients.gwbse.derivative_coupling import (analytic_coupling,
                                                      analytic_ground_coupling)
 from src.gradients.gwbse.state_manifold import StateManifold
-from src.photophysics import chain, df_check, rate_models, state_specific, uisc
+from src.photophysics import chain, df_check, rate_models, state_specific, uisc, walk_policy
 from src.photophysics.declaration import (CONTINUATION_STAGES, ENERGY_STAGES,
                                           POINT_STATES, scf_fit_record)
 from src.photophysics.rank_memory import (excited_step_estimate,
@@ -360,9 +360,11 @@ def scf_stamp(numerics):
 
 
 # the solvent fields of the loop's starts (SolventNumerics.loop_multi_start,
-# loop_start_spread) and its density (loop_density, energy-only loops alone):
+# loop_start_spread), its density (loop_density) and its rebuilt chains'
+# quasiparticle roots (loop_qp_branch), the last two energy-only loops alone:
 # they move the scheme-B vertical alone (`Stamps`)
-LOOP_START_FIELDS = ('loop_multi_start', 'loop_start_spread', 'loop_density')
+LOOP_START_FIELDS = ('loop_multi_start', 'loop_start_spread', 'loop_density',
+                     'loop_qp_branch')
 
 
 def without_loop_starts(numerics):
@@ -462,6 +464,7 @@ class Stamps:
         vert = stamp_unless(vert, 'vert_derivatives',
                             d.policies.vert_derivatives)
         vert = stamp_unless(vert, 'loop_density', n.solvent.loop_density)
+        vert = stamp_unless(vert, 'loop_qp_branch', n.solvent.loop_qp_branch)
         p = d.policies
         walk = dict(common, solvation=d.solvation, nudge_bohr=p.nudge_bohr,
                     refreeze=p.refreeze, saddle_check=p.saddle_check,
@@ -3038,46 +3041,36 @@ BUILT_ON = {'s0': STAGE_ORDER, 's1': ('s1', 't1', 'vib', 'rate'),
             't1': ('t1', 'vib', 'rate')}
 
 
-def unconverged_walk(run, stage):
-    """The status of the stored walk of `stage` that did not converge, its
-    stage record's or its '<stage>_walked''s 'walk_not_converged' flag, or
-    its 'refreeze_not_converged' flag (the refreeze loop's drift, or the
-    pass that raised) where the walks converged (`relaxation_flags`), read
-    under this declaration's stamp (another refuses, `Store.read`); None
-    where none is stored or it converged."""
+def _walk_flags(run, stage):
+    """The numerical flags of the stored walk of `stage`: its stage record's
+    and its '<stage>_walked''s, read under this declaration's stamp (another
+    refuses, `Store.read`), each where stored."""
+    out = []
     for name in (stage, f'{stage}_walked'):
         if not run.store.has(name):
             continue
         record = run.read(name)
         if name != stage:
             record = record.get('info') or {}
-        flags = record.get('numerical_flags') or {}
-        status = flags.get('walk_not_converged')
-        if status is not None:
-            return status
-        drift = flags.get('refreeze_not_converged')
-        if drift is not None:
-            return (f'the refreeze loop did not converge, its drift at the '
-                    f'minimum {drift:+.3f} meV in size above REFREEZE_TOL_MEV'
-                    if isinstance(drift, (int, float))
-                    else f'the refreeze loop did not converge: {drift}')
-    return None
+        out.append(record.get('numerical_flags'))
+    return out
+
+
+def unconverged_walk(run, stage):
+    """The status of the stored walk of `stage` that is walked again
+    (`walk_policy.walk_verdict` AGAIN): flagged 'walk_not_converged', or
+    'refreeze_not_converged' where the walks converged but the refreeze loop
+    did not; None where none is stored or it converged."""
+    verdict, status = walk_policy.walk_verdict(_walk_flags(run, stage))
+    return status if verdict == walk_policy.AGAIN else None
 
 
 def budget_exhausted(run, stage):
     """Whether the stored walk of `stage` (its record or its
     '<stage>_walked') is flagged 'walk_budget_exhausted_descending'
     (`relaxation_flags`), read under this declaration's stamp."""
-    for name in (stage, f'{stage}_walked'):
-        if not run.store.has(name):
-            continue
-        record = run.read(name)
-        if name != stage:
-            record = record.get('info') or {}
-        if 'walk_budget_exhausted_descending' in (
-                record.get('numerical_flags') or {}):
-            return True
-    return False
+    return any(walk_policy.BUDGET_EXHAUSTED in (flags or {})
+               for flags in _walk_flags(run, stage))
 
 
 def stage_files(store, stage):
@@ -3097,26 +3090,6 @@ def stage_files(store, stage):
     return out
 
 
-def saddle_check_differs(run, name):
-    """The saddle check record `name` was written under, where its stamp
-    differs from this declaration's in the saddle check alone; None where
-    it reads, is absent, or differs in more (`Store.read` refuses that as
-    before)."""
-    if not run.store.has(name):
-        return None
-    stamp = run.stamp(name)
-    if 'saddle_check' not in stamp:
-        return None
-    held = run.store.held(name)['stamp'].get('saddle_check')
-    if held == stamp['saddle_check']:
-        return None
-    try:
-        run.store.read(name, dict(stamp, saddle_check=held))
-    except StoreRefused:
-        return None
-    return held
-
-
 def rechecked(run, stages):
     """Set aside, where `stages` asks for the S1 or T1 stage, the stored
     records of a walked stage computed under another saddle check alone,
@@ -3133,8 +3106,8 @@ def rechecked(run, stages):
             continue
         names = [n for n in (stage, f'{stage}_walked') if run.store.has(n)
                  and n not in S1_WALK_RECORDS]
-        held = next((h for h in map(lambda n: saddle_check_differs(run, n),
-                                    names) if h is not None), None)
+        held = next((h[0] for h in (walk_policy.saddle_check_held(
+            run.store, n, run.stamp(n)) for n in names) if h is not None), None)
         if held is None:
             continue
         # the S1 walk stays (its records and geomeTRIC's files); a T1 walk
@@ -3143,8 +3116,7 @@ def rechecked(run, stages):
         aside = [n for s in BUILT_ON[stage] for n in stage_files(run.store, s)
                  if not (walk and (n.split('.')[0] in S1_WALK_RECORDS
                                    or n.startswith('geometric_s1')))]
-        under = (f'saddle_check/{stage}-'
-                 f'{time.strftime("%Y%m%dT%H%M%S", time.gmtime())}')
+        under = walk_policy.set_aside_under(stage, 'saddle_check')
         out[stage] = run.store.set_aside(aside, under)
         log(f'{stage}: the stored stage was computed with saddle_check '
             f'{held}, this declaration has '
@@ -3160,33 +3132,28 @@ def walk_again(run, stages):
     launch walks it again from its start (module docstring); a walk that
     ran out of steps on its way down ('walk_budget_exhausted_descending')
     keeps its '<stage>_progress' and geomeTRIC's files, so this launch
-    resumes it from its checkpoint with a fresh budget. Returns {stage: the
-    names set aside}."""
+    resumes it from its checkpoint with a fresh budget (`walk_policy`, the
+    rule the method stages read too). Returns {stage: the names set
+    aside}."""
     out = {}
     for stage in BUILT_ON:
         if stage not in stages:
             continue
-        status = unconverged_walk(run, stage)
-        descending = status is None and budget_exhausted(run, stage)
-        if status is None and not descending:
+        verdict, status = walk_policy.walk_verdict(_walk_flags(run, stage))
+        if verdict is None:
             continue
-        kept = ((f'{stage}_progress', f'{stage}_trajectory',
-                 f'geometric_{stage}') if descending else ())
+        kept = walk_policy.kept_stems(stage, verdict)
         names = [n for s in BUILT_ON[stage] for n in stage_files(run.store, s)
                  if n.split('.')[0] not in kept]
-        if descending:
-            under = (f'unconverged/{stage}-'
-                     f'{time.strftime("%Y%m%dT%H%M%S", time.gmtime())}')
-            out[stage] = run.store.set_aside(names, under)
+        under = walk_policy.set_aside_under(stage)
+        out[stage] = run.store.set_aside(names, under)
+        if verdict == walk_policy.RESUME:
             log(f'{stage}: the stored walk ran out of steps on its way down; '
                 f'resuming it from its checkpoint with a fresh budget, '
                 f'{", ".join(out[stage])} set aside in {under}')
-            continue
-        under = (f'unconverged/{stage}-'
-                 f'{time.strftime("%Y%m%dT%H%M%S", time.gmtime())}')
-        out[stage] = run.store.set_aside(names, under)
-        log(f'{stage}: the stored walk did not converge ({status}); walking '
-            f'it again, {", ".join(out[stage])} set aside in {under}')
+        else:
+            log(f'{stage}: the stored walk did not converge ({status}); walking '
+                f'it again, {", ".join(out[stage])} set aside in {under}')
     return out
 
 

@@ -527,6 +527,12 @@ def equilibrate(state, field, slow=None, q0=None, numerics=None, log=None,
             "whose charges seed a walk): the unrelaxed density makes G "
             "non-stationary in the charges; 'unrelaxed' serves energy-only "
             'loops alone (settle=True)')
+    if not settle and getattr(state, 'loop_qp_branch', 'refit') != 'refit':
+        raise ValueError(
+            f"solvent.loop_qp_branch={state.loop_qp_branch!r} on a loop whose "
+            'force or charges may be taken (settle=False: a walk, a force, or a '
+            "vertical whose charges seed a walk): 'carried' serves energy-only "
+            'loops alone (settle=True)')
     if checkpoint is not None and not all(hasattr(state, name) for name in (
             'checkpoint', 'restore', 'identity')):
         raise ValueError(f'{type(state).__name__} has no checkpoint() / restore() / '

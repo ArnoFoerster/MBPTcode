@@ -33,6 +33,8 @@ from src.Base.numerics.numerics import CCSDTNumerics, Numerics  # noqa: E402
 from src.SingleReference.CC.ccsdt.eom.eom import EOMCC  # noqa: E402
 from src.SingleReference.CC.ccsdt.eom.ip_ea_restricted import RestrictedEOMSector, RestrictedGroundState  # noqa: E402
 
+pytestmark = pytest.mark.skipif(bool(rd.MISSING_ROUTINES), reason='pyscf lacks rccsdt routines of the device route')
+
 TIGHT_GROUND = Numerics().derive('a tight ground state', ccsdt={'ref_tol': 1e-11})
 
 SYSTEMS = {
@@ -125,8 +127,8 @@ def test_fp32_t3_storage_is_opt_in_flagged_and_close(name):
 @pytest.mark.parametrize('sector', ['ip', 'ea'])
 def test_eomcc_on_fp32_ground_state(sector):
     mf, gs, g32, _ = fp32_system('h2o_631g')
-    a = EOMCC(mf, ground_state=g32).kernel(sector, nroots=2, numerics=EOM10)
-    b = EOMCC(mf, ground_state=gs).kernel(sector, nroots=2, numerics=EOM10)
+    a = EOMCC(mf, ground_state=g32, numerics=EOM10).kernel(sector, nroots=2)
+    b = EOMCC(mf, ground_state=gs, numerics=EOM10).kernel(sector, nroots=2)
     d = float(np.abs(np.sort(a.omega) - np.sort(b.omega)).max())
     print(f'H2O 6-31G {sector.upper()} roots on the float32-storage ground state - on float64 {d:.1e} Ha')
     assert d < FP32_ROOT_BAR

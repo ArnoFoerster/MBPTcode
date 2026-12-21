@@ -61,8 +61,8 @@ from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.SingleReference.GW.space_time import separable_factors
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from tests.isdf_test_grid import g1, g1_numerics
-from tests.pins import (assert_pin, assert_same, matches, pin_bar,
-                        recorded_blas)
+from tests.pins import (assert_pin, assert_same, blas_identity, matches,
+                        pin_bar, recorded_blas)
 
 BASELINE_RECORD = (pathlib.Path(__file__).resolve().parent
                    / 'baseline_forward_routes.json')
@@ -114,6 +114,16 @@ SOP_FACTORIZATION_MOVE_Z = 1e-10
 #: HOMO-1 at 0.038 meV.
 SOP_POLE_MERGE_MOVE_EV = 5e-5
 SOP_POLE_MERGE_MOVE_Z = 5e-5
+#: How far the sop rows may sit from their pins under another BLAS than the
+#: pins' (bitwise under theirs): the pole fit takes discrete steps -- how many
+#: poles it keeps, which it merges -- and round-off in the screening it fits
+#: flips a step, which moves the root by more than the cross-BLAS bar of a
+#: continuation. Measured on water's HOMO-1 under OpenBLAS: 5.5e-7 to 1.3e-6
+#: eV and 4.5e-7 to 4.8e-7 in Z (every other row within 1.3e-11 eV and
+#: 3.4e-13). The fit stays as it is; the bars are the measured moves with
+#: headroom, eight and four times.
+SOP_CROSS_BLAS_MOVE_EV = 1e-5
+SOP_CROSS_BLAS_MOVE_Z = 2e-6
 
 #: What the two residue backends of one contour may differ by, in eV and in Z.
 #: They solve the same equation; only the rows that sweep a residue differ.
@@ -197,13 +207,23 @@ def assert_pinned(name, rec, route, energy, pole_strength=None, slack=0.0,
     row = rec['routes'][route]
     assert row['status'] == 'ok'
     quantity = 'continued' if route in CONTINUED_ROUTES else 'energy'
-    assert_pin(energy, pin['energy_eV'], PINS_BLAS, 'eV', quantity=quantity,
-               label=where)
+    # the pole fit's steps under another BLAS (SOP_CROSS_BLAS_MOVE_EV)
+    stepped = route == 'sop' and PINS_BLAS != blas_identity()
+    if stepped:
+        gap = abs(energy - pin['energy_eV'])
+        assert gap <= SOP_CROSS_BLAS_MOVE_EV, (where, f'{gap:.3e} eV')
+    else:
+        assert_pin(energy, pin['energy_eV'], PINS_BLAS, 'eV', quantity=quantity,
+                   label=where)
     moved = abs(energy - row['energy_eV'])
     assert moved <= RECORD_MOVE_EV[name] + slack, (where, moved)
     if pole_strength is not None:
-        assert_pin(pole_strength, pin['z'], PINS_BLAS, '1',
-                   quantity=quantity, label=where)
+        if stepped:
+            gap = abs(pole_strength - pin['z'])
+            assert gap <= SOP_CROSS_BLAS_MOVE_Z, (where, f'Z {gap:.3e}')
+        else:
+            assert_pin(pole_strength, pin['z'], PINS_BLAS, '1',
+                       quantity=quantity, label=where)
         moved = abs(pole_strength - row['z'])
         assert moved <= RECORD_MOVE_Z[name] + z_slack, (where, moved)
 
@@ -552,8 +572,9 @@ def test_return_z_follows_the_continuation():
                                    continuation=continuation, return_z=True,
                                    **isdf, counts=g1(mf))
         pin = PINS['water'][rec['orbital_label']][continuation]['energy_eV']
-        assert abs(energy - pin) <= SOP_SEED_TOL_EV + pin_bar(
-            PINS_BLAS, 'eV', quantity='energy'), (continuation, energy - pin)
+        bar = (SOP_CROSS_BLAS_MOVE_EV if continuation == 'sop' and PINS_BLAS != blas_identity()
+               else pin_bar(PINS_BLAS, 'eV', quantity='energy'))
+        assert abs(energy - pin) <= SOP_SEED_TOL_EV + bar, (continuation, energy - pin)
         assert 0.0 < z <= 1.0
     with pytest.raises(ValueError, match='not differentiable'):
         calc_qp_energy(mf, state=rec['orbital'], mode='space-time',

@@ -870,11 +870,13 @@ class QuasiparticleSet:
             weights = {p: z for p, z in weights.items() if int(p) not in refit}
             labels = {p: b for p, b in labels.items() if int(p) not in refit}
         held = set(self.chain.conventions.sop_poles)
+        carried = self._carried_now(view, roots)
         froze = self.chain.conventions.freeze_qp_branch(
             view, weights, roots, sop_poles, labels) or bool(refit)
         self._freeze_sop_pattern(
             view, eps, set(self.chain.conventions.sop_poles) - held)
         self.chain.conventions.hold_qp_branch(view, roots, labels)
+        self._flag_carried(carried, route_out, roots, weights)
         self._log_qp_branches(view, route_out, eps)
         # the shifts are read on the pole-model route alone (`scissor_route`)
         if self.chain.scissor != 'calibrate' or self.chain.residue_route != 'sop':
@@ -892,6 +894,48 @@ class QuasiparticleSet:
                 view, p, float(roots[p]) - float(eps[p] + static[p]))
             grew = True
         return grew or froze
+
+    def _carried_now(self, view, roots):
+        """{index of `view`: carried root} for the orbitals of `roots` whose
+        reference root this solve freezes on a root a solvation loop's
+        refreeze carried (`FrozenConventions.qp_carried`); empty without."""
+        frozen = self.chain.conventions
+        carried = frozen.qp_carried or {}
+        return {int(p): float(carried[view.slot(p)]) for p in roots
+                if view.slot(p) in carried
+                and view.slot(p) not in frozen.qp_seeds}
+
+    @staticmethod
+    def _flag_carried(carried, route_out, roots, weights):
+        """Warn about, and flag once per orbital at the reference solve of a
+        chain a solvation loop rebuilt, each carried root (`_carried_now`)
+        the solve did not keep on its branch, 'loop_qp_branch_lost' (the
+        branch has gone, or its root lost the quasiparticle: the root of
+        largest weight is kept, as without a carried root), and each kept
+        that is not the root of largest weight here,
+        'loop_qp_branch_carried' (the loop stays on the branch of the chain
+        before)."""
+        branches = route_out.get('branches') or {}
+        for p, w0 in sorted(carried.items()):
+            branch = branches.get(p) or {}
+            w, z = float(roots[p]), float(weights[p])
+            largest = branch.get('largest') or None
+            if branch.get('switched') is not None or not branch.get(
+                    'followed', True):
+                flag('loop_qp_branch_lost',
+                     f'quasiparticle {p}: the root {w0:.10f} Ha carried from '
+                     f'the chain before this refreeze has no quasiparticle '
+                     f'branch in these charges; the root of largest weight '
+                     f'{w:.10f} Ha (Z = {z:.4f}) is frozen instead',
+                     RuntimeWarning, stacklevel=3)
+            elif largest is not None and abs(float(largest[0]) - w) > 1e-6:
+                flag('loop_qp_branch_carried',
+                     f'quasiparticle {p}: the reference root follows the root '
+                     f'{w0:.10f} Ha carried from the chain before this '
+                     f'refreeze, {w:.10f} Ha (Z = {z:.4f}); the root of '
+                     f'largest weight here is {float(largest[0]):.10f} Ha '
+                     f'(Z = {float(largest[1]):.4f})',
+                     RuntimeWarning, stacklevel=3)
 
     def _freeze_sop_pattern(self, view, eps, new):
         """Keep the discrete shape (`pole_pattern`) of the pole sets of the

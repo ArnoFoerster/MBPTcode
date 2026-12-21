@@ -23,7 +23,6 @@ Example (from any directory):
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 
@@ -34,6 +33,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from src.Base.numerics.constants import HARTREE_TO_EV  # noqa: E402
+from src.Base.utils.record_io import code_id  # noqa: E402
 from src.Base.numerics.numerics import CC3Numerics  # noqa: E402
 from src.SingleReference.CC.cc3 import corrections as triples_correction  # noqa: E402
 from src.SingleReference.CC.cc2.model import CC2  # noqa: E402
@@ -101,8 +101,7 @@ def main():
     eps = mf.mo_energy[ncore:]
     b = ri_factors(mol, mf, ncore, df.make_auxbasis(mol, mp2fit=True))
     rec = dict(xyz=os.path.abspath(args.xyz), basis=args.basis, ncore=ncore, no=no, nv=len(eps) - no,
-               fno=args.fno, commit=subprocess.run(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'],
-                                                   capture_output=True, text=True).stdout.strip(), states={})
+               fno=args.fno, commit=code_id(ROOT), states={})
     print(f'{args.xyz} {args.basis}: {no} occ, {len(eps) - no} vir', flush=True)
     spins = args.spins.split(',')
     t = time.time()

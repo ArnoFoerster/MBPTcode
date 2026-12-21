@@ -14,8 +14,10 @@ differentiated by `SubspaceRPA.backward`:
   1e-7 relative;
 - water cc-pVDZ, ratio 5, subspace pivoted Cholesky cut 1e-8: along random directions of
   eps, B and the orbital values at the points, the reverse equals the central
-  difference of the frozen forward (Richardson, 1e-4 and 5e-5) to 1e-6
-  relative;
+  difference of the frozen forward (Richardson at 5e-4 and 2.5e-4) to three
+  times that difference's own error estimate, its change from the Richardson
+  limit at 1e-3 and 5e-4 plus the round-off of the forward measured at the
+  point (`assert_fd_direction`);
 - nuclear: water cc-pVDZ, HF, singlet S1, the smooth window, ratio 20,
   pivoted Cholesky cut 1e-8: two components of d omega / dR equal the central difference of
   `excitation` with the subspace frozen (Richardson, 1e-3 and 5e-4 bohr) to
@@ -51,6 +53,7 @@ from src.gradients.gwbse.subspace_rpa_adjoint import SubspaceRPA, freeze_subspac
 from src.gradients.rpa.df_factorization import df_factors
 from src.SingleReference.GW.quasi_boson import RPA
 from tests.molecules import WATER
+from tests.pins import isdf_gradient_bar
 
 CUTS = {'prune_tol': 1e-8}
 
@@ -94,6 +97,50 @@ def richardson(f, x, d, h):
     return (4 * central(f, x, d, h / 2) - central(f, x, d, h)) / 3
 
 
+#: How many times its own error estimate a Richardson difference may miss by.
+FD_ERROR_FACTOR = 3.0
+
+
+def assert_fd_force(analytic, f, x, d, h=1e-3, floor=None, label=None):
+    """An analytic force component against the Richardson limit of central
+    differences at h/2 and h/4, to the larger of the ISDF force bar and
+    FD_ERROR_FACTOR times that limit's own error estimate (its change from
+    the limit at h and h/2), never to a literal. floor: a larger force bar
+    where the surface's own is (the ISDF-K mean field's, 2e-8 Ha/Bohr)."""
+    c = {k: central(f, x, d, h / k) for k in (1, 2, 4)}
+    coarse = (4 * c[2] - c[1]) / 3
+    fd = (4 * c[4] - c[2]) / 3
+    bar = max(isdf_gradient_bar(), floor or 0.0,
+              FD_ERROR_FACTOR * abs(fd - coarse))
+    assert abs(analytic - fd) < bar, (label, analytic, fd, abs(fd - coarse), bar)
+
+
+#: How many perturbations at the last bit of x measure the round-off of f.
+FD_NOISE_SAMPLES = 4
+
+
+def assert_fd_direction(analytic, f, x, d, h=1e-3, rng=None, label=None):
+    """A directional derivative against the Richardson limit of central
+    differences at h/2 and h/4, to FD_ERROR_FACTOR times that limit's error
+    estimate: its change from the limit at h and h/2 (the truncation), plus
+    the round-off the limit carries, 6 delta / h for a value f known to
+    delta. delta is measured: the spread of f over FD_NOISE_SAMPLES copies
+    of x moved in their last bits (the subspace's 1/sqrt(s) amplifies the
+    rounding of its eigenvectors, so delta is far above one ulp of f). No
+    literal. Returns (difference, bar)."""
+    rng = np.random.default_rng(0) if rng is None else rng
+    c = {k: central(f, x, d, h / k) for k in (1, 2, 4)}
+    coarse = (4 * c[2] - c[1]) / 3
+    fd = (4 * c[4] - c[2]) / 3
+    eps = np.finfo(float).eps
+    values = [f(x * (1 + eps * rng.choice((-1.0, 1.0), x.shape)))
+              for _ in range(FD_NOISE_SAMPLES)] + [f(x)]
+    delta = max(max(values) - min(values), eps * abs(values[-1]))
+    bar = FD_ERROR_FACTOR * (abs(fd - coarse) + 6 * delta / h)
+    assert abs(analytic - fd) < bar, (label, analytic, fd, abs(fd - coarse), delta, bar)
+    return fd, bar
+
+
 def test_complete_span_is_dense():
     sub, M, rng = boson_problem('H 0 0 0; H 0 0 0.74', None)
     nocc = sub.nocc
@@ -134,10 +181,10 @@ def test_reverse_against_differences():
             s = sub.solve(*args)
             return value(s.omega, s.rho, M)
 
-        fd = richardson(f, base[i], d, 1e-4)
-        sub.solve(*base)
         an = float(np.sum(adj[key] * d))
-        assert abs(an - fd) < 1e-6 * abs(fd), (key, an, fd)
+        fd, bar = assert_fd_direction(an, f, base[i], d, label=key)
+        sub.solve(*base)
+        print(f'{key}: analytic {an:.12g}, Richardson {fd:.12g}, miss {abs(an - fd):.3e}, bar {bar:.3e}')
 
 
 def test_nuclear_gradient(tmp_path):
@@ -163,8 +210,7 @@ def test_nuclear_gradient(tmp_path):
         def f(x):
             return surf.excitation(mol.set_geom_(x, unit='Bohr', inplace=False))
 
-        fd = richardson(f, x0, d, 1e-3)
-        assert abs(g[atom, comp] - fd) < 1e-8, (atom, comp, g[atom, comp], fd)
+        assert_fd_force(g[atom, comp], f, x0, d, label=(atom, comp))
 
 
 CYANOGEN = 'N 0 0 -1.8500; C 0 0 -0.6900; C 0 0 0.6900; N 0 0 1.8500'
@@ -196,8 +242,7 @@ def test_a_linear_reference_has_its_force():
         def f(x):
             return surf.excitation(mol.set_geom_(x, unit='Bohr', inplace=False))
 
-        fd = richardson(f, x0, d, 1e-3)
-        assert abs(g[atom, comp] - fd) < 1e-8, (atom, comp, g[atom, comp], fd)
+        assert_fd_force(g[atom, comp], f, x0, d, label=(atom, comp))
 
 
 @pytest.mark.parametrize('atom', [WATER, CYANOGEN])
@@ -244,8 +289,8 @@ def test_an_isdf_k_mean_field_stands_on_the_reference_frames():
             def f(y):
                 return surf.total_energy(at(y))
 
-            fd = richardson(f, x, d, 1e-3)
-            assert abs(g[atom, comp] - fd) < 2e-8, (atom, comp, g[atom, comp], fd)
+            assert_fd_force(g[atom, comp], f, x, d, floor=2e-8,
+                            label=(atom, comp))
 
 
 if __name__ == '__main__':
@@ -280,5 +325,4 @@ def test_default_cut_and_its_force():
         def f(x):
             return surf.excitation(mol.set_geom_(x, unit='Bohr', inplace=False))
 
-        fd = richardson(f, x0, d, 1e-3)
-        assert abs(g[atom, comp] - fd) < 1e-8, (atom, comp, g[atom, comp], fd)
+        assert_fd_force(g[atom, comp], f, x0, d, label=(atom, comp))

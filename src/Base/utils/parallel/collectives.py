@@ -9,35 +9,15 @@
   cupy.cuda.nccl with available False); the host transport otherwise, decided by all ranks together.
 
 The array module is the caller's, an xp=numpy|cupy keyword, numpy by default; `get_array_module`, `to_host` and
-`to_device` are the helpers between the two. Nothing here imports cupy, mpi4py
+`to_device` are the helpers between the two (`src.Base.utils.device`'s, re-exported). Nothing here imports cupy, mpi4py
 or NCCL at module import; each transport imports what it needs when it is made. A collective is entered by every
 rank, the same number of times and in the same order, as under MPI.
 """
 import numpy as np
 
+from src.Base.utils.device import get_array_module, to_device, to_host  # noqa: F401 -- the helpers, re-exported
 from src.Base.utils.parallel.mpi_grid import reduce_sum
 from src.Base.utils.parallel.simulated_comm import SimulatedComm
-
-
-def get_array_module(x):
-    """cupy for a cupy array, numpy for anything else (without importing cupy when it is not loaded)."""
-    mod = type(x).__module__
-    if mod.startswith('cupy'):
-        import cupy
-        return cupy
-    return np
-
-
-def to_host(x):
-    """numpy copy of a device (cupy) array; any other input is returned unchanged."""
-    if type(x).__module__.startswith('cupy'):
-        return x.get()
-    return x
-
-
-def to_device(x, xp=np):
-    """x as an array of module xp (a copy onto the device for cupy; numpy input unchanged for numpy)."""
-    return xp.asarray(x)
 
 
 class _OneRank:

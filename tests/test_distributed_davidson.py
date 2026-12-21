@@ -11,6 +11,10 @@ Gated:
                      a non-polynomial one (omega keyword + rebuild hook) give the root of the nonlinear eigenproblem
                      A(e) x = e x, equal to a dense scalar root search, with |A(e) x - e x| at the tolerance;
   flag               a root that cannot proceed is returned unconverged with 'distributed_davidson_not_converged'.
+  near tie / guess   a non-symmetric model matrix whose two lowest eigenvectors have equal weight on unit vector 0:
+                     following target 0 flags 'distributed_davidson_follow_near_tie'; following a guess near either
+                     eigenvector returns that root, unflagged, with weight near 1, on 1 to 3 simulated ranks with the
+                     same bits on every rank (the gate runs the file at 1, 2 and 4 threads).
 """
 import os
 import sys
@@ -176,18 +180,74 @@ def test_unconverged_root_is_flagged():
     assert any('stopped at' in str(w.message) for w in caught)
 
 
+def _tie_model(n=40, seed=3):
+    """(a, u1, u2, w1, w2): a non-symmetric a = V diag(w) V^-1 whose eigenvectors u1 and u2 (values w1 = 1.0 and
+    w2 = 1.05) have equal weight on unit vector 0; the other eigenvalues are 2, 3, ... with near-unit eigenvectors."""
+    rng = np.random.default_rng(seed)
+    v = np.eye(n) + 0.02 * rng.standard_normal((n, n))
+    v[:, 0] = 0.0
+    v[:, 1] = 0.0
+    v[0, 0], v[1, 0] = 1.0, 1.0
+    v[0, 1], v[1, 1] = 1.0, -1.0
+    v[2:, :2] = 0.05 * rng.standard_normal((n - 2, 2))
+    v /= np.linalg.norm(v, axis=0)
+    w = np.concatenate([[1.0, 1.05], 2.0 + np.arange(n - 2.0)])
+    a = v @ np.diag(w) @ np.linalg.inv(v)
+    return a, v[:, 0].copy(), v[:, 1].copy(), 1.0, 1.05
+
+
+def _follow_tie(comm, a, target=None, guess=None):
+    c = collectives(comm)
+    dav = DistributedDavidson(c, a.shape[0], lambda x: a @ x, np.diag(a).copy(), max_space=10)
+    g = None if guess is None else guess[dav.lo:dav.hi]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        res = dav.follow(target, tol_residual=TOL_R, guess=g)
+    tie = any('does not pin' in str(w.message) for w in caught)
+    return res.e, res.weight, res.competing_weight, tie, res.converged
+
+
+def test_unit_target_on_a_tie_is_flagged():
+    a, u1, u2, w1, w2 = _tie_model()
+    e, weight, competing, tie, conv = _follow_tie(None, a, target=0)
+    assert conv and tie and competing > 0.5 * weight
+    assert min(abs(e - w1), abs(e - w2)) < TOL_E
+
+
+@pytest.mark.parametrize('size', [1, 2, 3])
+@pytest.mark.parametrize('which', [0, 1])
+def test_guess_pins_the_root(size, which):
+    a, u1, u2, w1, w2 = _tie_model()
+    rng = np.random.default_rng(11)
+    guess = (u1, u2)[which] + 0.1 * rng.standard_normal(a.shape[0]) / np.sqrt(a.shape[0])
+    out = run_simulated(lambda comm: _follow_tie(comm, a, guess=guess), size) if size > 1 else \
+        [_follow_tie(None, a, guess=guess)]
+    e, weight, competing, tie, conv = out[0]
+    assert all(o[0] == e for o in out)                       # every rank the same bits
+    assert conv and not tie and weight > 0.9
+    assert abs(e - (w1, w2)[which]) < TOL_E
+
+
+def test_follow_needs_one_of_target_and_guess():
+    a, u1, _, _, _ = _tie_model(n=10)
+    dav = DistributedDavidson(collectives(None), 10, lambda x: a @ x, np.diag(a).copy(), max_space=6)
+    for kw in ({}, {'target': 0, 'guess': u1}):
+        with pytest.raises(ValueError, match='exactly one'):
+            dav.follow(**kw)
+
+
 @pytest.fixture(scope='module')
 def eom_h2o():
     from src.SingleReference.CC.ccsdt.eom.eom import EOMCC
     mol = gto.M(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='sto-3g', verbose=0)
     mf = scf.RHF(mol).run(conv_tol=1e-12)
-    return EOMCC(mf)
+    return EOMCC(mf, numerics=TIGHT_EOM)
 
 
 def test_eom_ip_root_matches_eom_kernel(eom_h2o):
     eom = eom_h2o
     matvec, diag = eom.gen_matvec('ip')
-    ref = eom.kernel(sector='ip', nroots=1, numerics=TIGHT_EOM)
+    ref = eom.kernel(sector='ip', nroots=1)
     target = int(np.argmin(diag[:eom.nocc]))                  # the HOMO determinant of the 1h block
     dav = DistributedDavidson(collectives(None), diag.size, matvec, diag, max_space=12)
     res = dav.follow(target, tol_residual=TOL_R)

@@ -350,6 +350,7 @@ def _represented(factors, mf, mol, auxmol, comm, root=None):
     `root`, or the mean field's environment's metric root, which the check
     forms on rank 0 alone."""
     environment = environment_of(mf) if root is None else None
+    solvent = getattr(environment_of(mf), 'screens', True)
     if is_sliced(factors):
         x_mo, d = factors, None
     else:
@@ -361,12 +362,13 @@ def _represented(factors, mf, mol, auxmol, comm, root=None):
             refuse_unrepresented_factors(
                 mol, auxmol, mo_coeff[s], x_mo[s], d, root=root,
                 nocc=int(np.count_nonzero(mf.mo_occ[s] > 0)),
-                comm=comm, environment=environment)
+                comm=comm, environment=environment, solvent=solvent)
         return factors
     refuse_unrepresented_factors(mol, auxmol, mo_coeff,
                                  x_mo, d, root=root,
                                  nocc=occupied_count(mf),
-                                 comm=comm, environment=environment)
+                                 comm=comm, environment=environment,
+                                 solvent=solvent)
     return factors
 
 

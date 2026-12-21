@@ -70,12 +70,21 @@ src/Base/                      the foundation
                                NumPy or CuPy arrays, copies, pinned host
                                buffers, fixed-order sums, the identity pins
                                are read under
+    utils/contract.py          the one contraction entry point of the device
+                               coupled-cluster codes
+    utils/device_budget.py     one memory plan per run for device memory and
+                               page-locked host memory
+    utils/device_profile.py    a timing hook for contractions and kernel
+                               launches (off by default, free when off)
+    utils/transfer.py          a pool of pinned host buffers and a prefetcher
+                               that streams blocks to the device in a known
+                               read order
     utils/finite_difference.py the central-difference stencil and the
                                displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov
                                solvers, the distributed ELPA eigensolve
     utils/parallel/            the MPI region (mpi_grid.py), thread pools,
-                               memory budgets
+                               the memory a job holds (memory.py)
     utils/record_compat.py     every rule for reading a record an earlier
                                form of the code wrote
     utils/record_io.py         JSON records and checkpoints, the code id a
@@ -129,8 +138,11 @@ src/SingleReference/
                                by EOM-CCSDT, IP-UCC2 and IP-UCC3
     CC/dfbase/                 what the density-fitted models share: the
                                space, the Hamiltonian from the factors, GPU
-                               arrays, packing, checkpoints, frozen natural
-                               virtuals
+                               arrays, packing, checkpoints
+    CC/fno.py                  frozen natural virtuals for every truncated
+                               coupled-cluster run: the virtual density of
+                               the ground state and of each target state,
+                               and the natural orbitals kept from it
     CC/cc2/, CC/ccsd/,         RI-CC2; DF CCSD and EOM-CCSD (RI-CCSD
     CC/cc3/, CC/mlcc/          kernel); CC3, its batched triples and the
                                triples corrections; multilevel CC3

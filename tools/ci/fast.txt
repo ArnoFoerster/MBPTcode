@@ -530,6 +530,7 @@ pytest test_vert_properties_rebuilt.py
 pytest test_vert_properties_broken_eq.py
 pytest test_singlet_transition.py
 pytest test_loop_density_unrelaxed.py
+pytest test_loop_qp_branch_carried.py
 pytest test_end_point_not_evaluated.py
 pytest test_vert_derivatives_withheld.py
 # Placed by the 60 s rule on recorded wall times on a cluster node: under 60 s (test_cphf_residual 3.4 s on a workstation; test_archive_radii and test_ee_adc_state_specific are placed above)
@@ -749,8 +750,10 @@ pytest test_distributed_davidson.py
 pytest test_harmonic_davidson.py
 pytest test_rccsdt_device.py
 pytest test_rccsdt_device_ranks.py
+pytest test_rccsdt_device_pyscf_names.py  # the device RCCSDT imports without pyscf routines it calls, and refuses by name
 pytest test_root_between_weak_pole.py
 pytest test_cc_reads_numerics.py
+pytest test_eom_kernel_numerics.py # EOMCC.kernel refuses numerics other than its construction ones
 pytest test_other_spin_unstable.py
 pytest test_conventions_edge_to_outside.py
 pytest test_far_start_drpa_ground.py

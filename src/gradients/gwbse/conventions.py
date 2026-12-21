@@ -154,7 +154,8 @@ UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'qp_offdiagonal_poles', 'qp_switched', 'tied',
                         'qp_lost', 'absorbed_links', 'outside_curve_layout',
                         'outside_identity', 'qp_recovered_links',
-                        'sop_pattern', 'sop_active', 'qp_offdiagonal_active')
+                        'sop_pattern', 'sop_active', 'qp_offdiagonal_active',
+                        'qp_carried')
 
 
 @dataclass(eq=False)
@@ -197,6 +198,13 @@ class FrozenConventions:
     # quasiparticle at a trial geometry: followed without a switch
     # (`pin_qp_branch`)
     qp_pinned: set = field(default_factory=set)
+    # the roots a solvation loop's refreeze carried from the chain before,
+    # {slot: root}, set up before the first forward under
+    # solvent.loop_qp_branch 'carried' (`GWBSEState.refreeze_here`): the
+    # reference solve follows each by energy instead of selecting the root of
+    # largest pole strength, and freezes the root it reaches; None without
+    # one, and then left out of the record
+    qp_carried: dict = None
     # the slots whose followed branch a walk lost at a trial geometry with no
     # quasiparticle left there (`lose_qp_branch`): the next refreeze moves
     # each outside the set (`QuasiparticleSet.demote_low_weight`), and every
@@ -1356,8 +1364,11 @@ class ResolvedConventions:
         the branch (`pin_qp_branch`): the branch each state follows here,
         the root the last accepted geometry kept, else the reference's."""
         c = self.conventions
-        held = {p: (w, c.qp_seed_brackets.get(p))
-                for p, w in c.qp_seeds.items()}
+        # a root a loop's refreeze carried, until the reference freezes one
+        held = {int(p): (float(w), None)
+                for p, w in (c.qp_carried or {}).items()}
+        held.update({p: (w, c.qp_seed_brackets.get(p))
+                     for p, w in c.qp_seeds.items()})
         held.update(c.qp_follow)
         for p in c.qp_pinned:
             if p in held:

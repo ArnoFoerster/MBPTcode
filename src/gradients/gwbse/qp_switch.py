@@ -61,6 +61,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from src.Base.utils.smoothstep import quintic_step
+
 
 def switch(delta, d1, d2):
     """(s, ds/dDelta) of the quintic smoothstep: 1 at or below d1, 0 at or
@@ -70,9 +72,8 @@ def switch(delta, d1, d2):
         return 1.0, 0.0
     if x >= 1.0:
         return 0.0, 0.0
-    s = 1.0 - x ** 3 * (10.0 - 15.0 * x + 6.0 * x * x)
-    ds = -30.0 * x * x * (1.0 - x) ** 2 / (d2 - d1)
-    return s, ds
+    w, dw = quintic_step(x)
+    return 1.0 - w, -dw / (d2 - d1)
 
 
 def unit_switch(e_u, e_v, d1, d2):

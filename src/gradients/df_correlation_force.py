@@ -69,6 +69,10 @@ class RIFactors:
         self.V, self.X = whitening(self.auxmol, numerics)
         self.B = np.einsum('pqQ,PQ->pqP', self.J, self.X, optimize=True)
 
+    def active(self, nf):
+        """b[Q, p, q] of the active orbitals (the nf lowest dropped), auxiliary-major and contiguous."""
+        return np.ascontiguousarray(self.B[nf:, nf:, :].transpose(2, 0, 1))
+
 
 def whitening(auxmol, numerics=None):
     """(V, X) of the auxiliary metric V: X = L^-1 for V = L L^T, or, where V
