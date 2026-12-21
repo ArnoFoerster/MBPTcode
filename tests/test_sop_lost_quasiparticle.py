@@ -170,6 +170,7 @@ def test_the_reference_refits_a_lost_quasiparticle():
 
 class _FreezingConventions:
     sop_poles = {}
+    qp_carried = None      # no solvation loop carried a root (FrozenConventions)
 
     def __init__(self):
         self.frozen = None

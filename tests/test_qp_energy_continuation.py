@@ -61,7 +61,8 @@ from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.SingleReference.GW.space_time import separable_factors
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from tests.isdf_test_grid import g1, g1_numerics
-from tests.pins import (assert_pin, assert_same, blas_identity, matches,
+from tests.pins import (SOP_FIT_STEP_MOVE_EV, SOP_FIT_STEP_MOVE_Z,
+                        assert_pin, assert_same, blas_identity, matches,
                         pin_bar, recorded_blas)
 
 BASELINE_RECORD = (pathlib.Path(__file__).resolve().parent
@@ -115,15 +116,9 @@ SOP_FACTORIZATION_MOVE_Z = 1e-10
 SOP_POLE_MERGE_MOVE_EV = 5e-5
 SOP_POLE_MERGE_MOVE_Z = 5e-5
 #: How far the sop rows may sit from their pins under another BLAS than the
-#: pins' (bitwise under theirs): the pole fit takes discrete steps -- how many
-#: poles it keeps, which it merges -- and round-off in the screening it fits
-#: flips a step, which moves the root by more than the cross-BLAS bar of a
-#: continuation. Measured on water's HOMO-1 under OpenBLAS: 5.5e-7 to 1.3e-6
-#: eV and 4.5e-7 to 4.8e-7 in Z (every other row within 1.3e-11 eV and
-#: 3.4e-13). The fit stays as it is; the bars are the measured moves with
-#: headroom, eight and four times.
-SOP_CROSS_BLAS_MOVE_EV = 1e-5
-SOP_CROSS_BLAS_MOVE_Z = 2e-6
+#: pins' (bitwise under theirs): one step of the pole fit (tests/pins.py).
+SOP_CROSS_BLAS_MOVE_EV = SOP_FIT_STEP_MOVE_EV
+SOP_CROSS_BLAS_MOVE_Z = SOP_FIT_STEP_MOVE_Z
 
 #: What the two residue backends of one contour may differ by, in eV and in Z.
 #: They solve the same equation; only the rows that sweep a residue differ.

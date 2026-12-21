@@ -61,6 +61,18 @@ PIN_CROSS_BLAS_BARS = {'energy': PIN_CROSS_BLAS_BAR,
 #: and its kernels' blocking, so they are compared to this, never to the bit.
 #: A same-path reproducibility pin on the recording machine stays bitwise.
 CROSS_PATH_RTOL = 1e-12
+#: How far a sum-over-poles root (eV) and its Z may move between two fits of
+#: one screening whose last bits differ, under another BLAS than the
+#: recording one: the pole fit takes discrete steps (how many poles it keeps,
+#: which it merges), and round-off in the screening it fits flips a step,
+#: which moves the root by more than the cross-BLAS bar of a continuation.
+#: Measured on water/cc-pVDZ HOMO-1 under OpenBLAS: 5.5e-7 to 1.3e-6 eV and
+#: 4.5e-7 to 4.8e-7 in Z against the pins, 5.7e-7 eV between the forward and
+#: the gradient's pass; every other state within 1.3e-11 eV and 3.4e-13. The
+#: fit stays as it is; the bars are the measured moves with headroom, eight
+#: and four times.
+SOP_FIT_STEP_MOVE_EV = 1e-5
+SOP_FIT_STEP_MOVE_Z = 2e-6
 #: The bar per pin unit.
 PIN_UNIT_SCALE = {'Ha': 1.0, 'eV': HARTREE_TO_EV, '1': 1.0}
 #: The thread caps of a subprocess gate: one thread count for every pool.

@@ -28,7 +28,8 @@ from src.SingleReference.GW.qp_solve import static_exchange_diagonal
 from src.SingleReference.GW.space_time import separable_factors
 import src.gradients.gwbse.qp_space_time as qst
 from tests.isdf_test_grid import g1
-from tests.pins import assert_same
+from tests.pins import (RECORDING_BLAS, SOP_FIT_STEP_MOVE_EV,
+                        SOP_FIT_STEP_MOVE_Z, assert_same, blas_identity)
 from tests.molecules import WATER_ROUNDED
 
 EPS = np.array([-0.95, -0.62, -0.48, 0.12, 0.31, 0.77])
@@ -76,7 +77,10 @@ def water():
 def test_both_passes_solve_every_state_alike(water, continuation, route):
     """The forward driver and the gradient's pass 1 return the same roots and
     pole strengths for a window of states on one grid: two solves of each
-    root, so to a few ulp (`assert_same` of tests/pins.py), not bitwise."""
+    root, so to a few ulp (`assert_same` of tests/pins.py), not bitwise.
+    The two passes build the screening the pole fit reads by different
+    products, so under another BLAS than the recording one a sop root may
+    take the fit's other step (`SOP_FIT_STEP_MOVE_EV` of tests/pins.py)."""
     w = water
     states = [w['nocc'] - 2, w['nocc'] - 1, w['nocc'], w['nocc'] + 1]
     energies, z_fwd, _ = cd.solve_qp_energy_contour(
@@ -90,6 +94,12 @@ def test_both_passes_solve_every_state_alike(water, continuation, route):
                         mu=w['mu'], xc_correction=xc, route_out=out,
                         keep_tape=False)
     roots = np.array([out['roots'][p] for p in states])
+    if route == 'sop' and blas_identity() != RECORDING_BLAS:
+        gap = np.abs(roots * HARTREE_TO_EV - energies).max()
+        assert gap <= SOP_FIT_STEP_MOVE_EV, ('roots', f'{gap:.3e} eV')
+        gap = np.abs(np.asarray(out['z']) - z_fwd).max()
+        assert gap <= SOP_FIT_STEP_MOVE_Z, ('Z', f'{gap:.3e}')
+        return
     assert_same(roots * HARTREE_TO_EV, energies, unit='eV', quantity='energy',
                 label='roots')
     assert_same(np.asarray(out['z']), z_fwd, unit='1', quantity='energy',
