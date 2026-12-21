@@ -15,10 +15,9 @@ from dataclasses import fields
 import numpy as np
 
 import src.Base.numerics.constants as constants
-from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.numerics import QPNumerics
 from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
+from tests.chain_standin import chain_standin
 
 #: Ha: three orbital energies, 1 and 2 two-thirds of the separation apart
 EPS = np.array([-0.5, 0.1, 0.1, 0.3])
@@ -41,11 +40,8 @@ def test_the_set_blocks_read_the_one_separation():
     eps = EPS.copy()
     eps[2] += 3e-4
     for tol, blocks in ((5e-4, ((1, 2),)), (1e-4, ())):
-        ch = ExcitedStateChain.__new__(ExcitedStateChain)
-        ch.settings = Numerics()
-        ch.conventions = FrozenConventions(qp_set=np.arange(len(eps)))
-        ch.qp_hamiltonian = False
-        ch.degeneracy_tol = tol
+        ch = chain_standin(conventions=FrozenConventions(qp_set=np.arange(len(eps))),
+                           qp_hamiltonian=False, degeneracy_tol=tol)
         ch.quasiparticles.block_shared(eps, eps + OWN)
         assert ch.resolved.qp_blocks[1] == blocks, tol
         rec = ch.conventions.qp_block_record

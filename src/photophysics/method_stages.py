@@ -8,8 +8,8 @@ records, the store and the relaunch of the GW-BSE stages (`stages`).
     hess  the S0 Hessian at R0 and its normal modes: central differences of
           that same force, each displaced force kept as it is computed
           ('numerical'), or an ORCA .hess file ('external', taken as given,
-          flagged 'hess_ground_mismatch'); a saddle point at R0 is kept as
-          'hess_failed' and refused
+          flagged 'hess_ground_mismatch'); an imaginary mode at R0 is
+          warned about and flagged 'hess_imaginary_at_r0', the Hessian kept
     vert  ONE evaluation at R0: the method's `StateMinimum` (energies of both
           spins, the spin-orbit table, the transition dipoles); d(S0,S1) and
           the spin-vibronic derivatives there only under vert_derivatives (no
@@ -59,11 +59,30 @@ stage:
                        walking
     hess_forces/       each displaced force of the S0 Hessian
 
+The saddle check runs at the end of the S1 and T1 walks and its verdict is in
+'<stage>_walked' and the stage record, which carry it in their stamp; the
+walk's progress does not (`WALK_PROGRESS`). A store whose S1 walk differs from
+the declaration in the saddle check alone (a store seeded from a run without
+the check) is taken up (`rechecked`): its minimum is checked where the walk
+ended, nothing walked again, on the surface the walk ended on -- in a medium
+'<stage>_walked' keeps that surface's record (`SolvatedSurface.to_record`: the
+loop's carried charges, the followed root, the SCF frames), taken before the
+check, and the check stands on it restored. A medium store written before
+'<stage>_walked' kept it walks again, once. The T1 walk starts at the S1 minimum
+the check may move, so a T1 stored under another check walks again. Both set
+aside the stored stages built on that minimum into saddle_check/<stage>-<time>/.
+
 A walk that did not converge is kept in its stage record, flagged
-'walk_not_converged', and the run goes on from where it stopped; a relaunch
-that asks for that stage again sets the stage and every stage built on its
-minimum aside into unconverged/<stage>-<time>/ (s0 takes every stage, s1
-takes t1 and rate, t1 takes rate) and walks again from its progress.
+'walk_not_converged' (or 'walk_budget_exhausted_descending' where it ran out
+of steps on its way down), and the run goes on from where it stopped; a
+relaunch that asks for that stage again sets the stage and every stage built
+on its minimum aside into unconverged/<stage>-<time>/ (s0 takes every stage,
+s1 takes t1, the excited Hessians, vib and rate, t1 takes its Hessian, vib and
+rate), as the GW-BSE stages do (`walk_policy`): a plain unconverged walk
+starts again from its start, one that ran out of steps descending resumes from
+its progress with a fresh budget. Every stage runs inside one flag collection
+(`flagged`): the flags a stage raised anywhere beyond those it returned reach
+its record, and with them the rate table.
 
 IN A CONTINUUM (environment a medium of `src.environments.medium`) every
 state stands in its equilibrium state-specific loop (`solvation_loop`), the
@@ -108,29 +127,25 @@ import time
 from dataclasses import asdict, replace
 
 import numpy as np
-from pyscf import gto
 
-from src.Base.numerical_flags import collecting, flag
+from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import (EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR, HARTREE_TO_CM,
-                                         HARTREE_TO_EV, SOC_REDO_ROOT_TOL, START_NUDGE_BOHR,
-                                         VIB_DQ_RICHARDSON_MAX, VIB_SOC_ELEMENT_NOISE,
-                                         VIB_SOC_NOISE_FACTOR)
+                                         HARTREE_TO_EV, SOC_REDO_ROOT_TOL, START_NUDGE_BOHR)
 from src.Base.geometry.geometry import molecule_at
 from src.environments.medium import parse as parse_medium
 from src.environments.reaction_field import ContinuumField, NoMedium
 from src.gradients.solvated_surface import SolvatedSurface
-from src.photophysics import duschinsky_rates, rate_models, state_specific, uisc
+from src.gradients.state_identity import align_roots, transported_overlap
+from src.photophysics import duschinsky_rates, rate_models, state_specific, uisc, walk_policy
 from src.environments import solvation_loop as sl
 from src.photophysics.stages import free_energies
 from src.photophysics.declaration import UiscModel
 from src.photophysics.rate_models import aligned_minima
 from src.properties.curvilinear import huang_rhys_curvilinear
-from src.properties.spin_orbit import slope_from_squares
-from src.properties.vibronic import displace_along_mode
 from src.photophysics.minimum import (SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY, GroundModes,
                                       StateMinimum, withheld_at_r0)
 from src.photophysics.store import commit as store_commit
-from src.Base.utils.record_compat import stamp_unless
+from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.record_io import record_hash
 from src.photophysics.records import StageRefused, log
 from src.photophysics.walks import (checked_minimum, progress_writer, restart_from,
@@ -139,7 +154,9 @@ from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import relaxation_fields, relaxation_flags
 from src.properties.hessian import surface_hessian, translation_residual
 from src.properties.optimize import relax, resolved_conv, saddle_test
-from src.properties.vibronic import normal_modes
+from src.properties.vibronic import (flag_ground_modes, ground_mode_check,
+                                     ground_mode_words,
+                                     imaginary_modes, normal_modes)
 
 #: The stages in the order they run.
 STAGE_ORDER = ('s0', 'hess', 'vert', 's1', 't1', 'hess_s1', 'hess_t1', 'vib', 'rate')
@@ -150,6 +167,9 @@ DEFAULT_STAGES = ('s0', 'hess', 'vert', 's1', 't1', 'rate')
 BUILT_ON = {'s0': STAGE_ORDER,
             's1': ('s1', 't1', 'hess_s1', 'hess_t1', 'vib', 'rate'),
             't1': ('t1', 'hess_t1', 'vib', 'rate')}
+#: The walk progress records, which the saddle check at the end of a walk
+#: never reads: stamped without it (`MethodRun.stamp`).
+WALK_PROGRESS = ('s1_progress', 't1_progress')
 #: The continuum schemes (module docstring).
 SOLVENT_SCHEMES = ('eq', 'noneq')
 #: The excited Hessian stages: (the state's kind, the walk stage of its minimum).
@@ -209,6 +229,12 @@ class MethodPlugin:
 
     def make_state(self, kind, n_states, root=0):
         raise NotImplementedError
+
+    def loop_numerics(self, n_states):
+        """The Numerics a solvent loop is handed for a run of n_states roots: the
+        one object the state models of `make_state(kind, n_states)` hold
+        (solvation_loop.loop_numerics refuses two)."""
+        return self.numerics
 
     def minimum(self, mol, where, n_states, field=None, charges=None, solvation='gas',
                 derivatives=True):
@@ -337,7 +363,14 @@ class MethodRun:
                                        else asdict(self.rate_model))}}
         # a stage's own records (<stage>_walked, <stage>_progress) carry its stamp
         walk = stage if stage in own else stage.rsplit('_', 1)[0]
-        return dict(base, stage=walk, **own.get(walk, {}))
+        # every stage after s0 is computed from the S0 minimum the store holds
+        # (record_compat.S0_MINIMUM): a record of another minimum is refused
+        after = {} if walk == 's0' else {'s0_minimum': S0_MINIMUM}
+        out = dict(base, stage=walk, **own.get(walk, {}), **after)
+        if stage in WALK_PROGRESS:
+            # the walk before its saddle check (`rechecked`)
+            out.pop('saddle_check')
+        return out
 
     def default_stages(self):
         """The stages a run takes when none are named."""
@@ -347,6 +380,13 @@ class MethodRun:
 
     def reusable(self, name):
         return self.store.reusable(name, self.stamp(name))
+
+    def flag(self, stage, **flags):
+        """Merge `flags` into the `numerical_flags` of the stored record of
+        `stage`."""
+        held = dict(self.read(stage).get('numerical_flags') or {})
+        held.update(flags)
+        self.store.update(stage, self.stamp(stage), numerical_flags=held)
 
     def read(self, name):
         return self.store.read(name, self.stamp(name))
@@ -375,7 +415,7 @@ class MethodRun:
 
     @property
     def loop_kw(self):
-        return {'numerics': self.plugin.numerics}
+        return {'numerics': self.plugin.loop_numerics(self.n_states)}
 
     def surface(self, kind, mol):
         make = self.plugin.make_state
@@ -384,7 +424,7 @@ class MethodRun:
                                final_grad_max=WALK_GRAD_MAX,
                                make_ground=None if kind == 'S0' else make('S0', self.n_states),
                                noneq=self.noneq and kind != 'S0',
-                               numerics=self.plugin.numerics)
+                               numerics=self.plugin.loop_numerics(self.n_states))
 
     # ------------------------------------------------------------- walks
     def walk(self, stage, kind, start, nudge):
@@ -403,10 +443,12 @@ class MethodRun:
         surf = self.surface(kind, start)
 
         def go(s, mol, nudge=0, **kw):
-            return relax(s, mol, nudge=nudge, refreeze=0, numerics=self.plugin.numerics,
-                         **kw)
+            return relax(s, mol, nudge=nudge, refreeze=0,
+                         numerics=self.plugin.loop_numerics(self.n_states), **kw)
         m, info = go(surf, at, nudge, **first)
         final = info.get('final_surface', surf)
+        # the surface the walk ended on, before the check moves its loop
+        ended = None if self.medium is None else final.to_record()
         out = relaxation_fields(info)
         if restarted is not None:
             out['restarted_from'] = restarted
@@ -421,43 +463,139 @@ class MethodRun:
                 out.update(relaxation_fields(again))
         out.update(coords_bohr=np.asarray(m.atom_coords(), float),
                    energy=float(final.total_energy(m)), wall_s=time.time() - t0)
-        return m, out, flags
+        return m, out, flags, ended
 
     def walked(self, stage, kind, start, nudge):
         """The stage's walk: '<stage>_walked' when held, else walked and
-        written; (molecule, walk record, flags)."""
+        written with the record of the surface it ended on ('surface', in a
+        medium; None in the gas phase); (molecule, walk record, flags)."""
         name = f'{stage}_walked'
+        seed = self.__dict__.setdefault('_rechecked', {}).pop(stage, None)
+        if seed is not None:
+            m, out, flags = self.checked_seed(stage, kind, seed)
+            self.write(name, {'walk': out, 'flags': flags, 'surface': seed.get('surface')})
+            return m, out, flags
         if self.reusable(name):
             held = self.read(name)
             log(f'{stage}: walk stored')
             return self.molecule(held['walk']['coords_bohr']), held['walk'], held['flags']
-        m, out, flags = self.walk(stage, kind, start, nudge)
-        self.write(name, {'walk': out, 'flags': {k: str(v) for k, v in flags.items()}})
+        m, out, flags, ended = self.walk(stage, kind, start, nudge)
+        self.write(name, {'walk': out, 'flags': {k: str(v) for k, v in flags.items()},
+                          'surface': ended})
         if out['converged']:
             self.store.set_aside([n for n in self.store.names()
                                   if n.split('.')[0] == f'{stage}_progress'], 'finished')
         return m, out, {k: str(v) for k, v in flags.items()}
 
+    def checked_seed(self, stage, kind, seed):
+        """(molecule, walk record, flags) of a stored walk `seed` ({'walk',
+        'flags'} of a '<stage>_walked' written under another saddle check):
+        its minimum checked as this declaration asks, on the state's surface
+        there (`walks.checked_minimum`), in a medium the one the walk ended
+        on, restored from the seed's 'surface' record; the walk taken up, not
+        walked again (`rechecked`)."""
+        out = {k: v for k, v in seed['walk'].items()
+               if k not in ('saddle_check', 'first_walk')}
+        flags = {k: v for k, v in (seed.get('flags') or {}).items()
+                 if not k.startswith(('saddle', f'{stage} escape'))}
+        m = self.molecule(out['coords_bohr'])
+        if self.saddle_check and out.get('converged'):
+            surf = self.surface(kind, m)
+            if self.medium is not None:
+                surf.restore(seed['surface'])
+
+            def go(s, mol, nudge=0, **kw):
+                return relax(s, mol, nudge=nudge, refreeze=0,
+                             numerics=self.plugin.loop_numerics(self.n_states), **kw)
+            moved, again, chk, checked = checked_minimum(surf, m, go, stage)
+            out['saddle_check'] = {k: chk.get(k) for k in (
+                'status', 'energy_drop', 'hessian_asymmetric')}
+            flags = (dict(flags, **checked) if again is None else checked)
+            if again is not None:
+                out['first_walk'] = dict(out)
+                out.update(relaxation_fields(again))
+                out.update(coords_bohr=np.asarray(moved.atom_coords(), float),
+                           energy=float(surf.total_energy(moved)))
+                m = moved
+        out['rechecked_from'] = bool(seed['saddle_check'])
+        return m, out, {k: str(v) for k, v in flags.items()}
+
+    def rechecked(self, stages):
+        """Set aside, where `stages` asks for the S1 or T1 stage, the stored
+        stage records computed under another saddle check alone, with every
+        stage built on that minimum (`BUILT_ON`), so this launch checks
+        again: the S1 walk ('s1_walked') is held back and checked where it
+        ended (`walked`, `checked_seed`), in a medium on the surface its
+        record keeps; one written before the record kept it walks again, as
+        a T1 walk does. Returns {stage: the names set aside}."""
+        out = {}
+        for stage in ('s1', 't1'):
+            if stage not in stages:
+                continue
+            held, seed = None, None
+            for n in (stage, f'{stage}_walked'):
+                found = (walk_policy.saddle_check_held(self.store, n, self.stamp(n))
+                         if self.store.has(n) else None)
+                if found is None:
+                    continue
+                held, record = found
+                if n == f'{stage}_walked':
+                    seed = dict(record, saddle_check=held)
+            if held is None:
+                continue
+            # in a medium the check stands on the surface the record keeps
+            take_up = (stage == 's1' and seed is not None
+                       and (self.medium is None or not self.saddle_check
+                            or seed.get('surface') is not None))
+            names = [n for n in self.store.names()
+                     if n.split('.')[0] in BUILT_ON[stage] + tuple(
+                         f'{s}_{k}' for s in BUILT_ON[stage]
+                         for k in ('walked', 'trajectory', 'forces'))
+                     or (not take_up and n.split('.')[0] == f'{stage}_progress')]
+            under = walk_policy.set_aside_under(stage, 'saddle_check')
+            out[stage] = self.store.set_aside(names, under)
+            if take_up:
+                self.__dict__.setdefault('_rechecked', {})[stage] = seed
+            log(f'{stage}: the stored stage was computed with saddle_check '
+                f'{held}, this declaration has {self.saddle_check}; '
+                + ('checking again from the stored walk' if take_up else
+                   'walking again')
+                + f', {", ".join(out[stage])} set aside in {under}')
+        return out
+
     def walk_again(self, stages):
-        """Set aside each asked walk stage that is held unconverged, with
-        the stages built on its minimum (module docstring)."""
+        """Set aside each asked walk stage whose stored walk did not end on a
+        minimum, with the stages built on its minimum, as `stages.walk_again`
+        does (`walk_policy`: the same rule); returns {stage: the names set
+        aside}."""
+        out = {}
         for stage in ('s0', 's1', 't1'):
-            if stage not in stages or not self.store.has(stage):
+            if stage not in stages:
                 continue
-            held = self.read(stage)
-            if 'walk_not_converged' not in (held.get('numerical_flags') or {}):
+            held = [self.read(n).get('numerical_flags') if n == stage
+                    else (self.read(n).get('flags') or {})
+                    for n in (stage, f'{stage}_walked') if self.store.has(n)]
+            verdict, status = walk_policy.walk_verdict(held)
+            if verdict is None:
                 continue
-            # every stage built on the minimum, with its walk's records (the
-            # set-aside stage's own progress stays: the walk resumes there)
+            kept = walk_policy.kept_stems(stage, verdict)
+            # every stage built on the minimum, with its walk's records and
+            # the forces of its Hessian
             built = BUILT_ON[stage]
-            own = (tuple(f'{s}_walked' for s in built)
-                   + tuple(f'{s}_progress' for s in built if s != stage)
+            own = (tuple(f'{s}_walked' for s in built) + tuple(f'{s}_progress' for s in built)
+                   + tuple(f'{s}_trajectory' for s in built)
                    + tuple(f'{s}_forces' for s in built if s.startswith('hess')))
-            names = [n for n in self.store.names() if n.split('.')[0] in built + own]
-            under = f'unconverged/{stage}-{time.strftime("%Y%m%dT%H%M%S")}'
-            log(f'{stage}: held unconverged; {", ".join(sorted(set(n.split(".")[0] for n in names)))} '
-                f'set aside into {under}, the walk goes again from its progress')
-            self.store.set_aside(names, under)
+            names = [n for n in self.store.names()
+                     if n.split('.')[0] in built + own and n.split('.')[0] not in kept]
+            under = walk_policy.set_aside_under(stage)
+            how = ('walking it again from its start' if verdict == walk_policy.AGAIN
+                   else 'resuming it from its checkpoint with a fresh budget')
+            log(f'{stage}: the stored walk did not end on a minimum '
+                f'({status or "out of steps on its way down"}); '
+                f'{", ".join(sorted(set(n.split(".")[0] for n in names)))} set aside into '
+                f'{under}, {how}')
+            out[stage] = self.store.set_aside(names, under)
+        return out
 
 
 # ------------------------------------------------------------------ stages
@@ -501,17 +639,15 @@ def ground_modes(run):
         flags['hess_ground_mismatch'] = msg
     hess = np.asarray(hess, float)
     omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
-    n_imag = int((omega < 0).sum())
-    saddle = saddle_test(hess, mol.atom_coords())
+    saddle = ground_mode_check(hess, mol.atom_coords(), omega, modes, masses)
+    flags.update(flag_ground_modes(saddle))
     record = {'hess': hess, 'omega': omega, 'modes': modes, 'masses': masses,
               'route': run.hessian, 'translation': translation_residual(hess),
               'info': info, 'saddle': saddle, 'numerical_flags': flags}
-    run.write('hess_failed' if n_imag else 'hess', record)
-    log(f'hess: {run.hessian}, {len(omega)} modes, {n_imag} imaginary, lowest '
-        f'{(np.sort(omega) * HARTREE_TO_CM)[:3].round(1).tolist()} cm^-1', t0)
-    if n_imag:
-        raise StageRefused(f'{n_imag} imaginary modes at R0 (mode in hess_failed): a '
-                           f'saddle point, and no rate is defined about one')
+    run.write('hess', record)
+    log(f'hess: {run.hessian}, {len(omega)} modes, lowest '
+        f'{(np.sort(omega) * HARTREE_TO_CM)[:3].round(1).tolist()} cm^-1, '
+        f'{ground_mode_words(saddle)}', t0)
     return record
 
 
@@ -523,7 +659,7 @@ def _hessian_record(mol, hess, info, flags):
             'coords_bohr': np.asarray(mol.atom_coords(), float),
             'translation': translation_residual(hess), 'info': info,
             'saddle': saddle_test(hess, mol.atom_coords()), 'numerical_flags': flags,
-            'imaginary': int((omega < 0).sum())}
+            'imaginary': int(imaginary_modes(omega).size)}
 
 
 def excited_hessian(run, stage):
@@ -672,8 +808,9 @@ def _triplets_above(run, mol, r, t_label):
     for k in (1, 2):
         if k >= run.n_states:
             break
+        # only its energy is taken: it stops once its G has settled
         res = sl.equilibrate(run.plugin.make_state('triplet', run.n_states, root=k)(mol, field),
-                             field, slow=slow, q0=q0, **run.loop_kw)
+                             field, slow=slow, q0=q0, settle=True, **run.loop_kw)
         name = f'T{k + 1}'
         out[name] = {'root': k + 1, 'G_neq': float(res.energy),
                      'vertical_eV': (res.energy - reference) * HARTREE_TO_EV,
@@ -684,108 +821,26 @@ def _triplets_above(run, mol, r, t_label):
     return out
 
 
-def _transported_cosines(p0, p):
-    """{spin: (n, n) |<y0_i | y_j>|} of two `vib_point`s' unit singles,
-    the displaced ones carried into the centre's orbitals by the active
-    occupied and the virtual blocks of their MO overlap."""
-    M = p0['mo'].T @ gto.intor_cross('int1e_ovlp', p0['mol'], p['mol']) @ p['mo']
+def _singles_match(p0, p):
+    """((order, cosine) of the singlets, the same of the triplets): the
+    displaced root `order[i]` is the centre's root i, by the one rule for the
+    same state at another geometry (`state_identity.transported_overlap` of
+    the unit singles in the active orbitals, `align_roots`)."""
     nf, nocc = p0['frozen'], p0['nocc']
-    Mo, Mv = M[nf:nocc, nf:nocc], M[nocc:, nocc:]
-    out = {}
+    out = []
     for spin in ('singlet', 'triplet'):
-        Y0, Y = np.asarray(p0['singles'][spin]), np.asarray(p['singles'][spin])
-        no, nv = Mo.shape[0], Mv.shape[0]
-        carried = np.array([(Mo @ y.reshape(no, nv) @ Mv.T).ravel() for y in Y])
-        carried /= np.linalg.norm(carried, axis=1)[:, None]
-        out[spin] = np.abs(Y0 @ carried.T)
-    return out
-
-
-def _matched(c):
-    """(order, cosines): each centre root i the displaced root order[i],
-    each taken once, the largest overlap first."""
-    c = np.array(c, float)
-    n = c.shape[0]
-    order, cos = np.full(n, -1), np.zeros(n)
-    for _ in range(n):
-        i, j = np.unravel_index(np.argmax(c), c.shape)
-        order[i], cos[i] = j, c[i, j]
-        c[i, :], c[:, j] = -1.0, -1.0
-    return order, cos
-
-
-def vib_noise_check(v0, dv_dq, dv_half, one_electron):
-    """(info, message or None) of one crossing's vib derivative: its Condon
-    |V| against the declared operator's element noise floor
-    (VIB_SOC_ELEMENT_NOISE, VIB_SOC_NOISE_FACTOR times it), and the
-    Richardson error estimate |dv(dq) - dv(dq/2)| / 3 of the dominant mode's
-    slope against VIB_DQ_RICHARDSON_MAX. A message names what failed; the
-    caller warns and flags it ('vib_derivative_noise'), the derivative kept
-    (the policy: refuse inputs, warn numerics)."""
-    floor = VIB_SOC_ELEMENT_NOISE.get(one_electron)
-    spread = abs(float(dv_dq) - float(dv_half)) / 3.0
-    rel = spread / abs(float(dv_half)) if dv_half else (np.inf if spread else 0.0)
-    info = {'v0': float(v0), 'noise_floor': floor, 'dominant_dv_dq': float(dv_dq),
-            'dominant_dv_dq_half': float(dv_half), 'richardson_rel': float(rel)}
-    why = []
-    if floor is not None and v0 < VIB_SOC_NOISE_FACTOR * floor:
-        why.append(f'|V| {v0:.1e} Ha within {VIB_SOC_NOISE_FACTOR:g} times the '
-                   f'{one_electron} element noise ({floor:.0e} Ha)')
-    if rel > VIB_DQ_RICHARDSON_MAX:
-        why.append(f'the dominant slope moves by a Richardson estimate of {rel:.1%} '
-                   f'from dq to dq/2 (bar {VIB_DQ_RICHARDSON_MAX:.0%})')
-    return info, ('; '.join(why) or None)
-
-
-def _displaced_v2(run, centre, p0, modes, k, dq, ns, nt):
-    """(V^2 of the block at +dq and -dq along mode k, the worst overlap)."""
-    v2, worst = {}, 1.0
-    for sign in (+1, -1):
-        m = displace_along_mode(centre, modes.modes, modes.masses, modes.omega, k,
-                                sign * dq)
-        p = run.plugin.vib_point(m, run.n_states)
-        cos = _transported_cosines(p0, p)
-        o_s, c_s = _matched(cos['singlet'])
-        o_t, c_t = _matched(cos['triplet'])
-        worst = min(worst, float(c_s[:ns].min()), float(c_t[:nt].min()))
-        t = np.asarray(p['socme'])[np.ix_(o_s, o_t)]
-        v2[sign] = float((t[:ns, :nt] ** 2).sum())
-    return v2, worst
-
-
-def _crossing_derivative(run, centre, modes, picked, model, label):
-    """(v0, dv_dq, overlap, noise) of one crossing at `centre` (`uisc`'s
-    protocol, module docstring); noise the `vib_noise_check` of the dominant
-    mode, re-evaluated at dq/2."""
-    p0 = run.plugin.vib_point(centre, run.n_states)
-    ns, nt = (min(model.s_block, run.n_states), min(model.t_block, run.n_states))
-    v0 = float(np.sqrt((np.asarray(p0['socme'])[:ns, :nt] ** 2).sum()))
-    dv, overlap = [], []
-    for k in picked:
-        t0 = time.time()
-        v2, worst = _displaced_v2(run, centre, p0, modes, k, model.dq, ns, nt)
-        log(f'vib {label} minimum, mode {k} ({modes.omega[k] * HARTREE_TO_CM:7.1f} '
-            f'cm^-1) +-dq  overlap {worst:.3f}', t0)
-        dv.append(slope_from_squares(v2[+1], v2[-1], v0 ** 2, model.dq))
-        overlap.append(worst)
-    dv = np.array(dv)
-    noise = None
-    if len(picked):
-        j = int(np.argmax(np.abs(dv)))
-        v2h, _ = _displaced_v2(run, centre, p0, modes, picked[j], 0.5 * model.dq, ns, nt)
-        half = slope_from_squares(v2h[+1], v2h[-1], v0 ** 2, 0.5 * model.dq)
-        info, why = vib_noise_check(v0, dv[j], half,
-                                    run.plugin.numerics.properties.soc_one_electron)
-        noise = dict(info, mode=int(picked[j]), flagged=why)
-        if why is not None:
-            flag('vib_derivative_noise', f'vib at the {label} minimum: {why}; the '
-                 f'derivative is kept', RuntimeWarning)
-    return v0, dv, np.array(overlap), noise
+        s = transported_overlap(
+            (p0['mol'], p0['mo'][:, nf:]), (p['mol'], p['mo'][:, nf:]), nocc - nf,
+            np.asarray(p0['singles'][spin]).T, None, np.asarray(p['singles'][spin]).T, None)
+        order, _, _ = align_roots(s, s.shape[0] - 1)
+        out.append((order, np.abs(s[1:, 1:])[np.arange(len(order)), order]))
+    return tuple(out)
 
 
 def vib(run):
     """vib: the UISC model's |dV/dq| along the promoting modes at the S1
-    and T1 minima (module docstring), the record of `uisc.vib`'s keys."""
+    and T1 minima (module docstring), the record of `uisc.vib`'s keys, by
+    `uisc.vib_crossings` on the plug-in's evaluation."""
     if run.rate_model is None:
         raise StageRefused('vib is a stage of the UISC rate model; this run declares the '
                            'TADF table')
@@ -804,22 +859,18 @@ def vib(run):
                                     modes.modes, modes.masses)
     picked = uisc.promoting_modes(s_k, modes.omega, model)
     log(f'vib: {len(picked)} promoting modes by Huang-Rhys weight, '
-        f'{4 * len(picked)} displaced {run.plugin.name} spectra')
+        f'{4 * len(picked) + 4} displaced {run.plugin.name} spectra')
     out = {'modes': np.array(picked, int), 'omega': modes.omega[picked],
            'huang_rhys': s_k[picked]}
-    flags = {}
-    for crossing in uisc.CROSSINGS:
-        v0, dv, overlap, noise = _crossing_derivative(run, centres[crossing.state], modes,
-                                                      picked, model, crossing.state)
-        out.update({f'dv_dq_{crossing.name}': dv, f'v0_{crossing.name}': v0,
-                    f'overlap_{crossing.name}': overlap, f'noise_{crossing.name}': noise})
-        if noise is not None and noise['flagged']:
-            flags.setdefault('vib_derivative_noise', []).append(
-                f'{crossing.state} minimum: {noise["flagged"]}')
-        log(f'vib {crossing.state} minimum: Condon |V| {v0 * HARTREE_TO_CM:.5f} cm^-1, '
-            f'rms |dV/dq| {np.sqrt((dv ** 2).mean()) * HARTREE_TO_CM:.5f} cm^-1')
-    out['seconds'] = time.time() - t_all
-    out['numerical_flags'] = flags
+
+    def solve(mol):
+        point = run.plugin.vib_point(mol, run.n_states)
+        return np.asarray(point['socme']), point
+
+    derivative, flags = uisc.vib_crossings(
+        centres, modes, picked, model, lambda crossing: (solve, _singles_match),
+        run.plugin.numerics.properties.soc_one_electron)
+    out.update(derivative, numerical_flags=flags, seconds=time.time() - t_all)
     run.write('vib', out)
     return out
 
@@ -898,8 +949,8 @@ def rates(run):
             {'S0': records['s0']['coords_bohr'], 'S1': held['S1']['coords_bohr'],
              'T1': held['T1']['coords_bohr']},
             f'{run.plugin.name} central differences of its forces',
-            {k: record_hash(run.stamp(n)) for k, n in (('S0', 'hess'), ('S1', 'hess_s1'),
-                                                        ('T1', 'hess_t1'))})
+            {k: record_hash(run.store.resolved(run.stamp(n)))
+             for k, n in (('S0', 'hess'), ('S1', 'hess_s1'), ('T1', 'hess_t1'))})
     minima = [StateMinimum(**records[n]['minimum']) for n in ('vert', 's1', 't1')]
     if run.rate_model is None:
         table = rate_models.tadf_rate_table(
@@ -918,6 +969,7 @@ def rates(run):
             # a Hessian that is not a minimum's (more than one soft imaginary
             # mode): the block is refused and the table stands
             table['duschinsky'] = {'refused': str(why)}
+            log(f'rate: the Duschinsky block is refused: {why}')
     flags = {n: dict(r.get('numerical_flags') or {}) for n, r in records.items()}
     flags = {n: f for n, f in flags.items() if f}
     if table.get('numerical_flags'):
@@ -927,7 +979,7 @@ def rates(run):
     table['numerical_flags'] = flags
     table['plugin'] = run.plugin.name
     run.write('rate', table)
-    rate_models.print_rate_table(f'{run.plugin.name}, gas', table)
+    rate_models.print_rate_table(f'{run.plugin.name}, {run.environment}', table)
     return table
 
 
@@ -938,6 +990,29 @@ STAGES = {'s0': ground_minimum, 'hess': ground_modes, 'vert': vertical,
           'hess_t1': lambda run: excited_hessian(run, 'hess_t1'), 'vib': vib, 'rate': rates}
 
 
+def flagged(run, name, stage):
+    """The record of `stage(run)` with every named flag the stage raised on
+    any thread or rank (`numerical_flags.collecting`) in its
+    `numerical_flags` as {flag: [its messages]}, as `stages.flag_scfs` does
+    for the GW-BSE stages; a flag the record already names keeps what the
+    stage wrote there (a walk's status, a vib noise text). The rate table
+    gathers the records' flags."""
+    raised = []
+    with collecting(raised):
+        record = stage(run)
+    if name == 'rate' or not run.store.has(name):
+        return record
+    named = {}
+    for entry in gathered(raised):
+        named.setdefault(entry['flag'], []).append(entry['message'])
+    own = run.read(name).get('numerical_flags') or {}
+    named = {k: v for k, v in named.items() if k not in own}
+    if named:
+        run.flag(name, **named)
+        record = run.read(name)
+    return record
+
+
 def run_stages(run, stages=None):
     """{stage: record} of the asked stages (default `DEFAULT_STAGES`) in
     order, each skipped where its record is held (module docstring)."""
@@ -945,6 +1020,7 @@ def run_stages(run, stages=None):
     unknown = [s for s in stages if s not in STAGE_ORDER]
     if unknown:
         raise StageRefused(f'stages {unknown}: the stages are {STAGE_ORDER}')
+    run.rechecked(stages)
     run.walk_again(stages)
     if run.redo_soc_derivatives:
         redo_soc_derivatives(run, stages)
@@ -956,5 +1032,5 @@ def run_stages(run, stages=None):
             log(f'{stage} stored')
             out[stage] = run.read(stage)
             continue
-        out[stage] = STAGES[stage](run)
+        out[stage] = flagged(run, stage, STAGES[stage])
     return out

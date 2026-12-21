@@ -63,13 +63,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from src.Base.numerics.constants import (BYTES_PER_GB, CONTINUATION_ROUTE,
+                                         WINDOW_COLUMN_BLOCKS,
                                          EXPLICIT_RESIDUE_BLOCKS, HARTREE_TO_EV,
                                          ISDF_TILE_GB,
                                          MB_PER_GB,
                                          QP_CHAIN_BATCH_GB, QP_FORWARD_TEAM,
+                                         QP_PAIR_GRAM_MEMBERS,
                                          RESIDUE_ROUTES_ALL,
                                          LAPLACE_SCREENING_TOL, QP_ROOT_TOL,
                                          SOP_N_POLES)
+from src.Base import progress
 from src.Base.numerical_flags import flag
 from src.Base.orbital_spaces import get_occ_virt_indices, ov_energies
 from src.Base.utils.parallel.memory import allocation_max_memory_mb, left_mb
@@ -80,17 +83,20 @@ from src.Base.utils.parallel.mpi_grid import (OwnedSlices, agreement,
                                               mpi_map, ordered_sliced_sum, ordered_sum,
                                               partition, reduce_max, reduce_sum)
 from src.SingleReference.GW.contour_deformation import (
-    cd_integral_weights, cd_pair_contraction_multi,
+    cd_integral_weights, cd_pair_contraction_multi, gram_pair_contraction,
     contour_state_root, frequency_groups,
     residue_route_auto, screening_solver, static_term)
 from src.SingleReference.GW.qp_states import scissor_route
 from src.SingleReference.GW.real_screening import residue_set
 from src.SingleReference.GW.sum_over_poles import (compressible,
-                                                   pole_amplitudes, sop_from_wc)
+                                                   degenerate_state_blocks,
+                                                   pole_model_census,
+                                                   sop_from_wc, support_of)
 from src.gradients.gwbse.contour_deformation_adjoint import (
     ExplicitRealScreeningAdjoint as ExplicitRealScreening,
     LaplaceRealScreeningAdjoint as LaplaceRealScreening,
-    integral_term_backward, residue_terms_backward, subspace_terms_backward)
+    integral_term_backward, residue_terms_backward, subspace_block,
+    subspace_blocks, subspace_terms_backward, subspace_weights)
 from src.gradients.gwbse.qp_factors import qp_factors
 from src.gradients.gwbse.sum_over_poles_adjoint import sigma_sop_backward
 from src.Solvers.qp_equation import qp_start, quasiparticle_weight
@@ -99,7 +105,8 @@ from src.Base.utils.timing import stage
 from src.SingleReference.LinearResponse.imaginary_frequency import frequency_factor
 from src.SingleReference.LinearResponse.space_time import (
     ProjRows, chi0_aux, dyson_screening, frequency_blocks, frequency_team,
-    grid_factor_tiles, layout_numerics, polarizability_projected_rows,
+    grid_factor_tiles, layout_numerics, layout_tile_gb,
+    polarizability_projected_rows,
     polarizability_tile_rows, shared_with_helpers, team_frequencies,
     three_index_ov, three_index_slice, three_index_slices)
 from src.gradients.rpa.space_time_adjoint import (
@@ -291,32 +298,37 @@ def carried_analytically(states, eps, nocc, residue_route, scissor, w0,
 def _stride_kw(sop_stride):
     """`stride=` for `sop_from_wc`, or nothing when the default is wanted.
 
-    The poles are COMMON to all orbitals and placed from every stride-th
-    column. Placement is a stronger lever on dSigma/domega than on Sigma, so
-    this is a knob a gradient study needs and an energy one does not.
+    The poles are placed from every stride-th column (default
+    SOP_FIT_STRIDE, every column: a subset is not invariant under a rotation
+    of degenerate orbitals). Placement is a stronger lever on dSigma/domega
+    than on Sigma, so this is a knob a gradient study needs and an energy
+    one does not.
     """
     return {} if sop_stride is None else {'stride': int(sop_stride)}
 
 
 def sop_model(wc, nu_points, eps, nocc, p, sop_poles, n_poles, sop_stride):
-    """(poles, amplitudes) of orbital p's pole model, on the frozen poles if any.
+    """(support, amplitudes) of orbital p's pole model, on the frozen
+    `PoleSupport` if any.
 
-    The pole positions are a realization of Sigma(omega), fitted by vector
-    fitting on the reference geometry's wc and then held: the adjoint
-    (`sigma_sop_backward`) differentiates A = F^+ wc at FIXED poles, so a set
+    The pole positions and the poles each column's residues sit on (the
+    active sets) are a realization of Sigma(omega), fitted on the reference
+    geometry's wc and then held: the adjoint (`sigma_sop_backward`)
+    differentiates A = F_a^+ wc at FIXED poles and active sets, so a set
     re-fitted per geometry makes the force the derivative of a different
-    surface from the one the energy walks. With the poles frozen only the
+    surface from the one the energy walks. With both frozen only the
     amplitudes move, and they are linear in wc.
 
-    sop_poles: a mapping orbital -> frozen pole positions, or None; an orbital
-               it does not name is fitted here (`sop_from_wc`).
+    sop_poles: a mapping orbital -> frozen `PoleSupport` (or pole positions,
+               every pole active), or None; an orbital it does not name is
+               fitted here (`sop_from_wc`).
     """
     frozen = None if sop_poles is None else sop_poles.get(int(p))
     if frozen is None:
         return sop_from_wc(wc, nu_points, eps, nocc, n_poles=n_poles,
                            **_stride_kw(sop_stride))
-    poles = np.asarray(frozen, float)
-    return poles, pole_amplitudes(wc, poles, nu_points)
+    support = support_of(frozen)
+    return support, support.amplitudes(wc, nu_points)
 
 
 def forward_team(n, size, cap):
@@ -399,6 +411,25 @@ def pole_fits_needed(states, eps, nocc, residue_route, scissor, w0,
                                  w0, sop_poles)[0] == 'sop']
 
 
+def pole_fit_rounds(need, states, eps, nranks):
+    """{position: the positions fitted in its round} for the positions `need`
+    (into `states`): rounds of up to `nranks` degenerate blocks
+    (`degenerate_state_blocks`), one block a rank, in order of their first
+    member. A block is never split over rounds: its members share the one
+    `PoleSupport` fitted to their contractions summed. A member fitted on
+    its own wc alone (a round of one state, serially) gives its partners
+    other poles and active sets, a pole model that does not rotate with the
+    block's orbitals, and a force that misses the surface along any
+    displacement that splits the block."""
+    blocks = degenerate_state_blocks(need, states, eps)
+    step = max(int(nranks), 1)
+    out = {}
+    for r0 in range(0, len(blocks), step):
+        rnd = sorted(si for b in blocks[r0:r0 + step] for si in b)
+        out.update({si: rnd for si in rnd})
+    return out
+
+
 def fit_poles_over_ranks(states, wcs, nu_points, eps, nocc, residue_route,
                          scissor, w0, sop_poles, n_poles, sop_stride,
                          comm=None):
@@ -418,35 +449,46 @@ def fit_poles_over_ranks(states, wcs, nu_points, eps, nocc, residue_route,
                             sop_poles)
     if not need:
         return sop_poles
+    blocks = degenerate_state_blocks(need, states, eps)
 
-    def fit(si):
-        return sop_from_wc(wcs[si], nu_points, eps, nocc, n_poles=n_poles,
+    def fit(k):
+        return sop_from_wc(sum(np.asarray(wcs[si], float) for si in blocks[k]),
+                           nu_points, eps, nocc, n_poles=n_poles,
                            **_stride_kw(sop_stride))[0]
 
     comm = current_comm() if comm is None else comm
     out = dict(sop_poles or {})
-    for si, poles in zip(need, mpi_map(fit, need, comm)):
-        out[int(states[si])] = poles
+    for block, support in zip(blocks, mpi_map(fit, list(range(len(blocks))),
+                                              comm)):
+        for si in block:
+            out[int(states[si])] = support
     return out
 
 
 def fit_window_poles(wcs, orbitals, nu_points, eps, nocc, qp, comm=None):
-    """{orbital: poles} fitted to each orbital's own diagonal contraction
-    (`sop_from_wc` on wcs[k] for orbitals[k]), striped over the ranks and
-    gathered onto every one as `fit_poles_over_ranks` does: the poles an
+    """{orbital: `PoleSupport`} fitted to each orbital's own diagonal
+    contraction (`sop_from_wc` on wcs[k] for orbitals[k]; a degenerate block
+    of them on their sum, `degenerate_state_blocks`), striped over the ranks
+    and gathered onto every one as `fit_poles_over_ranks` does: the poles an
     off-diagonal window takes for an orbital the pole model does not carry.
     The wcs are reduced, identical on every rank, so every rank holds the
     serial poles bitwise. qp: the `QPNumerics` (its n_poles and sop_stride)."""
     if not len(orbitals):
         return {}
+    blocks = degenerate_state_blocks(range(len(orbitals)), orbitals, eps)
 
     def fit(k):
-        return sop_from_wc(wcs[k], nu_points, eps, nocc, n_poles=qp.n_poles,
+        return sop_from_wc(sum(np.asarray(wcs[i], float) for i in blocks[k]),
+                           nu_points, eps, nocc, n_poles=qp.n_poles,
                            **_stride_kw(qp.sop_stride))[0]
 
     comm = current_comm() if comm is None else comm
-    return {int(p): poles for p, poles in zip(
-        orbitals, mpi_map(fit, list(range(len(orbitals))), comm))}
+    out = {}
+    for block, support in zip(blocks, mpi_map(fit, list(range(len(blocks))),
+                                              comm)):
+        for i in block:
+            out[int(orbitals[i])] = support
+    return out
 
 
 def pair_subspaces(pairs):
@@ -472,7 +514,7 @@ def pair_subspaces(pairs):
     return [frozenset(c) for c in out.values()]
 
 
-def integral_term_reverse(state, Bp, WtB, k, paired=False):
+def integral_term_reverse(state, Bp, WtB, k):
     """(Bp_bar, chi0_bar, eps_bar) of ONE contour-deformation frequency for one state.
 
     Sigma^int_p(w) = -(1/pi) sum_kq c[k,q] wc[k,q] with the weights of
@@ -485,22 +527,28 @@ def integral_term_reverse(state, Bp, WtB, k, paired=False):
 
     state: one entry of the reverse pass's active set -- its Z-weighted
     adjoint `zw`, the weights `c` and `dc` at its root (`integral_state`) and
-    `wc_bar` or None; Bp its slice, WtB = W(i.nu_k) Bp. paired: the state's
+    `wc_bar` or None; Bp its slice, WtB = W(i.nu_k) Bp. A paired state's
     Bp_bar and chi0_bar are taken with its subspace's pairs
-    (`subspace_terms_backward` on `integral_weights`); only eps_bar is
-    returned, with None for the other two.
+    (`subspace_block` on `integral_weights`) and its eps_bar by
+    `integral_eps_term`.
     """
-    if paired:
-        if state['wc_bar'] is not None:
-            return None, None, 0.0
-        wck = np.einsum('Pq,Pq->q', Bp, WtB - Bp)
-        return None, None, state['zw'] / np.pi * wck * state['dc'][k]
     if state['wc_bar'] is not None:
         bb, _, cb = integral_term_backward(Bp, WtB, state['wc_bar'][k])
         return bb, cb, 0.0
     coeff = -state['zw'] / np.pi
     bb, wck, cb = integral_term_backward(Bp, WtB, coeff * state['c'][k])
     return bb, cb, -coeff * wck * state['dc'][k]
+
+
+def integral_eps_term(state, B, WtB, k, q0, q1):
+    """The eps_bar term (q1 - q0,) of a PAIRED state at frequency k on
+    orbitals q0..q1, from its slice's columns B and their solves WtB = W B:
+    what `integral_term_reverse` gives an unpaired state, whose Bp_bar and
+    chi0_bar come with the subspace's instead."""
+    if state['wc_bar'] is not None:
+        return np.zeros(q1 - q0)
+    wck = np.einsum('Pq,Pq->q', B, WtB - B)
+    return state['zw'] / np.pi * wck * state['dc'][k][q0:q1]
 
 
 def integral_weights(state, k):
@@ -549,6 +597,15 @@ def explicit_member_reason(p, start, eps, nocc):
             'gap_eV': gap * HARTREE_TO_EV}
 
 
+def least_left_mb(max_memory, comm=None):
+    """The least MB any rank has left of max_memory (`left_mb`), the same
+    number on every rank."""
+    least = np.array([-left_mb(max_memory)])
+    if comm is not None and comm.Get_size() > 1:
+        least = reduce_max(least, comm)
+    return -float(least[0])
+
+
 def require_explicit_fits(naux, n_ov, p, max_memory, comm=None):
     """Refuse the explicit residue backend where a rank's share does not fit.
 
@@ -581,6 +638,71 @@ def require_explicit_fits(naux, n_ov, p, max_memory, comm=None):
             f"has left of max_memory ({max_memory:.0f} MB) is "
             f"{short[1]:.3g} GB. Run on more ranks, raise --max-memory, or use "
             f"residue_route='sop' (the pole model, no block).")
+
+
+def reverse_working_set_gb(naux, norb, widest, held, owned, proj_gb,
+                           states, block):
+    """{part: GB a rank} the integral term's reverse pass
+    (`QPSetGradient.reverse_frequencies`) adds to what the forward left:
+
+      * 'accumulators': the adjoints of the tape, B_p_bar of the `owned`
+        slices (naux, norb) and proj_bar, the size of this rank's proj(tau)
+        rows (`proj_gb`);
+      * 'held frequencies': `held` frequencies of a group at once, each its
+        chi0, factor and chi0_bar (naux, naux) and the passing state's slice;
+      * 'subspace blocks': the `widest` subspace of quasiparticle pairs taken
+        by orbital blocks (`close`): its states' columns, their solves, the
+        two block buffers and a term a held frequency, (naux, block, widest)
+        each, `block` orbitals wide (the width the pass's budget gives it);
+        none without pairs;
+      * 'chain batch': the B_p_bar terms of the `states` waiting to be
+        chained, at most QP_CHAIN_BATCH_GB.
+
+    The subspace's part does not grow with the subspace past tile_gb: its
+    blocks narrow instead."""
+    slice_gb = naux * norb * 8 / BYTES_PER_GB
+    per_freq = 3 * naux * naux * 8 / BYTES_PER_GB + slice_gb
+    return {'accumulators': owned * slice_gb + proj_gb,
+            'held frequencies': held * per_freq,
+            'subspace blocks': (5 + held) * widest * naux * min(norb, block)
+                               * 8 / BYTES_PER_GB,
+            'chain batch': min(QP_CHAIN_BATCH_GB,
+                               states * (4 * held + 4) * slice_gb)}
+
+
+def require_working_set_fits(step, parts, named, max_memory, comm=None,
+                             remedy='Run on more ranks or raise --max-memory.'):
+    """Refuse a step whose working set `parts` ({part: GB a rank}) exceeds
+    what is left of the rank's budget, before it allocates.
+
+    max_memory: MB a rank (pyscf's convention; None takes the rank's share of
+    the SLURM allocation, and off SLURM nothing is checked), less what the
+    process holds already (`left_mb`). Decided over every rank at once, so
+    all refuse or none does; the most any rank needs against the least any
+    rank has left. named: {name: value} of the sizes the parts are made of,
+    named in the refusal and in one progress line (`progress.note`). Returns
+    the need, GB a rank."""
+    need = float(sum(parts.values()))
+    progress.note(f'{step}: about {need:.3g} GB a rank ('
+                  + ', '.join(f'{k} {v:.3g}' for k, v in parts.items())
+                  + '; ' + ', '.join(f'{k} {v}' for k, v in named.items())
+                  + ')')
+    if max_memory is None:
+        max_memory = allocation_max_memory_mb(default=None)
+    if max_memory is None:
+        return need
+    left = left_mb(max_memory) / MB_PER_GB
+    worst = np.array([need - left, -left])
+    if comm is not None and comm.Get_size() > 1:
+        worst = reduce_max(worst, comm)
+    if worst[0] > 0:
+        raise MemoryError(
+            f'{step} needs about {need:.3g} GB a rank ('
+            + ', '.join(f'{k} {v:.3g}' for k, v in parts.items())
+            + '; ' + ', '.join(f'{k} {v}' for k, v in named.items())
+            + f') and a rank has {-worst[1]:.3g} GB left of max_memory '
+            f'({max_memory:.0f} MB). {remedy}')
+    return need
 
 
 class ColumnRealScreening(ExplicitRealScreening):
@@ -883,10 +1005,11 @@ class QPSetPass:
                             n_poles, sop_stride, scissor, sop_poles, comm,
                             rows_block, tape, timer, pairs, keep_tape)
         self.rank, self.nranks = rank, nranks
-        # over ranks every layout reads the factors in the fixed grid tiles
-        # (`SeparableFactors.on_tiles`), so every call's shape is set by the
-        # grid alone
-        self.fac.on_tiles = nranks > 1
+        # every layout reads the factors in the fixed grid tiles
+        # (`SeparableFactors.on_tiles`), serially and over ranks alike, so
+        # every call's shape is set by the grid alone and the serial bits are
+        # every rank count's
+        self.fac.on_tiles = True
 
     def forward_contraction(self):
         """proj(tau), the slices B_p and their screening contractions wc_p
@@ -901,7 +1024,7 @@ class QPSetPass:
         if same:
             proj_tau, Bps = tape.proj_tau, tape.Bps
         else:
-            with stage(timer, 'qp_set.tau_sweep'):
+            with stage(timer, 'qp_set.tau_sweep'), stage(None, 'qp_sigma'):
                 proj_tau = self.fac.proj_rows(eps, self.nocc,
                                               grid.tau_points, mu, comm)
                 Bps = self.fac.slices(states, comm)
@@ -922,7 +1045,7 @@ class QPSetPass:
             # the off-diagonal pairs ride on the diagonal solves: at each
             # frequency [W - 1] B_j serves wc_jj and every wc_ij alike
             n = len(states)
-            with stage(timer, 'qp_set.frequency_pass'):
+            with stage(timer, 'qp_set.frequency_pass'), stage(None, 'qp_sigma'):
                 # the forward pass shares a frequency more widely than the
                 # reverse (`forward_team`): its terms are per entry, not summed
                 # at an owner
@@ -961,10 +1084,11 @@ class QPSetPass:
         read wc alone, are taken one a rank and shared (`_pole_model_roots`);
         the contour roots are replicated, each on its state's slice, fetched
         only there; a scissor takes no root search. The pole fits are striped
-        over the ranks a round at a time, one fit a rank, as the loop reaches
-        them: the same owner and the same bits as one striped call. A pass
-        stopped at an unresolved root raises it at that state on every rank
-        and leaves the rounds after its own unfitted.
+        over the ranks a round at a time, one degenerate block a rank
+        (`pole_fit_rounds`), as the loop reaches them: the same owner and the
+        same bits as one striped call. A pass stopped at an unresolved root
+        raises it at that state on every rank and leaves the rounds after its
+        own unfitted.
         """
         states, weights, eps, nocc, grid = (self.states, self.weights,
                                             self.eps, self.nocc, self.grid)
@@ -978,10 +1102,9 @@ class QPSetPass:
         route_out, tape, same = self.route_out, self.tape, self.same
         eps_bar, fitted, C_ov = self.eps_bar, self.fitted, self.C_ov
         self.lap = time.perf_counter()
-        need = pole_fits_needed(states, eps, nocc, residue_route, scissor, w0,
-                                sop_poles)
-        fit_round = {si: need[i - i % nranks:i - i % nranks + nranks]
-                     for i, si in enumerate(need)}
+        fit_round = pole_fit_rounds(
+            pole_fits_needed(states, eps, nocc, residue_route, scissor, w0,
+                             sop_poles), states, eps, nranks)
         active = []
         # the states in rounds of one a rank: a round's routes are set in
         # state order on every rank, its pole-model roots, which read wc
@@ -1065,6 +1188,11 @@ class QPSetPass:
                         raise found
                     w_star, z, res, taken = found
                     branch.update(taken)
+                    if follow is not None:
+                        # every root of the frozen model near the level, for
+                        # the lost-model test (`QuasiparticleSet._log_qp_branches`)
+                        branch['census'] = pole_model_census(
+                            amp, poles, eps, nocc, p, r['xc_p'])
                 else:
                     # the one per-state root of the contour quasiparticle
                     # energy, on the state's slice (the route is the same on
@@ -1191,11 +1319,38 @@ class QPSetPass:
             # and the B_p_bar terms of the state passing by and of the
             # largest subspace's states, with their solves
             # (`_reverse_group`)
+            # the off-diagonal window's pair adjoints come by column blocks
+            # (`qp_window.PairAdjoint`): each rank takes its frequencies' rows
+            gather_rows([w for _, _, w in self.pairs
+                         if isinstance(w, PairAdjoint) and w.row_of is None],
+                        range(len(grid.cosft_wt)) if self.nu_mine is None
+                        else self.nu_mine, comm)
             widest = max((len(c) for c in self.subspaces), default=0)
             live = 3 + (2 * widest + 1) * Bps.shape[1] / naux
             k0, k1 = frequency_blocks(len(grid.cosft_wt), naux, self.tile_gb,
                                       live)[0]
             cap = k1 - k0
+            held_n = min(cap, max(1, len(grid.cosft_wt) if self.nu_mine is None
+                                  else len(self.nu_mine)))
+            owned = sum(1 for a in active
+                        if Bp_bars.owner(a['si']) == Bp_bars.rank)
+            rows = getattr(proj_tau, 'rows', None)
+            require_working_set_fits(
+                'force reverse pass',
+                reverse_working_set_gb(
+                    naux, Bps.shape[1], widest,
+                    held_n, owned,
+                    0.0 if rows is None else rows.nbytes / BYTES_PER_GB,
+                    len(active),
+                    # the width of `close`'s orbital blocks, from the pass's
+                    # budget
+                    np.diff(subspace_blocks(naux, Bps.shape[1],
+                                            max(widest, 1), self.tile_gb,
+                                            buffers=5 + held_n)[0])[0]),
+                {'states': len(active), 'widest subspace': widest,
+                 'held frequencies': held_n,
+                 'ranks': self.nranks},
+                self.max_memory, comm if self.nranks > 1 else None)
             blocks = proj_tau.blocks(grid.cosft_wt, self.tile_gb, self.nu_mine,
                                      team=self.team)
             for group in frequency_groups(blocks, cap, self.nranks > 1):
@@ -1293,31 +1448,105 @@ class QPSetPass:
             if waiting[0] >= QP_CHAIN_BATCH_GB * BYTES_PER_GB:
                 flush()
 
+        def chain_columns(states, terms, q0, q1):
+            """The states' B_p_bar terms on columns q0..q1, {state: {k:
+            (naux, q1 - q0)}}, joined onto those columns of their B_p_bar in
+            frequency order at the slices' owners, states of one owner in
+            one sum, at most as many states as keep the sum's buffers within
+            QP_CHAIN_BATCH_GB (a state costs what `flush` counts, on q1 - q0
+            columns; always at least one): each element takes the additions
+            of the whole-slice chain (`flush`), in the same order."""
+            links = chain_of(0)
+            owners = [owner for _, owner in links]
+            per_state = (4 * busiest + 4) * naux * (q1 - q0) * 8
+            most = max(1, int(QP_CHAIN_BATCH_GB * BYTES_PER_GB // per_state))
+            n0 = 0
+            while n0 < len(states):
+                root = Bp_bars.owner(states[n0])
+                n1 = n0
+                while (n1 < len(states) and n1 - n0 < most
+                       and Bp_bars.owner(states[n1]) == root):
+                    n1 += 1
+                group = states[n0:n1]
+                shape = (len(group), naux, q1 - q0)
+                onto = (np.stack([Bp_bars.held[si][:, q0:q1] for si in group])
+                        if rank == root else np.empty(shape))
+                total = ordered_sliced_sum(
+                    {n: np.stack([terms[si][k] for si in group])
+                     for n, (k, owner) in enumerate(links) if owner == rank},
+                    owners, comm, onto, root=root)
+                if rank == root:
+                    for b, si in enumerate(group):
+                        Bp_bars.held[si][:, q0:q1] = total[b]
+                n0 = n1
+
         def close(subspace):
-            """A subspace's terms on its states' kept solves: at each held
-            frequency its states' own and its pairs' B_p_bar terms and
-            chi0_bar at once (`subspace_terms_backward`), the chi0_bar into
-            pairs_bar; then its states' terms are chained and its slices and
-            solves let go. The owner's work: a helper only chains."""
+            """A subspace's terms, streamed by orbital blocks: per block its
+            states' slice columns (`OwnedSlices.fetch_columns`), at each held
+            frequency their solves on those columns (one solve of all the
+            states' columns) and the block's B_p_bar
+            columns and chi0_bar addend (`subspace_block`), the columns
+            chained at once (`chain_columns`) and let go. A rank holds one
+            block of the subspace, not its slices, solves and terms whole; the
+            chi0_bar addends are summed in block order and symmetrized once,
+            into pairs_bar. Every rank walks the same blocks in step; the
+            frequencies' work is their owner's."""
             near = [p for p in pairs if p[0] in subspace]
             states = [a for a in active if a['si'] in subspace]
-            for n, (chi0, m, k, solve, own) in enumerate(held):
-                if not own:
-                    continue
-                bars, term = subspace_terms_backward(
-                    {a['si']: solved[a['si']][0] for a in states},
-                    {a['si']: solved[a['si']][1][k] for a in states},
-                    {a['si']: integral_weights(a, k) for a in states},
-                    [(i, j, wc_bar[k]) for i, j, wc_bar in near], self.tile_gb)
-                for s, bar in bars.items():
-                    kept[s][k] = bar
+            sis = [a['si'] for a in states]
+            mine = [(n, k, solve) for n, (chi0, m, k, solve, own)
+                    in enumerate(held) if own]
+            flush()
+            chi = {n: np.zeros((naux, naux)) for n, _, _ in mine}
+            # a paired state's eps_bar term at each held frequency, made
+            # block by block from the columns and their solves
+            eps_part = {(n, si): np.empty(Bps.shape[1]) for n, _, _ in mine
+                        for si in sis}
+            norb = Bps.shape[1]
+            for q0, q1 in subspace_blocks(naux, norb, len(sis), self.tile_gb,
+                                          buffers=5 + len(mine)):
+                # every state's columns side by side in one (naux, g nq)
+                # array, Fortran order as the solve takes it, so a frequency's
+                # solve is ONE call of g nq right-hand sides (a wide triangular
+                # solve, one pass over the factor) where a solve of each
+                # state's few columns reads the factor g times. These columns
+                # are parts of slices `solve_state` already solved with
+                # scipy's finiteness scan on, against a factor
+                # `screening_solver` scanned when it made it, so this solve
+                # skips its own scan (one pass over the factor a call).
+                width = q1 - q0
+                stack = np.empty((naux, width * len(sis)), order='F')
+                for n, si in enumerate(sis):
+                    stack[:, n * width:(n + 1) * width] = Bps.fetch_columns(
+                        si, q0, q1)
+                cols = {si: stack[:, n * width:(n + 1) * width]
+                        for n, si in enumerate(sis)}
+                terms = {si: {} for si in sis}
+                for n, k, solve in mine:
+                    both = solve(stack, check_finite=False)
+                    wtb = {si: both[:, m * width:(m + 1) * width]
+                           for m, si in enumerate(sis)}
+                    both = None
+                    H = subspace_weights(
+                        sis, {a['si']: integral_weights(a, k) for a in states},
+                        [(i, j, wc_bar[k]) for i, j, wc_bar in near], q0, q1)
+                    for si, a in zip(sis, states):
+                        eps_part[n, si][q0:q1] = integral_eps_term(
+                            a, cols[si], wtb[si], k, q0, q1)
+                    bars, add = subspace_block(cols, wtb, H)
+                    chi[n] += add
+                    for si in sis:
+                        terms[si][k] = bars[si]
+                    wtb = bars = add = H = None
+                chain_columns(sis, terms, q0, q1)
+                cols = stack = terms = None
+            for n, _, _ in mine:
+                term = 0.5 * (chi[n] + chi[n].T)
                 pairs_bar[n] = term if pairs_bar[n] is None else pairs_bar[n] + term
-                bars = term = None
-            for s in subspace:
-                solved.pop(s, None)
-            for a in active:
-                if a['si'] in subspace:
-                    chain_state(a['si'], kept.pop(a['si'], {}))
+            chi = None
+            for (n, si), part in sorted(eps_part.items()):
+                j = active_at[si]
+                eps_terms.append(((held[n][2], j), part))
 
         def batches():
             """[(j, state)] in set order: up to `team` consecutive unpaired
@@ -1337,20 +1566,15 @@ class QPSetPass:
             if out:
                 yield out
 
-        def solve_state(j, a, Bp, terms, solves, take):
-            """State a's terms at every held frequency; each chi0_bar term
-            handed to take(n, cb) as it is made."""
-            si = a['si']
+        def solve_state(j, a, Bp, terms, take):
+            """An unpaired state a's terms at every held frequency; each
+            chi0_bar term handed to take(n, cb) as it is made."""
             for n, (chi0, m, k, solve, own) in enumerate(held):
                 WtB = solve(Bp)
-                bb, cb, e_k = integral_term_reverse(a, Bp, WtB, k,
-                                                    paired=si in paired)
+                bb, cb, e_k = integral_term_reverse(a, Bp, WtB, k)
                 eps_terms.append(((k, j), e_k))
-                if si in paired:
-                    solves[k] = WtB
-                else:
-                    take(n, cb)
-                    terms[k] = bb
+                take(n, cb)
+                terms[k] = bb
                 WtB = cb = None
 
         def add(n, cb):
@@ -1358,35 +1582,35 @@ class QPSetPass:
             chi0, m = held[n][0], held[n][1]
             chi0[m] += cb
 
-        # a paired state keeps its slice and its solve at every held
-        # frequency until the last state of its subspace has passed: pairs
-        # join states of one subspace only, so one subspace's solves are held
-        # at a time where the subspaces pass one after another
+        # a paired state's terms wait for the last state of its subspace:
+        # pairs join states of one subspace only, so `close` takes one
+        # subspace at a time, from its slices' columns
         closing = {}
         for subspace in self.subspaces:
             last = max(j for j, a in enumerate(active) if a['si'] in subspace)
             closing.setdefault(last, []).append(subspace)
-        kept, solved, pairs_bar = {}, {}, [None] * len(held)
+        pairs_bar = [None] * len(held)
         naux = self.naux
+        active_at = {a['si']: j for j, a in enumerate(active)}
         for batch in batches():
-            slices = Bps.fetch_batch([a['si'] for _, a in batch], team)
-            terms_of, waiting_cb = {}, {}
-            for h, ((j, a), Bp) in enumerate(zip(batch, slices)):
-                if h != member:
-                    continue
-                si = a['si']
-                terms, solves = {}, {}
-                # the owner adds its own state's terms at once (the first of
-                # the batch); a helper keeps its one term per frequency until
-                # the exchange
-                solve_state(j, a, Bp, terms, solves,
-                            add if member == 0 else waiting_cb.__setitem__)
-                if si in paired:
-                    kept[si], solved[si] = terms, (Bp, solves)
-                else:
-                    terms_of[h] = terms
-            slices = Bp = None
             unpaired = batch[0][1]['si'] not in paired
+            terms_of, waiting_cb = {}, {}
+            if unpaired:
+                slices = Bps.fetch_batch([a['si'] for _, a in batch], team)
+                for h, ((j, a), Bp) in enumerate(zip(batch, slices)):
+                    if h != member:
+                        continue
+                    terms = {}
+                    # the owner adds its own state's terms at once (the first
+                    # of the batch); a helper keeps its one term per
+                    # frequency until the exchange
+                    solve_state(j, a, Bp, terms,
+                                add if member == 0
+                                else waiting_cb.__setitem__)
+                    terms_of[h] = terms
+                slices = Bp = None
+            # a paired state does nothing at its place: its subspace's terms
+            # and eps_bar come at close, from its slice's columns
             if team > 1 and unpaired:
                 # the batch's other chi0_bar terms join each frequency at its
                 # owner in state order, one exchange per held frequency
@@ -1578,6 +1802,222 @@ def pair_contractions(tape, grid, pairs, tile_gb=None, comm=None):
             out = list(reduce_sum(np.stack(out), comm))
         held = {**held, **dict(zip(rest, out))}
     return [held[ij] for ij in pairs]
+
+
+class WindowColumns:
+    """The window's orbital columns in WINDOW_COLUMN_BLOCKS fixed blocks
+    (fewer where there are fewer orbitals), block b on rank b % size: a rank
+    holds its blocks' rows x = q n_poles + s of every unit's amplitudes and
+    its blocks' columns of every pair's adjoint. Sums over the columns are
+    taken a block at a time and added in block order (`total`), so the bits
+    do not depend on the rank count; one rank holds every block."""
+
+    def __init__(self, norb, comm=None, nblocks=WINDOW_COLUMN_BLOCKS):
+        self.norb = int(norb)
+        self.comm = comm if comm is not None and comm.Get_size() > 1 else None
+        size = 1 if self.comm is None else self.comm.Get_size()
+        rank = 0 if self.comm is None else self.comm.Get_rank()
+        nb = max(1, min(self.norb, int(nblocks)))
+        self.blocks = [contiguous_block(self.norb, b, nb) for b in range(nb)]
+        self.mine = [b for b in range(nb) if b % size == rank]
+
+    def rows(self, unit):
+        """[(block, (q0, q1), (x0, x1), (r0, r1))]: this rank's blocks, their
+        columns, their rows x of `unit` (its poles a column) and where those
+        rows sit in the rank's amplitudes."""
+        n_poles = len(unit.poles)
+        out, r0 = [], 0
+        for b in self.mine:
+            q0, q1 = self.blocks[b]
+            n = (q1 - q0) * n_poles
+            out.append((b, (q0, q1), (q0 * n_poles, q1 * n_poles), (r0, r0 + n)))
+            r0 += n
+        return out
+
+    def local_rows(self, unit):
+        """Rows of `unit` on this rank: its poles a column of its blocks."""
+        return sum((q1 - q0) * len(unit.poles) for b in self.mine
+                   for q0, q1 in [self.blocks[b]])
+
+    def total(self, parts, shape):
+        """The sum of the blocks' parts {block: array} in block order, on
+        every rank."""
+        return ordered_sum(sorted(parts.items()), self.comm, shape=shape)
+
+    def reduced(self, a):
+        """`a`, each element made on one rank (zeros elsewhere), summed over
+        the ranks: exact, the adds are of zeros."""
+        return reduce_sum(np.ascontiguousarray(a, dtype=float), self.comm)
+
+
+class PairAdjoint:
+    """A cross pair's adjoint on its contraction, (nfreq, norb), held by this
+    rank's column blocks ({block: (nfreq, q1 - q0)}) until `gather_rows`
+    hands each rank the rows of its frequencies; `self[k]` is row k then."""
+
+    def __init__(self, cols, unit):
+        # one row a frequency of the unit's pole fit
+        self.cols, self.nfreq = cols, len(unit.nu)
+        self.blocks, self.row_of = {}, None
+
+    def add(self, b, w):
+        self.blocks[b] = w if b not in self.blocks else self.blocks[b] + w
+
+    def __getitem__(self, k):
+        if self.row_of is None:
+            raise RuntimeError('the pair adjoint is held by columns: '
+                               '`gather_rows` first')
+        return self.row_of[int(k)]
+
+
+def gather_rows(adjoints, ks, comm=None):
+    """Each rank's frequencies' rows of every `PairAdjoint`, from the column
+    blocks the ranks hold (one exchange for all of them, a collective): ks
+    this rank's frequency indices. Afterwards `adj[k]` is the (norb,) row for
+    k in ks and the column blocks are let go. Every element travels verbatim
+    from the rank that made it."""
+    if not adjoints:
+        return
+    cols = adjoints[0].cols
+    ks = [int(k) for k in ks]
+    if cols.comm is None:
+        for adj in adjoints:
+            row = np.zeros((adj.nfreq, cols.norb))
+            for b, w in adj.blocks.items():
+                q0, q1 = cols.blocks[b]
+                row[:, q0:q1] = w
+            adj.row_of = {k: row[k] for k in ks}
+            adj.blocks = {}
+        return
+    size = cols.comm.Get_size()
+    every = cols.comm.allgather(ks)
+    width = sum(q1 - q0 for b in cols.mine for q0, q1 in [cols.blocks[b]])
+    send = []
+    for r in range(size):
+        piece = np.empty((len(adjoints), len(every[r]), width))
+        c0 = 0
+        for b in cols.mine:
+            q0, q1 = cols.blocks[b]
+            for n, adj in enumerate(adjoints):
+                w = adj.blocks.get(b)
+                piece[n, :, c0:c0 + q1 - q0] = (0.0 if w is None
+                                                else w[every[r]])
+            c0 += q1 - q0
+        send.append(piece)
+    theirs = [[b for b in range(len(cols.blocks)) if b % size == r]
+              for r in range(size)]
+    shapes = [(len(adjoints), len(ks),
+               sum(cols.blocks[b][1] - cols.blocks[b][0] for b in theirs[r]))
+              for r in range(size)]
+    got = exchange_blocks(send, shapes, cols.comm)
+    send = None
+    rows = np.zeros((len(adjoints), len(ks), cols.norb))
+    for r in range(size):
+        c0 = 0
+        for b in theirs[r]:
+            q0, q1 = cols.blocks[b]
+            rows[:, :, q0:q1] = got[r][:, :, c0:c0 + q1 - q0]
+            c0 += q1 - q0
+    got = None
+    for n, adj in enumerate(adjoints):
+        adj.row_of = {k: rows[n, m] for m, k in enumerate(ks)}
+        adj.blocks = {}
+
+
+def pair_blocks(pairs, per_pair_gb, block_gb):
+    """Positions into `pairs` [(i, j)] in blocks of about block_gb, each
+    pair costing per_pair_gb: the pairs ordered by their right member j
+    (then by position), a member's pairs never split, so each member's solve
+    is taken in one block (`cd_pair_contraction_multi`)."""
+    order = sorted(range(len(pairs)), key=lambda n: (int(pairs[n][1]), n))
+    blocks, block, weight = [], [], 0.0
+    for at, n in enumerate(order):
+        block.append(n)
+        weight += per_pair_gb
+        last = at + 1 == len(order)
+        if last or (weight >= block_gb
+                    and int(pairs[order[at + 1]][1]) != int(pairs[n][1])):
+            blocks.append(block)
+            block, weight = [], 0.0
+    return blocks
+
+
+def pair_contraction_block_gb(grid, norb):
+    """GB one pair costs `pair_contraction_blocks` while its block is made:
+    its (nfreq, norb) contraction, one row a frequency of `grid`, in the
+    block's list and in its stack."""
+    return 2 * len(grid.cosft_wt) * norb * 8 / BYTES_PER_GB
+
+
+def pair_contraction_blocks(tape, grid, pairs, numerics=None, comm=None,
+                            block_gb=None, progress=None):
+    """(positions, contractions) of `pairs` block by block (`pair_blocks`,
+    block_gb: the layout's tile budget where None, `layout_tile_gb`), each
+    block `pair_contractions` of its pairs: a pair's contraction is its own
+    solve's product whichever pairs share the call, and each frequency's row
+    is made on one rank (the reduction adds zeros), so every block holds the
+    whole call's bits while one block, not every pair, is held at a time. A
+    collective: the pairs and blocks are the same on every rank. Over
+    QP_PAIR_GRAM_MEMBERS distinct states (`gram_route`) the pairs not on the
+    tape are made at once by column-block Gram products
+    (`gram_pair_contraction`, its `progress` callback passed on) and handed
+    out by the same blocks."""
+    tile = layout_tile_gb(numerics)
+    per = pair_contraction_block_gb(grid, tape.Bps.shape[1])
+    blocks = pair_blocks(pairs, per, tile if block_gb is None else block_gb)
+    if not gram_route(pairs):
+        for block in blocks:
+            yield block, pair_contractions(tape, grid,
+                                           [pairs[n] for n in block], tile,
+                                           comm)
+        return
+    # over QP_PAIR_GRAM_MEMBERS states: the pairs not on the tape made at once
+    # by column-block Gram products (`gram_pair_contraction`), each rank its
+    # own frequencies' rows, then handed out block by block, each block's
+    # rows summed over the ranks (the others' rows are zeros: exact)
+    held = tape.pair_wcs or {}
+    pairs = [(int(i), int(j)) for i, j in pairs]
+    rest = sorted({ij for ij in pairs if ij not in held})
+    comm = current_comm() if comm is None else comm
+    nranks = 1 if comm is None else comm.Get_size()
+    mine = (partition(len(grid.cosft_wt), comm.Get_rank(), nranks)
+            if nranks > 1 else None)
+    ks, rows = gram_pair_contraction(tape.proj_tau, grid.cosft_wt, tape.Bps,
+                                     rest, numerics=numerics,
+                                     freq_indices=mine,
+                                     progress=progress)
+    of_rest = {ij: n for n, ij in enumerate(rest)}
+    nfreq, norb = len(grid.cosft_wt), tape.Bps.shape[1]
+    for block in blocks:
+        full = np.zeros((len(block), nfreq, norb))
+        for m, n in enumerate(block):
+            if pairs[n] not in held:
+                full[m, ks] = rows[of_rest[pairs[n]]]
+        if nranks > 1:
+            full = reduce_sum(full, comm)
+        for m, n in enumerate(block):
+            if pairs[n] in held:
+                full[m] = held[pairs[n]]
+        yield block, list(full)
+        full = None
+
+
+def gram_route(pairs):
+    """Whether `pair_contraction_blocks` makes `pairs` by column-block Gram
+    products: at least QP_PAIR_GRAM_MEMBERS distinct states among them."""
+    return len({int(i) for ij in pairs for i in ij}) >= QP_PAIR_GRAM_MEMBERS
+
+
+def gram_working_set_gb(pairs, held, grid, norb, comm=None):
+    """{'gram_rows': GB a rank} of the Gram route's rows
+    (`pair_contraction_blocks`): every pair not on the tape at this rank's
+    share of the frequencies; {} where the streamed kernel makes them."""
+    if not gram_route(pairs):
+        return {}
+    size = 1 if comm is None else comm.Get_size()
+    rest = len({(int(i), int(j)) for i, j in pairs} - set(held or {}))
+    own = -(-len(grid.cosft_wt) // size)
+    return {'gram_rows': rest * own * norb * 8 / BYTES_PER_GB}
 
 
 def qp_set_gradient(X, D, eps, nocc, grid, nu_points, nu_weights, states,

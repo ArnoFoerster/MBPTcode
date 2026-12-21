@@ -21,6 +21,14 @@ static exchange and continuum shift of the channel asked for. The space-time
 route's blocked (`freq_block`, `scratch_dir`) and sliced paths stay
 restricted; ROHF/ROKS and fractional occupations are refused.
 
+The space-time route builds the self-energy once per evaluation: each
+imaginary-time point's Sigma is formed once, on one process, and every
+quasiparticle's matrix element is read from that one build, so asking for
+all orbitals costs what asking for one does. On one process the build is in
+the AO basis and transformed; over several processes each time point is
+built on one of them from the grid tiles, in the orbital basis
+(C^T Sigma_AO C), the same bits at any process count.
+
 A correlated density matrix is passed to any of them as
 `dm_correction=`.
 

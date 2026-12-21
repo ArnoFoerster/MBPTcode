@@ -15,8 +15,11 @@ the arrays, and on 2, 3 and 8 simulated ranks every collective is checked to
     on fewer elements; two runs),
   * make more than one call, none of them past the limit (read off the
     simulated communicator's own methods, which see each window), and
-  * refuse, in `exchange_blocks`, a single Alltoallv past the limit rather
-    than hand MPI a count it cannot take.
+  * in `exchange_blocks`, cut a transpose whose buffers are past the limit
+    into rounds that hand back the one call's pieces bit for bit, with no
+    count or displacement past the limit, for uneven and empty blocks and
+    for blocks each under the limit whose buffer is not; a receive shape
+    that does not match its sender's block is refused on every rank.
 
 proj(tau) BY AUXILIARY ROWS (`LinearResponse.space_time.ProjRows`), what the
 quasiparticle solves hold instead of the whole (ntau, naux, naux) array.
@@ -177,6 +180,8 @@ def collectives(comm):
                  if r + j * size < ntau else (0, 0) for r in range(size)]
         exchange_rows(send, sends, rows, recvs, comm)
     out['exchange_rows'] = rows
+    out['exchange_blocks'] = np.concatenate(
+        [np.ravel(p) for p in exchanged(comm, 'uneven')])
     return out
 
 
@@ -226,16 +231,134 @@ def test_the_one_call_results(size):
             [tau_slice(k)[r0:r1] for k in range(5)]))
 
 
-def test_exchange_blocks_refuses_one_call_past_the_limit(monkeypatch):
+#: `exchange_blocks` cases: (sender, receiver) -> the block's shape.
+#: 'uneven': blocks of 0 to 24 rows of `ROW` (up to 72 doubles, past `LIMIT`),
+#: the diagonal and some others empty, one sender's blocks Fortran-ordered.
+#: 'displacements': every block well under `LIMIT` but each rank's buffer
+#: past it, so only the displacements of a single call would overflow.
+EXCHANGE_CASES = ('uneven', 'displacements')
+
+
+def exchange_shape(case, sender, receiver):
+    if case == 'uneven':
+        rows = 0 if sender == receiver else (3 * sender + 5 * receiver + 1) % 7
+        return (4 * rows, ROW)
+    return (LIMIT // 2 + 1 + sender,)
+
+
+def exchange_block(case, sender, receiver):
+    """What `sender` sends `receiver`: different on every pair."""
+    a = rank_array(sender, exchange_shape(case, sender, receiver),
+                   20 + receiver)
+    return np.asfortranarray(a) if sender == 1 else a
+
+
+def exchanged(comm, case):
+    """This rank's received pieces of an `exchange_blocks` case."""
+    size, rank = comm.Get_size(), comm.Get_rank()
+    send = [exchange_block(case, rank, s) for s in range(size)]
+    shapes = [exchange_shape(case, r, rank) for r in range(size)]
+    return exchange_blocks(send, shapes, comm)
+
+
+class AlltoallvComm:
+    """A simulated rank behind mpi4py's Alltoallv surface, so `exchange_blocks`
+    runs its MPI path -- packing, counts, displacements -- without MPI. Each
+    call's counts and displacements go to `log`: (doubles sent, furthest
+    send element, doubles received, furthest receive element), all of them
+    checked to be Python ints inside their buffers."""
+
+    def __init__(self, sim, log):
+        self.sim, self.log = sim, log
+
+    def Get_size(self):
+        return self.sim.Get_size()
+
+    def Get_rank(self):
+        return self.sim.Get_rank()
+
+    def allgather(self, obj):
+        return self.sim.allgather(obj)
+
+    def Alltoallv(self, send, recv):
+        (sbuf, sc, sd, _), (rbuf, rc, rd, _) = send, recv
+        for v in (sc, sd, rc, rd):
+            assert all(type(x) is int and x >= 0 for x in v), v
+        reach = lambda c, d: max([0] + [x + n for x, n in zip(d, c)])
+        assert reach(sc, sd) <= sbuf.size and reach(rc, rd) <= rbuf.size
+        self.log.append((sum(sc), reach(sc, sd), sum(rc), reach(rc, rd)))
+        got = self.sim.alltoall_blocks(
+            [sbuf[d:d + n] for d, n in zip(sd, sc)])
+        for d, n, piece in zip(rd, rc, got):
+            assert piece.size == n
+            rbuf[d:d + n] = piece
+
+
+def exchanged_through_alltoallv(comm, case):
+    """(pieces, log) of `exchanged` on `exchange_blocks`'s MPI path."""
+    log = []
+    return exchanged(AlltoallvComm(comm, log), case), log
+
+
+@pytest.mark.parametrize('case', EXCHANGE_CASES)
+@pytest.mark.parametrize('size', [2, 3, 4])
+def test_exchange_blocks_rounds_are_the_one_call_bit_for_bit(size, case,
+                                                             monkeypatch):
+    whole = run_simulated(exchanged, size, case)
     monkeypatch.setattr(mpi_grid, 'MPI_COUNT_MAX', LIMIT)
+    calls = CallSizes(monkeypatch)
+    cut = run_simulated(exchanged, size, case)
+    for rank, (a, b) in enumerate(zip(whole, cut)):
+        for r, (x, y) in enumerate(zip(a, b)):
+            want = exchange_block(case, r, rank)
+            assert x.shape == y.shape == want.shape, (rank, r)
+            assert np.array_equal(x, want) and np.array_equal(y, want), \
+                (size, case, rank, r)
+    sizes = calls.sizes['alltoall_blocks']
+    assert len(sizes) > size, len(sizes)      # rounds, not the one call
+    assert max(sizes) <= LIMIT, max(sizes)
 
+
+@pytest.mark.parametrize('case', EXCHANGE_CASES)
+@pytest.mark.parametrize('size', [2, 3, 4])
+def test_exchange_blocks_mpi_path_keeps_counts_and_displacements_in_limit(
+        size, case, monkeypatch):
+    monkeypatch.setattr(mpi_grid, '_mpi',
+                        lambda: type('MPI', (), {'DOUBLE': 'double'}))
+    whole = run_simulated(exchanged_through_alltoallv, size, case)
+    one_call = [log for _, log in whole]
+    assert all(len(log) == 1 for log in one_call), one_call
+    if case == 'displacements':
+        # one call past the limit is what the rounds are there to avoid
+        assert max(max(e) for log in one_call for e in log) > LIMIT
+    monkeypatch.setattr(mpi_grid, 'MPI_COUNT_MAX', LIMIT)
+    cut = run_simulated(exchanged_through_alltoallv, size, case)
+    for rank, ((a, _), (b, log)) in enumerate(zip(whole, cut)):
+        assert len(log) > 1, (rank, log)
+        assert max(max(e) for e in log) <= LIMIT, (rank, log)
+        for r, (x, y) in enumerate(zip(a, b)):
+            want = exchange_block(case, r, rank)
+            assert np.array_equal(x, want) and np.array_equal(y, want), \
+                (size, case, rank, r)
+    # the stage is at most the one call's concatenated send buffer
+    for (_, big), (_, small) in zip(whole, cut):
+        assert max(e[0] for e in small) <= big[0][0]
+
+
+def test_exchange_blocks_refuses_a_wrong_shape_on_every_rank():
     def one(comm):
-        size = comm.Get_size()
-        send = [np.zeros((LIMIT // size + 1, 1)) for _ in range(size)]
-        return exchange_blocks(send, [b.shape for b in send], comm)
+        size, rank = comm.Get_size(), comm.Get_rank()
+        send = [np.zeros((2, ROW)) for _ in range(size)]
+        shapes = [(3 if (rank, r) == (1, 0) else 2, ROW) for r in range(size)]
+        try:
+            exchange_blocks(send, shapes, comm)
+        except ValueError as exc:
+            return str(exc)
+        return None
 
-    with pytest.raises(ValueError, match='MPI_COUNT_MAX'):
-        run_simulated(one, 2)
+    said = run_simulated(one, 3)
+    assert all(m and 'does not match' in m and '(0, 1)' in m
+               for m in said), said
 
 
 # ---------------------------------------------------------------- proj rows

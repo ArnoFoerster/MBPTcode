@@ -38,7 +38,8 @@ as the oracle:
     breakdown's probe carrying the dense minimum; and with the BSE solved and
     the probe handed that TDHF (A - B), the span of the BSE roots does NOT
     certify, the warm pass proves the negative sign, and the driver
-    refuses the roots on every rank;
+    refuses the roots on every rank (skipped, with the reason, where the
+    near-degenerate RHF lands on a solution whose BSE is itself indefinite);
   * planted fall-throughs: a lowest root contaminated by the highest pair
     fails tier (i) and tier (ii) certifies, from exactly the warm start; a
     pass stalled at its first pass escalates to 1e-3 from 1/d; stalled at
@@ -64,6 +65,7 @@ import threading
 import warnings
 
 import numpy as np
+import pyscf
 import pytest
 from pyscf import gto, scf
 
@@ -166,14 +168,35 @@ def twisted():
     return _system(TWISTED_ETHENE, 3)
 
 
-def dense_amb(s, W_aux):
-    """Every eigenvalue of (A - B), dense, from the fit's own three-index
-    factor; W_aux None is TDHF."""
+def dense_casida(s, W_aux):
+    """(A, B), dense, from the fit's own three-index factor; W_aux None is
+    TDHF."""
     X_mo, D = s['factors'][:2]
     lr = LinearResponseSolver(s['eps'], coeff_df=isdf_df_coefficients(X_mo, D),
                               spin_mode='restricted')
-    A, B = lr.build_casida_matrices(s['nocc'], lBSE=True, W_aux=W_aux)
+    return lr.build_casida_matrices(s['nocc'], lBSE=True, W_aux=W_aux)
+
+
+def dense_amb(s, W_aux):
+    """Every eigenvalue of (A - B), dense; W_aux None is TDHF."""
+    A, B = dense_casida(s, W_aux)
     return np.linalg.eigvalsh(A - B)
+
+
+def bse_is_stable_or_skip(s):
+    """The premise of the twisted-ethene fall-through: the BSE (A - B) and
+    (A + B) of the reference are positive, so the BSE converges and only the
+    TDHF (A - B) handed to the probe is indefinite. The 90-degree twist leaves
+    the RHF near-degenerate, and another pyscf or numpy can converge it to
+    another solution, whose BSE is itself unstable; then the test skips and
+    says so (the refusal of an indefinite BSE is test_twisted_ethene_tdhf_is_
+    refused_by_the_davidson's claim, on TDHF)."""
+    A, B = dense_casida(s, s['W_aux'])
+    low = min(np.linalg.eigvalsh(A - B)[0], np.linalg.eigvalsh(A + B)[0])
+    if low <= 0.0:
+        pytest.skip(f'the reference SCF of twisted ethene gives an indefinite BSE here (lowest eigenvalue of '
+                    f'(A - B) and (A + B) {low:.3e} Ha, pyscf {pyscf.__version__}, numpy {np.__version__}): the '
+                    f'premise of the fall-through does not hold')
 
 
 def rank_copy(s):
@@ -327,13 +350,16 @@ def test_twisted_ethene_falls_through_and_is_refused(twisted, monkeypatch,
     BSE roots fails tier (i), the warm pass proves the sign negative, and
     the driver refuses the roots on every rank."""
     s = twisted
+    bse_is_stable_or_skip(s)
     lam = dense_amb(s, None)[0]
     real = davidson.lowest_amb_from_action
     records = {}
 
     def on_tdhf(apply_AB, diag_d, **kwargs):
+        # a Davidson breakdown calls the probe without a stats record: the
+        # test then fails on the breakdown's own refusal, not on a KeyError here
         comm = kwargs.get('comm')
-        records[0 if comm is None else comm.Get_rank()] = kwargs['stats']
+        records[0 if comm is None else comm.Get_rank()] = kwargs.get('stats')
         return real(*action(s, comm, W_aux=None), **kwargs)
 
     monkeypatch.setattr(davidson, 'lowest_amb_from_action', on_tdhf)

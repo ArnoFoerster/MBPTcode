@@ -134,16 +134,21 @@ def symmetric_copy(mol):
     """`mol` built with its point-group symmetry, in pyscf's largest abelian
     subgroup (D2h or C2v for a linear molecule or an atom), in the SAME frame
     as `mol` (pyscf keeps the input orientation and expresses its
-    symmetry-adapted orbitals there), or None where the geometry has none."""
+    symmetry-adapted orbitals there), or None where the geometry has none.
+
+    A nearly linear geometry (a walk's minimum a few 1e-4 Angstrom off the
+    axis) can pass pyscf's group detection as linear and then fail the
+    subgroup's stricter atom matching: it has no symmetry to label in either,
+    so it is None as well."""
     sym = mol.copy()
     sym.symmetry, sym.verbose, sym.output = True, 0, None
     try:
         sym.build(False, False)
+        if sym.groupname in LINEAR_SUBGROUPS:
+            sym.symmetry_subgroup = LINEAR_SUBGROUPS[sym.groupname]
+            sym.build(False, False)
     except PointGroupSymmetryError:
         return None
-    if sym.groupname in LINEAR_SUBGROUPS:
-        sym.symmetry_subgroup = LINEAR_SUBGROUPS[sym.groupname]
-        sym.build(False, False)
     if sym.groupname == 'C1':
         return None
     assert np.array_equal(sym.atom_coords(), mol.atom_coords())

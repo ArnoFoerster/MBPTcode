@@ -55,7 +55,7 @@ from src.Base.factorization.separable_ri import (UnrepresentedOrbitals,
                                                  refuse_unrepresented_factors,
                                                  resolve_grid)
 from src.Base.factorization.ao_product_fit import (level_pivot_floor,
-                                                   on_grown_pivots, pivot_count,
+                                                   on_grown_pivots, pivot_atoms, pivot_count,
                                                    pivoted_points, placed)
 from src.Base.factorization.sliced_factors import SlicedFactors, unpack_factors
 from src.Base.utils.grids.analytic_continuation import pade_nodes
@@ -69,8 +69,7 @@ from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid, COSINE_WT,
                                                  sigma_fit_ranges)
 from src.Base.orbital_spaces import particle_hole_window, transition_range
 from src.SingleReference.GW.imaginary_time import (
-    SigmaPairs, self_energy_matrix_imaginary_time, self_energy_diagonal_rows,
-    self_energy_diagonal_tiles,
+    self_energy_matrix_imaginary_time, self_energy_diagonal_mo,
     sigma_ao_to_mo_diagonal, sigma_factor_tiles, screening_frequency_grid,
     screened_interaction_rows, screened_interaction_tau_blocked,
     minimax_points_for_gw, minimax_points_for_gw_unrestricted,
@@ -239,7 +238,9 @@ def _separable_factors(mf, mol, refuse, auxbasis=None, radii=None,
     grid = (radii, origins)
     realization = (fit, sliced, fit_block, fit_tiles)
     # a named level carries the floor of its default pivot count
-    level_floor = level_pivot_floor(mol, req['grid_accuracy'])
+    level_floor = (None if isdf.pivot_threshold is not None else
+                   level_pivot_floor(mol, req['grid_accuracy'],
+                                     per_atom=isdf.pivot_points_per_atom))
     if not (ao_products and refuse):
         return _factors_on_points(
             mf, mol, auxmol, grid, isdf.pivot_points, refuse, test_set,
@@ -280,20 +281,33 @@ def _factors_on_points(mf, mol, auxmol, grid, count, refuse, test_set,
     level puts under the default count (`level_pivot_floor`), None else."""
     radii, origins = grid
     fit, sliced, fit_block, fit_tiles = realization
+    per_atom = numerics_or_default(numerics).isdf.pivot_points_per_atom
+    threshold = numerics_or_default(numerics).isdf.pivot_threshold
     _t = _time.time()
     if is_ao_products(test_set):
         frames = atomic_frames(mol)[0]
         floor = None if count is not None else level_floor
+        if threshold is not None and count is not None:
+            # a count grown to (`on_grown_pivots`) is the least the threshold
+            # run takes
+            floor, count = int(count), None
         pts_local, _, n_parent = pivoted_points(mol, radii, origins, frames,
                                                 count, numerics, comm,
-                                                floor=floor)
+                                                floor=floor, per_atom=per_atom,
+                                                stop_fraction=threshold)
         coords = placed(mol, pts_local, frames)
         if held is not None:
-            asked = (min(n_parent, max(pivot_count(mol.natm, n_parent),
-                                       floor or 0))
-                     if count is None else int(count))
-            held.update(count=asked, n_parent=n_parent,
-                        short=len(coords) < asked)
+            if threshold is not None:
+                # the points the threshold kept; short only below a floor
+                asked = min(n_parent, floor or 0)
+                held.update(count=len(coords), n_parent=n_parent,
+                            short=len(coords) < asked)
+            else:
+                asked = (min(n_parent, max(pivot_count(pivot_atoms(mol), n_parent,
+                                                       per_atom), floor or 0))
+                         if count is None else int(count))
+                held.update(count=asked, n_parent=n_parent,
+                            short=len(coords) < asked)
     else:
         coords = molecular_points_covariant(mol, radii,
                                             origin_by_element=origins)
@@ -336,6 +350,7 @@ def _represented(factors, mf, mol, auxmol, comm, root=None):
     `root`, or the mean field's environment's metric root, which the check
     forms on rank 0 alone."""
     environment = environment_of(mf) if root is None else None
+    solvent = getattr(environment_of(mf), 'screens', True)
     if is_sliced(factors):
         x_mo, d = factors, None
     else:
@@ -347,12 +362,13 @@ def _represented(factors, mf, mol, auxmol, comm, root=None):
             refuse_unrepresented_factors(
                 mol, auxmol, mo_coeff[s], x_mo[s], d, root=root,
                 nocc=int(np.count_nonzero(mf.mo_occ[s] > 0)),
-                comm=comm, environment=environment)
+                comm=comm, environment=environment, solvent=solvent)
         return factors
     refuse_unrepresented_factors(mol, auxmol, mo_coeff,
                                  x_mo, d, root=root,
                                  nocc=occupied_count(mf),
-                                 comm=comm, environment=environment)
+                                 comm=comm, environment=environment,
+                                 solvent=solvent)
     return factors
 
 
@@ -525,7 +541,8 @@ def _qp_grid_rows(X_mo, D, X_ao, coords, mf, mol, eps, nocc, mu, grid,
         W(0)         every rank, tiles in order    `static_screening_matrix`
         Wt(i.tau)    this rank's auxiliary rows    `screened_interaction_rows`
         X_ao C, D T  this rank's fixed grid tiles  `sigma_factor_tiles`
-        Sigma_pp     whole on every rank           `self_energy_diagonal_tiles`
+        Sigma(tau)   whole on its owner alone      `self_energy_mo_tiles`
+        Sigma_pp     whole on every rank           `self_energy_diagonal_mo`
 
     Every M^2 sweep holds its p tiles and streams the q tiles past from their
     owners, so the factors are whole on no rank. One sum re-associates over
@@ -576,7 +593,7 @@ def _qp_grid_rows(X_mo, D, X_ao, coords, mf, mol, eps, nocc, mu, grid,
         nocc, mu, comm, transform, coords, screen_r_cut,
         X_mo=X_mo, ovlp=mf.get_ovlp() if X_ao is None else None,
         numerics=numerics)
-    sigma = self_energy_diagonal_tiles(tiled, Wt, eps, nocc,
+    sigma = self_energy_diagonal_mo(tiled, Wt, eps, nocc,
                                        np.atleast_1d(p_state), tau_points,
                                        pade_freq, mu=mu, far=far)
     del tiled, Wt
@@ -982,7 +999,7 @@ def _density_fitted_quasiparticles(factors, mf, mol, eps, nocc, mu, grid,
     carrying `density_fitted` and its B): the same time and frequency axes,
     chi0 by the same transform of proj(tau) (`df_space_time`), the same
     Dyson inversion, the diagonal self-energy on the same quadrature
-    (`self_energy_diagonal_density_fitted`) and the same root finish. The gas
+    (`self_energy_density_fitted`) and the same root finish. The gas
     phase on one rank, whole: anything else is refused."""
     if nranks > 1 or freq_block or scratch_dir:
         raise ValueError('the density-fitted space-time GW runs on one rank, '
@@ -994,12 +1011,12 @@ def _density_fitted_quasiparticles(factors, mf, mol, eps, nocc, mu, grid,
     from src.SingleReference.LinearResponse.df_space_time import (
         df_chi0_frequency)
     from src.SingleReference.GW.imaginary_time import (
-        self_energy_diagonal_density_fitted)
+        self_energy_density_fitted)
     B = factors.B
     _t = _time.time()
     W_omega = df_chi0_frequency(B, eps, nocc, grid)
     _dyson_in_place(W_omega, range(W_omega.shape[0]), None)
-    sigma = self_energy_diagonal_density_fitted(
+    sigma = self_energy_density_fitted(
         B, W_omega, eps, nocc, tau_points, freq_points, pade_freq, p_state,
         mu=mu)
     if np.ndim(p_state) == 0:
@@ -1174,13 +1191,16 @@ def _space_time_unrestricted(mf, mol, nocc, p_state, spin, ntau, nfreq, pade_fre
         timings['dyson_frequencies'] = n_dyson
     _t = _time.time()
     if nranks > 1:
-        pairs = SigmaPairs(X_ao, D, mf.mo_coeff[spin], eps, n_ch,
-                           np.atleast_1d(p_state), mu, block_memory_gb=tile_gb,
-                           coords=coords, screen_r_cut=screen_r_cut)
-        sigma = self_energy_diagonal_rows(pairs, W_omega, eps, n_ch,
-                                          tau_points, pade_freq, mu=mu,
-                                          ranges=ranges)
-        del pairs
+        # the channel's one self-energy build per tau, on the grid tiles of
+        # its own collocation, as the restricted route over ranks
+        tiled, far = sigma_factor_tiles(X_ao, D, mf.mo_coeff[spin], eps, n_ch,
+                                        mu, mpi_comm, None, coords,
+                                        screen_r_cut, numerics=numerics)
+        sigma = self_energy_diagonal_mo(tiled, W_omega, eps, n_ch,
+                                        np.atleast_1d(p_state), tau_points,
+                                        pade_freq, mu=mu, ranges=ranges,
+                                        far=far)
+        del tiled
         if np.ndim(p_state) == 0:
             sigma = sigma[0]
     else:

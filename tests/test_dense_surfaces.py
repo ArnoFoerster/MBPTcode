@@ -36,6 +36,7 @@ from src.Base.numerics.constants import (SCF_DIFFERENTIABLE_CONV_TOL,
                                SCF_ENERGY_CONV_TOL,
                                SCF_ENERGY_GRAD_TOL,
                                XC_SHIFT_GRADIENT_TOL)
+from src.Base.factorization.isdf_jk import canonical_span_size, span_confined
 from src.gradients.gwbse import dense_surfaces
 from src.gradients.gwbse.dense_surfaces import (DenseBSESurface, DenseRPASurface,
                                                 QuasiparticleSurface,
@@ -394,7 +395,7 @@ def test_a_kohn_sham_reference_is_differentiated_and_not_refused(build):
     quasiparticle energy carries <p|Sigma_x - v_xc|p>, whose derivative enters
     weighted by the root's quasiparticle weight; and the Fock partial is folded
     on the REFERENCE'S Fock rather than the Hartree-Fock one
-    (`kohn_sham_correlation_gradients`). Each was removed in turn and the
+    (`kohn_sham_correlation_gradients`). With each removed in turn the
     residual here went from 5.4e-11 to 1.0e-02, 3.4e-10 to 5.0e-02 and 3.4e-10
     to 3.4e-02 respectively, and doubling the correction instead of dropping it
     is equally visible.
@@ -767,3 +768,98 @@ def test_the_exact_tensor_surfaces_refuse_a_fitted_mean_field(cls,
     # the gradient class bar on another
     assert_same(guarded, exact.total_gradient(mol)[0], quantity='gradient',
                 label='guarded against unguarded')
+
+
+# ------------------------------------------------------------- a cut span
+#: H2/cc-pVDZ keeps 9 of its 10 overlap directions at this cut: the smallest
+#: eigenvalue, 0.044, lies below it and the next, 0.075, above, so every
+#: geometry of the stencils below keeps the same count (asserted).
+SPAN_CUT = 0.06
+SPAN_KEPT = 9
+
+
+def rhf_in_span(mol):
+    """`rhf` solved in the canonical span cut at this geometry, as the
+    chains' factory confines every SCF (`span_confined`)."""
+    mf = span_confined(scf.RHF(mol), SPAN_KEPT, SPAN_CUT)
+    mf.conv_tol = SCF_TIGHT_CONV_TOL
+    mf.conv_tol_grad = SCF_DIFFERENTIABLE_GRAD_TOL
+    mf.max_cycle = 200
+    mf.kernel()
+    return mf
+
+
+def stretched(mol, dz):
+    c = mol.atom_coords().copy()
+    c[1, 2] += dz
+    return mol.set_geom_(c, unit='Bohr', inplace=False)
+
+
+def test_a_cut_span_is_held_along_the_surface():
+    """Every SCF a dense surface solves after its reference is solved in the
+    reference's span (`span_held_factory`): the count of the cut at this
+    geometry is the reference's, and the orbitals lie in the reference's AO
+    span rather than in the one the cut would take here, which turns with
+    the overlap."""
+    mol = h2()
+    surface = DenseBSESurface(mol, scf=rhf_in_span, numerics=Numerics())
+    far = stretched(mol, FD_STEPS[0])
+    assert canonical_span_size(far, SPAN_CUT) == SPAN_KEPT
+    _, mf = surface.mean_field(far)
+    assert mf.span['frozen'] and mf.mo_coeff.shape[1] == SPAN_KEPT
+    basis = rhf_in_span(mol).span_basis
+    S = far.intor('int1e_ovlp')
+    # the orbitals' AO coefficients, projected on the reference span
+    inside = basis @ np.linalg.solve(basis.T @ S @ basis, basis.T @ S @ mf.mo_coeff)
+    assert np.max(np.abs(inside - mf.mo_coeff)) < 1e-10
+
+
+@pytest.mark.parametrize('make', (
+    lambda mol: DenseBSESurface(mol, 'BSEtda@GW', scf=rhf_in_span, numerics=Numerics()),
+    lambda mol: DenseBSESurface(mol, scf=rhf_in_span, numerics=Numerics()),
+    lambda mol: DenseRPASurface(mol, rhf_in_span, numerics=Numerics()),
+    lambda mol: QuasiparticleSurface(mol, rhf_in_span, charge_change=-1,
+                                     numerics=Numerics())),
+    ids=('bse_tda', 'bse', 'rpa_ground', 'ionization'))
+def test_the_gradient_in_a_cut_span_is_the_derivative_of_the_energy(make):
+    """On a mean field of 9 orbitals in 10 AOs the dense surfaces size their
+    MO arrays by the mean field and hold its span: the force is the slope of
+    the energy, as in the full basis. Re-cutting at every geometry instead
+    misses the span's turning (1e-3 Ha/Bohr on HCN cc-pVDZ)."""
+    mol = h2()
+    for h in FD_STEPS:
+        assert canonical_span_size(stretched(mol, h), SPAN_CUT) == SPAN_KEPT
+        assert canonical_span_size(stretched(mol, -h), SPAN_CUT) == SPAN_KEPT
+    surface = make(mol)
+    g_analytic, _, _ = surface.total_gradient()
+    g_fd, ratio = richardson(surface)
+    assert abs(ratio - 4.0) < FD_ORDER_TOL * 4.0, ratio
+    assert np.max(np.abs(g_analytic - g_fd)) < FD_TOL, (
+        np.max(np.abs(g_analytic - g_fd)))
+
+
+def test_the_four_index_integrals_of_a_cut_mean_field_are_its_orbitals():
+    """`mo_eri` is (pq|rs) over the mean field's orbitals, not over the AOs."""
+    mol = h2()
+    mf = rhf_in_span(mol)
+    eri = mo_eri(mf, mol)
+    assert eri.shape == (SPAN_KEPT,) * 4
+    C = mf.mo_coeff
+    full = np.einsum('pqrs,pi,qj,rk,sl->ijkl', mol.intor('int2e'), C, C, C, C)
+    assert np.max(np.abs(eri - full)) < 1e-12
+
+
+def test_a_mean_field_handed_in_is_held_to_the_span():
+    """A mean field handed to the surface is used as it is when it lies in the
+    surface's span (the reference's own), and solved again in that span when
+    it was cut at its own geometry: the energy is then the one the surface's
+    own SCF gives there, so a walk that hands its mean fields in stands on
+    the surface the force differentiates."""
+    mol = h2()
+    surface = DenseBSESurface(mol, 'BSEtda@GW', scf=rhf_in_span, numerics=Numerics())
+    mf0 = rhf_in_span(mol)
+    assert surface._hold(mf0) is mf0
+    far = stretched(mol, FD_STEPS[0])
+    handed = rhf_in_span(far)
+    assert not handed.span['frozen']
+    assert abs(surface.total_energy(far, handed) - surface.total_energy(far)) < 1e-9

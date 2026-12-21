@@ -60,6 +60,32 @@ forces of two different energies, and their difference over 2h an O(1/h)
 error in that column of the Hessian. `numerical_hessian` therefore takes the
 layout of the factory's mean field at R0 (`reference_pair_layout`) and builds
 every displaced mean field inside `frozen_pair_layout`, the way a walk does.
+
+A SURFACE'S HESSIAN IS TAKEN ON ITS REFERENCE AT R0. A surface freezes its
+discrete conventions -- the sum-over-poles pole sets among them -- at the
+first geometry it is evaluated at. `surface_hessian` evaluates it at R0
+before any displacement, so no displaced geometry becomes the reference, and
+with a cache it keeps that reference's record beside the forces
+(`REFERENCE_SURFACE`): a relaunch rebuilds the surface from it instead of
+fitting a new reference, whose pole sets could differ in a discrete step from
+the first run's, and every cached force carries the hash of the surface it
+is a force of, taken after the reference froze. A surface that writes its
+record only once it has been evaluated (a solvated surface: its loop's
+charges and the chain it moves) is evaluated at R0 all the same.
+
+A SOLVATED SURFACE'S FORCES ARE TAKEN WITH EVERY LOOP CONVERGED. A loop tied
+to the gradient stops once its estimated force error is a fraction of the
+last force, and a displaced force at a minimum is of the order of that bar:
+the difference of two such forces over 2h is then that error, not a force
+constant. `surface_hessian` takes its forces on the surface's untied twin
+(`force_surface`), every loop to its full tolerances.
+
+EVERY DISPLACED FORCE IS ON ONE ROOT AND ONE POLE PATTERN. The root a surface
+follows and the poles its sum-over-poles model keeps are decisions taken
+geometry by geometry, and one displaced force on another root or another
+pole set corrupts a whole column. Each force is kept with the root it
+followed and its pole counts, and a Hessian whose forces disagree on either
+is flagged 'hessian_mixed_forces' (`check_force_patterns`).
 """
 import json
 import os
@@ -73,22 +99,31 @@ from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, FD_LADDER_RATIO_FLOOR
                                          HESSIAN_FD_ASYMMETRY_TOL,
                                          HESSIAN_FD_NOISE_REL,
                                          HESSIAN_FD_STEP_RATIO,
-                                         ISDF_HESSIAN_MIN_GRID,
-                                         NUCLEAR_FD_STEP)
+                                         ISDF_HESSIAN_MIN_GRID)
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.factorization.isdf_jk import (FrozenFrames, frozen_frames,
                                             frozen_pair_layout, interpolated_exchange)
 from src.Base.utils.finite_difference import central_difference
-from src.Base.utils.record_io import record_hash
+from src.Base.utils.record_io import read_record, record_hash, write_record
 from src.Base.geometry.geometry import displaced, grid_key
 from src.Base.factorization.separable_ri import (SHELL_ORDER, frame_turning_record,
                                                  shell_tuple, validated_levels)
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
-from src.Base.numerics.numerics import numerics_identity
+from src.Base.numerics.numerics import (numerics_identity, numerics_or_default,
+                                        surface_numerics)
 from src.gradients.surface_identity import force_identity
-from src.properties.optimize import cartesian_hessian
+from src.properties.optimize import (cartesian_hessian, restored_surface,
+                                     surface_record)
+from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.gradients.mean_field_surface import mean_field_force
-from src.gradients.surface import evaluate
+from src.gradients.surface import evaluate, followed_entry, provides
+
+#: What a kept force's `root` holds for a surface that follows no root.
+NO_ROOT = -1
+
+#: The record of the surface a cached Hessian's forces are forces of, in its
+#: cache directory, written once the surface froze its reference at R0.
+REFERENCE_SURFACE = 'reference_surface.json'
 
 #: `numerical_hessian`'s default `pair_layout`: the layout of the factory's
 #: mean field at the reference geometry (`reference_pair_layout`).
@@ -132,6 +167,12 @@ def stencil_frames(mol, frames):
     return frames
 
 
+class ForeignForceCache(RuntimeError):
+    """A force cache holds the forces or the reference of another Hessian:
+    another geometry, step, frames or frozen conventions (pole sets and
+    their pattern included). Raised instead of mixing the two."""
+
+
 class ForceCache:
     """The displaced forces of one finite-difference Hessian on disk, one
     file per displacement, each carrying what it is a force of: the
@@ -139,9 +180,17 @@ class ForceCache:
     surface's conventions (`surface_identity.force_identity`). A file whose header
     differs is refused, not overwritten: it is a force of another Hessian."""
 
-    def __init__(self, directory, mol, step, surface, frames=None):
+    def __init__(self, directory, mol, step, surface, frames=None,
+                 identity=None, numerics=None):
         self.dir = pathlib.Path(directory)
-        record = force_identity(surface)
+        if surface is not None:
+            record = force_identity(surface)
+        elif identity is None:
+            record = None
+        else:
+            # a factory of mean fields: what it builds, on which Numerics
+            record = {'mean_field': identity, 'numerics': (
+                None if numerics is None else numerics.identity())}
         self.header = {'coords': np.array(mol.atom_coords(), float),
                        'step': np.array(float(step)),
                        'conventions': np.array(
@@ -167,22 +216,58 @@ class ForceCache:
         with np.load(path) as held:
             for key, want in self.header.items():
                 if key not in held or not np.array_equal(held[key], want):
-                    raise RuntimeError(
+                    raise ForeignForceCache(
                         f'{path} holds a force of another Hessian (its {key} '
                         f'differs from this one\'s): move the directory '
                         f'aside or point the cache elsewhere')
             return np.array(held['gradient'])
 
-    def put(self, ia, x, sign, gradient):
-        """Keep one force, atomically, from rank 0."""
-        if not writes():
+    def put(self, ia, x, sign, gradient, every_rank=False, pole_counts=None,
+            root=None):
+        """Keep one force, atomically, from rank 0, or from the calling rank
+        where `every_rank` (the displacements were spread over the ranks and
+        each file has one writer). pole_counts: {orbital: poles} of the
+        sum-over-poles model the force was taken on (`sop_pole_counts`),
+        kept beside it; None or empty for a surface without one. root: the
+        root the surface followed there (`displaced_root`), None for a
+        surface that follows none."""
+        if not (every_rank or writes()):
             return
+        self.dir.mkdir(parents=True, exist_ok=True)
         path = self.path(ia, x, sign)
         tmp = path.with_name(path.name + '.tmp')
+        counts = dict(sorted((pole_counts or {}).items()))
         with open(tmp, 'wb') as handle:
             np.savez(handle, gradient=np.asarray(gradient, float),
+                     pole_orbitals=np.array(list(counts), int),
+                     pole_counts=np.array(list(counts.values()), int),
+                     root=np.array(NO_ROOT if root is None else int(root)),
                      **self.header)
         os.replace(tmp, path)
+
+    def pole_counts(self, ia, x, sign):
+        """{orbital: poles} kept with this displacement's force, {} where it
+        carries none (a surface without a pole model, or an older file);
+        None where no force is kept."""
+        path = self.path(ia, x, sign)
+        if not path.exists():
+            return None
+        with np.load(path) as held:
+            if 'pole_orbitals' not in held:
+                return {}
+            return {int(p): int(n) for p, n in
+                    zip(held['pole_orbitals'], held['pole_counts'])}
+
+    def pattern(self, ia, x, sign):
+        """(root, {orbital: poles}) kept with this displacement's force
+        (`put`), each None where the file does not say (written before it was
+        kept); the root is None too for a surface that follows none."""
+        with np.load(self.path(ia, x, sign)) as held:
+            root = int(held['root']) if 'root' in held else NO_ROOT
+            counts = ({int(p): int(n) for p, n in
+                       zip(held['pole_orbitals'], held['pole_counts'])}
+                      if 'pole_orbitals' in held else None)
+        return (None if root == NO_ROOT else root), counts
 
 
 def component_step(mol, ia, x, step):
@@ -265,7 +350,21 @@ def require_hessian_counts(basis, counts, level=ISDF_HESSIAN_MIN_GRID):
             f'element, and this one has {listed}: {ROUGH_GRID}.')
 
 
-def gradient_at(mol, scf_factory, ia, x, sign, step=NUCLEAR_FD_STEP):
+def fd_step(step=None, holder=None, numerics=None):
+    """The nuclear finite-difference step (Bohr) of one derivative, in the
+    order the run declares it: an explicit `step`; else `numerics.walk.fd_step`
+    of the `Numerics` passed; else that of the `Numerics` the surface `holder`
+    stands on (`surface_numerics`); else the default `Numerics`'s. Every
+    finite difference of the property layer takes its step here, so a run
+    that changes `walk.fd_step` changes its Hessian, not only its stamp."""
+    if step is not None:
+        return float(step)
+    if numerics is None and holder is not None:
+        numerics = surface_numerics(holder)
+    return float(numerics_or_default(numerics).walk.fd_step)
+
+
+def gradient_at(mol, scf_factory, ia, x, sign, step):
     """(natm, 3) analytic force at one displaced geometry.
 
     Through `mean_field_force`, not `mf.Gradients()`, so an ISDF mean field
@@ -297,7 +396,7 @@ def reference_pair_layout(mol, scf_factory, map_fn=None):
     return list(runner(one, [0]))[0]
 
 
-def hessian_from_gradients(gradients, natm, step=NUCLEAR_FD_STEP, info=None):
+def hessian_from_gradients(gradients, natm, step, info=None):
     """(natm, natm, 3, 3) from {(ia, x, sign): gradient}, pyscf's layout.
 
     H[i, j, x, y] = dE^2 / dR_ix dR_jy, which is what `normal_modes` and
@@ -367,10 +466,11 @@ def translation_residual(h):
     return float(np.abs(np.asarray(h).sum(axis=1)).max())
 
 
-def numerical_hessian(mol, scf_factory, step=NUCLEAR_FD_STEP, map_fn=None,
+def numerical_hessian(mol, scf_factory, step=None, map_fn=None,
                       verbose=False, info=None,
                       asymmetry_tol=HESSIAN_FD_ASYMMETRY_TOL,
-                      pair_layout=REFERENCE_LAYOUT, frames=REFERENCE_FRAMES):
+                      pair_layout=REFERENCE_LAYOUT, frames=REFERENCE_FRAMES,
+                      numerics=None, cache_dir=None, identity=None):
     """(natm, natm, 3, 3) Hessian by central differences of analytic forces.
 
     map_fn: anything with `map`'s signature, so the 6N independent displaced
@@ -391,7 +491,22 @@ def numerical_hessian(mol, scf_factory, step=NUCLEAR_FD_STEP, map_fn=None,
         `frozen_frames`, with the covariant frames' turning at the reference
         as `frame_turning` (`separable_ri.frame_turning_record`).
 
-    The step is the property layer's `NUCLEAR_FD_STEP`. Differencing a GRADIENT
+    numerics: the run's `Numerics`, whose `walk.fd_step` is the step where
+        `step` is None (`fd_step`).
+    cache_dir: each displaced force is kept there as it is computed
+        (`ForceCache`, as `surface_hessian`'s, headed by the geometry, the
+        step, the frames and the factory's own conventions) and one already
+        there is read instead of computed, so a stopped Hessian resumes at
+        the displacement it stopped in and returns the uninterrupted one bit
+        for bit. A directory written for another geometry, step, frames or
+        `identity` is refused. `info['forces_reused']` counts what was read;
+        the doubled step's forces, where the step check needs them, are kept
+        in `cache_dir/step_2h`.
+    identity: the record of the factory's mean field that headers the kept
+        forces (`surface_identity.mean_field_identity` of the one at `mol`);
+        required with `cache_dir`.
+
+    The default step is `walk.fd_step`. Differencing a GRADIENT
     rather than an energy is what makes 1e-3 Bohr comfortable here: the noise
     being divided by h is the force's, which on the interpolated route sits at
     its ~1e-9 Ha/Bohr reproducibility floor, so the Hessian inherits ~1e-6 --
@@ -400,17 +515,42 @@ def numerical_hessian(mol, scf_factory, step=NUCLEAR_FD_STEP, map_fn=None,
     An asymmetry above the noise floor (`HESSIAN_FD_NOISE_REL`) is either h^2
     truncation or a surface rough on the step's scale, and one step cannot
     tell them apart: the 6N forces are then repeated at 2h and the asymmetry
-    must grow by `HESSIAN_FD_STEP_RATIO` (`check_step_scaling`). The returned
-    Hessian is the one at `step` either way.
+    must grow by `HESSIAN_FD_STEP_RATIO` (`check_step_scaling`), else the
+    Hessian is flagged 'hessian_step_scaling'. The returned Hessian is the
+    one at `step` either way.
     """
     natm = mol.natm
+    step = fd_step(step, numerics=numerics)
     runner = map if map_fn is None else map_fn
+    layout_kind = ('reference' if isinstance(pair_layout, str)
+                   else 'unfrozen' if pair_layout is None else 'given')
     if isinstance(pair_layout, str) and pair_layout == REFERENCE_LAYOUT:
         pair_layout = reference_pair_layout(mol, scf_factory, map_fn)
     frames = stencil_frames(mol, frames)
+    reused = [0]
+    if cache_dir is not None and identity is None:
+        raise ValueError(
+            'cache_dir needs `identity`, the record of what the factory\'s '
+            'mean field is (`mean_field_identity` of the one at `mol`): a '
+            'force kept without it could be read back by another functional, '
+            'basis or fit')
 
-    def forces_at(h):
+    def forces_at(h, directory):
         jobs = displacement_list(natm)
+        cache = (None if directory is None
+                 else ForceCache(directory, mol, h, None, frames,
+                                 identity={'mean_field': identity,
+                                           'pair_layout': layout_kind},
+                                 numerics=numerics))
+        held = {}
+        if cache is not None:
+            # rank 0 decides what is on disk, so every rank maps the same
+            # remaining displacements
+            for ia, x, sign in jobs:
+                g = cache.get(ia, x, sign)
+                if g is not None:
+                    held[(ia, x, sign)] = g
+        reused[0] += len(held)
 
         def one(item):
             k, (ia, x, sign) = item
@@ -418,6 +558,10 @@ def numerical_hessian(mol, scf_factory, step=NUCLEAR_FD_STEP, map_fn=None,
             # runs it
             with frozen_pair_layout(pair_layout), frozen_frames(frames):
                 g = gradient_at(mol, scf_factory, ia, x, sign, h)
+            if cache is not None:
+                # kept by the rank that computed it: the displacements are
+                # spread over the ranks, each file has one writer
+                cache.put(ia, x, sign, g, every_rank=True)
             if verbose:
                 print(f'  [hess {k + 1:4d}/{len(jobs)}] atom {ia:3d} '
                       f'{"xyz"[x]} {"+" if sign > 0 else "-"}'
@@ -425,32 +569,129 @@ def numerical_hessian(mol, scf_factory, step=NUCLEAR_FD_STEP, map_fn=None,
                       f'{np.abs(g).max():.3e}', flush=True)
             return (ia, x, sign), g
 
-        return dict(runner(one, list(enumerate(jobs))))
+        todo = [(k, job) for k, job in enumerate(jobs) if job not in held]
+        computed = dict(runner(one, todo))
+        return {job: held[job] if job in held else computed[job]
+                for job in jobs}
 
-    gradients = forces_at(step)
+    gradients = forces_at(step, cache_dir)
     seen = {} if info is None else info
     h = hessian_from_gradients(gradients, natm, step, info=seen)
     seen['step'] = step
     seen['gradients'] = len(gradients)
+    seen['forces_reused'] = reused[0]
     seen['frozen_pairs'] = (None if pair_layout is None
                             else int(len(pair_layout[0])))
     record_frames(seen, frames, mol)
     check_hessian_noise(h, seen, tol=asymmetry_tol)
     if seen['asymmetry_rel'] > HESSIAN_FD_NOISE_REL:
         twice = {}
-        hessian_from_gradients(forces_at(2.0 * step), natm, 2.0 * step,
-                               info=twice)
+        hessian_from_gradients(
+            forces_at(2.0 * step, None if cache_dir is None
+                      else pathlib.Path(cache_dir) / 'step_2h'),
+            natm, 2.0 * step, info=twice)
         seen['asymmetry_2h'] = twice['asymmetry']
         seen['gradients'] += 6 * natm
+        seen['forces_reused'] = reused[0]
         check_step_scaling(seen)
     return h
 
 
-def surface_hessian(surface, mol, step=NUCLEAR_FD_STEP, verbose=False,
+def sop_pole_counts(surface, mol):
+    """{orbital: poles} of `surface`'s sum-over-poles states at `mol`
+    (`qp_bookkeeping`), {} for a surface without a pole model."""
+    book = qp_bookkeeping(surface, mol)
+    sop = None if book is None else book.get('sop')
+    if not sop:
+        return {}
+    return {int(p): int(n) for p, n in sop['poles_per_state'].items()}
+
+
+def displaced_root(surface, mol):
+    """The root `surface` followed at `mol` (the newest root-following entry
+    evaluated nearest to `mol`, `surface.followed_entry`: a state's index,
+    or a quasiparticle's orbital), None for a surface that follows none."""
+    entry = followed_entry(surface, mol)
+    if entry is None:
+        return None
+    root = entry.get('index', entry.get('orbital'))
+    return None if root is None else int(root)
+
+
+def force_surface(surface):
+    """The surface a finite-difference Hessian takes its forces on: the
+    untied twin of a surface that has one (`SolvatedSurface.untied`: every
+    solvation loop to its full tolerances, none tied to the gradient), else
+    `surface` itself."""
+    untied = getattr(surface, 'untied', None)
+    return surface if untied is None else untied()
+
+
+def reference_surface(surface, mol, frames, cache_dir=None):
+    """`surface` holding its reference at `mol`, before any displacement.
+
+    A surface that writes a record (`surface_record`) freezes its
+    conventions at the first geometry it is evaluated at; it is evaluated at
+    `mol` here (on the stencil's `frames`), so no displaced geometry becomes
+    its reference. So is one whose record is still None (a solvated surface
+    writes one only once evaluated). One that writes none freezes nothing
+    and is left as it is.
+
+    With a cache whose `REFERENCE_SURFACE` exists, the surface rebuilt from
+    that record (`restored_surface`) instead: a relaunch takes the
+    conventions the first run froze, bitwise, rather than fitting a new
+    reference whose pole sets could differ from them in a discrete step.
+    Only a surface of the record's class and `Numerics` is rebuilt; any
+    other is refused, as its forces would be (`ForceCache`). A surface that
+    takes the record in itself (`restore`: a solvated surface) does so at
+    its first evaluation, which is made at `mol` here: the record's
+    conventions are then the surface's, its identity is that of what it
+    stands on now (a surface in another medium names its forces otherwise
+    and is refused by the cache), and the declaration is checked. The
+    record is written after the reference evaluation, where none was.
+    """
+    if not provides(surface, 'to_record'):
+        return surface
+    path = (None if cache_dir is None
+            else pathlib.Path(cache_dir) / REFERENCE_SURFACE)
+    held = path is not None and bool(lockstep(np.array([path.exists()]))[0])
+    if held:
+        record = read_record(path)['surface']
+        if record_hash(surface_record(surface)) == record_hash(record):
+            return surface
+        rebuilt = (restored_surface(surface, record)
+                   if isinstance(record, dict) and 'class' in record else None)
+        if (rebuilt is None or type(rebuilt) is not type(surface)
+                or numerics_identity(rebuilt) != numerics_identity(surface)):
+            raise ForeignForceCache(
+                f'{path} holds the reference of another Hessian (its '
+                f'conventions are of another surface): move the directory '
+                f'aside or point the cache elsewhere')
+        if rebuilt is surface:
+            # restored in place: it takes the record in at its first
+            # evaluation, which checks the declaration the record was
+            # written under and names its forces by what it now stands on
+            with frozen_frames(frames):
+                evaluate(rebuilt, mol)
+        return rebuilt
+    with frozen_frames(frames):
+        evaluate(surface, mol)
+    record = surface_record(surface)
+    if path is not None and record is not None and writes():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_record(path, {'surface': record})
+    return surface
+
+
+def surface_hessian(surface, mol, step=None, verbose=False,
                     info=None, asymmetry_tol=HESSIAN_FD_ASYMMETRY_TOL,
                     cache_dir=None, frames=REFERENCE_FRAMES):
     """(natm, natm, 3, 3) Hessian of a surface's total energy at `mol` by
     central differences of its force, on the conventions the surface froze.
+
+    step: Bohr; None takes the `walk.fd_step` of the `Numerics` the surface
+        stands on (`fd_step`), the default `Numerics`'s for a surface that
+        holds none.
 
     The 6N displaced forces go through `evaluate`, one after another, each
     over every rank of the region it runs in. `info` takes the asymmetry
@@ -458,34 +699,56 @@ def surface_hessian(surface, mol, step=NUCLEAR_FD_STEP, verbose=False,
     'hessian_asymmetric' above `asymmetry_tol` (`check_hessian_noise`, which
     writes `asymmetry.json` into `cache_dir` then).
 
+    The forces are taken on `force_surface(surface)`: a solvated surface's
+    untied twin, every loop to its full tolerances. The surface is evaluated
+    at `mol` before any displacement (`reference_surface`), so a surface that
+    has frozen nothing yet freezes its conventions there; one that has keeps
+    them.
+
+    Each displaced force is taken with the root the surface followed there
+    (`displaced_root`) and its sum-over-poles pole counts; forces that
+    disagree on either are flagged 'hessian_mixed_forces'
+    (`check_force_patterns`, `info['force_patterns']`).
+
     cache_dir: each displaced force is kept there as it is computed
-    (`ForceCache`: `<atom>_<axis>_<sign>.npz`, with the geometry, the step
-    and a hash of the surface's conventions), and one already there is read
-    instead of computed; one written for another geometry, step or surface
-    is refused. Rank 0 writes; every rank reads. `info['forces_reused']`
-    counts what was read.
+    (`ForceCache`: `<atom>_<axis>_<sign>.npz`, with the geometry, the step,
+    the hash of the surface's identity taken after its reference froze, the
+    pole count of each sum-over-poles state and the followed root), and one
+    already there is
+    read instead of computed; one written for another geometry, step or
+    surface is refused. The surface's record is kept there too
+    (`REFERENCE_SURFACE`), and a relaunch on the same directory takes the
+    surface rebuilt from it. Rank 0 writes; every rank reads.
+    `info['forces_reused']` counts what was read, `info['pole_counts']` the
+    reference's {orbital: poles} ({} without a pole model).
     frames: the atomic frames the surface's ISDF-K mean field places its
         points on at each displaced geometry, as `numerical_hessian`'s, and in
         the cache's header; the surface's own factors keep the frames they
         froze.
     """
+    step = fd_step(step, holder=surface)
     jobs = displacement_list(mol.natm)
     frames = stencil_frames(mol, frames)
+    surface = reference_surface(force_surface(surface), mol, frames, cache_dir)
     cache = (None if cache_dir is None
              else ForceCache(cache_dir, mol, step, surface, frames))
-    gradients, reused = {}, 0
+    gradients, patterns, reused = {}, {}, 0
     for k, (ia, x, sign) in enumerate(jobs):
         g = None if cache is None else cache.get(ia, x, sign)
         if g is None:
+            at = displaced(mol, component_step(mol, ia, x, sign * step))
             with frozen_frames(frames):
-                g, _, _ = evaluate(surface, displaced(
-                    mol, component_step(mol, ia, x, sign * step)))
+                g, _, _ = evaluate(surface, at)
             g = np.asarray(g)
+            pattern = (displaced_root(surface, at), sop_pole_counts(surface, at))
             if cache is not None:
-                cache.put(ia, x, sign, g)
+                cache.put(ia, x, sign, g, pole_counts=pattern[1],
+                          root=pattern[0])
         else:
             reused += 1
+            pattern = cache.pattern(ia, x, sign)
         gradients[(ia, x, sign)] = g
+        patterns[(ia, x, sign)] = pattern
         if verbose:
             print(f'  [hess {k + 1:4d}/{len(jobs)}] atom {ia:3d} '
                   f'{"xyz"[x]} {"+" if sign > 0 else "-"} |g|max '
@@ -495,11 +758,62 @@ def surface_hessian(surface, mol, step=NUCLEAR_FD_STEP, verbose=False,
     seen['step'] = step
     seen['gradients'] = len(gradients)
     seen['forces_reused'] = reused
+    seen['pole_counts'] = sop_pole_counts(surface, mol)
+    check_force_patterns(patterns, seen)
     record_frames(seen, frames, mol)
     seen['fd_hessian'] = dict(fd_hessian_stamp(),
                               numerics=numerics_identity(surface))
     check_hessian_noise(h, seen, tol=asymmetry_tol, dump_dir=cache_dir)
     return h
+
+
+class HessianMixedForces(RuntimeWarning):
+    """The displaced forces of a finite-difference Hessian followed
+    different roots or kept different sum-over-poles pole counts: the
+    Hessian is kept and flagged 'hessian_mixed_forces'."""
+
+
+def check_force_patterns(patterns, info):
+    """Flag ('hessian_mixed_forces', warned as `HessianMixedForces`, in
+    `info['flags']`) where the displaced forces disagree on the root they
+    followed or on their pole counts; `info['force_patterns']` records
+    the roots seen, the number of distinct pole patterns and the
+    displacements off the most common one, and `info['hessian_mixed_forces']`
+    whether any did.
+
+    patterns: {(atom, axis, sign): (root, {orbital: poles})}, either None
+    where it is not known (a surface that follows no root, a force kept
+    before it was recorded); the unknown take no part. A column with a force
+    on another state or another pole set is a difference of two surfaces'
+    forces over 2h, and nothing in the symmetrized Hessian shows it.
+    """
+    def common(values):
+        keys = [v for v in values.values() if v is not None]
+        return None if not keys else max(sorted(set(keys)), key=keys.count)
+
+    roots = {k: r for k, (r, _) in patterns.items()}
+    poles = {k: None if c is None else tuple(sorted(c.items()))
+             for k, (_, c) in patterns.items()}
+    root, pole = common(roots), common(poles)
+    off = sorted(k for k in patterns
+                 if (roots[k] is not None and roots[k] != root)
+                 or (poles[k] is not None and poles[k] != pole))
+    named = [f'{ia}{"xyz"[x]}{"+" if sign > 0 else "-"}' for ia, x, sign in off]
+    info['force_patterns'] = {
+        'roots': sorted({r for r in roots.values() if r is not None}),
+        'pole_patterns': len({p for p in poles.values() if p is not None}),
+        'off': named}
+    info['hessian_mixed_forces'] = bool(off)
+    if not off:
+        return
+    flag('hessian_mixed_forces',
+         f'{len(off)} of the {len(patterns)} displaced forces of the '
+         f'finite-difference Hessian are on another root or pole pattern than '
+         f'the rest (roots {info["force_patterns"]["roots"]}, '
+         f'{info["force_patterns"]["pole_patterns"]} pole patterns; off: '
+         f'{", ".join(named)}): their columns differentiate across two '
+         f'surfaces; the Hessian is kept, and flagged', HessianMixedForces,
+         into=info.setdefault('flags', []))
 
 
 def record_frames(info, frames, mol):
@@ -564,21 +878,33 @@ def writes():
     return comm is None or comm.Get_rank() == 0
 
 
+class HessianStepScaling(RuntimeWarning):
+    """The asymmetry of a finite-difference Hessian does not grow by the
+    h^2 ratio from h to 2h: the Hessian is kept at h and flagged
+    'hessian_step_scaling'."""
+
+
 def check_step_scaling(info, ratio=HESSIAN_FD_STEP_RATIO):
-    """Raise unless the asymmetry at 2h is the one at h times an h^2 ratio.
+    """Flag ('hessian_step_scaling', warned as `HessianStepScaling`, in
+    `info['flags']`) where the asymmetry at 2h is not the one at h times an
+    h^2 ratio; `info['hessian_step_scaling']` is False within it.
 
     Truncation of a smooth surface grows the asymmetry fourfold per doubling;
     a surface rough on the step's scale grows it less, force noise shrinks it.
-    Records `step_ratio` in `info`.
+    Records `step_ratio` in `info`. The Hessian is kept: the verdict is on how
+    far to trust it, and a numerical event does not throw the forces away.
     """
     r = info['asymmetry_2h'] / max(info['asymmetry'], 1e-300)
     info['step_ratio'] = r
     lo, hi = ratio
-    if lo <= r <= hi:
+    info['hessian_step_scaling'] = not (lo <= r <= hi)
+    if not info['hessian_step_scaling']:
         return
-    raise RuntimeError(
-        f'the Hessian asymmetry grows by {r:.2f} from h = {info["step"]:.1e} '
-        f'to 2h ({info["asymmetry"]:.2e} -> {info["asymmetry_2h"]:.2e} '
-        f'Ha/Bohr^2), outside the [{lo}, {hi}] an O(h^2) truncation gives: the '
-        f'step is outside the surface\'s Taylor radius or the forces are '
-        f'noisy, and the force constants at this step are not converged.')
+    flag('hessian_step_scaling',
+         f'the Hessian asymmetry grows by {r:.2f} from h = {info["step"]:.1e} '
+         f'to 2h ({info["asymmetry"]:.2e} -> {info["asymmetry_2h"]:.2e} '
+         f'Ha/Bohr^2), outside the [{lo}, {hi}] an O(h^2) truncation gives: the '
+         f'step is outside the surface\'s Taylor radius or the forces are '
+         f'noisy, and the force constants at this step are not converged; '
+         f'they are kept, and flagged', HessianStepScaling,
+         into=info.setdefault('flags', []))

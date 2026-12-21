@@ -24,9 +24,11 @@ upgrade of the operating system replaces it and moved quasiparticle energies
 on one workstation by up to 9e-13 eV with no other change, so a pin recorded
 under another release is read as recorded under another BLAS.
 """
+import contextlib
 import ctypes
 import functools
 import json
+import os
 import pathlib
 import platform
 import re
@@ -60,10 +62,23 @@ PIN_CROSS_BLAS_BARS = {'energy': PIN_CROSS_BLAS_BAR,
 #: and its kernels' blocking, so they are compared to this, never to the bit.
 #: A same-path reproducibility pin on the recording machine stays bitwise.
 CROSS_PATH_RTOL = 1e-12
+#: How far a sum-over-poles root (eV) and its Z may move between two fits of
+#: one screening whose last bits differ, under another BLAS than the
+#: recording one: the pole fit takes discrete steps (how many poles it keeps,
+#: which it merges), and round-off in the screening it fits flips a step,
+#: which moves the root by more than the cross-BLAS bar of a continuation.
+#: Measured on water/cc-pVDZ HOMO-1 under OpenBLAS: 5.5e-7 to 1.3e-6 eV and
+#: 4.5e-7 to 4.8e-7 in Z against the pins, 5.7e-7 eV between the forward and
+#: the gradient's pass; every other state within 1.3e-11 eV and 3.4e-13. The
+#: fit stays as it is; the bars are the measured moves with headroom, eight
+#: and four times.
+SOP_FIT_STEP_MOVE_EV = 1e-5
+SOP_FIT_STEP_MOVE_Z = 2e-6
 #: The bar per pin unit.
 PIN_UNIT_SCALE = {'Ha': 1.0, 'eV': HARTREE_TO_EV, '1': 1.0}
-#: The thread caps of a subprocess gate: one thread count for every pool.
-THREAD_CAPS = {name: '2' for name in
+#: The thread caps of a subprocess gate: one thread count for every pool, the
+#: run's own OMP_NUM_THREADS (the CI's fast tier runs at 1), else 2.
+THREAD_CAPS = {name: os.environ.get('OMP_NUM_THREADS', '2') for name in
                ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
                 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS')}
 #: The same caps without OMP_NUM_THREADS, for a gate that sets it per probe.
@@ -140,9 +155,33 @@ def _identity():
             ('machine', platform.machine()), ('os', os_release()))
 
 
+#: The device identity (`Base.utils.device.Device.identity`) the comparisons
+#: of an `on_device` block run under; None on the host.
+_DEVICE = [None]
+
+
 def blas_identity():
-    """The BLAS identity of this process, as a pin file records it."""
-    return dict(_identity())
+    """The BLAS identity of this process, as a pin file records it; inside an
+    `on_device` block on a GPU its device identity joins as 'device', so a pin
+    recorded on the host is read under the cross-BLAS bars there."""
+    out = dict(_identity())
+    if _DEVICE[0] is not None:
+        out['device'] = _DEVICE[0]
+    return out
+
+
+@contextlib.contextmanager
+def on_device(device):
+    """A block whose numbers were computed on `device` (a
+    `Base.utils.device.Device`): on a GPU every pin comparison inside it is
+    one against another BLAS; on 'cpu' nothing changes. Pins are recorded on
+    the host, never inside such a block."""
+    held = _DEVICE[0]
+    _DEVICE[0] = device.identity() if device.on_gpu else None
+    try:
+        yield device
+    finally:
+        _DEVICE[0] = held
 
 
 def recorded_blas(path):

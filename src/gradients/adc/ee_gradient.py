@@ -30,6 +30,11 @@ fold, its root and Phi are the scaled operator's (op.scs), the MP2 pieces
 SCS-MP2's, and the Z-vector solves for both together. The triplet is the
 Ms = 0 component (spin-component scaling is not spin-rotation invariant),
 Turbomole's spin-adapted triplet. (1, 1) is ADC(2) bit for bit.
+
+Device: the run's Numerics (layout.device, 'cpu' or 'gpu') reaches every
+solve of the force: the afresh re-solve builds its operator on that device,
+and a polish is refused on an operator another device holds, so a walk never
+changes device between its call and its force.
 """
 import numpy as np
 
@@ -38,6 +43,7 @@ from src.Base.numerics.constants import (DF_FORCE_AUX_CHUNK, DF_FORCE_BLOCK_GB,
                                  EE_FORCE_ROOT_TOL, EE_FOLD_DENSE_LIMIT, EE_FOLD_RESIDUAL_GAP,
                                  EE_RI_TILE_GB,
                                  ROOT_FOLLOW_WEIGHT_MIN)
+from src.Base.utils.device import device_name
 from src.gradients import df_correlation_force as dcf
 from src.gradients import df_correlation_force_tiled as tcf
 from src.gradients import df_factors
@@ -130,14 +136,17 @@ def solve_root(mol, mf, spin, nroots, frozen, auxbasis, env=None,
     return op, rf, out
 
 
-def polish_root(op, y, omega, max_steps=EE_FORCE_POLISH_STEPS):
+def polish_root(op, y, omega, numerics=None, max_steps=EE_FORCE_POLISH_STEPS):
     """The root of op near (omega, y) -- a root the call solved more loosely
     on the same operator -- converged as the force's roots are (EE_FORCE_ROOT_TOL,
     residual EE_FORCE_ROOT_RESIDUAL): Newton on lambda(w) = w, each step the
     eigenpair of A_eff(w) that follows the previous vector (Davidson from it).
     Returns {omega, y, t1, converged, overlap} on every rank (ee_ri_fold.drive),
     converged False when max_steps did not reach |lambda - w| < EE_FORCE_ROOT_TOL
-    with the eigensolve converged; overlap |<y_start|y>| of the unit vectors."""
+    with the eigensolve converged; overlap |<y_start|y>| of the unit vectors.
+    numerics: the run's (None: the defaults); an operator held on another
+    device than its layout.device is refused (`same_device`)."""
+    same_device(op, numerics)
     y0 = np.asarray(y, float) / np.linalg.norm(y)
 
     def solve(o):
@@ -165,16 +174,27 @@ def polish_root(op, y, omega, max_steps=EE_FORCE_POLISH_STEPS):
     return ee_ri_fold.drive(op, solve)
 
 
-def _root(solved, afresh, root, y_ref):
+def same_device(op, numerics):
+    """Refuse the operator `op` where it is held on another device than the
+    run's (numerics.layout.device; None: the defaults): a solve on it would
+    move the walk to that device between two of its evaluations."""
+    held, asked = getattr(op, 'device', 'cpu'), device_name(numerics)
+    if held != asked:
+        raise ValueError(f'the operator is held on the {held} and the run computes on '
+                         f'the {asked} (numerics.layout.device): a walk does not '
+                         'change device between its call and its force')
+
+
+def _root(solved, afresh, root, y_ref, numerics):
     """(op, rf, k, (y, omega, t1), flags) of the force's root: the call's root
     polished on the call's operator when `solved` = (op, k, y, omega) is given
     and the polish holds (converged, overlap with the call's vector at least
     ROOT_FOLLOW_WEIGHT_MIN), else every root solved afresh (afresh() ->
-    solve_root's (op, rf, out)) and picked (_pick); (y, omega, t1) None for a
-    missing root."""
+    solve_root's (op, rf, out), on the device of `numerics`, the run's) and
+    picked (_pick); (y, omega, t1) None for a missing root."""
     if solved is not None:
         op, k, y, omega = solved
-        out = polish_root(op, y, omega)
+        out = polish_root(op, y, omega, numerics)
         if out['converged'] and out['overlap'] >= ROOT_FOLLOW_WEIGHT_MIN:
             return op, op.rf, k, (np.asarray(out['y']), float(out['omega']),
                                   float(out['t1'])), []
@@ -299,8 +319,8 @@ def adc2_force(mf, mol, spin, root=0, nroots=3, frozen=0, auxbasis=None,
         op, rf, k, rt, flags = _root(
             solved if conv_tol == EE_FORCE_ROOT_TOL else None,
             lambda: solve_root(mol, mf, spin, nroots, frozen, auxbasis, env, conv_tol,
-                               scaling=scaling),
-            root, y_ref)
+                               scaling=scaling, numerics=numerics),
+            root, y_ref, numerics)
         if rt is None:
             return _missing(mf, mol, flags)
     F, (e2, omega, gam, lr, asym, y) = dense_force(mf, mol, frozen, auxbasis, op,
@@ -339,8 +359,8 @@ def adc2_force_tiled(mf, mol, spin, root=0, nroots=3, frozen=0, auxbasis=None,
     op, _, k, rt, flags = _root(
         solved if conv_tol == EE_FORCE_ROOT_TOL else None,
         lambda: solve_root(mol, mf, spin, nroots, frozen, auxbasis, env, conv_tol,
-                           tile_gb, comm, aux_chunk, scaling=scaling),
-        root, y_ref)
+                           tile_gb, comm, aux_chunk, scaling=scaling, numerics=numerics),
+        root, y_ref, numerics)
     _same_scaling(op, scaling)
     if rt is None:
         F, info = _missing(mf, mol, flags)

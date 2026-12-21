@@ -108,6 +108,23 @@ def _old_pole_amplitudes(wc, poles, nu_points, rcond=1e-12):
                                                                          float)
 
 
+def _old_maps_on_active(support, nu_points, rcond=1e-12):
+    """[(columns, (M, nfreq) map)]: one per distinct active set of the
+    support's columns, the old pseudoinverse on the poles they keep
+    (`PoleSupport.active`), zero rows on the others. The residues >= 0 fit
+    freezes those sets; on them the map is the old one, unchanged."""
+    poles = np.asarray(support.poles, float)
+    patterns, inverse = np.unique(support.active.T, axis=0,
+                                  return_inverse=True)
+    out = []
+    for k, a in enumerate(patterns):
+        f_pinv = np.zeros((len(poles), len(nu_points)))
+        if a.any():
+            f_pinv[a] = _old_pole_pseudoinverse(nu_points, poles[a], rcond)
+        out.append((np.flatnonzero(inverse.ravel() == k), f_pinv))
+    return out
+
+
 def _old_initial_poles(n_poles, gap, e_max):
     return np.logspace(np.log10(gap), np.log10(e_max), int(n_poles))
 
@@ -193,8 +210,13 @@ def _old_sigma_sop_backward(omega, amplitudes, poles, eps, nocc, nu_points,
     amp = np.asarray(amplitudes, float).T
     eps_bar = sigma_bar * np.sum(amp * inv2, axis=1)
     omega_bar = -sigma_bar * float(np.sum(amp * inv2))
-    f_pinv = _old_pole_pseudoinverse(nu_points, poles, rcond)
-    wc_bar = sigma_bar * (f_pinv.T @ (1.0 / den).T)
+    if getattr(poles, 'active', None) is None:
+        f_pinv = _old_pole_pseudoinverse(nu_points, poles, rcond)
+        wc_bar = sigma_bar * (f_pinv.T @ (1.0 / den).T)
+    else:
+        wc_bar = np.zeros((len(nu_points), den.shape[0]))
+        for cols, f_pinv in _old_maps_on_active(poles, nu_points, rcond):
+            wc_bar[:, cols] = sigma_bar * (f_pinv.T @ (1.0 / den[cols]).T)
     return eps_bar, wc_bar, omega_bar
 
 
@@ -243,9 +265,10 @@ def fitted(eps, nocc, b, c_ov, nu, p):
 
 def test_the_constants_kept_their_values():
     """The four numbers live in `Base.constants`; a move that changed one
-    would change every guard and every fit built on it."""
+    would change every guard and every fit built on it. The stride is 1: the
+    poles are placed on every column, summed over each degenerate block."""
     assert (SOP_CLEARANCE_MIN, SOP_FIT_RCOND, SOP_N_POLES, SOP_FIT_STRIDE) \
-        == (0.05, 1e-12, 12, 8)
+        == (0.05, 1e-12, 12, 1)
     assert (prod.SOP_CLEARANCE_MIN, prod.SOP_FIT_RCOND, prod.SOP_N_POLES,
             prod.SOP_FIT_STRIDE) == (SOP_CLEARANCE_MIN, SOP_FIT_RCOND,
                                      SOP_N_POLES, SOP_FIT_STRIDE)
@@ -308,8 +331,10 @@ def test_the_basis_is_the_old_basis_on_the_model():
 
 
 def test_the_entry_point_is_the_fit_on_water(water):
-    """The entry point's poles are the merged fit and its amplitudes the old
-    map of them, where the fit is not exact (the fit itself is gated against
+    """The entry point's poles are the fit to the degenerate blocks' column
+    sums, merged once after its last pass, and its amplitudes the old map of
+    them restricted to each column's active poles (the residues >= 0 fit's
+    frozen sets), where the fit is not exact (the fit itself is gated against
     the full least squares on the model cases)."""
     eps, nocc, b, c_ov, nu, _ = water
     d = ov_energies(eps, nocc)
@@ -319,10 +344,14 @@ def test_the_entry_point_is_the_fit_on_water(water):
     for p in states(nocc):
         wc = wc_explicit(b[:, p, :], c_ov, d, nu)
         poles, amp = prod.sop_from_wc(wc, nu, eps, nocc)
-        merged = prod.fit_poles(wc, nu, start, stride=SOP_FIT_STRIDE,
-                                bounds=(gap, top))
+        merged = prod.merge_poles(prod.fit_poles(
+            prod.degenerate_column_sums(wc, eps), nu, start,
+            stride=SOP_FIT_STRIDE, bounds=(gap, top), merge_tol=None))
         same(poles, merged, ('merged poles', p))
-        same(amp, _old_pole_amplitudes(wc, merged, nu), ('amplitudes', p))
+        old = np.zeros_like(amp)
+        for cols, f_pinv in _old_maps_on_active(poles, nu):
+            old[:, cols] = f_pinv @ wc[:, cols]
+        same(amp, old, ('amplitudes', p))
 
 
 def test_the_closed_form_is_the_old_one(water):

@@ -37,10 +37,11 @@ Hartree-Fock at 148 points per atom in tiles of `TILE` points (7 tiles):
       estimator and the screened-Gram estimator (the Gram matrix over the
       screened pairs alone), which misses it. One carbon sits
       `CROSSING_SHIFT` along the bond, 3e-5 Bohr short of a geometry where
-      the screen drops two pairs, so the stencil along that bond straddles
-      the crossing: a fit screened again at each geometry steps the energy
-      there (6.7e-6 Ha/Bohr in the difference), the frozen layout the
-      adjoint differentiates does not.
+      the screen drops a shell pair, so the stencil along that bond
+      straddles the crossing (and, the shell pair being shared, the
+      hydrogens' stencils do too): a fit screened again at each geometry
+      steps the energy there, the frozen layout the adjoint differentiates
+      does not.
   (e) The mean field's own force is rank 0's on every rank. pyscf blocks a
       density-fitted gradient's auxiliary index by the process's free memory,
       so separate processes reassociate it differently; here each simulated
@@ -85,11 +86,13 @@ from tests.pins import RECORDING_BLAS, assert_same, bitwise_arrays, isdf_gradien
 
 SIZES = [1, 2, 3, 8]
 #: Bohr, carbon 0 along the C=C bond: the screen of ethylene/cc-pVDZ on G1
-#: drops two pairs, (0, 41) and (0, 46), at 0.0190232 Bohr, 3.2e-5 Bohr further
-#: on (found by scanning the shift in steps of 4e-3 Bohr and bisecting the
-#: changes of the screen; the neighbouring changes are at 0.0057668 and
-#: 0.0205918 Bohr, the stencil reaches 2e-4).
-CROSSING_SHIFT = 0.018993
+#: (whole shell pairs on their components' norms, `separable_ri.
+#: shell_pair_mask`) drops 12 pairs, 2252 -> 2240, at 0.012077453189006 Bohr,
+#: 3e-5 Bohr further on (found by scanning the shift over -0.04..0.06 Bohr in
+#: steps of 4e-3 on the chain's own points and bisecting each change; the
+#: neighbouring changes are at 0.0043980 and 0.0585212 Bohr, the stencil
+#: reaches 2e-4).
+CROSSING_SHIFT = 0.012047453
 
 
 # ------------------------------------------------------------------- (a)
@@ -316,8 +319,10 @@ def test_ethylene_force_is_the_derivative_of_its_energy(monkeypatch):
                 values.append(chain.energy(m)[0])
             fd.append((values[0] - 8 * values[1] + 8 * values[2] - values[3])
                       / (12 * FD_STEP))
-        # the case is only a test if the stencil crosses a change of screen
-        assert crossed == [(0, 2, 1), (0, 2, 2)], crossed
+        # the case is only a test if the stencil along the bond crosses the
+        # change of screen; the shell pair is shared, so the hydrogens'
+        # stencils cross it too
+        assert {(0, 2, 1), (0, 2, 2)} <= set(crossed), crossed
         others = {}
         for name, gram in (('whole', True), ('screened', False)):
             with monkeypatch.context() as patch:

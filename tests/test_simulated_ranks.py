@@ -20,9 +20,8 @@ Gates, all against the serial call in the same process:
     fewer tau points than ranks and the surplus own an empty block;
   * dRPA correlation energy and adjoint (`rpa_energy_and_adjoint`);
   * the BSE kernel's static W (`static_screening`);
-  * the screened interaction in imaginary time and the self-energy matrix and
-    diagonal with their adjoints (`screened_interaction_tau`,
-    `selfenergy_block`, `selfenergy_diag`);
+  * the screened interaction in imaginary time with its adjoint
+    (`screened_interaction_tau`);
   * static W and the whole ISDF BSE (`isdf_bse_factors`, `solve_bse_isdf`),
     including the Davidson on the row-split block action, and the BSE handed
     its GW stage's diagonal and W(0), the BSE that solves them itself to a
@@ -112,11 +111,10 @@ from src.Base.utils.grids.time_frequency import (COSINE_TW, COSINE_WT, SINE_TW,
                                                  minimax_transform_weights,
                                                  sigma_fit_ranges)
 from src.SingleReference.GW import imaginary_time
-from src.SingleReference.GW.imaginary_time import (SigmaPairs,
-                                                   screened_interaction_rows,
-                                                   self_energy_diagonal_rows,
+from src.SingleReference.GW.imaginary_time import (screened_interaction_rows,
+                                                   self_energy_diagonal_mo,
                                                    screened_interaction_tau,
-                                                   selfenergy_block)
+                                                   sigma_factor_tiles)
 from src.SingleReference.GW.qp_solve import static_exchange_mean_field_matrix
 from src.SingleReference.GW.space_time import (_dyson_in_place, _dyson_owned,
                                                _sigma_mo_diagonal,
@@ -135,16 +133,14 @@ from src.gradients.gwbse.qp_space_time import (qp_gradient_space_time,
                                                qp_set_gradient)
 from src.gradients.gwbse.reaction_field_adjoint import static_screening
 from src.gradients.rpa.space_time_adjoint import (polarizability_tau,
-                                                  rpa_energy_and_adjoint,
-                                                  selfenergy_block_backward,
-                                                  selfenergy_diag_backward)
+                                                  rpa_energy_and_adjoint)
 from src.Base.utils.grids.time_frequency import sigma_transforms
-from src.SingleReference.GW.imaginary_time import selfenergy_diag
+from tests.threads_helper import one_blas_thread
 from tests.pins import assert_same
 from tests.reduction_bounds import reduced_sum_verdict
 from tests.isdf_test_grid import g1
 from tests.test_mpi_routes import (ROW_NTAU, ROW_PERMUTATIONS, ROW_TILE_GB,
-                                   RecordedSimulatedComm, branch_pair_addends,
+                                   RecordedSimulatedComm,
                                    grid_row_axes, proj_tile_addends,
                                    sweep_owners)
 from tests.isdf_test_grid import DUCHEMIN_BLASE_FIT, g1, g1_numerics
@@ -203,7 +199,6 @@ def water():
     return dict(mf=mf, mol=mol, nocc=nocc, factors=factors, X=X, D=D, eps=eps,
                 grid=grid, nu=nu, wt=wt, mu=mu, states=states,
                 transforms=transforms, w_grid=static_screening_grid(eps, nocc),
-                sigma_states=states[1:3],
                 weights=np.array([0.3, -1.1, 0.8, 0.45]))
 
 
@@ -251,18 +246,21 @@ def test_qp_gradient_space_time(water, size, route):
     args = (w['X'], w['D'], w['eps'], w['nocc'], w['grid'], w['nu'], w['wt'],
             w['nocc'] - 1)
     kw = dict(mu=w['mu'], residue_route=route)
-    serial = qp_gradient_space_time(*args, **kw)
+    # the sop rows at one BLAS thread, serial and ranks alike: see
+    # `one_blas_thread` (7.85e-6 Ha on this root at two threads)
+    with one_blas_thread(route == 'sop'):
+        serial = qp_gradient_space_time(*args, **kw)
 
-    def one_rank(comm):
-        return qp_gradient_space_time(*args, comm=comm, **kw)
+        def one_rank(comm):
+            return qp_gradient_space_time(*args, comm=comm, **kw)
 
-    for w_star, z, eps_bar, X_bar, D_bar in run_simulated(one_rank, size):
-        # zero-padded: two computations of one root, a few ulp
-        assert_same(w_star, serial[0], label='root')
-        assert_same(z, serial[1], unit='1', label='Z')
-        assert close(eps_bar, serial[2])
-        assert close(X_bar, serial[3])
-        assert close(D_bar, serial[4])
+        for w_star, z, eps_bar, X_bar, D_bar in run_simulated(one_rank, size):
+            # zero-padded: two computations of one root, a few ulp
+            assert_same(w_star, serial[0], label='root')
+            assert_same(z, serial[1], unit='1', label='Z')
+            assert close(eps_bar, serial[2])
+            assert close(X_bar, serial[3])
+            assert close(D_bar, serial[4])
 
 
 @pytest.mark.parametrize('size', MANY)
@@ -288,17 +286,20 @@ def test_qp_gradient_space_time_empty_blocks(water, size, route):
     args = (w['X'], w['D'], w['eps'], w['nocc'], w['grid'], w['nu'], w['wt'],
             w['nocc'] - 1)
     kw = dict(mu=w['mu'], residue_route=route)
-    serial = qp_gradient_space_time(*args, **kw)
+    # the sop rows at one BLAS thread, serial and ranks alike: see
+    # `one_blas_thread` (7.85e-6 Ha on this root at two threads)
+    with one_blas_thread(route == 'sop'):
+        serial = qp_gradient_space_time(*args, **kw)
 
-    def one_rank(comm):
-        return qp_gradient_space_time(*args, comm=comm, **kw)
+        def one_rank(comm):
+            return qp_gradient_space_time(*args, comm=comm, **kw)
 
-    for w_star, z, eps_bar, X_bar, D_bar in run_simulated(one_rank, size):
-        assert_same(w_star, serial[0], label='root')
-        assert_same(z, serial[1], unit='1', label='Z')
-        assert close(eps_bar, serial[2])
-        assert close(X_bar, serial[3])
-        assert close(D_bar, serial[4])
+        for w_star, z, eps_bar, X_bar, D_bar in run_simulated(one_rank, size):
+            assert_same(w_star, serial[0], label='root')
+            assert_same(z, serial[1], unit='1', label='Z')
+            assert close(eps_bar, serial[2])
+            assert close(X_bar, serial[3])
+            assert close(D_bar, serial[4])
 
 
 @pytest.mark.parametrize('size', SIZES)
@@ -338,70 +339,6 @@ def test_screened_interaction_tau(water, size):
             lambda c: screened_interaction_tau(proj, w['grid'], ctw, comm=c),
             size):
         assert close(got, ref, rel=SIGMA_REL)
-
-
-@pytest.mark.parametrize('size', SIZES)
-@pytest.mark.parametrize('masked', [False, True])
-def test_selfenergy_block_and_backward(water, size, masked):
-    """Sigma^c_pq and its adjoint, forward and reverse on the same axes.
-
-    The masked branch is a different code path -- `intermediate` restricts the
-    summed orbital and narrows the fit range -- so it is partitioned here too.
-    The reverse pass reads the forward's cache, which leaves reduced, so both
-    ranks differentiate the same tape.
-    """
-    w = water
-    nocc, states = w['nocc'], w['sigma_states']
-    inter = list(range(nocc - 2)) + list(range(nocc + 2, len(w['eps']))) \
-        if masked else None
-    tr = sigma_transforms(w['eps'], nocc, w['grid'].tau_points,
-                          w['grid'].omega_points, w['grid'].omega_points,
-                          mu=w['mu'], intermediate=inter)
-    args = (w['X'], w['D'], w['eps'], nocc, w['grid'], states, tr, w['mu'])
-    sig0, cache0 = selfenergy_block(*args, intermediate=inter)
-    rng = np.random.default_rng(11)
-    shape = (len(w['grid'].omega_points), len(states), len(states))
-    a_re, a_im = rng.normal(size=shape), rng.normal(size=shape)
-    ref = selfenergy_block_backward(a_re, a_im, *args, cache0,
-                                    intermediate=inter)
-
-    def one_rank(comm):
-        sig, cache = selfenergy_block(*args, intermediate=inter, comm=comm)
-        bwd = selfenergy_block_backward(a_re, a_im, *args, cache,
-                                        intermediate=inter, comm=comm)
-        return sig, bwd
-
-    for sig, bwd in run_simulated(one_rank, size):
-        assert close(sig.real, sig0.real, rel=SIGMA_REL)
-        assert close(sig.imag, sig0.imag, rel=SIGMA_REL)
-        for got, want in zip(bwd, ref):
-            assert close(got, want, rel=SIGMA_REL)
-
-
-@pytest.mark.parametrize('size', SIZES)
-def test_selfenergy_diag_and_backward(water, size):
-    """Sigma^c_pp and its adjoint: `selfenergy_block`'s partition with one
-    index of Sigma fixed."""
-    w = water
-    nocc, states = w['nocc'], w['sigma_states']
-    args = (w['X'], w['D'], w['eps'], nocc, w['grid'], states, w['transforms'],
-            w['mu'])
-    sig0, cache0 = selfenergy_diag(*args)
-    rng = np.random.default_rng(13)
-    shape = (len(states), len(w['grid'].omega_points))
-    a_re, a_im = rng.normal(size=shape), rng.normal(size=shape)
-    ref = selfenergy_diag_backward(a_re, a_im, *args, cache0)
-
-    def one_rank(comm):
-        sig, cache = selfenergy_diag(*args, comm=comm)
-        return sig, selfenergy_diag_backward(a_re, a_im, *args, cache,
-                                             comm=comm)
-
-    for sig, bwd in run_simulated(one_rank, size):
-        assert close(sig.real, sig0.real, rel=SIGMA_REL)
-        assert close(sig.imag, sig0.imag, rel=SIGMA_REL)
-        for got, want in zip(bwd, ref):
-            assert close(got, want, rel=SIGMA_REL)
 
 
 @pytest.mark.parametrize('size', SIZES)
@@ -540,9 +477,8 @@ def _gw_window(w, factors, comm=None):
 @pytest.fixture(scope='module')
 def gw_rows(water):
     """The serial pieces of the in-core route on water at ROW_NTAU and
-    ROW_TILE_GB (`grid_row_axes`); its two reduced sums serially with their
-    addends, per tau point -- proj(tau) and one addend per grid-row tile,
-    the branch sums of Sigma on the serial Wt and one per block pair; and
+    ROW_TILE_GB (`grid_row_axes`); its reduced sum serially with its
+    addends, per tau point -- proj(tau) and one addend per grid-row tile; and
     the largest relative move of chi0, W(0), Wt, Sigma_pp and the
     quasiparticle energies over ROW_PERMUTATIONS random orders of the grid
     points."""
@@ -562,13 +498,8 @@ def gw_rows(water):
     X_o, X_v, e_o, e_v = split_branches(X_mo, eps, nocc, mu)[:4]
     proj = [proj_tile_addends(X_o, X_v, e_o, e_v, D, t)
             for t in g['grid'].tau_points]
-    pairs = SigmaPairs(X_ao, D, w['mf'].mo_coeff, eps, nocc,
-                       np.arange(len(eps)), mu, block_memory_gb=ROW_TILE_GB)
-    sig = [branch_pair_addends(pairs, ref[2][k], t)
-           for k, t in enumerate(g['tau'])]
     return dict(g=g, ref=ref, ref_qp=ref_qp, moved=moved,
-                tiles=len(proj[0][1]), pairs=len(pairs.pairs), proj=proj,
-                sig=sig)
+                tiles=len(proj[0][1]), proj=proj)
 
 
 def _verdicts(per_point, size, rank, partials, received, rows=None):
@@ -591,10 +522,10 @@ def _assert_bounded(verdicts, rank):
 
 
 def test_grid_rows_share_tiles(water, gw_rows):
-    """The fixture splits points: 3 and 8 ranks share a point's tiles and
-    block pairs in the sweep's last window, and the items per rank differ by
-    at most one within a window."""
-    assert gw_rows['tiles'] > 8 and gw_rows['pairs'] > 8
+    """The fixture splits points: 3 and 8 ranks share a point's tiles in the
+    sweep's last window, and the items per rank differ by at most one within
+    a window."""
+    assert gw_rows['tiles'] > 8
     for size in (3, 8):
         ntau = len(gw_rows['g']['tau'])
         k0 = ntau - ntau % size
@@ -695,36 +626,39 @@ def _minus_eye(W):
     return W
 
 
+def _sigma_tiles(w, g, comm=None):
+    """The whole (X_ao C | D) grid tiles of the self-energy at ROW_TILE_GB
+    (`sigma_factor_tiles`) on `comm`'s ranks, from whole factors."""
+    X_mo, D, X_ao = w['factors'][:3]
+    return sigma_factor_tiles(
+        X_ao, D, w['mf'].mo_coeff, w['eps'], w['nocc'], g['mu'], comm,
+        numerics=Numerics(layout={'tile_gb': ROW_TILE_GB}))[0]
+
+
 @pytest.mark.parametrize('size', ROW_SIZES)
-def test_grid_rows_self_energy_is_bounded(water, gw_rows, size):
-    """The branch sums of Sigma, a sum over the ranks' block pairs, on their
-    rounding bound, on the serial Wt and on the Wt the distributed chain
-    screens itself: the serial pair addends in pair order are the serial
-    branch sums, bitwise; every rank's partial of each tau point is its own
-    pairs' addends in pair order, bitwise; the reduced sums lie within
-    `join_bound` of the exact sum of the ranks' partials. The chain's
-    pair-built Sigma is the tau -> omega transform of its reduced branch
-    sums, to a few ulp; the driver's W(0) the chain's; the quasiparticle
-    energies within COMPOSED_GRAD_K times what relabelling the grid points
-    moves them, floored at the scan's bisection tolerance
-    `QP_GRAPHICAL_TOL`; every rank's Sigma, W(0) and energies rank 0's."""
+def test_grid_rows_self_energy_is_one_build(water, gw_rows, size):
+    """The self-energy over ranks is one build per tau point
+    (`self_energy_mo_tiles`), each tau point whole on one rank: every rank's
+    Sigma_pp is rank 0's bitwise and the one-rank build's bitwise, on the
+    serial Wt and on the Wt the distributed chain screens itself, and within
+    COMPOSED_GRAD_K times what relabelling the grid moves the serial AO
+    build of it; the driver's W(0) the chain's, the quasiparticle energies
+    within COMPOSED_GRAD_K times what relabelling the grid points moves
+    them, floored at the scan's bisection tolerance `QP_GRAPHICAL_TOL`."""
     w, g = water, gw_rows['g']
     grid, naux = g['grid'], w['D'].shape[1]
-    X_mo, D, X_ao = w['factors'][:3]
+    X_mo, D = w['factors'][:2]
     eps, nocc, states = w['eps'], w['nocc'], np.arange(len(w['eps']))
     ntau = len(g['tau'])
-
-    def sigma_pairs():
-        return SigmaPairs(X_ao, D, w['mf'].mo_coeff, eps, nocc, states,
-                          g['mu'], block_memory_gb=ROW_TILE_GB)
+    ref_Wt = gw_rows['ref'][2]
 
     def one_rank(comm):
         r0, r1 = contiguous_block(naux, comm.Get_rank(), comm.Get_size())
-        pairs = sigma_pairs()
-        on_serial = RecordedSimulatedComm(comm, [])
-        imaginary_time.self_energy_branch_sums(
-            pairs, ProjRows(np.ascontiguousarray(gw_rows['ref'][2][:, r0:r1]),
-                            naux, on_serial), g['tau'])
+        tiled = _sigma_tiles(w, g, comm)
+        on_serial = self_energy_diagonal_mo(
+            tiled, ProjRows(np.ascontiguousarray(ref_Wt[:, r0:r1]), naux,
+                            comm), eps, nocc, states, g['tau'], g['pade'],
+            mu=g['mu'])
         chi0 = chi0_frequency_rows(X_mo, D, eps, nocc, grid, mu=g['mu'],
                                    comm=comm, tile_memory_gb=ROW_TILE_GB)
         owned = _dyson_owned(chi0)
@@ -733,66 +667,40 @@ def test_grid_rows_self_energy_is_bounded(water, gw_rows, size):
                                      comm=comm)
         Wt = screened_interaction_rows(owned, g['Ctw'], naux, comm)
         slabs = [slab.copy() for _, slab in Wt.gather_slices(range(ntau))]
-        chain = RecordedSimulatedComm(comm, [])
-        sigma = self_energy_diagonal_rows(pairs, ProjRows(Wt.rows, naux,
-                                                          chain),
-                                          eps, nocc, g['tau'], g['pade'],
-                                          mu=g['mu'])
-        return (on_serial.sums, chain.sums, slabs, sigma, w0,
+        sigma = self_energy_diagonal_mo(tiled, Wt, eps, nocc, states,
+                                        g['tau'], g['pade'], mu=g['mu'])
+        return (on_serial, slabs, sigma, w0,
                 _gw_window(w, w['factors'], comm))
 
     out = run_simulated(one_rank, size)
-    pairs, slabs = sigma_pairs(), out[0][2]
-    chain_sums = [branch_pair_addends(pairs, slab, t)
-                  for slab, t in zip(slabs, g['tau'])]
-    rS = sigma_fit_ranges(eps, nocc, mu=g['mu'])[1]
-    C = minimax_transform_weights(COSINE_TW, g['tau'], g['pade'], *rS)[0]
-    S = minimax_transform_weights(SINE_TW, g['tau'], g['pade'], *rS)[0]
-    shape, ref_qp = (2, ntau, len(eps)), gw_rows['ref_qp'][0]
+    one = run_simulated(one_rank, 1)[0]
+    ref_qp = gw_rows['ref_qp'][0]
     qp_bar = COMPOSED_GRAD_K * max(gw_rows['moved'][4] * np.abs(ref_qp).max(),
                                    QP_GRAPHICAL_TOL)
-    for r, (on_serial, chain, slabs_r, sigma, w0, (qp, w0_driver)) in \
-            enumerate(out):
-        for sums, per_point in ((on_serial, gw_rows['sig']),
-                                (chain, chain_sums)):
-            assert [s[0] for s in sums] == ['allreduce'], r
-            sent, got = (a.reshape(shape) for a in sums[0][1:])
-            _assert_bounded(_verdicts(per_point, size, r,
-                                      [sent[:, k] for k in range(ntau)],
-                                      [got[:, k] for k in range(ntau)]), r)
-        assert all(np.array_equal(a, b) for a, b in zip(slabs_r, slabs)), r
-        sig_l, sig_g = chain[0][2].reshape(shape)
-        want = -0.5 * ((sig_g + sig_l).T @ C.T + 1j * (
-            (sig_g - sig_l).T @ S.T))
-        for part in (np.real, np.imag):
-            assert_same(part(sigma), part(want), quantity='root',
-                        label=('Sigma', r))
+    for r, (on_serial, slabs_r, sigma, w0, (qp, w0_driver)) in enumerate(out):
+        assert np.array_equal(on_serial, one[0]), r
+        assert _rel(on_serial, gw_rows['ref'][3]) <= (
+            COMPOSED_GRAD_K * gw_rows['moved'][3]), r
+        assert all(np.array_equal(a, b) for a, b in zip(slabs_r, out[0][1])), r
+        assert np.array_equal(sigma, out[0][2]), r
         assert_same(w0, w0_driver, quantity='root', label=('W(0)', r))
         assert np.abs(qp - ref_qp).max() <= qp_bar, r
-        # each rank forms its own Sigma, W(0) and roots: rank 0's to a few ulp
-        for part in (np.real, np.imag):
-            assert_same(part(sigma), part(out[0][3]), quantity='root',
-                        label=('Sigma, rank 0', r))
-        assert_same(w0, out[0][4], quantity='root', label=('W(0), rank 0', r))
-        assert_same(qp, out[0][5][0], quantity='continued',
+        assert_same(w0, out[0][3], quantity='root', label=('W(0), rank 0', r))
+        assert_same(qp, out[0][4][0], quantity='continued',
                     label=('roots, rank 0', r))
 
 
-def test_pair_built_sigma_is_anchored_serially(water, gw_rows):
-    """One rank's pair-built Sigma_pp, the states' diagonal straight from the
-    block pairs, against the AO-built one: a relabelling of the same sums,
-    within COMPOSED_GRAD_K times what relabelling the grid moves the AO
-    build."""
+def test_tile_built_sigma_is_anchored_serially(water, gw_rows):
+    """One rank's self-energy from the grid tiles (`self_energy_mo_tiles`)
+    against the AO-built one: a relabelling of the same sums, within
+    COMPOSED_GRAD_K times what relabelling the grid moves the AO build."""
     w, g = water, gw_rows['g']
-    X_mo, D, X_ao = w['factors'][:3]
     eps, nocc = w['eps'], w['nocc']
-    naux = D.shape[1]
-    pairs = SigmaPairs(X_ao, D, w['mf'].mo_coeff, eps, nocc,
-                       np.arange(len(eps)), g['mu'],
-                       block_memory_gb=ROW_TILE_GB)
+    naux = w['D'].shape[1]
     Wt = ProjRows(gw_rows['ref'][2], naux)
-    sigma = self_energy_diagonal_rows(pairs, Wt, eps, nocc, g['tau'],
-                                      g['pade'], mu=g['mu'])
+    sigma = self_energy_diagonal_mo(_sigma_tiles(w, g), Wt, eps, nocc,
+                                    np.arange(len(eps)), g['tau'], g['pade'],
+                                    mu=g['mu'])
     assert _rel(sigma, gw_rows['ref'][3]) <= (COMPOSED_GRAD_K
                                                * gw_rows['moved'][3])
 

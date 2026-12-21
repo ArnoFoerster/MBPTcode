@@ -22,6 +22,7 @@ from pyscf import scf as _pyscf_scf
 from pyscf.cc import bccd as _pyscf_bccd
 
 from src.Base.numerical_flags import flag
+from src.Base.pyscf.cc_run import run_pyscf_cc
 from src.SingleReference.ADC.solve import ADCNotConverged
 
 
@@ -64,16 +65,8 @@ def run_cc(mf, method, frozen, out=None, **cc_opts):
             "(t1a, t1b)/(t2aa, t2ab, t2bb) form instead.")
     base = type(_pyscf_cc.CCSD(mf, frozen=frozen))     # pyscf's own dispatch
     cls = _ccd_class(base) if method == 'ccd' else base
-    mycc = cls(mf, frozen=frozen)
-    for key, val in cc_opts.items():
-        setattr(mycc, key, val)
-    mycc.run()
-    if out is not None:
-        out['converged'] = bool(mycc.converged)
-    if not mycc.converged:
-        flag('cc_amplitudes_not_converged', f"{method.upper()} did not converge; its last amplitudes are "
-                      f"used (converged=False)", ADCNotConverged, stacklevel=2)
-    return mycc
+    return run_pyscf_cc(cls(mf, frozen=frozen), method.upper(), cc_opts, out,
+                        ('cc_amplitudes_not_converged', ADCNotConverged))
 
 
 def ccd_t2_restricted(mf, return_energy=False, out=None, **cc_opts):
@@ -107,10 +100,7 @@ def brueckner_reference(mf, conv_tol_normu=1e-6, max_cycle=50, **cc_opts):
         raise NotImplementedError("brueckner_reference is RHF-only")
     mfb = copy.copy(mf)
     mfb.mo_coeff = np.array(mf.mo_coeff, copy=True)
-    mycc = _pyscf_cc.CCSD(mfb)
-    for key, val in cc_opts.items():
-        setattr(mycc, key, val)
-    mycc.kernel()
+    mycc = run_pyscf_cc(_pyscf_cc.CCSD(mfb), 'brueckner_reference', cc_opts)
     t1_hf = float(np.linalg.norm(mycc.t1))
     mycc = _pyscf_bccd.bccd_kernel_(mycc, conv_tol_normu=conv_tol_normu,
                                     max_cycle=max_cycle, verbose=0)

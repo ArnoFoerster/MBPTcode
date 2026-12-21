@@ -4,9 +4,10 @@ hours never leaves its log silent.
 A stage (an SCF, the quasiparticle solve, the Casida step, a force) is
 entered with `stage(name)` and reports its cycle with `Stage.tick`. Nothing
 is printed while a stage is short: a heartbeat thread prints a line for the
-innermost stage once it has run PROGRESS_FIRST_SECONDS, then every
-PROGRESS_EVERY_SECONDS, at most PROGRESS_MAX_LINES lines a stage, and one
-line when such a stage ends. Each line names where the run is (the labels of
+innermost stage once it has run PROGRESS_FIRST_SECONDS, then after
+PROGRESS_EVERY_SECONDS, each later line after PROGRESS_GROWTH times the wait
+before it (at most PROGRESS_LONGEST_SECONDS), for as long as the stage runs,
+and one line when such a stage ends. Each line names where the run is (the labels of
 the enclosing `where` blocks: the stage of the run, the refreeze pass, the
 loop cycle), the stage, its cycle and the wall time since it began:
 
@@ -25,7 +26,8 @@ import time
 
 from src.Base.numerics.constants import (PROGRESS_EVERY_SECONDS,
                                          PROGRESS_FIRST_SECONDS,
-                                         PROGRESS_MAX_LINES,
+                                         PROGRESS_GROWTH,
+                                         PROGRESS_LONGEST_SECONDS,
                                          PROGRESS_POLL_SECONDS)
 
 _STAGES = []
@@ -102,13 +104,24 @@ def tick(name, cycle, text=''):
         _STAGES[-1].tick(cycle, text)
 
 
+def note(text):
+    """One line to the run's sink now, where one is installed (a count a
+    stage sizes itself by, once); nothing otherwise."""
+    sink = _STATE['sink']
+    if sink is not None:
+        sink(text)
+
+
 def due(s, now):
-    """Whether stage `s` prints a heartbeat line at `now`."""
-    if s.lines >= PROGRESS_MAX_LINES - 1:
-        return False
+    """Whether stage `s` prints a heartbeat line at `now`: the first after
+    PROGRESS_FIRST_SECONDS, then each after the wait that grew from
+    PROGRESS_EVERY_SECONDS by PROGRESS_GROWTH a line, up to
+    PROGRESS_LONGEST_SECONDS."""
     if s.last is None:
         return now - s.start >= PROGRESS_FIRST_SECONDS
-    return now - s.last >= PROGRESS_EVERY_SECONDS
+    wait = min(PROGRESS_EVERY_SECONDS * PROGRESS_GROWTH ** max(0, s.lines - 1),
+               PROGRESS_LONGEST_SECONDS)
+    return now - s.last >= wait
 
 
 def beat():

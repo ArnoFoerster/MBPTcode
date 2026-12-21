@@ -8,7 +8,7 @@ frozen 1, cc-pvdz-ri / cc-pvdz-jkfit; ADC(2) and SCS-ADC(2).
      SCS-ADC(2), along a random unit direction against the 5-point central
      difference of the converged G_eq (h = 2e-3 Bohr, every point a full
      loop on its own cavity), to 1e-8 Ha/Bohr; and the same for the 'ss+lr'
-     ADC(2) singlet (the arm the campaign compares it with).
+     ADC(2) singlet (the arm it is compared with).
   2. the 'ss' singlet's G(q) is stationary at the converged charges (below
      1e-7 Ha per unit |dq|) and not at the start (above 1e-5).
   3. the arms differ where they should: the singlet's G_eq and absorption

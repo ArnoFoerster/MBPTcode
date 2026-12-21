@@ -18,10 +18,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 import numpy as np
 from pyscf import gto, scf, fci
 
-from src.SingleReference.CC.eom import EOMCC
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.CC.ccsdt.eom.eom import EOMCC
 from src.Base.pyscf.pyscf_interface import get_dipole_integrals
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from tests.fci_screened_gw import fci_screened_g0w_ip
+
+TIGHT_GROUND = Numerics().derive('a tight ground state', ccsdt={'ref_tol': 1e-11})
 
 
 def check_alpha_vs_finite_field_fci():
@@ -34,7 +37,7 @@ def check_alpha_vs_finite_field_fci():
     the finite-field reference, purely from missing higher-lying states)."""
     mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
     mf = scf.RHF(mol).run()
-    eom = EOMCC(mf, level='ccsdt', t_stopping_eps=1e-11)
+    eom = EOMCC(mf, level='ccsdt', numerics=TIGHT_GROUND)
     res = eom.kernel('ee', nroots=4)
     alpha = res.polarizability(get_dipole_integrals(mf.mol, mf, representation='spin'))[0]
 
@@ -93,7 +96,7 @@ def check_gwcc_vs_fci_and_paper():
 
 
 def check_ccsd_screening_is_refused():
-    """EOM-CCSD is not in MBPTcode (pyscf has it); CC
+    """EOM-CCSD is not in the EOMCC class (pyscf and drivers.ee have it); CC
     screening at the CCSD level is refused at the EOM build, by name."""
     mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
     mf = scf.RHF(mol).run()

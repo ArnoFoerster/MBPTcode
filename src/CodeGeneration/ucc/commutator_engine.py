@@ -17,7 +17,7 @@ bra and ket with the commutators left are dropped (exact), equivalent terms are 
 
 Output terms are pdaggerq-style lists ['coef', 'g(...)'/'<p,q||r,s>', 't2(...)', ...] (free labels as given, summed
 occupied labels m<n>, summed virtual labels e<n>), consumed by
-assemble_function (pdaggerq_interface) and hoisted_sigma.emit_sigma.
+assemble_function (pdaggerq_interface) and hoisted_sigma_codegen.emit_sigma.
 
 The canonical relabelling assumes real orbitals: f_pq = f_qp and <pq||rs> = <rs||pq>. With complex orbitals it would
 merge terms that differ.

@@ -19,9 +19,12 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.SingleReference.CC import eom
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.CC.ccsdt.eom import eom
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from tests.fci_screened_gw import fci_screened_g0w_ip
+
+TIGHT_GROUND = Numerics().derive('a tight ground state', ccsdt={'ref_tol': 1e-11})
 
 
 def degenerate_eigensystem(seed=3):
@@ -66,7 +69,7 @@ def test_a_cluster_the_left_vectors_do_not_span_stays_unpaired():
 def h2_sto3g():
     mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
     return eom.EOMCC(scf.RHF(mol).run(conv_tol=1e-12), level='ccsdt',
-                     t_stopping_eps=1e-11)
+                     numerics=TIGHT_GROUND)
 
 
 def test_an_unpaired_state_warns_and_is_flagged(h2_sto3g):

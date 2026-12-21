@@ -1,21 +1,25 @@
 """The fragment-diabatic A_eff and its gradient with the quasiparticle
-Hamiltonian (`qp.hamiltonian`): a group of near-degenerate orbitals enters
-the BSE as its H, so A_eff does not depend on how the group's orbitals rotate
-into each other, and the gradient differentiates H.
+Hamiltonian of the default scheme A_sw in mode B (`qp.hamiltonian` with the
+switched pairs, the off-diagonal elements at mid-gap): two near-degenerate
+orbitals enter the BSE coupled by H, a Kohn-Sham near-degenerate pair taken
+at one energy (`qp.ks_block`), so A_eff does not depend on how the pair's
+orbitals rotate into each other, and the gradient differentiates H.
 
 An offset dimer of two DIFFERENT ethylenes (one C=C stretched to 1.38 A, 3.8 A
 apart), cc-pVDZ, RHF, BSE@G0W0 on the ISDF/space-time chain with SOP residues,
-singlet, one site state per monomer. The two pi orbitals (14, 15) form a group:
-their Kohn-Sham energies are 0.80 eV apart, their own corrections differ by
-92 meV, and H couples them by 17 meV (the monomers are not equivalent, so the
-coupling does not cancel by symmetry).
+singlet, one site state per monomer. The two pi orbitals (14, 15) are a
+switched pair: their Kohn-Sham energies are 0.80 eV apart, their own
+corrections differ by about 90 meV, and H couples them (the monomers are not
+equivalent, so the coupling does not cancel by symmetry).
 
 WHAT EACH GATE IS FOR:
 
 - INVARIANCE. With the pair made exactly degenerate (the second pi energy set
   to the first, an artificial but consistent mean field), every rotation of
   the pair is an equally canonical basis. A_eff in a basis mixed by 0.3 is
-  A_eff unrotated to solver precision. On the diagonal route the pair keeps
+  A_eff unrotated within the pole fits' own nonlinearity (INVARIANT_MEV),
+  the pair taken at its mean root by the Kohn-Sham pair rule. On the
+  diagonal route the pair keeps
   its own corrections, which follow the rotation (A_eff moves by about
   20 meV), so that route is refused.
 - the root gradient through the partition equals the chain's own root
@@ -30,7 +34,7 @@ import numpy as np
 import pytest
 from pyscf import gto
 
-from src.Base.numerics.constants import HARTREE_TO_MEV
+from src.Base.numerics.constants import HARTREE_TO_MEV, QP_SWITCH
 from src.Base.numerics.numerics import numerics_of
 from src.fragments.localization import FragmentOrbitals
 from src.fragments.partition import FragmentPartition
@@ -45,7 +49,7 @@ from tests.test_fragment_diabatic import (AUX, BASIS, ETHYLENE, FRAGMENTS,
 #: Angstrom: monomer B's half C=C length (ethylene's is 0.667) and its offset
 HALF_CC_B = 0.69
 OFFSET_B = (3.8, 0.3, 0.2)
-#: the pi orbitals, one group of the quasiparticle Hamiltonian
+#: the pi orbitals, a switched pair of the quasiparticle Hamiltonian
 PAIR = (14, 15)
 #: Omega_0 below Q's lowest eigenvalue by the pole margin, both kernels (Q's
 #: lowest is 0.3004 Ha Tamm-Dancoff and 0.3052 Ha full with one site state
@@ -55,8 +59,14 @@ OMEGA0 = 0.28
 TWO_PER_SITE = {0: 2, 1: 2}
 #: the pair's mixing, sin^2 of the rotation angle
 MIXING = 0.3
-#: meV: how far A_eff may move under the rotation
-INVARIANT_MEV = 1e-4
+#: MB: the full-BSE force's reverse pass holds about 0.7 GB beside a process
+#: of about 3.3 GB, over pyscf's default of 4000
+MAX_MEMORY_MB = 8000
+#: meV: how far A_eff may move under the rotation: the pair's elements at
+#: mid-gap and at its mean root rotate with it, each member's own pole fit is
+#: nonlinear in its data (1e-7 Ha, as for a rotated degenerate pair of
+#: ammonia in mode B)
+INVARIANT_MEV = 1e-7 * HARTREE_TO_MEV
 
 
 def stretched(atoms, half_cc):
@@ -73,7 +83,8 @@ def dimer():
     dx, dy, dz = OFFSET_B
     b = [(s, (x + dx, y + dy, z + dz))
          for s, (x, y, z) in stretched(ETHYLENE, HALF_CC_B)]
-    return gto.M(atom=ETHYLENE + b, basis=BASIS, verbose=0)
+    return gto.M(atom=ETHYLENE + b, basis=BASIS, verbose=0,
+                 max_memory=MAX_MEMORY_MB)
 
 
 def make_chain(mol, tda=True, hamiltonian=True, mf=None):
@@ -83,8 +94,9 @@ def make_chain(mol, tda=True, hamiltonian=True, mf=None):
         numerics=numerics_of({'auxbasis': AUX, 'counts': g1(mol),
                               'residue_route': 'sop',
                               'qp_hamiltonian': hamiltonian,
-                              # the groups alone (scheme A) or diagonal (D)
-                              'qp_switch': None}))
+                              # A_sw in mode B, or diagonal (D)
+                              'qp_switch': (tuple(QP_SWITCH) if hamiltonian
+                                            else None)}))
 
 
 @pytest.fixture(scope='module')
@@ -130,23 +142,31 @@ def rotated(mf, theta):
     return out
 
 
-def test_the_pair_is_a_group_with_a_real_coupling(chain, mol):
+def test_the_pair_is_switched_with_a_real_coupling(chain, mol):
     shared = chain.shared_forward(mol, chain.mf0)
-    groups = [g for g in shared.qp_h.groups if tuple(g.orbitals) == PAIR]
-    assert len(groups) == 1
-    h = groups[0].hamiltonian
-    own = np.diag(h) - shared.eps[list(PAIR)]
+    switched = shared.qp_h.switch
+    pairs = {tuple(sorted((switched.units[i][0][0], switched.units[j][0][0])))
+             for i, j, s, *_ in switched.links
+             if len(switched.units[i][0]) == len(switched.units[j][0]) == 1
+             and s > 0.0}
+    assert PAIR in pairs
+    p, q = PAIR
+    own = np.asarray(shared.eps_qp, float)[[p, q]] - shared.eps[[p, q]]
     assert abs(own[1] - own[0]) * HARTREE_TO_MEV > 50.0
-    assert abs(h[0, 1]) * HARTREE_TO_MEV > 10.0
+    assert abs(shared.qp_h.h[p, q]) * HARTREE_TO_MEV > 1.0
 
 
 def test_a_eff_does_not_depend_on_the_basis_of_a_degenerate_group(mol, chain):
     mf = degenerate(chain.mf0)
     turned = rotated(mf, np.arcsin(np.sqrt(MIXING)))
     # one chain, frozen in the unrotated basis: the rotated orbitals are
-    # matched to the group by its span and carry the same conventions
+    # matched to the switched pair by its span and carry the same
+    # conventions; the pair, degenerate in the mean field, is one
+    # Kohn-Sham pair of the rule
     frozen = make_chain(mol, mf=mf)
     reference = a_eff(frozen, mf)
+    block = frozen.shared_forward(mol, mf).qp_h.ks_block
+    assert block is not None and PAIR in {(pr.p, pr.q) for pr in block.pairs}
     moved = np.abs(a_eff(frozen, turned) - reference).max() * HARTREE_TO_MEV
     assert moved < INVARIANT_MEV, moved
 

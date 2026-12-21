@@ -26,6 +26,7 @@ import pytest
 
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import (HARTREE_TO_EV, OUTSIDE_CURVE_CORE_HA,
+                                         OUTSIDE_CURVE_GAP_EV,
                                          OUTSIDE_CURVE_OVERSHOOT_EV,
                                          OUTSIDE_CURVE_TAIL_EV)
 from src.Base.numerical_flags import collecting
@@ -178,7 +179,8 @@ def test_the_curve_is_c2_at_every_knot():
     assert max(jumps) < 1e-2 * scale, jumps
 
 
-def test_a_curve_that_overshoots_at_a_member_is_kept_warned_and_recorded():
+def test_a_curve_that_overshoots_at_a_member_is_kept_warned_and_recorded(
+        monkeypatch):
     """A spline swinging past its two bracketing knots by more than
     OUTSIDE_CURVE_OVERSHOOT_EV at a member's eigenvalue is kept as fitted,
     warned about (CurveOvershoots) and flagged 'outside_curve_overshoot': a
@@ -187,7 +189,9 @@ def test_a_curve_that_overshoots_at_a_member_is_kept_warned_and_recorded():
     past the window edge, and the slope there. Orbitals 2 and 6 are members
     between knots, where the spline reads 3.75 and 5.81 Ha past knots of 2
     and 0 Ha; 6 is the peak. The swing is upward: one that took a member
-    below the window edge would be refused (`refuse_gap_crossing`)."""
+    below the window edge would be refused (`refuse_gap_crossing`). Its knots
+    alternate by 2 Ha, which the outlier test would drop: off here."""
+    monkeypatch.setattr(qp_states, 'OUTSIDE_CURVE_OUTLIER_EV', np.inf)
     eps = np.array([-1.0, 0.0, 0.5, 1.0, 1.2, 1.4, 2.0, 3.0])
     ac = {3: 2.0, 4: 0.0, 5: 2.0, 7: 0.0}
     z = {p: 0.9 for p in ac}
@@ -290,8 +294,8 @@ def test_a_satellite_probe_is_no_knot():
     0.104 at +36.3 eV: a satellite, alone in its bin. Dropped below
     QP_WINDOW_Z_MIN and counted in the curve's record, the curve stays within
     1 eV of its knots and every member above the window edge. Kept (the
-    floor at 0, the code before), the spline swings 210 eV below its knots at
-    orbital 128 and the curve is refused, where it used to reach the BSE as
+    floor at 0), the spline swings 210 eV below its knots at
+    orbital 128 and the curve is refused; unrefused it would reach the BSE as
     min eig(A-B) = -3.48 Ha."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', CurveOvershoots)
@@ -305,8 +309,16 @@ def test_a_satellite_probe_is_no_knot():
 
 
 def test_a_curve_built_on_a_satellite_is_refused(monkeypatch):
-    """The same probes with the satellite kept: refused, naming orbital 128."""
+    """The same probes with the satellite kept: its knot is 'an outlier' to
+    its neighbours and dropped there; with that test and the gap split off
+    as well (one spline through every knot), refused, naming orbital 128."""
     monkeypatch.setattr(qp_states, 'QP_WINDOW_Z_MIN', 0.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        _, curve = _thiophosgene_curve('refreeze')
+    assert curve.probes[107]['dropped'].startswith('an outlier knot')
+    monkeypatch.setattr(qp_states, 'OUTSIDE_CURVE_OUTLIER_EV', np.inf)
+    monkeypatch.setattr(qp_states, 'OUTSIDE_CURVE_GAP_EV', np.inf)
     with warnings.catch_warnings(), \
             pytest.raises(CurveCrossesGap, match='orbital 128 at eps 112.45'):
         warnings.simplefilter('ignore', CurveOvershoots)
@@ -504,3 +516,198 @@ def test_a_core_level_is_no_knot():
     assert min(k[0] for k in curve.knots) > -2.0
     every = fit_outside_curve(eps, 'occupied', 4, -0.02, (0, 1, 2, 3), ac, z)
     assert min(k[0] for k in every.knots) == pytest.approx(-10.0)
+
+
+def test_the_curve_takes_the_core_cut_unless_told_otherwise():
+    """Omitted, curve_core is OUTSIDE_CURVE_CORE_HA with the curve and None
+    with the tiers; None or 'none' keeps every probe; a value is kept."""
+    assert Numerics(qp={'outside_scissor': 'curve'}).qp.curve_core == OUTSIDE_CURVE_CORE_HA
+    assert Numerics(qp={'outside_scissor': 'tiers'}).qp.curve_core is None
+    assert Numerics().qp.curve_core is None
+    for none in (None, 'none', 'None'):
+        assert Numerics(qp={'outside_scissor': 'curve',
+                            'curve_core': none}).qp.curve_core is None
+    assert Numerics(qp={'outside_scissor': 'curve',
+                        'curve_core': -3.0}).qp.curve_core == -3.0
+    with pytest.raises(ValueError, match='curve_core'):
+        Numerics(qp={'outside_scissor': 'curve', 'curve_core': 'core'})
+
+
+#: An occupied curve whose core probes swung it across the gap: (eps, Delta)
+#: eV of its probes, the window edge last (its own shift), PNA/water at
+#: cc-pVTZ, BSE@G0W0@PBE0. The two C 1s probes 1.1 eV apart read corrections
+#: 15.6 eV apart, one of them a continuation's bad root, and the N 1s probe
+#: between them and O 1s has Z outside (0, 1], so no knot holds the spline
+#: there: it read Delta +638 eV at N 1s, a quasiparticle above the edge.
+CORE_SWING = ((-523.906, -25.0), (-391.443, None), (-279.789, -10.828),
+              (-278.675, -26.4), (-34.551, -1.477), (-29.813, -1.523),
+              (-25.781, -1.352), (-24.41, -1.186), (-21.707, -1.409),
+              (-17.68, -2.206), (-16.338, -1.275), (-14.567, -1.616),
+              (-12.486, -1.895), (-11.542, -1.572), (-9.94, -2.071))
+
+
+def test_core_probes_cannot_swing_the_curve_across_the_gap(monkeypatch):
+    """With every probe a knot, one spline across the knotless 245 eV
+    between the core and the valence puts N 1s above the window edge and is
+    refused, and the gap split alone keeps it below; with the core cut (the
+    default with the curve) no core level is a knot and every member stays
+    below the edge."""
+    eps = np.array([e for e, _ in CORE_SWING]) / HARTREE_TO_EV
+    anchor = len(eps) - 1
+    shift = CORE_SWING[anchor][1] / HARTREE_TO_EV
+    members = tuple(range(anchor))
+    ac = {p: (0.0 if d is None else d / HARTREE_TO_EV)
+          for p, (_, d) in enumerate(CORE_SWING[:anchor])}
+    z = {p: (1.5 if d is None else 0.8)
+         for p, (_, d) in enumerate(CORE_SWING[:anchor])}
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        split = fit_outside_curve(eps, 'occupied', anchor, shift, members,
+                                  ac, z)
+    assert len(split.clusters()) > 1
+    monkeypatch.setattr(qp_states, 'OUTSIDE_CURVE_GAP_EV', np.inf)
+    monkeypatch.setattr(qp_states, 'OUTSIDE_CURVE_OUTLIER_EV', np.inf)
+    with pytest.raises(CurveCrossesGap):
+        fit_outside_curve(eps, 'occupied', anchor, shift, members, ac, z)
+    monkeypatch.undo()
+    core = Numerics(qp={'outside_scissor': 'curve'}).qp.curve_core
+    curve = fit_outside_curve(eps, 'occupied', anchor, shift, members, ac, z,
+                              core=core)
+    assert min(k[0] for k in curve.knots) > core
+    delta, _ = curve(eps[list(members)])
+    assert np.all(eps[list(members)] + delta < eps[anchor] + shift)
+
+
+# ------------------------------------------------- gaps and outlier knots
+#: The virtual curve of aniline/def2-TZVPP (LRC-wPBEh, dRPA, ISDF-K, BSE-TDA)
+#: refitted at a convention refreeze of its S1 walk, (eps, Delta) eV as the
+#: refusal logged them: the anchor first, a one-probe knot at 150.047 eV
+#: reading +21.435 eV between 5.220 and 6.229 eV, and no knot between 156.093
+#: and 621.379 eV, where orbital 307 sits at 189.163 eV.
+ANILINE_KNOTS_EV = ((9.321, 0.056), (10.83, 0.219), (11.842, 0.306),
+    (13.021, 0.332), (14.167, 0.327), (15.581, 0.398), (16.67, 0.357),
+    (17.404, 0.346), (19.471, 0.413), (20.354, 0.508), (21.539, 0.478),
+    (22.696, 0.453), (24.061, 0.564), (25.138, 0.502), (26.35, 0.443),
+    (28.114, 0.498), (29.021, 0.447), (30.111, 0.5), (31.735, 0.508),
+    (33.533, 0.493), (34.574, 0.482), (36.059, 0.507), (37.746, 0.492),
+    (38.942, 0.452), (39.854, 0.553), (41.047, 0.685), (42.499, 0.627),
+    (43.848, 0.792), (46.087, 0.852), (47.152, 1.015), (48.609, 1.056),
+    (49.93, 1.142), (51.899, 1.222), (53.795, 1.311), (55.219, 1.574),
+    (56.562, 1.25), (58.092, 1.416), (59.13, 1.757), (63.138, 2.139),
+    (64.914, 2.181), (68.556, 2.66), (74.083, 2.966), (75.964, 3.155),
+    (76.603, 3.106), (79.016, 3.134), (81.744, 3.216), (84.654, 3.401),
+    (87.848, 3.247), (88.388, 3.244), (91.341, 3.405), (92.631, 3.33),
+    (94.614, 3.495), (95.523, 3.709), (97.649, 3.769), (100.674, 3.685),
+    (102.049, 3.776), (103.714, 3.841), (104.974, 3.559), (106.29, 3.866),
+    (107.394, 3.735), (108.357, 3.831), (109.969, 3.832), (111.326, 3.748),
+    (113.416, 3.984), (115.678, 4.1), (116.489, 4.065), (117.731, 3.815),
+    (118.944, 4.056), (119.918, 4.088), (122.977, 4.304), (128.09, 4.299),
+    (133.924, 4.526), (143.523, 4.295), (145.225, 6.207), (147.188, 6.062),
+    (148.421, 5.22), (150.047, 21.435), (156.093, 6.229), (621.379, 24.121),
+    (630.483, 24.293), (631.629, 24.322), (632.832, 24.351),
+    (655.014, 24.515), (898.113, 29.591))
+ORBITAL_307_EV = 189.163
+
+
+def aniline_knots():
+    return tuple((e / HARTREE_TO_EV, d / HARTREE_TO_EV)
+                 for e, d in ANILINE_KNOTS_EV)
+
+
+def aniline_probes():
+    """(eps, anchor shift, members, ac, z): one probe on each knot after the
+    anchor's, Z 0.9, and orbital 307 as the last member."""
+    knots = np.array(aniline_knots())
+    eps = np.concatenate([knots[:, 0], [ORBITAL_307_EV / HARTREE_TO_EV]])
+    ac = {p: float(knots[p, 1]) for p in range(1, len(knots))}
+    return (eps, float(knots[0, 1]), tuple(range(1, len(eps))), ac,
+            {p: 0.9 for p in ac})
+
+
+def test_no_cubic_spans_a_gap_without_knots():
+    """The 465 eV gap is spanned by the smoothstep between the bounded tails
+    of its two clusters: every value in it lies between them, and orbital
+    307 stays above the window edge.
+
+    FAILS on one natural spline through every knot: orbital 307 read Delta
+    -244.076 eV (quasiparticle -54.9 eV, below the window edge at 9.38 eV),
+    the gap's lowest value -597 eV at 311 eV, and CurveCrossesGap refused the
+    walk."""
+    knots = aniline_knots()
+    curve = OutsideCurve('virtual', (1,), 0, knots)
+    x = np.array([k[0] for k in knots])
+    # 156 -> 621 eV and 655 -> 898 eV: three clusters
+    assert [x[i0] * HARTREE_TO_EV for i0, _ in curve.clusters()] \
+        == pytest.approx([9.321, 621.379, 898.113])
+    lo, hi = x[x < 160 / HARTREE_TO_EV].max(), x[x > 600 / HARTREE_TO_EV].min()
+    assert (hi - lo) * HARTREE_TO_EV > OUTSIDE_CURVE_GAP_EV
+    inside = np.linspace(lo, hi, 2001)[1:-1]
+    delta = curve(inside)[0] * HARTREE_TO_EV
+    # the tails leave 6.229 and 24.121 eV by at most |s_end| L
+    _, s_lo = curve(np.array([lo]))
+    _, s_hi = curve(np.array([hi]))
+    reach = max(abs(s_lo[0]), abs(s_hi[0])) * OUTSIDE_CURVE_TAIL_EV
+    assert delta.min() >= 6.229 - reach - 1e-9
+    assert delta.max() <= 24.121 + reach + 1e-9
+    eps = np.array([x[0], ORBITAL_307_EV / HARTREE_TO_EV])
+    qp_states.refuse_gap_crossing(curve, eps, x[0] + knots[0][1])
+
+
+def test_the_curve_is_c2_and_its_slope_exact_across_a_gap():
+    """At both ends of a gap the one-sided second differences meet (h = 1e-6
+    Ha, as at the knots), and inside it the returned slope is the central
+    difference of the value."""
+    curve = OutsideCurve('virtual', (1,), 0, (
+        (0.0, 0.0), (0.04, 0.01), (0.08, 0.005), (0.12, 0.02),
+        (4.0, 0.5), (4.05, 0.52), (4.1, 0.6)))
+    assert len(curve.clusters()) == 2
+    f = lambda e: curve(np.array([e]))[0][0]
+    h = 1e-6
+    for k in (0.12, 4.0):
+        left = (f(k) - 2 * f(k - h) + f(k - 2 * h)) / h ** 2
+        right = (f(k + 2 * h) - 2 * f(k + h) + f(k)) / h ** 2
+        assert abs(right - left) < 1e-2 * max(abs(left), abs(right), 1.0)
+    e = np.linspace(0.13, 3.99, 9)
+    _, slope = curve(e)
+    fd = (curve(e + 1e-6)[0] - curve(e - 1e-6)[0]) / 2e-6
+    assert np.abs(slope - fd).max() < 1e-7
+
+
+def test_a_curve_without_a_gap_is_one_spline_bit_for_bit(monkeypatch):
+    """The benzene-TCNE knots lie within OUTSIDE_CURVE_GAP_EV of each other:
+    one cluster, read by the one natural spline as before, bit for bit."""
+    knots = tuple((e / HARTREE_TO_EV, d / HARTREE_TO_EV)
+                  for e, d in BENZENE_TCNE_KNOTS_EV)
+    curve = OutsideCurve('virtual', (1,), 0, knots)
+    assert len(curve.clusters()) == 1
+    monkeypatch.setattr(OutsideCurve, '_across_gaps', None)
+    x, _, fit = curve._spline()
+    e = np.linspace(x[0], x[-1], 50)
+    assert np.array_equal(curve(e)[0], fit(e))
+
+
+def test_an_outlier_knot_is_dropped_recorded_and_carried():
+    """The one-probe knot at 150.047 eV, 16.0 eV off its neighbours' line, is
+    dropped, flagged and recorded on its probe; orbital 307 then reads +6.80
+    eV, and a refreeze loop's later pass keeps it dropped.
+
+    FAILS on the curve without the outlier test: CurveCrossesGap."""
+    eps, shift, members, ac, z = aniline_probes()
+    flags = []
+    with collecting(flags), warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        curve = fit_outside_curve(eps, 'virtual', 0, shift, members, ac, z)
+    outlier = int(np.argmin(np.abs(eps - 150.047 / HARTREE_TO_EV)))
+    assert curve.probes[outlier]['dropped'].startswith('an outlier knot')
+    assert [p for p, r in curve.probes.items()
+            if 'dropped' in r and r['dropped'].startswith('an outlier')] \
+        == [outlier]
+    assert 'outside_curve_outlier_dropped' in [f['flag'] for f in flags]
+    delta = curve(eps[-1:])[0][0] * HARTREE_TO_EV
+    assert delta == pytest.approx(6.796, abs=1e-3)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        again = fit_outside_curve(eps, 'virtual', 0, shift, members, ac, z,
+                                  layout=curve.structure(), npass=2)
+    assert again.knots == curve.knots
+    assert again.probes[outlier]['dropped'] == curve.probes[outlier]['dropped']

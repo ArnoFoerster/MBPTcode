@@ -5,11 +5,16 @@ The SCF's ISDF-K fit screens its AO pairs against `pair_tol`, a discrete
 choice. `numerical_hessian` differences forces of independent SCFs at
 R0 +/- h; screened again at each of them, a pair crossing the threshold
 between R0 - h and R0 + h makes the two forces of one central difference
-forces of two energies, and the column an O(1/h) error. Formaldehyde/cc-pVDZ
-Hartree-Fock on the GH grid (the Hessian floor) drops one pair of the SCF's
-screen when hydrogen 2 moves CROSSING Bohr along y; the reference sits 3.7e-5
-Bohr short of it, so every stencil along that coordinate straddles it (and,
-the pair being shared, several other coordinates' stencils do too).
+forces of two energies, and the column an O(1/h) error. The screen keeps or
+drops whole shell pairs on their components' norms; at the default tolerance
+it keeps every pair of this molecule near this geometry, so the test runs at
+pair_tol 1e-5 (PAIR_TOL), where formaldehyde/cc-pVDZ Hartree-Fock on the GH
+grid (the Hessian floor) changes its screen (1432 -> 1444 columns) when
+hydrogen 2 moves CROSSING Bohr along y; the reference sits 3.7e-5 Bohr short
+of it, so every stencil along that coordinate straddles it. The previous
+change is at -0.0116535 Bohr and there is none above it within +0.06, so no
+other crossing lies inside a stencil. (At 1e-4 the screen crosses more often,
+but its fit no longer converges the tight SCF.)
 
 The same construction as test_scf_frozen_pair_layout, on the
 equilibrium-like geometry of test_numerical_hessian, where the GH surface is
@@ -19,9 +24,10 @@ frames (`frames=None`): the layout is the one convention under test. Frozen
 at R0 (`numerical_hessian`'s default) the points move otherwise and the
 crossing sits elsewhere.
 
-Measured (max |H - H^T| before symmetrizing, Ha/Bohr^2, h = 1e-3, 5e-4,
-2.5e-4): each SCF on its own screen 2.1e-4, 4.2e-4, 8.4e-4, growing as 1/h;
-on R0's layout 3.9e-5, 1.1e-5, 3.0e-6.
+Measured at PAIR_TOL (Ha/Bohr^2, h = 1e-3, 5e-4, 2.5e-4): on R0's layout the
+crossed column's asymmetry max |H - H^T| before symmetrizing is 3.1e-5,
+8.3e-6, 2.1e-6, falling as h^2; with each SCF on its own screen that column
+differs from the frozen one by 1.1e-2, 2.2e-2, 4.5e-2, growing as 1/h.
 """
 import functools
 import os
@@ -42,6 +48,7 @@ from src.Base.utils.parallel.mpi_grid import mpi_map
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.Base.factorization.separable_ri import SHELL_ORDER
 from src.Base.geometry.geometry import displaced
+from src.Base.numerics.numerics import Numerics
 from src.properties import hessian as H
 from tests.pins import assert_same
 
@@ -49,8 +56,10 @@ ATOM = ('C 0.0 0.0 -0.6035; O 0.0 0.0 0.7349; '
         'H 0.0 0.9753 -1.1057; H 0.0 -0.9753 -1.1057')
 AUXBASIS = 'cc-pvdz-ri'
 COUNTS = dict(zip(SHELL_ORDER, ISDF_GRID_ACCURACY['cc-pvdz']['GH']))
-#: Bohr, hydrogen 2 along y from ATOM: one pair of the GH screen drops here.
-CROSSING = 0.008182855963706971
+#: The screen's tolerance here (the default keeps every pair, see above).
+PAIR_TOL = 1e-5
+#: Bohr, hydrogen 2 along y from ATOM: the GH screen at PAIR_TOL changes here.
+CROSSING = 0.011194934384621
 SHIFT = CROSSING - 3.7e-5
 MOVED = (2, 1)
 #: the moved coordinate's index in the (3 natm) flattening
@@ -81,7 +90,8 @@ def _reference():
 
 
 def _factory(mol):
-    mf = isdf_jk_with_force(scf.RHF(mol), auxbasis=AUXBASIS, counts=COUNTS)
+    mf = isdf_jk_with_force(scf.RHF(mol), auxbasis=AUXBASIS, counts=COUNTS,
+                            numerics=Numerics(isdf={'pair_tol': PAIR_TOL}))
     mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-12, 1e-11, 200
     mf.kernel()
     assert mf.converged
@@ -90,7 +100,8 @@ def _factory(mol):
 
 def _screen(mol):
     lay = separable_ri.fit_test_set_layout(
-        mol, isdf_grid(mol, counts=COUNTS, auxbasis=AUXBASIS))
+        mol, isdf_grid(mol, counts=COUNTS, auxbasis=AUXBASIS),
+        numerics=Numerics(isdf={'pair_tol': PAIR_TOL}))
     return set(zip(lay[0].tolist(), lay[1].tolist()))
 
 

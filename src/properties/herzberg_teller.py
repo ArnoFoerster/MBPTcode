@@ -49,8 +49,9 @@ import numpy as np
 
 from src.Base.numerical_flags import flag
 from src.Base.utils.finite_difference import central_difference
-from src.Base.numerics.constants import (HT_DEGENERACY_WINDOW, HT_FD_STEP, HT_PHASE_FLOOR,
+from src.Base.numerics.constants import (HT_DEGENERACY_WINDOW, HT_PHASE_FLOOR,
                                          ROOT_FOLLOW_WEIGHT_MIN)
+from src.Base.numerics.numerics import numerics_or_default
 from src.gradients.state_identity import transported_overlap
 from src.properties.duschinsky import log_correlation
 from src.properties.vibronic import displace_along_mode
@@ -62,7 +63,7 @@ REFERENCES = ('ground', 'excited')
 class TransitionDipolePhase(RuntimeWarning):
     """Along a mode the dipole's change is mostly EVEN in the step: a phase
     flip between the two displaced solves, or a dipole far from linear over
-    HT_FD_STEP. The slope along that mode is not a derivative."""
+    `properties.ht_step`. The slope along that mode is not a derivative."""
 
 
 @dataclass(frozen=True)
@@ -135,8 +136,8 @@ def dipole_from_cartesian(mu0, dmu_dx, state, reference):
                             reference)
 
 
-def dipole_derivative(dipole_at, state, reference, step=HT_FD_STEP,
-                      map_fn=None):
+def dipole_derivative(dipole_at, state, reference, step=None,
+                      map_fn=None, numerics=None):
     """dmu/dq by central differences along `state`'s normal modes.
 
     dipole_at(mol) -> (3,) transition dipole at that geometry, ONE phase at
@@ -144,7 +145,8 @@ def dipole_derivative(dipole_at, state, reference, step=HT_FD_STEP,
         `duschinsky.HarmonicState` (its minimum, modes, masses, omega);
         reference: which state's minimum `state` is ('ground' or 'excited').
     step: the dimensionless step Q_k; the derivative is taken per mass-
-        weighted q_k = Q_k / sqrt(omega_k).
+        weighted q_k = Q_k / sqrt(omega_k). None takes `ht_step` of
+        `numerics.properties` (the default `Numerics`'s without one).
     map_fn: map's signature, default the builtin; where a pool spreads the
         2 N + 1 dipole evaluations.
 
@@ -159,6 +161,8 @@ def dipole_derivative(dipole_at, state, reference, step=HT_FD_STEP,
     even part is the dipole's curvature -- along a mode whose slope vanishes
     by symmetry it is all there is -- and not a flip.
     """
+    if step is None:
+        step = numerics_or_default(numerics).properties.ht_step
     runner = map if map_fn is None else map_fn
     n = len(state.omega)
     mols = [state.mol]

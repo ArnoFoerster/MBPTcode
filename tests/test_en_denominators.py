@@ -110,8 +110,8 @@ def test_singles_denominator_dense_equals_df(h2o):
 
 
 def test_spinorbital_solver_refuses_u2_denom_dress(h2o):
-    """ADCSolver's U^(2) blocks are undressed; setting the flag used to be a
-    silent no-op that produced bare ADC(3) masquerading as EN-ADC(3)."""
+    """ADCSolver's U^(2) blocks are undressed; setting the flag is refused, as it would
+    be a silent no-op that produced bare ADC(3) masquerading as EN-ADC(3)."""
     mol, mf, nocc, eps, eri = h2o
     eps_so = np.zeros(2 * len(eps)); eps_so[0::2] = eps; eps_so[1::2] = eps
     solver = ADCSolverUnrestricted.from_arrays(eps_so, get_antisymmetrized_spin_eri(eri))

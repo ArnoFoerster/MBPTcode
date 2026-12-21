@@ -402,11 +402,27 @@ class OwnedSlices:
                else np.empty(self.shape, dtype=np.float64))
         return broadcast_rows(buf, owner, self.comm)
 
-    def fetch_batch(self, items, team):
+    def fetch_columns(self, i, q0, q1):
+        """Columns q0..q1 of item i on every rank (collective): the owner's
+        bits, verbatim, (shape[0], q1 - q0); a block of a slice instead of
+        the whole one."""
+        i = int(i)
+        if self.size == 1:
+            return self.held[i][:, q0:q1]
+        owner = self.owner(i)
+        buf = (np.ascontiguousarray(self.held[i][:, q0:q1])
+               if self.rank == owner
+               else np.empty((self.shape[0], q1 - q0), dtype=np.float64))
+        return broadcast_rows(buf, owner, self.comm)
+
+    def fetch_batch(self, items, team, columns=None):
         """Item items[m] on the ranks of colour m (rank % team == m) alone,
         for a team whose m-th member works on the batch's m-th item:
         [item or None] by position, the item where this rank is of that
         colour (collective). Team 1 is `fetch` of each item on every rank.
+        An item may be None: its colour gets None and nothing moves for it.
+        columns: (q0, q1), that column block of each item instead of the
+        whole one (`fetch_columns`).
 
         Over ranks: an owner of another colour first hands the item to the
         rank of its colour in the owner's own team (o - o % team + m, the
@@ -414,16 +430,28 @@ class OwnedSlices:
         whole team), all of the batch's hand-overs in one exchange; then each
         colour broadcasts its item inside its `team_comm`. The bits are the
         owner's, verbatim, so a rank receives 1/team of what `fetch` sends."""
-        items = [int(i) for i in items]
+        items = [None if i is None else int(i) for i in items]
+        q0, q1 = (0, self.shape[1]) if columns is None else map(int, columns)
+        shape = (self.shape[0], q1 - q0) + tuple(self.shape[2:])
+
+        def own(i):
+            a = self.held[i]
+            return a if columns is None else np.ascontiguousarray(a[:, q0:q1])
+
         if self.size == 1 or team == 1:
-            return [self.fetch(i) for i in items]
+            return [None if i is None
+                    else self.fetch(i) if columns is None
+                    else self.fetch_columns(i, q0, q1) for i in items]
         if len(items) > team:
             raise ValueError(f'a batch of {len(items)} items for teams of '
                              f'{team}')
-        empty = np.empty((0,) + self.shape)
+        empty = np.empty((0,) + shape)
         roots = []
         hops = [[] for _ in range(self.size)]
         for m, i in enumerate(items):
+            if i is None:
+                roots.append(None)
+                continue
             owner = self.owner(i)
             root = owner if owner % team == m else owner - owner % team + m
             if root >= self.size:
@@ -432,17 +460,18 @@ class OwnedSlices:
             if root != owner:
                 hops[owner].append((m, root))
         colour = self.rank % team
-        mine = colour if colour < len(items) else None
+        mine = (colour if colour < len(items) and items[colour] is not None
+                else None)
         held = None
         if mine is not None and self.owner(items[mine]) == self.rank \
                 and roots[mine] == self.rank:
-            held = self.held[items[mine]]
+            held = own(items[mine])
         if any(hops):
             send = [empty] * self.size
             for m, root in hops[self.rank]:
-                send[root] = self.held[items[m]]
-            shapes = [self.shape if any(root == self.rank
-                                        for _, root in hops[peer])
+                send[root] = own(items[m])
+            shapes = [shape if any(root == self.rank
+                                   for _, root in hops[peer])
                       else empty.shape for peer in range(self.size)]
             got = exchange_blocks(send, shapes, self.comm)
             if mine is not None and roots[mine] == self.rank and held is None:
@@ -451,7 +480,7 @@ class OwnedSlices:
         sub = team_comm(self.comm, team)
         out = [None] * len(items)
         if mine is not None:
-            buf = held if held is not None else np.empty(self.shape)
+            buf = held if held is not None else np.empty(shape)
             out[mine] = broadcast_rows(buf, roots[mine] // team, sub)
         return out
 
@@ -707,7 +736,7 @@ def allgather_ranges(a, ranges, comm):
     return a
 
 
-def _genuine_mpi(comm):
+def genuine_mpi(comm):
     """True when `comm` is an mpi4py communicator of more than one rank (not
     None, a world of one or a `SimulatedComm`). Nothing here starts MPI."""
     mod = sys.modules.get('mpi4py.MPI')
@@ -722,7 +751,7 @@ def node_comm(comm):
     -- serially, on a world of one and on a `SimulatedComm`. A kernel that
     would send every rank the same large block computed on demand can compute
     it once per node instead and move it only inside the node."""
-    if not _genuine_mpi(comm):
+    if not genuine_mpi(comm):
         return comm
     return comm.Split_type(_mpi().COMM_TYPE_SHARED, key=comm.Get_rank())
 
@@ -746,7 +775,7 @@ def on_root_with_node_cpus(fn, comm, root=0, interleave_memory=True):
     fn() runs on root as it is.
     """
     from src.Base.utils.parallel.threads import interleaved_memory, spread_over
-    if comm is None or not _genuine_mpi(comm):
+    if comm is None or not genuine_mpi(comm):
         return fn() if comm is None or comm.Get_rank() == root else None
     node = _node_of(comm).comm
     mine = (sorted(os.sched_getaffinity(0))
@@ -786,7 +815,7 @@ class NodeShared:
     def __init__(self, shape, comm):
         shape = tuple(int(x) for x in shape)
         self.node = None
-        if not _genuine_mpi(comm):
+        if not genuine_mpi(comm):
             self.array, self.fills = np.empty(shape), True
             return
         node = _node_of(comm)
@@ -1118,42 +1147,97 @@ def exchange_blocks(send_blocks, recv_shapes, comm):
     the exchanged array holds the bits its owner computed and no summation
     order at all.
 
-    The shapes are the caller's to know: `Alltoallv` posts the receive before
-    anything arrives, and a rank that guessed wrong gets MPI_ERR_TRUNCATE
-    rather than a resize. Both sides of a distribution split by the same rule
-    can compute them, which is the case this exists for; anything else should
-    exchange them through `broadcast` first.
+    The shapes are the caller's to know. Every rank's counts go round in one
+    small allgather first, so a shape that does not match its sender's block
+    is refused on every rank alike, before anything moves.
+
+    Counts and displacements stay C ints at any size, and no call moves more
+    than `MPI_COUNT_MAX` doubles into or out of a rank. When every rank sends
+    and receives at most that many, it is the one Alltoallv. Otherwise it runs
+    in rounds over each receiver's buffer: in round t rank s receives the
+    window [t W, (t + 1) W) of its concatenated pieces, W = MPI_COUNT_MAX //
+    size, straight into the result, and each sender packs the parts of its
+    blocks that fall in those windows (at most W per receiver) into one
+    staging buffer. The pieces come back as views of one receive buffer, as
+    from the one call, and the extra memory is that stage, at most what the
+    one call's concatenated send buffer took.
 
     float64, as `allgather_blocks` is, and for the same reason.
     """
     if comm is None or comm.Get_size() == 1:
         return [np.ascontiguousarray(send_blocks[0])]
-    size = comm.Get_size()
+    size, rank = comm.Get_size(), comm.Get_rank()
     if len(send_blocks) != size or len(recv_shapes) != size:
         raise ValueError(
             f'exchange_blocks needs one block per rank: {len(send_blocks)} to '
             f'send and {len(recv_shapes)} to receive on a comm of {size}')
     if any(np.asarray(b).dtype != np.float64 for b in send_blocks):
         raise TypeError('exchange_blocks moves float64')
+    flats = [np.ravel(b) for b in send_blocks]
     counts = [int(np.prod(shape, dtype=int)) for shape in recv_shapes]
-    moved = max(sum(counts), sum(int(np.size(b)) for b in send_blocks))
-    if moved > MPI_COUNT_MAX:
+    every = comm.allgather(([f.size for f in flats], counts))
+    sent = np.array([s for s, _ in every], dtype=np.int64)   # [from, to]
+    told = np.array([r for _, r in every], dtype=np.int64)   # [at, from]
+    if not np.array_equal(sent, told.T):
+        bad = [(int(r), int(s))
+               for r, s in zip(*np.nonzero(sent != told.T))]
         raise ValueError(
-            'exchange_blocks counts doubles in one Alltoallv and this rank '
-            f'would move more than MPI_COUNT_MAX = {MPI_COUNT_MAX}; '
-            '`exchange_rows` moves row ranges in rounds')
-    if isinstance(comm, SimulatedComm):
-        got = comm.alltoall_blocks(send_blocks)
-    else:
-        sendbuf = np.concatenate([np.ravel(b) for b in send_blocks])
-        sendcounts = [int(np.size(b)) for b in send_blocks]
-        recvbuf = np.empty(sum(counts))
-        comm.Alltoallv(
-            [sendbuf, sendcounts, _displacements(sendcounts), _mpi().DOUBLE],
-            [recvbuf, counts, _displacements(counts), _mpi().DOUBLE])
-        got = [recvbuf[d:d + n] for d, n
-               in zip(_displacements(counts), counts)]
-    return [np.reshape(piece, shape) for piece, shape in zip(got, recv_shapes)]
+            'exchange_blocks: a receive shape does not match its sender\'s '
+            f'block for the (sender, receiver) pairs {bad[:8]}')
+    window, nrounds = _exchange_rounds(sent, MPI_COUNT_MAX)
+    starts = np.cumsum(sent, axis=0) - sent   # [from, to]: offset at `to`
+    # per round: [a, b) of my block for each receiver, of each sender's for me
+    sends = [_in_window(starts[rank], sent[rank], t, window)
+             for t in range(nrounds)]
+    recvs = [_in_window(starts[:, rank], sent[:, rank], t, window)
+             for t in range(nrounds)]
+    recvbuf = np.empty(int(sent[:, rank].sum()))
+    simulated = isinstance(comm, SimulatedComm)
+    if not simulated:
+        stage = np.empty(max(int((b - a).sum()) for a, b in sends))
+    for t in range(nrounds):
+        (sa, sb), (ra, rb) = sends[t], recvs[t]
+        if simulated:
+            got = comm.alltoall_blocks(
+                [flats[s][sa[s]:sb[s]] for s in range(size)])
+            for r, piece in enumerate(got):
+                lo = int(starts[r, rank] + ra[r])
+                recvbuf[lo:lo + piece.size] = piece
+            continue
+        scounts = [int(n) for n in sb - sa]
+        sdispls = _displacements(scounts)
+        for s in range(size):
+            stage[sdispls[s]:sdispls[s] + scounts[s]] = flats[s][sa[s]:sb[s]]
+        # a piece outside the window sends nothing and starts at 0
+        w0, rcounts = t * window, rb - ra
+        rdispls = np.where(rcounts > 0, starts[:, rank] + ra - w0, 0)
+        comm.Alltoallv([stage, scounts, sdispls, _mpi().DOUBLE],
+                       [recvbuf[w0:], [int(n) for n in rcounts],
+                        [int(d) for d in rdispls], _mpi().DOUBLE])
+    offsets = _displacements(counts)
+    return [np.reshape(recvbuf[d:d + n], shape)
+            for d, n, shape in zip(offsets, counts, recv_shapes)]
+
+
+def _exchange_rounds(sent, limit):
+    """(W, rounds) of `exchange_blocks` for the count matrix sent[from, to],
+    the same on every rank: one round over the whole buffers when no rank
+    sends or receives more than `limit`, else receive windows of W = limit //
+    size, so that no sender packs more than `limit` into one round either."""
+    received = int(sent.sum(axis=0).max())
+    if max(received, int(sent.sum(axis=1).max())) <= limit:
+        return max(received, 1), 1
+    window = max(1, int(limit) // sent.shape[0])
+    return window, -(-received // window)
+
+
+def _in_window(starts, n, t, window):
+    """(a, b): for pieces of n doubles that start at `starts` in their
+    receiver's buffer, the offsets into each piece of what falls in that
+    buffer's round-t window [t W, (t + 1) W)."""
+    a = np.clip(t * window - starts, 0, n)
+    b = np.clip((t + 1) * window - starts, 0, n)
+    return a, b
 
 
 def _displacements(counts):

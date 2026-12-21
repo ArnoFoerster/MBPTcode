@@ -1,10 +1,10 @@
 """The explicit residue route holds C_ov by pair columns over the ranks.
 
 C_ov = B[:, occ, virt], (naux, nocc*nvir), is the O(N^4) block of the
-quasiparticle solves' explicit residue backend. It used to be built whole on
-every rank, with its adjoint and a temporary of the same size beside it, and
-was checked against a fixed size only: at 32 ranks on 4 nodes two such blocks
-of 36 GB each added 67 GiB to every rank. Now each rank builds and keeps its
+quasiparticle solves' explicit residue backend. Built whole on
+every rank, with its adjoint and a temporary of the same size beside it, it
+would add 67 GiB to every rank at 32 ranks on 4 nodes (two such blocks of
+36 GB each). Each rank builds and keeps its
 own pair columns (`qp_space_time.ColumnRealScreening`), chi0 and the slope are
 reduced over the ranks, and the route is sized per rank against max_memory
 (`explicit_residue_gb`, `require_explicit_fits`):

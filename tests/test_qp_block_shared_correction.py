@@ -35,6 +35,7 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.numerics.constants import QP_MODE_A_RESUMED
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.numerics import numerics_of
 import src.gradients.gwbse.qp_set as qp_set_module
@@ -46,6 +47,7 @@ from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.SingleReference.GW.qp_selection import ac_quasiparticle_shifts
 from tests.isdf_test_grid import g1_numerics
 from tests.reference_scf import rhf_df_jkfit_differentiable_checked
+from tests.chain_standin import chain_standin
 
 NEAR_C3V = ('N 0 0 0.1173; H 0 0.9377 -0.2738; H 0.8121 -0.4689 -0.2738; '
             'H -0.8121 -0.4689 -0.2738')
@@ -70,7 +72,7 @@ CLOSE_PAIR = (12, 13)
 SOP_AC_TOL_MEV = 10.0
 #: meV: how far apart the pair's own corrections are at least (measured 370)
 OWN_SPLIT_MEV = 300.0
-#: Ha: a degeneracy_tol that joins the pair, the tolerance that used to apply
+#: Ha: a degeneracy_tol that joins the pair, a tolerance wider than the default
 JOINING_TOL = 5e-3
 #: a correction gate that admits any candidate: no gate
 NO_GATE = np.inf
@@ -128,12 +130,10 @@ def corrections(ch, mol):
 
 def bare_chain(**kw):
     """An `ExcitedStateChain` holding only what deciding blocks reads."""
-    ch = ExcitedStateChain.__new__(ExcitedStateChain)
-    ch.settings = Numerics()
-    ch.conventions = FrozenConventions(qp_set=np.arange(len(SYNTHETIC_EPS)))
-    ch.qp_hamiltonian = False
-    ch.degeneracy_tol = kw.get('degeneracy_tol', QP_DEGENERACY_TOL)
-    return ch
+    return chain_standin(
+        conventions=FrozenConventions(qp_set=np.arange(len(SYNTHETIC_EPS))),
+        qp_hamiltonian=False,
+        degeneracy_tol=kw.get('degeneracy_tol', QP_DEGENERACY_TOL))
 
 
 def test_an_accidental_near_degeneracy_keeps_its_own_corrections():
@@ -182,7 +182,10 @@ def test_a_candidate_splits_into_the_members_whose_corrections_agree():
 
 
 def test_the_quasiparticle_hamiltonian_rejects_every_block():
+    """A record resumed in mode A: its groups couple the degenerate members,
+    so no block shares a correction."""
     ch = bare_chain()
+    ch.settings = Numerics(qp={'offdiagonal_at': QP_MODE_A_RESUMED})
     ch.qp_hamiltonian = True
     ws = SYNTHETIC_EPS + DEGENERATE
     out = ch.quasiparticles.block_shared(SYNTHETIC_EPS, ws)
@@ -190,6 +193,41 @@ def test_the_quasiparticle_hamiltonian_rejects_every_block():
     rej = ch.conventions.qp_block_record['rejected']
     assert [r['members'] for r in rej] == [[1, 2]]
     assert 'qp_hamiltonian' in rej[0]['why']
+
+
+def test_in_mode_b_a_degenerate_block_keeps_its_own_corrections_and_its_match():
+    """Mode B under the quasiparticle Hamiltonian: the block stays frozen and
+    recorded (it serves the orbital match) but shares no mean, so each member
+    keeps its own correction and the window coupling between the members is
+    the one rule on the pair. What is invariant to how the members rotate into
+    each other is the eigenvalues of the block of diag(eps^QP) + H
+    (`QPHamiltonian.block_energies`), not the members' diagonal elements."""
+    ch = bare_chain()
+    ch.qp_hamiltonian = True
+    ws = SYNTHETIC_EPS + DEGENERATE
+    out = ch.quasiparticles.block_shared(SYNTHETIC_EPS, ws)
+    assert np.abs(out - ws).max() < ROUND_OFF
+    assert ch.resolved.qp_blocks[1] == ((1, 2),)
+    assert [k['members'] for k in ch.conventions.qp_block_record['kept']] == [[1, 2]]
+    # the block's eigenvalues do not move when the pair turns into itself
+    coupling = 3e-6
+    block = np.array([[ws[1], coupling], [coupling, ws[2]]])
+    h = np.zeros((len(ws), len(ws)))
+    h[1, 2] = h[2, 1] = coupling
+    reference = qp_set_module.QPHamiltonian(h, [], []).block_energies(
+        ws, SYNTHETIC_EPS)
+    for turn in (0.3, 0.8):
+        rot = np.array([[np.cos(turn), np.sin(turn)], [-np.sin(turn), np.cos(turn)]])
+        turned = rot @ block @ rot.T
+        diag = ws.copy()
+        diag[[1, 2]] = np.diag(turned)
+        h_turned = np.zeros_like(h)
+        h_turned[1, 2] = h_turned[2, 1] = turned[0, 1]
+        energies = qp_set_module.QPHamiltonian(h_turned, [], []).block_energies(
+            diag, SYNTHETIC_EPS)
+        assert np.abs(energies - reference).max() < ROUND_OFF
+    assert np.abs(reference[[0, 3]] - ws[[0, 3]]).max() < ROUND_OFF
+    assert np.ptp(reference[[1, 2]]) > 2 * coupling * 0.99
 
 
 @pytest.fixture(scope='module')

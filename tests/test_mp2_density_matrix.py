@@ -9,7 +9,7 @@
 3. The MP2 correlation energy reconstructed from the t2 amplitudes
    (E_corr = 1/4 sum_ijab <ij||ab> t_ij^ab) must match pyscf's MP2.e_corr --
    this independently validates the antisymmetrized spin-orbital integrals
-   and t2 denominators used to build the density blocks.
+   and t2 denominators that build the density blocks.
 4. dgamma_oo/dgamma_vv are symmetric; dgamma_ov (the second-order singles
    response) is nonzero, unlike pyscf's zeroed orbital-response block.
 5. compute_mp2_density_matrix_ao (relax=False and relax=True) both integrate

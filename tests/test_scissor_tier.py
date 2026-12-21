@@ -13,13 +13,12 @@ import types
 import numpy as np
 import pytest
 
-from src.Base.numerics.numerics import Numerics
 from src.SingleReference.GW.sum_over_poles import compressible
 from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.SingleReference.GW.qp_states import (calibrate_scissor,
                                               frozen_scissor, scissor_route)
 
+from tests.chain_standin import chain_standin
 #: A core state, two inner-valence ones, then the frontier.
 EPS = np.array([-11.0, -1.35, -1.20, -0.62, -0.35, 0.18, 0.44])
 NOCC = 5
@@ -131,20 +130,12 @@ def _stub_surface(scissor, excluded=(1,)):
     it, and to the scissor once one is: the behaviour the calibration depends
     on, without the arithmetic.
     """
-    surface = object.__new__(ExcitedStateChain)
-    surface.settings = Numerics()
-    # the contour-deformation grid is already fixed
-    surface.conventions = FrozenConventions(qp_set=np.array([1, 3]),
-                                            cd_sized=True)
-    surface.nocc = NOCC
-    surface.residue_route = 'sop'
-    surface.scissor = scissor
-    surface.n_poles = 12
-    surface.sop_stride = None
-    surface.tile_gb = None
-    surface.timer = None
-    surface.mf0 = types.SimpleNamespace(mo_energy=EPS)
-    return surface
+    return chain_standin(
+        # the contour-deformation grid is already fixed
+        conventions=FrozenConventions(qp_set=np.array([1, 3]), cd_sized=True),
+        nocc=NOCC, residue_route='sop', scissor=scissor, n_poles=12,
+        sop_stride=None, tile_gb=None,
+        mf0=types.SimpleNamespace(mo_energy=EPS))
 
 
 def _stub_solve(monkeypatch, surface, excluded=(1,), root=-1.50):

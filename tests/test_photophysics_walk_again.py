@@ -3,11 +3,13 @@ whose record, or whose '<stage>_walked', is flagged 'walk_not_converged' is
 set aside with every stage built on its minimum (`stages.walk_again`), into
 unconverged/<stage>-<time>/, and the stage walks again from its start. A
 converged walk, a stage this launch does not ask for and a far start's chain
-stay. Records written by hand; no walk runs.
+stay. Records written by hand; no walk runs. The rule is `walk_policy`'s,
+which the method stages read too: a plain unconverged walk before a refreeze
+loop that did not converge, both before a walk out of steps descending.
 """
 import numpy as np
 
-from src.photophysics import stages
+from src.photophysics import stages, walk_policy
 from tests.photophysics_cases import run_of
 
 FLAGGED = {'numerical_flags': {'walk_not_converged': 'max cycles'}}
@@ -84,3 +86,41 @@ def test_run_tadf_walks_again_before_the_stages(tmp_path, monkeypatch):
     stages.run_tadf(run.declaration, run.store, max_memory=4000,
                     stages=('s0', 's1'))
     assert seen == {'s1': False}, 'the flagged s1 was reused'
+
+
+def test_a_refreeze_loop_that_did_not_converge_is_walked_again(tmp_path):
+    """A walk that converged on every pass while its refreeze loop ended
+    above REFREEZE_TOL_MEV (an oscillating drift, or a pass that raised) is
+    set aside as a walk that did not converge: a relaunch walks it again
+    instead of reading the stored record back."""
+    run = run_of(tmp_path)
+    stored(run, 's0', 'vert', 't1', 'rate')
+    run.write('s1', {'numerical_flags': {'refreeze_not_converged': -4.14},
+                     'coords_bohr': np.zeros((2, 3))})
+    run.write('t1_walked', {'info': {'numerical_flags': {
+        'refreeze_not_converged': 'pass 2 raised: ConventionsLost: ...'}}})
+    assert 'refreeze' in stages.unconverged_walk(run, 's1')
+    assert 'pass 2 raised' in stages.unconverged_walk(run, 't1')
+    out = stages.walk_again(run, ('s1', 't1', 'rate'))
+    # s1 takes t1 and rate along, as it does for a walk that did not converge
+    assert set(out) == {'s1'}
+    assert not run.store.has('s1') and not run.store.has('t1_walked')
+    assert not run.store.has('rate')
+    assert run.store.has('s0') and run.store.has('vert')
+
+
+def test_the_one_rule_orders_the_three_flags():
+    verdict = walk_policy.walk_verdict
+    out_of_steps = {walk_policy.BUDGET_EXHAUSTED: True}
+    refreeze = {walk_policy.REFREEZE_NOT_CONVERGED: 2.5}
+    plain = {walk_policy.NOT_CONVERGED: 'max cycles'}
+    assert verdict([None, {}]) == (None, None)
+    assert verdict([out_of_steps]) == (walk_policy.RESUME, None)
+    again, status = verdict([refreeze, out_of_steps])
+    assert again == walk_policy.AGAIN and '+2.500 meV' in status
+    assert verdict([refreeze, plain]) == (walk_policy.AGAIN, 'max cycles')
+    assert 'pass 1 raised' in walk_policy.refreeze_status('pass 1 raised: X')
+    assert walk_policy.kept_stems('s1', walk_policy.AGAIN) == ()
+    assert 's1_progress' in walk_policy.kept_stems('s1', walk_policy.RESUME)
+    assert walk_policy.set_aside_under('t1', 'saddle_check').startswith('saddle_check/t1-')
+

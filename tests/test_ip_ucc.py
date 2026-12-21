@@ -107,6 +107,8 @@ def test_inputs_outside_the_method_are_refused(neon):
         IPUCC(mf, rank=2, bch=2, kmax=2, manifold='ee', frozen_core=1)
     with pytest.raises(ValueError, match='frozen_core'):
         IPUCC(mf, rank=2, bch=2, kmax=2, frozen_core=5)
+    with pytest.raises(ValueError, match='DysonUCC'):
+        IPUCC(mf, rank=2, bch=2, kmax=2, spin='restricted', dyson=True, frozen_core=1)
 
 
 def test_numerics_reach_the_solve(neon):

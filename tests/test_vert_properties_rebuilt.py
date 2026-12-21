@@ -165,7 +165,7 @@ def test_the_fatal_path_is_reproduced_and_answered():
     log = []
     r = singlet_vertical(log)
     assert r['refreezes'], 'the toy must refreeze in its loops'
-    # the line the vertical ran before the fix: raised, every rank aborted
+    # reading the chain directly raises (it would abort every rank)
     with pytest.raises(ConventionsLost):
         r['state'].chain.read(r['ground'].mf)
     calls, flags = [], []
@@ -254,7 +254,10 @@ def vertical_run(store):
         manifold=lambda *keys, chain=None: Manifold(chain),
         s_key=('singlet', 0), t_key=('triplet', 0), couplings=(),
         write=store.__setitem__, read=store.__getitem__,
-        store=SimpleNamespace(has=lambda name: name in store))
+        store=SimpleNamespace(has=lambda name: name in store),
+        # no loop checkpoints: the loops run as on a stage without them
+        loop_checkpoints=lambda prefix: None,
+        drop_loop_checkpoints=lambda prefix: None)
 
 
 @pytest.fixture
@@ -276,8 +279,8 @@ def quiet_stage(monkeypatch):
 
 
 def test_the_vert_record_says_which_chain(quiet_stage):
-    """Through `scheme_b_vertical`: before the fix the property evaluation
-    raised out of the stage. Now the record is written, names the rebuilt
+    """Through `scheme_b_vertical`: the property evaluation does not
+    raise out of the stage: the record is written, names the rebuilt
     chain, keeps the event under the singlet's 'props' and flags it; the S1
     walk from R0 takes in its groups (`Run.vert_absorbed`)."""
     store = {}

@@ -26,7 +26,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #: the sources the generated text depends on, relative to the repository
 GENERATOR_SOURCES = [
     'src/CodeGeneration/ucc/commutator_engine.py',
-    'src/CodeGeneration/ucc/hoisted_sigma.py',
+    'src/CodeGeneration/hoisted_sigma_codegen.py',
     'src/CodeGeneration/ucc/generate.py',
     'src/CodeGeneration/ucc/dyson.py',
     'src/CodeGeneration/ucc/spin.py',
@@ -36,7 +36,10 @@ GENERATOR_SOURCES = [
 ]
 #: GENERATOR_VERSION -> sha256 of GENERATOR_SOURCES (path, then bytes, in this order)
 SOURCE_DIGEST = {5: 'f8311cfe5eacda441a6253d7c47062f7b6d8bf1765d31815264243dcaa8532b5',
-                 6: '062f4f2dcc837e3df1e8c95017c3246c6624d5515fb86071fc0956f618755692'}
+                 6: '062f4f2dcc837e3df1e8c95017c3246c6624d5515fb86071fc0956f618755692',
+                 7: '2c2bf7a7a4c45b93f5d528caffbd7782e8ca8ecc0cd2bd838b46576f414fd10d',
+                 8: '63f3978c6766aad09ed461261745d9516ef32412b0a2e53f67f7c47e3f2f3ce3',
+                 9: '4f1f15b153f542d5ff80888690fbf5f3409b8944d465bf91bb0dfa6345288b1e'}
 
 
 def generator_digest():

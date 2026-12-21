@@ -44,6 +44,7 @@ from src.Base.utils.parallel.mpi_grid import (distributed, grid_comm, lockstep,
                                               lockstep_stats)
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.fragments.checkpoint import PartitionCheckpoint
+from src.fragments.partition import FragmentCanonical
 
 NOCC, NVIR = 3, 4
 SITES = {0: 1, 1: 1}
@@ -74,9 +75,15 @@ class Orbitals:
         self.u_vir = np.linalg.qr(rng.standard_normal((NVIR, NVIR)))[0]
         self.occ_labels = np.array([0, 0, 1])
         self.vir_labels = np.array([0, 0, 1, 1])
+        self.nocc, self.nvir = NOCC, NVIR
 
 
 EPS = np.linspace(-0.5, 0.8, NOCC + NVIR)
+
+
+def work():
+    """The working basis `bind` fingerprints (`FragmentCanonical`)."""
+    return FragmentCanonical(Orbitals(), EPS)
 
 
 def saved_arrays(seed):
@@ -149,7 +156,7 @@ def run_checks(comm):
     lockstep_stats(reset=True)
     try:
         ckpt = PartitionCheckpoint(mine, tag='t')
-        ckpt.bind(Operator(), Orbitals(), EPS, SITES, CT, SETTINGS)
+        ckpt.bind(Operator(), Orbitals(), EPS, SITES, CT, SETTINGS, work())
         reads = counted(ckpt)
         loads = 0
         want = saved_arrays(3)
@@ -176,7 +183,7 @@ def run_checks(comm):
         # differs still takes rank 0's verdict and arrays
         skewed = PartitionCheckpoint(mine, tag='t')
         skewed.bind(Operator(0.0 if root else 1.0), Orbitals(), EPS, SITES,
-                    CT, SETTINGS)
+                    CT, SETTINGS, work())
         skew_reads = counted(skewed)
         got = skewed.load('block_0', **BLOCK)
         check('skewed operator off rank 0: rank 0 verdict and arrays',
@@ -184,7 +191,7 @@ def run_checks(comm):
 
         # misses: None on every rank
         moved = PartitionCheckpoint(mine, tag='t')
-        moved.bind(Operator(1e-6), Orbitals(), EPS, SITES, CT, SETTINGS)
+        moved.bind(Operator(1e-6), Orbitals(), EPS, SITES, CT, SETTINGS, work())
         move_reads = counted(moved)
         if root:
             with open(os.path.join(mine, 'torn.npz'), 'wb') as f:
@@ -210,7 +217,7 @@ def run_checks(comm):
         if root:
             open(blocked, 'w').close()
         unwritable = PartitionCheckpoint(blocked, tag='t')
-        unwritable.bind(Operator(), Orbitals(), EPS, SITES, CT, SETTINGS)
+        unwritable.bind(Operator(), Orbitals(), EPS, SITES, CT, SETTINGS, work())
         try:
             unwritable.save('guard', extra=SOLVED, **want['guard'])
             raised = None

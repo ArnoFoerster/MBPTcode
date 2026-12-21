@@ -99,10 +99,11 @@ SIZES = [1, 2, 3, 8]
 NROOTS = 3
 
 REPO = Path(__file__).resolve().parents[1]
-#: A tree whose pass runs its co-densities on one thread rather than in
-#: `row_map`'s threads: every tile of M^T it makes is the tile this tree must
-#: make, bit for bit.
-ONE_THREAD_COMMIT = 'e578ea7e10b33e02b9b4f75bfbb8b95a7f33dd44'
+#: The tree as the shell-pair screen left it (the commit that moved the kept
+#: columns to whole shell pairs): every tile of M^T it makes is the tile this
+#: tree must make, bit for bit. The earlier reference, which ran its
+#: co-densities on one thread, kept other columns and no longer applies.
+ONE_THREAD_COMMIT = '761763318a170c5f6c3ec5c944db5d282ebc233f'
 #: (name, geometry, block_memory_gb): budgets that cut the AO index one or
 #: two AOs per block, so the pass walks many blocks.
 PROBE_CASES = (('water', WATER, 2e-4), ('ethylene', ETHYLENE, 1e-3))
@@ -623,7 +624,8 @@ def extracted(tmp_path_factory, commit):
     require_commit(REPO, commit)
     unpack_commit(REPO, commit, tar, out)
     install_current_radii(out)
-    assert (out / 'src' / 'Base' / 'separable_ri.py').is_file()
+    assert any((out / 'src' / 'Base' / d / 'separable_ri.py').is_file()
+               for d in ('factorization', '.'))
     return out
 
 

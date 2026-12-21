@@ -1,7 +1,7 @@
 """
 Finite-field dipole-moment cross-check for the MP2/MP3 relaxed density matrices
 (src/SingleReference/DensityMatrix/density_matrix.py) -- fully independent of the generated
-amplitude equations used to build compute_mp2/mp3_density_matrix_ao, since the
+amplitude equations that build compute_mp2/mp3_density_matrix_ao, since the
 "numeric" side below never touches those tensors at all: it just reruns plain SCF
 under a finite external field and combines already-published closed-form MPn energy
 formulas (E^(2) = 1/4 sum<ij||ab>t_ij^ab, E^(3) = pp-ladder + hh-ladder + ring, both

@@ -45,13 +45,14 @@ def excited_step_estimate(nao, naux, natm, nranks, numerics, n_surf=None,
     functions; natm: atoms; nranks: the ranks the step runs over; numerics:
     the run's `Numerics` (the self-energy's tau points); n_surf: the
     cavity's surface points (None in the gas phase); npts: the factors' grid
-    points (None: the default pivoted count, ISDF_PIVOT_POINTS_PER_ATOM a
-    atom); density_fitted: the factors are the density-fitted B
+    points (None: the default pivoted count, `numerics.isdf.pivot_points_per_atom`
+    (else ISDF_PIVOT_POINTS_PER_ATOM) a atom); density_fitted: the factors are the density-fitted B
     (naux, nao, nao), whole on the one rank its realization runs on, and
     no grid points."""
     nranks = max(int(nranks), 1)
     ntau = int(numerics.quadrature.ntau_gw)
-    npts = ISDF_PIVOT_POINTS_PER_ATOM * int(natm) if npts is None else int(npts)
+    per_atom = numerics.isdf.pivot_points_per_atom or ISDF_PIVOT_POINTS_PER_ATOM
+    npts = per_atom * int(natm) if npts is None else int(npts)
     gauges = 1 if n_surf is None else 2
     rows = math.ceil(npts / nranks)
     factors = (naux * nao * nao if density_fitted

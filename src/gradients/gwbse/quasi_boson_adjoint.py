@@ -31,6 +31,7 @@ from src.SingleReference.GW.quasi_boson import QPqb
 from src.SingleReference.LinearResponse.quasi_boson_rpa import RPA
 from src.SingleReference.BSE.quasi_boson_bse import BSEqb
 from src.gradients.gwbse.targets import chain_AB
+from src.gradients.ov_gamma import OVGamma4
 
 
 class RPAAdjoint(RPA):
@@ -149,8 +150,13 @@ class BSEqbAdjoint(BSEqb):
 
     quasiparticle = QPqbAdjoint
 
-    def partials(self, n):
+    #: The frozen orbitals' blended shifts (`qp_frozen_blend.FrozenShiftBlend`)
+    #: this solve was built with, None for the reference's shifts as they are.
+    qp_frozen_blend = None
+
+    def partials(self, n, thin=False):
         """(gammaF, Gamma4, t_grad) of Omega_n. t_grad None for TDA screening.
+        thin: Gamma4 held as its blocks (`partials_with_shift`).
 
         A Kohn-Sham shift <p|Sigma_x - v_xc|p> is REFUSED here: it is no
         function of (F, ERI), so a force built from these three alone would
@@ -168,16 +174,22 @@ class BSEqbAdjoint(BSEqb):
                 f'weights `partials_with_shift` returns. A force built from '
                 f'these three alone would be missing it; DenseBSESurface '
                 f'assembles it.')
-        return self.partials_with_shift(n)[:3]
+        return self.partials_with_shift(n, thin=thin)[:3]
 
-    def partials_with_shift(self, n):
+    def partials_with_shift(self, n, thin=False):
         """(gammaF, Gamma4, t_grad, shift_weights) of Omega_n.
+
+        thin: Gamma4 an `OVGamma4`, the three blocks it has (the same
+        numbers), in place of the (norb,)*4 array.
 
         shift_weights[p] = dOmega_n / d delta_p. The shift sits beside eps_p
         in the (p, p) element of the upfolded matrix, so it reaches the root
         with the root's quasiparticle weight rp^2, and Omega_n through the
         BSE diagonal's coefficient of eps^QP_p; an orbital outside the solved
-        set keeps its mean-field eigenvalue and carries no shift.
+        set keeps its mean-field eigenvalue and carries no shift. With a
+        quasiparticle Hamiltonian (`qp_coupling`) the weights are a
+        symmetric (norb, norb) matrix on <p|Sigma_x - v_xc|q>, the
+        couplings' static blocks included.
         """
         nocc, nvirt, norb = self.nocc, self.nvirt, self.norb
         occ, virt = slice(0, nocc), slice(nocc, norb)
@@ -187,7 +199,7 @@ class BSEqbAdjoint(BSEqb):
         CB = np.outer(X, Y) + np.outer(Y, X)
 
         gammaF = np.zeros((norb, norb))
-        Gamma4 = np.zeros((norb,) * 4)
+        Gamma4 = OVGamma4(norb, nocc) if thin else np.zeros((norb,) * 4)
         qb = self.qp.qb
         t_grad = None if self.screening == 'tda' else np.zeros_like(qb.t)
 
@@ -196,14 +208,24 @@ class BSEqbAdjoint(BSEqb):
         c = np.zeros(norb)
         c[nocc:] = dCA.sum(axis=0)
         c[:nocc] = -dCA.sum(axis=1)
-        # a block's shared correction eps_p + mean_q (w_q - eps_q): its roots
-        # take the mean weight, its F_pp the remainder
-        for b in self.qp_blocks:
-            b = list(b)
-            mean = c[b].mean()
-            gammaF[b, b] += c[b] - mean
-            c[b] = mean
-        shift_weights = self._qp_chain(c, gammaF, Gamma4, t_grad)
+        extra = None
+        if self.qp_coupling is not None:
+            # the one-body part A_ia,jb = delta_ij H_ab - delta_ab H_ij:
+            # Omega's weight on every element of H
+            CA4 = CA.reshape(nocc, nvirt, nocc, nvirt)
+            h_bar = np.zeros((norb, norb))
+            h_bar[virt, virt] = np.einsum('iaib->ab', CA4)
+            h_bar[occ, occ] = -np.einsum('iaja->ij', CA4)
+            c_h, g_f, static_w, eps_bar, wt_bar, t_eig = \
+                self.qp_coupling.backward(h_bar)
+            # the frozen orbitals' weight too: on eps alone (`_qp_chain`)
+            members = sorted(set(self.qp_roots) | set(self.qp_frozen))
+            c[members] = c_h[members]
+            gammaF += g_f
+            extra = (eps_bar, wt_bar, t_eig)
+        shift_weights = self._qp_chain(c, gammaF, Gamma4, t_grad, extra)
+        if self.qp_coupling is not None:
+            shift_weights = np.diag(shift_weights) + static_w
 
         # (ii) bare exchange kappa (ia|jb) in A (CA) and B (CB); absent for a
         # triplet, where kappa = 0
@@ -240,7 +262,7 @@ class BSEqbAdjoint(BSEqb):
 
         return gammaF, Gamma4, t_grad, shift_weights
 
-    def _qp_chain(self, c, gammaF, Gamma4, t_grad):
+    def _qp_chain(self, c, gammaF, Gamma4, t_grad, extra=None):
         """Accumulate sum_p c_p d eps^QP_p / d(F, ERI, t) in ONE pass; return
         c_p d eps^QP_p / d delta_p per orbital.
 
@@ -253,6 +275,11 @@ class BSEqbAdjoint(BSEqb):
 
         T is accumulated in the boson EIGENmode basis, where T_p = U Tnu_p U^T
         with U orthogonal, so only the accumulated matrix is rotated.
+
+        extra: None, or (eps_bar, wt_bar, t_eig) a quasiparticle Hamiltonian's
+        adjoints (`QBHamiltonian.backward`) on the pole positions' eps, on
+        the couplings in the eigenmode basis and on Abar there, folded into
+        the same pass.
         """
         nocc, nvirt, norb = self.nocc, self.nvirt, self.norb
         qp = self.qp
@@ -286,6 +313,19 @@ class BSEqbAdjoint(BSEqb):
             if t_grad is not None:
                 Knu += cf * (Vb[p, :nocc, :].T @ Rh + Vb[p, nocc:, :].T @ Rp)
 
+        if self.qp_frozen_blend is not None:
+            # the blended shifts move with the mean-field energies
+            gammaF[np.diag_indices(norb)] += self.qp_frozen_blend.eps_adjoint(
+                c, norb)
+        if extra is not None:
+            eps_bar, wt_bar, t_eig = extra
+            gammaF[np.diag_indices(norb)] += eps_bar
+            Tnu += t_eig
+            wf = np.sqrt(2.0) * wt_bar.reshape(norb * norb, nb)
+            Gamma4[:, :, :nocc, nocc:] += (wf @ UtE).reshape(
+                norb, norb, nocc, nvirt)
+            if t_grad is not None:
+                Knu += Vb.reshape(norb * norb, -1).T @ wf
         T = U @ Tnu @ U.T
         XA, XB = qb.abar_AB_adjoint(T)
         chain_AB(XA, XB, nocc, norb, gammaF, Gamma4)

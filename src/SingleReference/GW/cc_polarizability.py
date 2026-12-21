@@ -27,7 +27,7 @@ import numpy as np
 from src.Base.numerics.constants import DEFAULT_BROADENING_ETA
 from src.Base.pyscf.pyscf_interface import get_two_electron_integrals_chemist
 from src.Solvers.qp_equation import solve_qp_equation_pole_strength
-from src.SingleReference.CC.eom import EOMCC
+from src.SingleReference.CC.ccsdt.eom.eom import EOMCC
 
 
 class GWCCSelfEnergy:

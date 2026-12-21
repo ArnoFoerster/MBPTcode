@@ -49,7 +49,7 @@ from src.SingleReference.ADC.adc_u_faddeev import (build_pencil, build_tdhf_matr
                                                    first_order_channels, pair_channels)
 from src.SingleReference.ADC.sigma_driver import build_sigma_operator
 from src.SingleReference.ADC.solve import inverse_sqrt_psd
-from src.SingleReference.CC.amplitudes import doubles_residual
+from src.SingleReference.CC.ccsdt.ground.amplitudes import doubles_residual
 from src.SingleReference.LinearResponse.pp_rpa import build_pprpa_matrices, pair_indices
 
 

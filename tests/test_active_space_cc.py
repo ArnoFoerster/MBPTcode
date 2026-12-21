@@ -26,17 +26,20 @@ Checks:
 """
 import os
 import sys
+import types
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import numpy as np
 import pytest
 from pyscf import ao2mo, gto, mcscf, scf
+from pyscf.cc import rccsdt
 
+from src.Base.numerics.numerics import CCSDTIteration
 from src.EffectiveHamiltonian.QDPT.perturbative import (
     build_effective_hamiltonian)
-from src.SingleReference.CC import amplitudes
-from src.SingleReference.CC.integrals import energy_denominators
+from src.SingleReference.CC.ccsdt.ground import amplitudes
+from src.SingleReference.CC.ccsdt.integrals import energy_denominators
 from src.EffectiveHamiltonian.solvers import backends
 from src.EffectiveHamiltonian.solvers.solve import (
     _spatial_active_hamiltonian, solve)
@@ -181,7 +184,7 @@ def test_ccsdt_matches_the_spin_orbital_ccsdt_on_a_hermitian_vertex():
     t = [np.zeros((6,) * (2 * k)) for k in (1, 2, 3)]
     t1, t2, _ = amplitudes.kernel(*t, fock, g, o, v,
                                   *energy_denominators(fock, 6, 6), e_hf,
-                                  max_iter=300, stopping_eps=1e-11)
+                                  CCSDTIteration(tol=1e-11, max_cycle=300, diis_space=6, diis_start=2))
     e_so = amplitudes.cc_energy(t1, t2, fock, g, o, v)
     assert abs(e_hf - solver.last_result['e_reference']) < 1e-10
     assert abs(e_cc - e_so) < 1e-9
@@ -226,3 +229,64 @@ def test_an_unconverged_iteration_warns_flags_and_keeps_its_energy(h4, monkeypat
     record = solver.last_result
     assert not record['converged'] and np.isfinite(energies[0])
     assert [e['flag'] for e in record['numerical_flags']] == ['active_space_cc_not_converged']
+
+
+class _FakeComm:
+    """A communicator stand-in: rank 0 sends what it is given, any other rank receives `root_payload`."""
+
+    def __init__(self, rank=0, root_payload=None):
+        self.rank, self.root_payload, self.sent = rank, root_payload, []
+
+    def bcast(self, obj, root=0):
+        self.sent.append(obj)
+        return obj if self.rank == root else self.root_payload
+
+
+def test_every_rank_solves_rank_zeros_hamiltonian(h4, monkeypatch):
+    """With a communicator h1 and eri are broadcast from rank 0 first: a rank that holds a different Hamiltonian (ranks
+    that each ran their own SCF differ in orbital signs, and 1.6 mHa of M6's distributed CCSDT energy came from that)
+    gets rank 0's energy, not its own."""
+    h1, eri, norb, nelec = h4
+
+    class FakeRCCSDT(rccsdt.RCCSDT):
+        def __init__(self, mf, comm=None):
+            super().__init__(mf)
+
+    monkeypatch.setitem(sys.modules, 'distr_cc', types.SimpleNamespace(RCCSDT=FakeRCCSDT))
+    rng = np.random.default_rng(3)
+    noise = rng.standard_normal((norb, norb))
+    h1_other = h1 + 0.05 * (noise + noise.T)
+    e_rank0 = CoupledClusterSolver(order=3).roots(h1, eri, norb, nelec)[0][0]
+    e_own = CoupledClusterSolver(order=3).roots(h1_other, eri, norb, nelec)[0][0]
+    assert abs(e_own - e_rank0) > 1e-3
+    comm = _FakeComm(rank=1, root_payload=(h1, eri))
+    e_rank1 = CoupledClusterSolver(order=3, comm=comm).roots(h1_other, eri, norb, nelec)[0][0]
+    assert abs(e_rank1 - e_rank0) < 1e-12
+    assert len(comm.sent) == 1 and np.array_equal(comm.sent[0][0], h1_other)
+
+
+def test_a_communicator_runs_distributed_ccsdt_closed_shell_only(h4, monkeypatch):
+    """comm hands the closed-shell CCSDT to Distributed-CC's RCCSDT (here a stand-in that records the communicator
+    and runs pyscf's RCCSDT), same energy; order 4, an open-shell sector and a missing package are refused."""
+    h1, eri, norb, nelec = h4
+    seen = []
+
+    class FakeRCCSDT(rccsdt.RCCSDT):
+        def __init__(self, mf, comm=None):
+            seen.append(comm)
+            super().__init__(mf)
+
+    comm = _FakeComm()
+    monkeypatch.setitem(sys.modules, 'distr_cc', types.SimpleNamespace(RCCSDT=FakeRCCSDT))
+    e_ref = CoupledClusterSolver(order=3).roots(h1, eri, norb, nelec)[0][0]
+    solver = CoupledClusterSolver(order=3, comm=comm)
+    e_mpi = solver.roots(h1, eri, norb, nelec)[0][0]
+    assert seen == [comm] and solver.last_result['method'] == 'FakeRCCSDT'
+    assert abs(e_mpi - e_ref) < 1e-12
+    with pytest.raises(NotImplementedError, match='closed-shell only'):
+        solver.roots(h1, eri, norb, nelec, spin=2)
+    with pytest.raises(NotImplementedError, match='CCSDT only'):
+        CoupledClusterSolver(order=4, comm=comm)
+    monkeypatch.setitem(sys.modules, 'distr_cc', None)
+    with pytest.raises(ImportError, match='Distributed-CC'):
+        solver.roots(h1, eri, norb, nelec)

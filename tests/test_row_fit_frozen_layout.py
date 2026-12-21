@@ -5,8 +5,11 @@ The test-set pairs are screened once, at the reference (`FrozenFactorization.
 layout`), and the force differentiates that frozen set (`row_fit_branches`).
 A forward that screened again at each geometry would be a different estimator
 wherever a pair crosses `pair_tol`, a step in the surface the force cannot see.
-Formaldehyde/cc-pVDZ drops one pair of the reference screen when a hydrogen
-moves 0.1 Bohr along y.
+The screen keeps or drops whole shell pairs on their components' norms, and at
+the default tolerance it keeps every pair of formaldehyde/cc-pVDZ within 1 Bohr
+of this geometry, so the other screen here is the displaced geometry's at
+pair_tol 1e-4 (OTHER_TOL), which drops pairs the reference keeps; the chain,
+which differentiates the default fit only, stays at the default.
 """
 import sys
 
@@ -22,6 +25,8 @@ from tests.isdf_test_grid import g1, DUCHEMIN_BLASE_FIT
 from tests.pins import assert_same
 
 ATOM = 'C 0 0 0; O 0 0 1.205; H 0 0.94 -0.58; H 0 -0.94 -0.58'
+#: The tolerance of the other screen the frozen layout is told apart from.
+OTHER_TOL = 1e-4
 
 
 def _rhf(mol):
@@ -47,8 +52,9 @@ def test_the_row_fit_keeps_the_reference_pairs_at_a_displaced_geometry():
     fac = FrozenFactorization(mol, numerics)
     chain = RPAGroundStateChain(mol, _rhf, factorization=fac, numerics=numerics)
     m = _displaced(mol, 2, 1, 0.1)
-    here = separable_ri.fit_test_set_layout(m, fac.coords(m))
-    # the case is only a test if the geometry's own screen differs
+    here = separable_ri.fit_test_set_layout(m, fac.coords(m),
+                                            numerics=Numerics(isdf={'pair_tol': OTHER_TOL}))
+    # the case is only a test if the other screen differs
     assert len(here[0]) != len(fac.layout[0])
     mf = chain.mean_field(m)[1]
     x_mo, d, _, auxmol, crd, _ = chain.factors_at(m, mf)

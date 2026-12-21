@@ -34,7 +34,8 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
-from src.Base.numerics.constants import NUCLEAR_FD_STEP
+from src.Base.numerical_flags import flag
+from src.Base.numerics.constants import HARTREE_TO_EV, NUCLEAR_FD_STEP
 from src.Base.geometry.geometry import displaced
 from src.Base.utils.finite_difference import central_differences
 from src.Base.utils.parallel.mpi_grid import lockstep
@@ -139,18 +140,55 @@ def followed_root(surface, mol):
     entry is that geometry's own. A surface that keeps no coordinates beside
     its log (`follow_coords`) is read at its last entry.
     """
+    entry = followed_entry(surface, mol)
+    return int(surface.state) if entry is None else int(entry['index'])
+
+
+def followed_entry(surface, mol):
+    """The root-following entry `followed_root` reads at `mol`, None for a
+    surface that has none."""
     log = protocol_member(surface, 'follow_log') or []
     if not log:
-        return int(surface.state)
+        return None
     at = protocol_member(surface, 'follow_coords') or []
     if len(at) != len(log):
-        return int(log[-1]['index'])
+        return log[-1]
     here = np.asarray(mol.atom_coords(), float)
     far = [float(np.abs(np.asarray(c) - here).max()) for c in at]
     # the newest of the nearest: an entry evaluated twice at one geometry
     # keeps the later one
-    k = len(far) - 1 - int(np.argmin(far[::-1]))
-    return int(log[k]['index'])
+    return log[len(far) - 1 - int(np.argmin(far[::-1]))]
+
+
+def tracking_text(entry):
+    """One root-following entry as a walk prints it: the root, its overlap
+    with the last committed step and with the start state, the band's weight
+    of the start state and the band, where the entry has them."""
+    parts = [f'root {int(entry["index"])}']
+    step = entry.get('step', entry.get('weight'))
+    if step is not None:
+        parts.append(f'step {float(step):.3f}')
+    if entry.get('anchor') is not None:
+        parts.append(f'anchor {float(entry["anchor"]):.3f}')
+    if entry.get('pair_weight') is not None:
+        parts.append(f'pair {float(entry["pair_weight"]):.3f}')
+    if entry.get('band'):
+        parts.append(f'band {entry["band"]}')
+    if entry.get('pair_kept'):
+        parts.append('pair kept')
+    for key in ('step_best', 'anchor_best'):
+        if key in entry:
+            parts.append(f'{key} {int(entry[key])}')
+    return '  '.join(parts)
+
+
+def character_text(entry):
+    """The followed root's leading occupied-virtual pairs, 'H-1->L 0.71,
+    H->L+1 0.20', from an entry's `character`; '' without one."""
+    def level(k, name):
+        return name if k == 0 else f'{name}{k:+d}'
+    return ', '.join(f'{level(i, "H")}->{level(a, "L")} {w:.2f}'
+                     for i, a, w in entry.get('character') or [])
 
 
 def unwrapped(surface):
@@ -158,6 +196,20 @@ def unwrapped(surface):
     `surface` itself."""
     inner = protocol_member(surface, 'inner')
     return surface if inner is None else inner
+
+
+def followed_spin(surface):
+    """'singlet' or 'triplet', the spin of the excited state `surface`
+    follows: its `spin`, read on the surface, on the surface a wrapper holds
+    (`unwrapped`) and on the half that holds the state (`driven_chain`), the
+    first of them that names one; None for a surface that follows no
+    excited state of a declared spin (a ground state, a model)."""
+    inner = unwrapped(surface)
+    for s in (surface, inner, driven_chain(inner)):
+        spin = getattr(s, 'spin', None)
+        if isinstance(spin, str) and spin in ('singlet', 'triplet'):
+            return spin
+    return None
 
 
 def commit(surface, mol):
@@ -395,6 +447,40 @@ def protocol_member(surface, name):
     return functools.partial(default, surface) if callable(default) else default
 
 
+def _scalar(x):
+    """Whether `x` is one finite real number (an excitation energy, not a
+    pair of them or None)."""
+    try:
+        return np.ndim(x) == 0 and x is not None and bool(np.isfinite(x))
+    except TypeError:
+        return False
+
+
+def reference_crossed(omega, lowest=None):
+    """{'omega', 'omega_lowest'} (Ha) where an excitation energy is below
+    zero -- the followed root's `omega`, or `lowest`, the lowest root of the
+    spin it was solved in, where known -- warned about and flagged
+    'reference_crossed'; else None. A state below the ground state it is an
+    excitation of means the geometry is past a crossing with that ground
+    state (S1/S0), where the single-reference ground state is no longer the
+    lowest: the energy is kept (refuse inputs, warn numerics), and a singlet
+    walk ends there (`properties.optimize.ReferenceCrossed`); a triplet walk
+    goes on, flagged (`properties.optimize.TripletBelowReference`)."""
+    omega = float(omega)
+    low = float(lowest) if _scalar(lowest) else None
+    if not (omega < 0.0 or (low is not None and low < 0.0)):
+        return None
+    flag('reference_crossed',
+         f'an excitation energy is below the ground state it stands on '
+         f'(followed root {omega * HARTREE_TO_EV:+.4f} eV'
+         + ('' if low is None else
+            f', lowest root {low * HARTREE_TO_EV:+.4f} eV')
+         + '): past a crossing with the ground state, where the single-'
+         'reference ground state is no longer the lowest; the energy is '
+         'kept', RuntimeWarning, stacklevel=3)
+    return {'omega': float(omega), 'omega_lowest': low}
+
+
 def composed_force(ground, level, sign=1.0, name='omega', **extra):
     """(dE/dR, E, diagnostics) of E = E_0 + sign * L: a ground state and a
     level on it -- an excitation Omega (sign +1) or a quasiparticle eps^QP
@@ -573,4 +659,11 @@ def evaluate(surface, mol, mf=None):
     forms from one it did not lock is covered by the lockstep of the result.
     """
     lockstep_geometry(mol)
-    return lockstep(surface.total_gradient(mol, mf))
+    g, e, d = lockstep(surface.total_gradient(mol, mf))
+    if isinstance(d, dict) and _scalar(d.get('omega')):
+        # an excited state below its ground state is warned about here, for
+        # every surface and kernel; a walk ends on it (`walk_evaluate`)
+        crossed = reference_crossed(d['omega'], d.get('omega_lowest'))
+        if crossed:
+            d = dict(d, reference_crossed=crossed)
+    return g, e, d

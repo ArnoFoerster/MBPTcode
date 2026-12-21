@@ -129,7 +129,8 @@ def test_a_t1_walk_from_an_unevaluated_s1_is_flagged():
     stages.finish_minimum(run, 's1', walked(), 0.0, lambda info: {})
     t1_walk = walked()
     run.declaration.policies = SimpleNamespace(t1_start='s1',
-                                               tda_t1_minimum=None)
+                                               tda_t1_minimum=None,
+                                               restart_from=None)
     run.reusable = lambda name: name == 's1'
     run.molecule_at = lambda coords: Mol()
     run.walked = lambda stage: t1_walk if stage == 't1' else None

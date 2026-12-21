@@ -22,10 +22,15 @@ paired, its symmetric forms need (A - B)^1/2, which a matrix-free action does
 not give, and its trial space is split by pair rows over the ranks; the
 upfolded BSE (BSE/bse_upfolded.py) is non-symmetric with possibly complex
 roots; EOM-CC (CC/eom.py, pyscf davidson_nosym1) is non-Hermitian
-biorthogonal.
+biorthogonal. The one distributed non-symmetric solver (one followed root,
+rows over the ranks, omega-dependent operators) is distributed_davidson.py,
+under the same tolerance contract.
 """
 
+import dataclasses
+
 import numpy as np
+import scipy.linalg
 from pyscf import lib as pyscf_lib
 from pyscf.lib.linalg_helper import LinearDependenceError
 
@@ -38,7 +43,12 @@ from src.Base.numerics.constants import (DAVIDSON_COMPLETION_SEED,
                                          DAVIDSON_LINDEP_FLOOR,
                                          DAVIDSON_MAX_CYCLE,
                                          DAVIDSON_NULL_DIRECTION,
-                                         DAVIDSON_TOL_RESIDUAL)
+                                         DAVIDSON_TOL_RESIDUAL,
+                                         HARMONIC_DAVIDSON_DROP)
+
+
+# a progress line of solve_harmonic every this many iterations
+HARMONIC_LOG_EVERY = 25
 
 
 def jacobi_davidson_precond(diag, floor=DAVIDSON_DENOMINATOR_FLOOR):
@@ -373,12 +383,21 @@ def solve_symmetric(matvec, diag, nroots=1, x0=None, pick=None,
 class _Deflated:
     """A on the complement of the orthonormal columns of X, with X lifted to
     `lift`: P A P + lift X X^T, P = 1 - X X^T. A batch goes through `block`
-    when the operator has one."""
+    when the operator has one.
+
+    `matmat` is a property, never a bound method stored on the instance: that
+    would make every instance a reference cycle, which keeps the operator it
+    deflates (and what that operator holds) alive until the cycle collector
+    runs instead of until the solve returns."""
 
     def __init__(self, matvec, block, X, lift):
         self.X, self.lift, self._mv, self._block = X, lift, matvec, block
-        if block is not None:
-            self.matmat = self._matmat
+
+    @property
+    def matmat(self):
+        if self._block is None:
+            raise AttributeError('matmat: the operator has no block form')
+        return self._matmat
 
     def _matmat(self, V):
         X = self.X
@@ -446,3 +465,127 @@ def _complete_lowest(matvec, block, diag, e, X, warn, opts):
             f'the lowest ({why}); all reported unconverged.',
             RuntimeWarning, stacklevel=3)
     return e, X, np.zeros(k, bool)
+
+
+def solve_harmonic(matvec, diag, x0, shift, n_wanted, ucc, project=None, log=None):
+    """The n_wanted eigenpairs of a real symmetric matrix-free operator just below `shift`, interior roots of its
+    spectrum: the most negative eigenvalues of (A - shift)^-1, an extremal problem, by harmonic Ritz vectors of the
+    subspace (Morgan, Linear Algebra Appl. 154, 289 (1991); Paige, Parlett, van der Vorst, Numer. Linear Algebra
+    Appl. 2, 115 (1995)), so a spurious interior Ritz value never enters. Eigenvalues are the Rayleigh quotients of
+    those vectors; corrections are Davidson-preconditioned with diag, aimed at shift until a root's Weinstein
+    interval lies below it and at the root's Rayleigh quotient after that.
+
+    matvec: (n,) -> (n,), one vector at a time. x0: the start vectors. ucc: the UCCNumerics section (a root is
+    converged at residual norm satellite_residual_tol and eigenvalue change satellite_eig_tol within
+    satellite_max_cycle iterations; the space holds max(satellite_max_subspace, harmonic_space_per_root * n_wanted)
+    vectors and a restart keeps harmonic_keep_per_root harmonic Ritz vectors per root). project maps a vector into
+    the solved space (an irrep, a spin sector); log gets the largest residual norm now and then.
+    Returns (converged, eigenvalues, vectors, residual norms)."""
+    project = (lambda v: v) if project is None else project
+    diag = np.asarray(diag, dtype=float)
+    max_space = max(ucc.satellite_max_subspace, ucc.harmonic_space_per_root * n_wanted)
+    dim = len(diag)
+    V = np.empty((max_space, dim))
+    W = np.empty((max_space, dim))
+    H = np.zeros((max_space, max_space))     # V A V^T
+    WW = np.zeros((max_space, max_space))    # (A V)(A V)^T
+    m = 0
+
+    def add(vs):
+        nonlocal m
+        for v in vs:
+            v = project(np.asarray(v, dtype=float))
+            n0 = np.linalg.norm(v)
+            for _ in range(2):
+                v -= V[:m].T @ (V[:m] @ v)
+            if n0 == 0.0 or np.linalg.norm(v) < HARMONIC_DAVIDSON_DROP * n0 or m == max_space:
+                continue
+            V[m] = v / np.linalg.norm(v)
+            W[m] = matvec(V[m])
+            H[m, :m + 1] = H[:m + 1, m] = V[:m + 1] @ W[m]
+            WW[m, :m + 1] = WW[:m + 1, m] = W[:m + 1] @ W[m]
+            m += 1
+
+    add(x0)
+    rho_old = np.full(n_wanted, np.inf)
+    conv = np.zeros(n_wanted, dtype=bool)
+    for it in range(ucc.satellite_max_cycle):
+        Hs = 0.5 * (H[:m, :m] + H[:m, :m].T)
+        # (A V - s V)^T (A V - s V) y = nu (V^T (A - s) V) y, nu = theta - s: the most negative 1 / nu first
+        G = WW[:m, :m] - 2.0 * shift * Hs + shift ** 2 * np.eye(m)
+        Yall = scipy.linalg.eigh(Hs - shift * np.eye(m), G)[1]
+        Y = Yall[:, :n_wanted] / np.linalg.norm(Yall[:, :n_wanted], axis=0)
+        k = Y.shape[1]
+        rho = np.einsum('ik,ij,jk->k', Y, Hs, Y)
+        X = Y.T @ V[:m]
+        R = Y.T @ W[:m] - rho[:, None] * X
+        rnorm = np.linalg.norm(R, axis=1)
+        conv = (rnorm < ucc.satellite_residual_tol) & (np.abs(rho - rho_old[:k]) < ucc.satellite_eig_tol)
+        rho_old = rho
+        if log is not None and it % HARMONIC_LOG_EVERY == 0:
+            log(f'  iteration {it}: subspace {m}, {int(conv.sum())}/{k} converged, largest residual {rnorm.max():.2e}, '
+                f'residuals {" ".join(f"{r:.1e}" for r in rnorm)}')
+        if conv.all():
+            break
+        new = []
+        for j in np.flatnonzero(~conv):
+            # aim at the shift until the Weinstein interval [rho - r, rho + r] lies below it, then at rho: aimed at a
+            # Rayleigh quotient far below the shift, a poor start converges to roots near that quotient instead
+            d = diag - (rho[j] if rho[j] + rnorm[j] < shift else shift)
+            d[np.abs(d) < DAVIDSON_DENOMINATOR_FLOOR] = DAVIDSON_DENOMINATOR_FLOOR
+            new.append(R[j] / d)
+        if m + len(new) > max_space:
+            # restart on the harmonic Ritz vectors of the most negative 1 / nu (no new products)
+            Q, _ = np.linalg.qr(Yall[:, :min(m, ucc.harmonic_keep_per_root * n_wanted)])
+            V[:Q.shape[1]], W[:Q.shape[1]] = Q.T @ V[:m], Q.T @ W[:m]
+            H[:Q.shape[1], :Q.shape[1]] = Q.T @ Hs @ Q
+            WW[:Q.shape[1], :Q.shape[1]] = Q.T @ WW[:m, :m] @ Q
+            m = Q.shape[1]
+        add(new)
+    return conv, rho, list(X), rnorm
+
+
+def harmonic_gap_probe(matvec, diag, shift, rho, X, rnorm, ucc, project=None):
+    """Look for an exact eigenvalue that a converged solve_harmonic set (eigenvalues rho, vectors X, residual norms
+    rnorm) left out of the window it covers, [min(rho), shift): one more harmonic root just below shift of the
+    operator deflated by X, started from the ucc.harmonic_gap_probe_seeds diagonal elements nearest below shift, for
+    at most ucc.harmonic_gap_probe_cycles iterations. The deflated operator is symmetric, so it has an eigenvalue
+    within the probe's residual norm of the probe's Rayleigh quotient; when that interval, widened by the largest
+    converged residual norm (the deflation is by approximate eigenvectors), lies inside the window, the converged set
+    missed an eigenvalue there. A probe that finds nothing proves nothing; a dense check of a small block is the
+    certificate. Costs at most harmonic_gap_probe_cycles x seeds products; changes nothing in rho or X.
+    Returns dict(missed, value, residual, converged, products)."""
+    project = (lambda v: v) if project is None else project
+    diag = np.asarray(diag, dtype=float)
+    none = dict(missed=False, value=None, residual=None, converged=False, products=0)
+    if ucc.harmonic_gap_probe_cycles == 0 or len(rho) == 0:
+        return none
+    Q, _ = np.linalg.qr(np.asarray(X, dtype=float).T)
+    products = [0]
+
+    def deflate(v):
+        v = project(np.asarray(v, dtype=float))
+        for _ in range(2):
+            v = v - Q @ (Q.T @ v)
+        return v
+
+    def deflated(v):
+        products[0] += 1
+        return deflate(matvec(deflate(v)))
+
+    below = np.flatnonzero(diag < shift)
+    seeds = []
+    for j in below[np.argsort(shift - diag[below], kind='stable')]:
+        v = deflate(np.eye(1, len(diag), j)[0])
+        if np.linalg.norm(v) > HARMONIC_DAVIDSON_DROP:
+            seeds.append(v)
+        if len(seeds) == ucc.harmonic_gap_probe_seeds:
+            break
+    if not seeds:
+        return none
+    probe = dataclasses.replace(ucc, satellite_max_cycle=ucc.harmonic_gap_probe_cycles)
+    conv, value, _, res = solve_harmonic(deflated, diag, seeds, shift, 1, probe, project=deflate)
+    value, res = float(value[0]), float(res[0])
+    margin = float(np.max(rnorm))
+    missed = bool(value + res + margin < shift and value - res - margin > float(np.min(rho)))
+    return dict(missed=missed, value=value, residual=res, converged=bool(conv[0]), products=products[0])

@@ -88,7 +88,6 @@ def get_indices(op_str):
 
 def build_denom_string(net_c, net_a, target_n, is_mpn=False, external_indices=frozenset()):
     """Constructs the E_corr algebraic string for a single time slice.
-    The on-shell approximation (dropping active indices for n=1) has been removed.
 
     external_indices: indices that are free (bra/ket) labels rather than
     genuinely internal/summed dummies -- an external index has the same

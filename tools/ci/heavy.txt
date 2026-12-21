@@ -6,12 +6,14 @@ script test_correlation_fit_mpi.py  # real MPI: mpirun script; the correlation f
 script test_df_factor_build_mpi.py  # real MPI: mpirun script; the tiled force's DF factors against the fold's, bitwise
 script test_explicit_residues_mpi.py  # real MPI: mpirun script; the explicit residues' pair columns of C_ov against one rank
 script test_node_shared_mpi.py  # real MPI: srun script on two or more nodes; node-shared arrays built more often than MPI has contexts
+script test_rccsdt_node_integrals_mpi.py  # real MPI: mpirun script; the device RCCSDT's integrals once per node, equal to one rank's bitwise
 script test_gw_tiles_mpi.py  # real MPI: srun script on two or more nodes; the GW grid-tile sweeps across nodes
 script test_distributed_isdf_scf_mpi.py  # real MPI: mpirun script
 script test_elpa_casida.py  # real MPI: mpirun script (needs pyelpa; prints SKIPPED without it)
 script test_elpa_eigh_mpi.py  # real MPI: mpirun script (needs pyelpa; prints SKIPPED without it); the shared metric and SCF eigensolves against the serial ones
 script test_exchange_skeleton_mpi.py  # real MPI: mpirun script
 pytest test_fragment_diabatic.py  # about an hour on a cluster node
+pytest test_linear_frames.py  # seven-point force checks on HCN and acetylene, about an hour on a workstation, over the slow tier's per-file limit
 script test_point_charges_mpi.py  # real MPI: mpirun script; the SCF in point charges over the ranks
 pytest test_fragment_diabatic_link_atoms.py  # the elements through a link atom against finite differences, TDA and full
 script test_fragment_diabatic_ranks.py  # real MPI: mpirun script
@@ -30,6 +32,10 @@ pytest test_faddeev_barbieri_neon.py  # Barbieri FTDA/FRPA Ne aug-cc-pVTZ agains
 pytest test_adc4_scale_walls_full.py  # complete setting of the ADC(4) memory-wall checks (dense eigh poles on H2O/STO-3G, g-free pool on H2O/6-31G), about 2 hours on a workstation
 pytest test_photophysics_scheme_b_restart.py  # a scheme-B T1 walk stopped and resumed on formaldehyde/cc-pVDZ in toluene, about 41 minutes on a cluster node
 pytest test_scheme_b_resume_restores_surface.py  # a scheme-B walk resumed in another process restores its surface from the checkpoint record, about 58 minutes on a workstation
+pytest test_scheme_b_saddle_take_up.py  # a scheme-B S1 walk stored without the saddle check is checked on its restored surface, one walk and three checks at one thread
 pytest test_qp_offdiagonal_window_fd.py
+pytest test_qp_offdiagonal_mode_b_fd.py
+pytest test_qp_ks_block_fd.py
+pytest test_qb_triazine_force_fd.py
 pytest test_ip_ucc_water.py  # ~51 min on one workstation: the water oracle at M=2..4, generated M=2..4
 pytest test_lapack_safe_eigh_past_the_boundary.py  # about 30 GB and 11 min on a 128-core node at 32 threads

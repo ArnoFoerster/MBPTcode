@@ -6,6 +6,7 @@ from src.Base.orbital_spaces import get_occ_virt_indices
 from src.Base.numerics.constants import (BSE2_GPU_BLOCK_GB, CASIDA_NORM_TOL,
                                          DEFAULT_BROADENING_ETA)
 from src.Base.numerics.numerics import required_numerics
+from src.Base.utils.device import free_bytes
 from src.Base.pyscf.pyscf_interface import spin_index
 from src.Base.orbital_spaces import occupied_count
 from src.SingleReference.LinearResponse import imaginary_frequency
@@ -938,8 +939,7 @@ def _second_order_kernel_gpu(eps, coeff_df, L, occ, virt, reg, blksize, channel,
     # array in counted as free; the blocks' intermediates, capped by
     # BSE2_GPU_BLOCK_GB, come on top
     need = 2 * 8 * n_pair ** 2 + 8 * naux * (no + nv) ** 2
-    free = cp.cuda.Device().mem_info[0] + cp.get_default_memory_pool().free_bytes()
-    device_memory_check(need, free, 'the pair-sized arrays and the DF factors')
+    device_memory_check(need, free_bytes(cp), 'the pair-sized arrays and the DF factors')
 
     def blocks(per_virtual):
         # slices over the virtuals, blksize wide, capped where per_virtual

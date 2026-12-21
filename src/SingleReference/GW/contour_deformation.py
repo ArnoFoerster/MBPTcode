@@ -68,13 +68,17 @@ comes from the dressed static screening W(0) of the same factors. The factors
 handed in stay dressed, which is what the BSE kernel screens with.
 """
 from collections import OrderedDict
+from dataclasses import dataclass
 
 import numpy as np
 import scipy.linalg
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (CD_NFREQ, CD_NTAU, HARTREE_TO_EV,
-                                         ISDF_TILE_GB, QP_ROOT_MAX_ITER,
+from src.Base.numerics.constants import (BYTES_PER_GB, CD_NFREQ, CD_NTAU, HARTREE_TO_EV,
+                                         ISDF_TILE_GB, PAIR_COLUMN_BLOCK,
+                                         PAIR_TILE_KERNEL, PAIR_TILE_KERNELS,
+                                         PAIR_TILE_MEMBERS, PAIR_TILE_STATES,
+                                         QP_ROOT_MAX_ITER,
                                          QP_ROOT_TOL,
                                          RESIDUE_FREQ_MARGIN, RESIDUE_ON_CONTOUR_TOL,
                                          SOP_FIT_STRIDE)
@@ -86,7 +90,9 @@ from src.Base.pyscf.pyscf_interface import (get_orbital_energies,
                                             require_closed_shell_or_unrestricted,
                                             spin_index)
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
-from src.Base.utils.parallel.mpi_grid import OwnedSlices
+from src.Base.utils.parallel.mpi_grid import OwnedSlices, allgather_rows
+from src.Base.utils.parallel.threads import (blas_single_threaded, budget,
+                                             row_map)
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
 from src.Base.orbital_spaces import particle_hole_window
 from src.SingleReference.GW.qp_solve import (add_reaction_field, channel_anchor,
@@ -99,9 +105,10 @@ from src.SingleReference.GW.real_screening import (ExplicitRealScreening, Laplac
 from src.Base.orbital_spaces import ov_energies
 from src.SingleReference.GW.space_time import separable_factors
 from src.SingleReference.GW.sum_over_poles import (compressible,
-                                                  qp_energy_sop, sop_from_wc)
+                                                  degenerate_state_supports,
+                                                  qp_energy_sop)
 from src.SingleReference.LinearResponse.space_time import (
-    ProjRows, frequency_blocks, laplace_representation_error,
+    ProjRows, frequency_blocks, laplace_representation_error, layout_tile_gb,
     owned_frequency_blocks, shared_with_helpers,
     polarizability_projected_sweep, spin_summed, static_screening_matrix,
     static_screening_matrix_unrestricted, three_index_ov, three_index_slice)
@@ -215,6 +222,12 @@ def screening_solver(eps_mat):
     semidefinite for any real gauge D, bare or dressed, so 1 - chi0 >= 1 and
     Cholesky (half the flops of LU, one triangle read) applies. A matrix it
     refuses is solved by LU, with a warning.
+
+    The returned solve takes `check_finite` (default True, scipy's own scan
+    of the right-hand side and of the factor on every call): a caller that
+    solves many blocks against one factor and knows its columns are finite
+    passes False. The factorization has scanned the matrix once already, so
+    the factor itself is finite.
     """
     try:
         cho = scipy.linalg.cho_factor(eps_mat)
@@ -224,8 +237,10 @@ def screening_solver(eps_mat):
              'symmetric gauge of the imaginary-axis chi0 allows; solved by LU '
              'instead of Cholesky', ScreeningNotPositive)
         lu = scipy.linalg.lu_factor(eps_mat)
-        return lambda b: scipy.linalg.lu_solve(lu, b)
-    return lambda b: scipy.linalg.cho_solve(cho, b)
+        return lambda b, check_finite=True: scipy.linalg.lu_solve(
+            lu, b, check_finite=check_finite)
+    return lambda b, check_finite=True: scipy.linalg.cho_solve(
+        cho, b, check_finite=check_finite)
 
 
 def screening_contraction(Bp, wbp):
@@ -280,41 +295,187 @@ def cd_pair_contraction_multi(proj_tau, cosft_wt, Bps, pairs,
     `cd_screening_contraction_multi`, on the same factorization per
     frequency, and like it zero in the rows of the frequencies not computed.
 
-    At each frequency one [W - I] B_j exists at a time: it serves every pair
-    whose right member is j and is dropped before the next member's.
+    `streamed_pair_contraction`: each right member is solved once a
+    frequency at full width and serves its diagonal pairs by column dots and
+    its off-diagonal ones by GEMM tiles over column blocks
+    (`pair_tile_plan`). Every entry is made by fixed shapes alone, so its bits
+    are the same whichever pairs share the call and on any rank count.
 
-    Bps may be `OwnedSlices`, each slice on its owner alone
-    (`streamed_pair_contraction`); there `team` > 1 has each frequency's
-    owner share it with the team - 1 ranks after it
-    (`space_time.team_frequencies`), which take their part of the slices'
-    solves. Every row of the output is computed on one rank either way."""
+    Bps may be a list (every slice here) or `OwnedSlices`, each slice on its
+    owner alone; there `team` > 1 has each frequency's owner share it with
+    the team - 1 ranks after it (`space_time.team_frequencies`), which take
+    their part of the right members' solves. Every row of the output is
+    computed on one rank either way."""
     nfreq, naux = cosft_wt.shape[0], proj_tau.shape[-1]
     if isinstance(Bps, OwnedSlices):
         if Bps.size > 1 and not isinstance(proj_tau, ProjRows):
             raise ValueError('slices held by their owners stream over the '
                              'ranks with proj(tau) held by rows (ProjRows)')
-        # a held frequency is its factor and the transient of its solve
-        k0, k1 = frequency_blocks(nfreq, naux, tile_gb, live=2)[0]
-        return streamed_pair_contraction(
-            owned_frequency_blocks(proj_tau, cosft_wt, tile_gb, freq_indices,
-                                   team=team),
-            k1 - k0, Bps.size > 1 and freq_indices is not None, Bps, pairs,
-            [np.zeros((nfreq, Bps.shape[1])) for _ in pairs],
-            team=team)
-    eye = np.eye(naux)
-    out = [np.zeros((nfreq, Bps[i].shape[1])) for i, _ in pairs]
-    members = sorted({j for _, j in pairs})
-    for ks, blk in owned_frequency_blocks(proj_tau, cosft_wt, tile_gb,
-                                          freq_indices):
-        for m, k in enumerate(ks):
-            solve = screening_solver(eye - blk[m])
-            for j in members:
-                wtb = solve(Bps[j]) - Bps[j]
-                for (i, jj), wc in zip(pairs, out):
-                    if jj == j:
-                        wc[k] = np.einsum('Pq,Pq->q', Bps[i], wtb)
-                wtb = None
-    return out
+        slices, rounds = Bps, Bps.size > 1 and freq_indices is not None
+    else:
+        slices = OwnedSlices(len(Bps), Bps[0].shape if len(Bps) else (naux, 0))
+        for i, B in enumerate(Bps):
+            slices.put(i, B)
+        rounds = False
+    # a held frequency is its factor and the transient of its solve
+    k0, k1 = frequency_blocks(nfreq, naux, tile_gb, live=2)[0]
+    return streamed_pair_contraction(
+        owned_frequency_blocks(proj_tau, cosft_wt, tile_gb, freq_indices,
+                               team=team),
+        k1 - k0, rounds, slices, pairs,
+        [np.zeros((nfreq, slices.shape[1])) for _ in pairs], team=team)
+
+
+def gram_pair_contraction(proj_tau, cosft_wt, Bps, pairs, numerics=None,
+                          freq_indices=None, blocks=None, progress=None):
+    """`cd_pair_contraction_multi`'s wc_ij of `pairs` by column-block Gram
+    products: with 1 - chi0(i.nu_k) = U^T U (Cholesky),
+
+        wc_ij[k, q] = Y_i[:, q]^T Y_j[:, q] - B_i[:, q]^T B_j[:, q],
+        Y = U^-T B,
+
+    for every member (a state of some pair) at once, a block of columns at a
+    time: one triangular solve of the block's columns of every member (a
+    wide right-hand side), then one GEMM a column over the members of each
+    connected set of pairs. Each slice's columns move once a frequency group
+    (one gather of the block over the ranks), where the streamed kernel
+    fetches every left state again for each round of PAIR_TILE_MEMBERS
+    right members: at many members the stage is that traffic. A factor
+    Cholesky refuses is solved by LU for its frequency, Z = W B - B and
+    wc = B^T Z a column, flagged as `screening_solver` does. The column
+    blocks and frequency groups fit the layout's tile budget
+    (`layout_tile_gb(numerics)`). progress: called
+    as progress(done, total) after each frequency's solve of a column block,
+    total this rank's frequencies times the column blocks.
+
+    Every (pair, frequency) entry is made by one rank from shapes set by the
+    pairs and the budget alone, so the bits do not depend on the rank count;
+    they differ from the streamed kernel's in the last places (another
+    association of the same products).
+
+    Returns (ks, rows): the frequencies this rank owns (freq_indices,
+    sorted; every one where None) and rows (npairs, len(ks), norb), pair
+    n's row of frequency ks[m] at [n, m]: a rank holds its own frequencies
+    alone."""
+    tile_gb = layout_tile_gb(numerics)
+    nfreq, naux = cosft_wt.shape[0], Bps.shape[0] if isinstance(
+        Bps, OwnedSlices) else Bps[0].shape[0]
+    if (blocks is None and isinstance(Bps, OwnedSlices) and Bps.size > 1
+            and not isinstance(proj_tau, ProjRows)):
+        raise ValueError('slices held by their owners gather over the ranks '
+                         'with proj(tau) held by rows (ProjRows)')
+    if not isinstance(Bps, OwnedSlices):
+        held = OwnedSlices(len(Bps), Bps[0].shape if len(Bps) else (naux, 0))
+        for i, B in enumerate(Bps):
+            held.put(i, B)
+        Bps = held
+    rounds = Bps.size > 1 and freq_indices is not None
+    pairs = [(int(i), int(j)) for i, j in pairs]
+    norb = Bps.shape[1]
+    if not pairs:
+        return [], np.zeros((0, 0, norb))
+    own = (list(range(nfreq)) if freq_indices is None
+           else sorted(int(k) for k in np.atleast_1d(freq_indices)))
+    slot = {k: m for m, k in enumerate(own)}
+    rows = np.zeros((len(pairs), len(own), norb))
+    members = sorted({i for ij in pairs for i in ij})
+    at = {j: n for n, j in enumerate(members)}
+    # connected sets of pairs: a Gram over each, not over every member
+    root = list(range(len(members)))
+
+    def find(a):
+        while root[a] != a:
+            root[a] = root[root[a]]
+            a = root[a]
+        return a
+    for i, j in pairs:
+        root[find(at[i])] = find(at[j])
+    sets = {}
+    for n in range(len(members)):
+        sets.setdefault(find(n), []).append(n)
+    sets = [np.array(v) for _, v in sorted(sets.items())]
+    of_set = {int(n): (k, m) for k, v in enumerate(sets)
+              for m, n in enumerate(v)}
+    # a column costs the gathered block of every item, the members' columns,
+    # their solve and both column-major copies
+    per_col = (Bps.n + 3 * len(members)) * naux * 8 / BYTES_PER_GB
+    width = int(max(1, min(norb, tile_gb // max(per_col, 1e-30))))
+    k0, k1 = frequency_blocks(nfreq, naux, tile_gb, live=2)[0]
+    eye = None
+    if blocks is None:
+        blocks = owned_frequency_blocks(proj_tau, cosft_wt, tile_gb,
+                                        freq_indices)
+    steps, done = len(own) * -(-norb // width), 0
+    for group in frequency_groups(blocks, k1 - k0, rounds):
+        factors = []
+        for ks, blk in group:
+            if eye is None and len(ks):
+                eye = np.eye(blk.shape[-1])
+            for m, k in enumerate(ks):
+                factors.append((k, _gram_factor(eye - blk[m])))
+        group = None
+        for q0 in range(0, norb, width):
+            q1 = min(q0 + width, norb)
+            w = q1 - q0
+            block = _gathered_columns(Bps, q0, q1)
+            B = np.ascontiguousarray(
+                block[members].transpose(1, 0, 2)).reshape(naux, -1)
+            block = None
+            Bt = [np.ascontiguousarray(
+                B.reshape(naux, len(members), w)[:, v].transpose(2, 1, 0))
+                for v in sets]
+            for k, (kind, f) in factors:
+                if kind == 'chol':
+                    Y = scipy.linalg.solve_triangular(
+                        f, B, trans='T', check_finite=False)
+                else:
+                    Y = scipy.linalg.lu_solve(f, B, check_finite=False) - B
+                Y = Y.reshape(naux, len(members), w)
+                gram = []
+                for v, bt in zip(sets, Bt):
+                    yt = np.ascontiguousarray(Y[:, v].transpose(2, 1, 0))
+                    if kind == 'chol':
+                        g = (np.matmul(yt, yt.transpose(0, 2, 1))
+                             - np.matmul(bt, bt.transpose(0, 2, 1)))
+                    else:
+                        g = np.matmul(bt, yt.transpose(0, 2, 1))
+                    gram.append(g)
+                    yt = None
+                Y = None
+                m = slot[k]
+                for n, (i, j) in enumerate(pairs):
+                    (si, a), (_, b) = of_set[at[i]], of_set[at[j]]
+                    rows[n, m, q0:q1] = gram[si][:, a, b]
+                gram = None
+                done += 1
+                if progress is not None:
+                    progress(done, steps)
+            B = Bt = None
+    return own, rows
+
+
+def _gram_factor(eps_mat):
+    """('chol', U) with U^T U = eps_mat, or ('lu', LU factors) where
+    Cholesky refuses it, flagged as `screening_solver` does."""
+    try:
+        return 'chol', scipy.linalg.cholesky(eps_mat, lower=False,
+                                             check_finite=False)
+    except np.linalg.LinAlgError:
+        flag('screening_not_positive_definite',
+             '1 - chi0(i.nu) is not positive definite, which no real '
+             'symmetric gauge of the imaginary-axis chi0 allows; solved by LU '
+             'instead of Cholesky', ScreeningNotPositive)
+        return 'lu', scipy.linalg.lu_factor(eps_mat)
+
+
+def _gathered_columns(Bps, q0, q1):
+    """Columns q0..q1 of every item of `Bps` on every rank, (n, naux,
+    q1 - q0): each owner's bits, verbatim, in one gather over the ranks."""
+    naux, w = Bps.shape[0], q1 - q0
+    out = np.empty((Bps.n, naux, w))
+    for i in Bps.mine():
+        out[i] = Bps.held[i][:, q0:q1]
+    return allgather_rows(out, Bps.comm)
 
 
 def frequency_groups(blocks, cap, rounds):
@@ -335,31 +496,142 @@ def frequency_groups(blocks, cap, rounds):
         yield group
 
 
-def streamed_pair_contraction(blocks, cap, rounds, Bps, pairs, out, team=1):
-    """`cd_pair_contraction_multi` on `OwnedSlices`, into out, the same
-    numbers to the bit: a rank factorizes a group of at most `cap` of its
-    frequencies (`frequency_groups` over `blocks`), then the slices pass by
-    one at a time (`OwnedSlices.fetch`) and each takes its triangular solves
-    at the group's frequencies. A rank holds its own slices, the passing
-    batch of slices with their pair partners, and the group's factors; no
+def column_blocks(norb, width=PAIR_COLUMN_BLOCK):
+    """[(q0, q1)] of the orbital axis in fixed blocks of `width` (the last
+    shorter): set by norb alone."""
+    return [(q0, min(q0 + width, norb)) for q0 in range(0, norb, width)]
+
+
+@dataclass
+class PairTilePlan:
+    """Who makes which entry of `streamed_pair_contraction`, from the pairs
+    and the team alone (the same on every rank).
+
+    diagonal: {j: [n]} the positions n of the pairs (j, j); tiles:
+    {(a, c): [(n, i, j)]} the off-diagonal pairs (i, j) by tile, left chunk
+    a = i // rows, right chunk c = j // cols; left: {a: [i]} the states of
+    each left chunk some off-diagonal pair reads; members: the right members
+    (j of every pair). A right chunk with a tile is solved by colour
+    c % team, its members together; a member of no tiled chunk alone, by
+    colour j % team."""
+
+    rows: int
+    cols: int
+    team: int
+    diagonal: dict
+    tiles: dict
+    left: dict
+    members: list
+
+    def tiled(self, c):
+        return any(cc == c for _, cc in self.tiles)
+
+    def lefts(self, c):
+        """The left chunks of right chunk c's tiles."""
+        return sorted(a for a, cc in self.tiles if cc == c)
+
+    def queues(self):
+        """(alone, chunks): per colour, the members solved one at a time and
+        the tiled right chunks [(c, [j])], each in order."""
+        alone = [[] for _ in range(self.team)]
+        chunks = [[] for _ in range(self.team)]
+        for j in self.members:
+            c = j // self.cols
+            if not self.tiled(c):
+                alone[j % self.team].append(j)
+            elif chunks[c % self.team] and chunks[c % self.team][-1][0] == c:
+                chunks[c % self.team][-1][1].append(j)
+            else:
+                chunks[c % self.team].append((c, [j]))
+        return alone, chunks
+
+
+def pair_tile_plan(pairs, team=1, rows=PAIR_TILE_STATES,
+                   cols=PAIR_TILE_MEMBERS):
+    """The `PairTilePlan` of `pairs` [(i, j)] for a team of `team`."""
+    diagonal, tiles = {}, {}
+    for n, (i, j) in enumerate(pairs):
+        i, j = int(i), int(j)
+        if i == j:
+            diagonal.setdefault(j, []).append(n)
+        else:
+            tiles.setdefault((i // rows, j // cols), []).append((n, i, j))
+    left = {}
+    for i in sorted({i for t in tiles.values() for _, i, _ in t}):
+        left.setdefault(i // rows, []).append(i)
+    members = sorted({int(j) for _, j in pairs})
+    return PairTilePlan(rows, cols, team, diagonal, tiles, left, members)
+
+
+def tile_products(tiles, kernel=PAIR_TILE_KERNEL):
+    """[out] of the tiles [(left, right)]: out[c] = left[:, c, :]^T
+    right[:, c, :] for every column c, left (naux, w, rows), right (naux, w,
+    cols), out (w, rows, cols). One GEMM a column, each of the same shape,
+    so an entry's bits are set by the shapes and its position, never by the
+    other rows or columns or by how the columns are dealt.
+    'one_thread': every tile's columns dealt over the process's threads
+    (`row_map`) with BLAS at one thread, the limit taken once for the list
+    (its entry costs a pool scan); 'threaded': one after another on the
+    BLAS pool."""
+    if kernel not in PAIR_TILE_KERNELS:
+        raise ValueError(f'tile kernel {kernel!r}: one of {PAIR_TILE_KERNELS}')
+    outs = [np.empty((left.shape[1], left.shape[2], right.shape[2]))
+            for left, right in tiles]
+    w = [left.shape[1] for left, _ in tiles]
+    starts = np.concatenate([[0], np.cumsum(w)]).astype(int)
+
+    def columns(x0, x1):
+        t = int(np.searchsorted(starts, x0, side='right')) - 1
+        for x in range(x0, x1):
+            while x >= starts[t + 1]:
+                t += 1
+            left, right = tiles[t]
+            c = x - starts[t]
+            np.matmul(left[:, c, :].T, right[:, c, :], out=outs[t][c])
+
+    total = int(starts[-1])
+    if not total:
+        return outs
+    if kernel == 'threaded':
+        columns(0, total)
+        return outs
+    with blas_single_threaded():
+        row_map(columns, total, budget())
+    return outs
+
+
+def streamed_pair_contraction(blocks, cap, rounds, Bps, pairs, out, team=1,
+                              kernel=PAIR_TILE_KERNEL):
+    """`cd_pair_contraction_multi` on `OwnedSlices`, into out: a rank
+    factorizes a group of at most `cap` of its frequencies
+    (`frequency_groups` over `blocks`); then at each frequency of the group
+
+        Z_j = [W - I] B_j                    (one full-width solve a member)
+        wc_jj[k] = column dots of B_j and Z_j
+        wc_ij[k, block] = B_i[:, block]^T Z_j[:, block] a column, by tiles
+
+    The members pass in rounds: first those of no tiled chunk, one a colour
+    (`OwnedSlices.fetch_batch`), each solved alone; then the tiled right
+    chunks of PAIR_TILE_MEMBERS states, one a colour, whose members are
+    solved together and held while the left states pass by, a tile of
+    PAIR_TILE_STATES states and PAIR_COLUMN_BLOCK columns at a time
+    (`OwnedSlices.fetch_columns`, the same on every rank). A rank holds the
+    group's factors, its round's members and their Z, and one left tile; no
     slice list is whole on any rank. Over ranks the blocks are `ProjRows`',
     which every rank walks in step, so the fetches are collective.
 
-    team > 1: a frequency's owner shares its chi0 with the team - 1 ranks
-    after it (`shared_with_helpers`), each of which factorizes it too, and the
-    slices pass in batches of `team` consecutive members: the m-th slice of
-    a batch is the m-th member's and goes to the m-th members alone
-    (`OwnedSlices.fetch_batch`), fetched with the rest of its batch so that
-    the members solve at the same time; a pair partner still reaches every
-    rank. Every (pair, frequency) entry is still computed by one rank, the
-    same solve on the same bits."""
-    members = sorted({j for _, j in pairs})
+    A solve is of a whole slice, the shape of the slice alone, and the tile
+    GEMMs are cut by the states' positions and the constants, so every
+    entry's bits are the same whichever pairs share the call and on any rank
+    count. team > 1: a frequency's owner shares its chi0 with the team - 1
+    ranks after it (`shared_with_helpers`), each of which factorizes it too;
+    each (pair, frequency) entry is computed by one rank."""
     comm = Bps.comm if isinstance(Bps, OwnedSlices) else None
     rank = 0 if comm is None else comm.Get_rank()
     member = rank % team
-    partners = {j: sorted({i for i, jj in pairs if jj == j and i != j})
-                for j in members}
-    batches = [members[b:b + team] for b in range(0, len(members), team)]
+    plan = pair_tile_plan(pairs, team)
+    alone, chunks = plan.queues()
+    naux, norb = Bps.shape[0], Bps.shape[1]
     eye = None
     for group in frequency_groups(blocks, cap, rounds):
         solves = []
@@ -370,24 +642,86 @@ def streamed_pair_contraction(blocks, cap, rounds, Bps, pairs, out, team=1):
             solves += [(k, screening_solver(eye - blk[m]))
                        for m, k in enumerate(ks)]
             group[g] = blk = None
-        for batch in batches:
-            slices = Bps.fetch_batch(batch, team)
-            fetched = [(j, Bj, {i: Bps.fetch(i) for i in partners[j]})
-                       for j, Bj in zip(batch, slices)]
-            slices = None
-            for m, (j, Bj, Bi) in enumerate(fetched):
-                if m != member:
+        for t in range(max((len(q) for q in alone), default=0)):
+            items = [q[t] if t < len(q) else None for q in alone]
+            Bj = Bps.fetch_batch(items, team)[member] if team > 1 else \
+                Bps.fetch(items[0])
+            if items[member] is not None:
+                _solve_members(solves, {items[member]: Bj}, plan, out)
+            Bj = None
+        for t in range(max((len(q) for q in chunks), default=0)):
+            mine = chunks[member][t] if t < len(chunks[member]) else None
+            held = {}
+            for s in range(plan.cols):
+                items = [q[t][1][s] if t < len(q) and s < len(q[t][1])
+                         else None for q in chunks]
+                if all(i is None for i in items):
                     continue
-                Bi[j] = Bj
-                for k, solve in solves:
-                    wtb = solve(Bj) - Bj
-                    for (i, jj), wc in zip(pairs, out):
-                        if jj == j:
-                            wc[k] = np.einsum('Pq,Pq->q', Bi[i], wtb)
-                    wtb = None
-            fetched = Bj = Bi = None
+                got = (Bps.fetch_batch(items, team)[member] if team > 1
+                       else Bps.fetch(items[0]))
+                if items[member] is not None:
+                    held[items[member]] = got
+                got = None
+            Z = _solve_members(solves, held, plan, out)
+            held = None
+            lefts = sorted({a for q in chunks if t < len(q)
+                            for a in plan.lefts(q[t][0])})
+            _tiles_of_round(Bps, plan, out, Z, mine, lefts, solves, naux,
+                            norb, kernel)
+            Z = None
         solves = None
     return out
+
+
+def _solve_members(solves, held, plan, out):
+    """{k: {j: Z_j}} at each frequency of `solves` for the members held
+    ({j: B_j}), Z_j = [W - I] B_j by one full-width solve, and their diagonal
+    pairs by column dots into out. The slices are finite (the fit made them)
+    and the factor was scanned when it was made, so scipy's scan is skipped
+    (`screening_solver`). A member of no tile keeps no Z."""
+    Z = {}
+    for k, solve in solves:
+        for j, Bj in held.items():
+            z = solve(Bj, check_finite=False) - Bj
+            for n in plan.diagonal.get(j, ()):
+                out[n][k] = np.einsum('Pq,Pq->q', Bj, z)
+            if plan.tiled(j // plan.cols):
+                Z.setdefault(k, {})[j] = z
+            z = None
+    return Z
+
+
+def _tiles_of_round(Bps, plan, out, Z, mine, lefts, solves, naux, norb,
+                    kernel):
+    """The tiles of this rank's right chunk `mine` ((c, [j]) or None) of a
+    round: every left chunk in `lefts` (every rank the same) passes by a
+    column block at a time (collective fetches), and the chunk's tiles with
+    it are made at each frequency by `tile_products`."""
+    c = None if mine is None else mine[0]
+    want = set() if c is None else set(plan.lefts(c))
+    for q0, q1 in column_blocks(norb):
+        w = q1 - q0
+        right = {}
+        if c is not None:
+            for k, _ in solves:
+                r = np.zeros((naux, w, plan.cols))
+                for j, z in Z.get(k, {}).items():
+                    r[:, :, j - c * plan.cols] = z[:, q0:q1]
+                right[k] = r
+        for a in lefts:
+            left = np.zeros((naux, w, plan.rows))
+            for i in plan.left[a]:
+                left[:, :, i - a * plan.rows] = Bps.fetch_columns(i, q0, q1)
+            if a not in want:
+                continue
+            ks = [k for k, _ in solves]
+            for k, prod in zip(ks, tile_products(
+                    [(left, right[k]) for k in ks], kernel)):
+                for n, i, j in plan.tiles[(a, c)]:
+                    out[n][k, q0:q1] = prod[:, i - a * plan.rows,
+                                            j - c * plan.cols]
+            left = None
+        right = None
 
 
 def residue_route_auto(grid, eps, nocc, start, tol, margin=RESIDUE_FREQ_MARGIN):
@@ -662,14 +996,16 @@ def _contour_roots(continuation, states, starts, admission, Bps, wcs, eps,
     roots = np.zeros(len(states))
     pole_strengths = np.zeros(len(states))
     records = []
+    supports = ({} if continuation != 'sop' else
+                degenerate_state_supports(states, wcs, nu, eps, nocc,
+                                          n_poles=n_poles, stride=sop_stride,
+                                          pair_energies=pair_energies))
     for i, p in enumerate(states):
         p, start = int(p), float(starts[i])
         xc_p = static_term(xc_correction, i)
         error = None
         route = 'sop' if continuation == 'sop' else 'contour'
-        pole_model = (sop_from_wc(wcs[i], nu, eps, nocc, n_poles=n_poles,
-                                  stride=sop_stride,
-                                  pair_energies=pair_energies)
+        pole_model = ((supports[i], supports[i].amplitudes(wcs[i], nu))
                       if route == 'sop' else None)
         try:
             w_star, z, residues = contour_state_root(

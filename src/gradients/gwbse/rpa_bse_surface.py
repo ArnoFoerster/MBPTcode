@@ -39,12 +39,16 @@ cut from the replicated fit or built by the row fit (`fit='rows'`).
 """
 import numpy as np
 
+from src.Base.curve_layout import fit_is_held
 from src.Base.numerics.numerics import (Numerics, require_same_numerics,
                                         required_numerics)
 from src.Base.declaration import ChargedExcitation, SurfacePhysics
 from src.environments.environment import dresses_interaction, environment_label
+from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.excited_state import (ExcitedStateChain, HandedOverPoint,
                                                replayed_first_point)
+from src.gradients.rpa.df_factorization import DFFactorization
+from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.gradients.rpa.factor_chain import FrozenFactorization
 from src.gradients.rpa.exchange_double_counting import reference_skeleton_refusal
 from src.gradients.rpa.ground_state import RPAGroundStateChain
@@ -52,6 +56,16 @@ from src.gradients.state_identity import orbital_fingerprint, track_orbital
 from src.gradients.surface import (PotentialEnergySurface, composed_force,
                                    driven_chain, protocol_member)
 from src.gradients.surface_identity import composed_identity
+
+
+def half_classes(factorization):
+    """(ground-state chain, excited-state chain) of a composed surface on
+    `factorization`: the density-fitted pair on a `DFFactorization`, else
+    the separable one. The factorization is the realization switch; the
+    surface is one class on both."""
+    if isinstance(factorization, DFFactorization):
+        return DFRPAGroundStateChain, DFExcitedStateChain
+    return RPAGroundStateChain, ExcitedStateChain
 
 
 def _halves(mol, scf_factory, mf, environment, numerics, ground,
@@ -82,7 +96,7 @@ def _halves(mol, scf_factory, mf, environment, numerics, ground,
     # the ground half reads the same object: its factorization settings, its
     # tile cap and fold, and the quadrature derived from the excited half's
     # where it ran on its own defaults before
-    ground = ground or RPAGroundStateChain(
+    ground = ground or half_classes(factorization)[0](
         mol, scf_factory, numerics=numerics, mf=mf, environment=environment,
         factorization=factorization)
     return numerics, factorization, ground
@@ -296,25 +310,35 @@ class ComposedSurface:
         """The surface `to_record` wrote: the ground half read back on one SCF
         at its reference geometry, the excited half on that mean field and on
         the SAME factorization, as `_halves` builds them."""
-        ground = RPAGroundStateChain.from_record(
+        held = record['ground']['factorization']
+        factorization = (DFFactorization.from_record(held)
+                         if held.get('kind') == 'density_fitted' else None)
+        ground_cls, excited_cls = half_classes(factorization)
+        ground = ground_cls.from_record(
             record['ground'], mol, scf_factory, environment=environment,
-            mf=mf)
-        excited = ExcitedStateChain.from_record(
+            mf=mf, factorization=factorization)
+        excited = excited_cls.from_record(
             record['excited'], mol, scf_factory, environment=environment,
             mf=ground.mf0, factorization=ground.factorization)
         return cls(ground.mol0, scf_factory, factorization=ground.factorization,
                    ground=ground, excited=excited, **record['carried'])
 
-    def refreeze(self, mol, mf=None):
+    def refreeze(self, mol, mf=None, qp_floor=None):
         """Both halves rebuilt at `mol` on ONE NEW factorization.
 
         mf: the mean field at `mol` the ground half stands on, where the
-        caller holds one; else the ground half converges it.
+        caller holds one; else the ground half converges it. qp_floor: states
+        the excited half's new explicit set must hold (`FactorChain.
+        refreeze`), as a walk's next stage rebuilds the surface grow-only.
 
         A factorization is frozen AT a geometry, so refreezing must build a new
         one -- carrying the old object forward would keep the old geometry's
         radii, points and frames, which is the discontinuity refreeze exists to
-        remove. But both halves must get the SAME new one, or the surface
+        remove. From a refreeze loop's pass 2 it is held instead
+        (`FrozenFactorization.held_at`, `Base.curve_layout`): its pivots are
+        a discrete choice, which re-taken a few thousandths of a Bohr away
+        moves the energy by the selection alone. But both halves must get the
+        SAME one, or the surface
         silently reverts to two factorizations after the first refreeze and the
         sharing quietly stops holding for the rest of the optimization.
 
@@ -327,11 +351,13 @@ class ComposedSurface:
         over on the mean field the walk evaluated at `mol`, which the ground
         half holds. Each half refreezes through `FactorChain.refreeze`.
         """
-        fac = self.ground.factorization.rebuilt_at(mol)
+        # from a refreeze loop's pass 2 the fit is held (`Base.curve_layout`)
+        fac = (self.ground.factorization.held_at(mol) if fit_is_held()
+               else self.ground.factorization.rebuilt_at(mol))
         walked = self.ground.mean_field(mol)[1]
         ground = self.ground.refreeze(mol, factorization=fac, mf=mf)
         excited = self.excited.refreeze(mol, factorization=fac, mf=ground.mf0,
-                                        walked=walked)
+                                        walked=walked, qp_floor=qp_floor)
         return type(self)(mol, self._scf, factorization=fac, ground=ground,
                           excited=excited, **self.carried_at(mol))
 
@@ -597,12 +623,14 @@ class MeanFieldQPSurface(_FollowsOrbital, PotentialEnergySurface):
         ground = (self.excited.mean_field_gradient(mf), mf.e_tot, {})
         return composed_force(ground, **self._solved_level(mol, mf))
 
-    def refreeze(self, mol, mf=None):
+    def refreeze(self, mol, mf=None, qp_floor=None):
         """The same surface with the chain's frozen conventions rebuilt at
-        `mol`, on `mf` where given."""
+        `mol`, on `mf` where given, the explicit set grow-only from
+        `qp_floor` (`FactorChain.refreeze`)."""
         return type(self)(mol, self._scf,
                           state=self.offset_at(*self.mean_field(mol, mf)),
-                          excited=self.excited.refreeze(mol, mf=mf),
+                          excited=self.excited.refreeze(mol, mf=mf,
+                                                        qp_floor=qp_floor),
                           equilibrium=self.equilibrium, track=self.track)
 
     def identity(self):
@@ -693,7 +721,7 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
                         f'{name}={asked!r} beside an excited half on '
                         f'{getattr(excited, name)!r}: the surface\'s {name} '
                         f'is its excited half\'s')
-        self.excited = excited or ExcitedStateChain(
+        self.excited = excited or half_classes(factorization)[1](
             mol, scf_factory, state=0 if state is None else state,
             spin='singlet' if spin is None else spin, bse_tda=bse_tda,
             mf=self.ground.mf0, environment=environment, numerics=numerics,

@@ -12,8 +12,8 @@ leaving the solved roots -- raise `StepFailed`, and only those are caught.
 
 The negative control on a real chain: formaldehyde S1, HF/cc-pVDZ, whose
 quasiparticle solve is made to raise NotImplementedError at the first trial
-step. On the code before the fix the Cartesian walk returns 'trust radius
-collapsed' instead of raising.
+step. The Cartesian walk raises it; it does not return 'trust radius
+collapsed'.
 """
 import numpy as np
 import pytest

@@ -130,7 +130,7 @@ from src.photophysics.declaration import (ENGINES, GROUND_DEFAULT, GROUNDS,
                                           SCF_FINISH, T1_STARTS,
                                           SCF_ROUTES,
                                           Declaration,
-                                          ExternalHessian, FarStart, Policies,
+                                          ExternalHessian, FarStart, RestartRecord, Policies,
                                           System, TadfModel, TdaMinimum,
                                           UiscModel)
 from src.photophysics.recipes import (REALIZATIONS, RECIPES, WALK_DEFAULT,
@@ -140,6 +140,7 @@ from src.photophysics.stages import run_tadf, stages_of
 from src.photophysics.rates import MANIFOLD_GAP_RULES
 from src.photophysics.records import log
 from src.photophysics.store import Store
+from src.gradients.gwbse.state_model import parse_transition
 
 #: The --span word for the full basis; any other value is a declared cut.
 SPAN_FULL = 'full'
@@ -238,6 +239,17 @@ def add_policies(ap):
     far.add_argument('--far-start', metavar='XYZ',
                      help='start the S1 walk at this geometry, on a chain '
                           'built there')
+    ap.add_argument('--restart-from', metavar='PROGRESS_JSON[@HASH]',
+                    default=None,
+                    help="restart one walk from another store's "
+                         "'<stage>_progress.json' (s0, s1 or t1, read off the "
+                         'name): its last accepted geometry and optimizer '
+                         'Hessian, not nudged, on a surface built there; '
+                         "this store's own progress of that walk wins. With "
+                         "'@HASH' (a geometry hash prefix, at least 12 "
+                         "characters): the recorded step of that walk "
+                         "('<stage>_trajectory') whose geometry it names, on "
+                         'the guess Hessian unless it is the last step')
     far.add_argument('--no-far-start', action='store_true',
                      help='the S1 walk starts at R0')
     pol.add_argument('--tda-t1-minimum', metavar='XYZ', default=None,
@@ -287,6 +299,11 @@ def add_policies(ap):
                     help="the vertical stage also computes R0's derivatives "
                          '(spin-orbit derivatives, derivative couplings), '
                          'which no rate reads; for diagnostics')
+    ap.add_argument('--point-states', default=None, metavar='S0,S1,T1',
+                    help='the states the point stage evaluates (--stages '
+                         'point: energy-only scheme-B equilibrium loops at '
+                         "R0, the input geometry under --r0 input); "
+                         'omitted is all three')
     ap.add_argument('--hold-point-group', action='store_true',
                     help='hold every excited walk in the point group of its '
                          'start: symmetric nudge and force, so the state '
@@ -309,6 +326,14 @@ def add_physics(ap):
     ap.add_argument('--tda', action='store_true',
                     help='the Tamm-Dancoff kernel (default full BSE)')
     ap.add_argument('--singlet', type=int, default=1)
+    ap.add_argument('--singlet-transition', action='append', default=None,
+                    help="the scheme-B singlet chosen by its character: the root "
+                         "whose amplitudes overlap HOMO-k -> LUMO+l most at its "
+                         "first evaluation, written 'H-k:L+l' (optionally '*w'; "
+                         'repeat or join with commas for a weighted sum, e.g. '
+                         "'H:L,H-1:L' for a charge-transfer state over a "
+                         'near-degenerate donor pair); refused below '
+                         'ROOT_FOLLOW_WEIGHT_MIN; replaces --singlet')
     ap.add_argument('--triplet', type=int, default=1)
     ap.add_argument('--n-states', type=int, default=TADF_N_STATES)
     ap.add_argument('--ground', default=GROUND_DEFAULT, choices=GROUNDS,
@@ -347,7 +372,10 @@ def add_numerics(ap):
                           'chi0 on the separable chain\'s imaginary-time '
                           'grid, which exists to benchmark ISDF against '
                           'density fitting. The walk recipe sets --scf from '
-                          'it; a density-fitted realization is gas-phase')
+                          'it: isdf under isdf, which also stands on a '
+                          'density-fitted mean field where --scf df is given '
+                          '(the factors stay ISDF); df under a density-fitted '
+                          'realization, which is gas-phase')
     num.add_argument('--scf-grid', default=None,
                      help='the ISDF-K mean field\'s grid level; required '
                           'with --scf isdf (no ISDF grid is a default)')
@@ -360,9 +388,27 @@ def add_numerics(ap):
                           'tabulated fit')
     num.add_argument('--scf-pivot-points', type=int, default=None,
                      help='the ISDF-K mean field\'s AO-product points pivoted '
-                          'from the --scf-grid level\'s parent (alone, it '
-                          'means --scf-isdf-test-set ao_products); omitted, '
-                          'the tabulated fit')
+                          'from the --scf-grid level\'s parent. Given alone, '
+                          'it SWITCHES the mean field from its default, the '
+                          '--scf-grid level\'s tabulated Duchemin-Blase '
+                          'grid, to the pivoted ao_products fit (it means '
+                          '--scf-isdf-test-set ao_products), which converges '
+                          'to other energies; the header and the records '
+                          'name the fit that ran. Omitted, the tabulated '
+                          'fit')
+    num.add_argument('--scf-pivot-points-per-atom', type=int, default=None,
+                     help='the per-atom count of the ISDF-K mean field\'s '
+                          'default pivot count, in place of '
+                          'ISDF_PIVOT_POINTS_PER_ATOM (400); 200 halves '
+                          'the points (pivot-tie noise of a few meV), with '
+                          'the same fraction term, level floors and growth. '
+                          'Given alone it SWITCHES the mean field from its '
+                          'default, the --scf-grid level\'s tabulated '
+                          'Duchemin-Blase grid, to the pivoted ao_products '
+                          'fit (it means --scf-isdf-test-set ao_products), '
+                          'which converges to other energies; the header '
+                          'and the records name the fit that ran. Refused '
+                          'beside --scf-pivot-points and --scf df')
     num.add_argument('--hessian-grid', default=None,
                      help='the numerical Hessian\'s grid level; required '
                           'with --hessian numerical (no ISDF grid is a '
@@ -409,12 +455,13 @@ def add_numerics(ap):
                      help='the broadening of those elements; omitted is '
                           'QP_OFFDIAGONAL_ETA (0.1 eV)')
     num.add_argument('--outside-scissor', default=TADF_OUTSIDE_SCISSOR)
-    num.add_argument('--qp-curve-core', type=float, default=None,
+    num.add_argument('--qp-curve-core', type=curve_core_arg, default=None,
                      metavar='HA',
                      help='with --outside-scissor curve, an orbital below this '
                           'energy (Ha) is a core level and no knot of the '
-                          'outside curve; omitted keeps every probe (the walk '
-                          'recipe sets OUTSIDE_CURVE_CORE_HA, -2 Ha)')
+                          'outside curve; omitted is OUTSIDE_CURVE_CORE_HA '
+                          "(-2 Ha) with the curve; 'none' keeps every probe "
+                          'a knot')
     num.add_argument('--qp-beyond-reach', default=None,
                      choices=QP_BEYOND_REACH_MODES,
                      help='where a member of the quasiparticle set the pole '
@@ -506,6 +553,27 @@ def add_factor_options(ap, required=True):
                          'where its factors miss an orbital density; omitted '
                          'is ao_product_fit.pivot_count, grown where they '
                          'miss one')
+    ap.add_argument('--pivot-points-per-atom', type=int, default=None,
+                    help='the per-atom count of the factors\' default pivot '
+                         'count, in place of ISDF_PIVOT_POINTS_PER_ATOM '
+                         '(400); 200 halves the points (a cheaper fit, '
+                         'pivot-tie noise of a few meV), with the same '
+                         'fraction term, level floors and growth; refused '
+                         'beside '
+                         '--pivot-points and --isdf-test-set duchemin_blase')
+    ap.add_argument('--pivot-threshold', type=float, default=None,
+                    help='choose the number of the factors\' pivoted points '
+                         'by a threshold in place of a count: the pivoted '
+                         'Cholesky stops where the largest residual diagonal '
+                         'falls below this fraction (in (0, 1)) of the '
+                         'largest diagonal of the AO-product Gram matrix. A '
+                         'walk decides the count at its reference geometry '
+                         'and at each refreeze and keeps it between; the '
+                         'orbital check and the growth of the count apply as '
+                         'with a count, the named levels\' floors do not. '
+                         'Refused beside --pivot-points, '
+                         '--pivot-points-per-atom and --isdf-test-set '
+                         'duchemin_blase'),
 
 
 def add_xc_grid_option(ap):
@@ -548,6 +616,20 @@ def add_loop_options(ap):
                          'error is LOOP_FORCE_FRACTION of the walk\'s '
                          'gradient (the first gradient of each surface and '
                          'the converged one at the tolerances above)')
+    ap.add_argument('--loop-density', default=None,
+                    choices=('relaxed', 'unrelaxed'),
+                    help='the density an excited state\'s solvation loop builds '
+                         'its charges on: relaxed dOmega/dh (the default) or the '
+                         'unrelaxed amplitude density, for energy-only stages '
+                         '(vert) alone; a walk\'s or force\'s loop refuses it')
+    ap.add_argument('--loop-qp-branch', default=None,
+                    choices=('refit', 'carried'),
+                    help='the quasiparticle roots of a chain an excited '
+                         'state\'s solvation loop rebuilds at the same nuclei: '
+                         'picked again by the largest pole strength (refit, '
+                         'the default) or following the roots the chain '
+                         'before kept (carried), for energy-only stages (vert) '
+                         'alone; a walk\'s or force\'s loop refuses it')
     ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
                     help='a vertical\'s equilibrium loop in a solvent from '
                          'S0\'s charges and the other spin\'s equilibrium '
@@ -646,8 +728,8 @@ def loop_numerics_of(args):
     --loop-starts single), else nothing:
     another scheme runs no loop, and a tolerance given to it is refused."""
     given = [o for o in ('loop_tol_q', 'loop_tol_energy', 'loop_tolerance',
-                         'loop_starts')
-             if getattr(args, o) is not None]
+                         'loop_starts', 'loop_density', 'loop_qp_branch')
+             if getattr(args, o, None) is not None]
     if args.solvent_scheme not in SCHEME_B:
         if given:
             raise SystemExit(', '.join('--' + o.replace('_', '-')
@@ -663,7 +745,9 @@ def loop_numerics_of(args):
         'loop_force_fraction': (LOOP_FORCE_FRACTION
                                 if args.loop_tolerance == 'gradient-tied'
                                 else None),
-        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single'}}
+        'loop_multi_start': getattr(args, 'loop_starts', None) != 'single',
+        'loop_density': getattr(args, 'loop_density', None) or 'relaxed',
+        'loop_qp_branch': getattr(args, 'loop_qp_branch', None) or 'refit'}}
 
 
 def scf_conv_tol_of(args):
@@ -690,12 +774,25 @@ def scf_fit_of(args):
     """The ISDF-K mean field's own fit, --scf-isdf-test-set and
     --scf-pivot-points, refused beside --scf df; empty where neither is
     given (the --scf-grid level's tabulated fit)."""
-    fit = {k: v for k, v in (('test_set', args.scf_isdf_test_set),
-                             ('pivot_points', args.scf_pivot_points))
-           if v is not None}
+    fit = {k: v for k, v in (
+        ('test_set', args.scf_isdf_test_set),
+        ('pivot_points', args.scf_pivot_points),
+        ('pivot_points_per_atom', args.scf_pivot_points_per_atom))
+        if v is not None}
     if fit and args.scf != 'isdf':
-        raise SystemExit('--scf-isdf-test-set and --scf-pivot-points are the '
-                         'ISDF-K mean field\'s fit; --scf df has none')
+        raise SystemExit('--scf-isdf-test-set, --scf-pivot-points and '
+                         '--scf-pivot-points-per-atom are the ISDF-K mean '
+                         'field\'s fit; --scf df has none')
+    if args.scf_pivot_points is not None \
+            and args.scf_pivot_points_per_atom is not None:
+        raise SystemExit('--scf-pivot-points is a total count and '
+                         '--scf-pivot-points-per-atom the per-atom count of '
+                         'the default rule: give one or the other')
+    if args.scf_isdf_test_set == 'duchemin_blase' \
+            and args.scf_pivot_points_per_atom is not None:
+        raise SystemExit('--scf-pivot-points-per-atom counts the points of '
+                         'the AO-product fit, not --scf-isdf-test-set '
+                         'duchemin_blase')
     return fit
 
 
@@ -713,7 +810,10 @@ def separable_numerics_of(args):
     given = [opt for opt, value in (
         ('--grid-accuracy', args.grid_accuracy),
         ('--isdf-test-set', args.isdf_test_set),
-        ('--pivot-points', args.pivot_points)) if value is not None]
+        ('--pivot-points', args.pivot_points),
+        ('--pivot-points-per-atom', args.pivot_points_per_atom),
+        ('--pivot-threshold', args.pivot_threshold))
+        if value is not None]
     if given:
         log(f'note: {", ".join(given)} ignored: realization '
             f'{args.realization!r} reads the density-fitted factor, no ISDF '
@@ -733,12 +833,47 @@ def isdf_numerics_of(args):
             raise SystemExit('--pivot-points pivots the points of the '
                              'AO-product fit, not --isdf-test-set '
                              'duchemin_blase')
+        if args.pivot_points_per_atom is not None:
+            raise SystemExit('--pivot-points-per-atom counts the points of '
+                             'the AO-product fit, not --isdf-test-set '
+                             'duchemin_blase')
+        if args.pivot_threshold is not None:
+            raise SystemExit('--pivot-threshold selects the points of the '
+                             'AO-product fit, not --isdf-test-set '
+                             'duchemin_blase')
         return dict(isdf, test_set='duchemin_blase')
     if args.isdf_test_set is not None:
         isdf['test_set'] = args.isdf_test_set
     if args.pivot_points is not None:
         isdf['pivot_points'] = args.pivot_points
+    if args.pivot_points_per_atom is not None:
+        if args.pivot_points is not None:
+            raise SystemExit('--pivot-points is a total count and '
+                             '--pivot-points-per-atom the per-atom count of '
+                             'the default rule: give one or the other')
+        isdf['pivot_points_per_atom'] = args.pivot_points_per_atom
+    if args.pivot_threshold is not None:
+        if args.pivot_points is not None or args.pivot_points_per_atom is not None:
+            raise SystemExit('--pivot-threshold chooses the count; '
+                             '--pivot-points and --pivot-points-per-atom '
+                             'give it: give one of the three')
+        isdf['pivot_threshold'] = args.pivot_threshold
     return isdf
+
+
+def curve_core_arg(text):
+    """--qp-curve-core's value: an orbital energy (Ha) below zero, or 'none'
+    (every probe a knot of the outside curve)."""
+    if text.lower() == 'none':
+        return 'none'
+    try:
+        core = float(text)
+    except ValueError:
+        core = None
+    if core is None or not core < 0.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: an orbital energy (Ha) below zero, or 'none'")
+    return core
 
 
 def span_option(text):
@@ -837,7 +972,31 @@ def policies_of(args):
             xyz_atoms(pathlib.Path(args.tda_t1_minimum).read_text()))),
         r0=args.r0, properties=args.properties, t1_start=t1_start,
         hold_point_group=args.hold_point_group, t1_far_start=t1_far,
-        vert_derivatives=args.vert_derivatives)
+        vert_derivatives=args.vert_derivatives,
+        restart_from=restart_record_of(getattr(args, 'restart_from', None)),
+        point_states=point_states_of(getattr(args, 'point_states', None)))
+
+
+def point_states_of(text):
+    """--point-states 'S0,S1' as a tuple, or None."""
+    if text is None:
+        return None
+    return tuple(s.strip().upper() for s in str(text).split(',') if s.strip())
+
+
+def restart_record_of(path):
+    """The `RestartRecord` of --restart-from `path`, or None. `path` may
+    end in '@<geometry hash prefix>': the recorded step of that walk to
+    restart from (its '<stage>_trajectory'), not its last one."""
+    if path is None:
+        return None
+    path, _, geometry_hash = str(path).rpartition('@') if '@' in str(path) \
+        else (str(path), '', None)
+    geometry_hash = geometry_hash or None
+    from src.photophysics.walks import read_restart
+    stage, _, digest = read_restart(path, geometry_hash)
+    return RestartRecord(path=str(pathlib.Path(path).resolve()), stage=stage,
+                         digest=digest, geometry_hash=geometry_hash)
 
 
 def qp_states_of(args):
@@ -892,6 +1051,8 @@ def declaration_of(args):
         environment=environment,
         solvent_scheme=solvent_scheme_of(args, environment),
         kernel='bse-tda' if args.tda else 'bse', singlet=args.singlet,
+        singlet_transition=(None if not getattr(args, 'singlet_transition', None)
+                            else parse_transition(args.singlet_transition)),
         triplet=args.triplet, n_states=args.n_states,
         qp_states=qp_states_of(args), numerics=numerics,
         hessian_numerics=hessian_numerics_of(args, numerics),

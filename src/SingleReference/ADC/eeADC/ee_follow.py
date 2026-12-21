@@ -109,10 +109,16 @@ class FollowedRoot:
         self.mol = mol
         self.T = np.asarray(T, float) / np.sqrt(float(np.sum(T * (S @ T @ S))))
 
-    def copy(self):
-        new = FollowedRoot.__new__(FollowedRoot)
-        new.mol, new.T = self.mol, self.T.copy()
+    @classmethod
+    def kept(cls, mol, T):
+        """The followed root on `mol` with an amplitude `T` a model kept (its checkpoint, a surface's record):
+        already normalized, which the constructor would do again."""
+        new = cls.__new__(cls)
+        new.mol, new.T = mol, np.array(T, float)
         return new
+
+    def copy(self):
+        return FollowedRoot.kept(self.mol, self.T)
 
     def weights(self, mol, T_all):
         """|<T_prev|T_k>| / |T_k| for the roots T_all (k, nao, nao) on mol."""

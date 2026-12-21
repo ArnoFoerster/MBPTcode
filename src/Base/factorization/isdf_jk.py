@@ -77,13 +77,16 @@ from pyscf.lib import logger
 from src.Base.factorization.test_sets import is_ao_products, replicated_fit
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.orbital_spaces import occupied_count
+from src.Base.environment_seam import environment_of
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB,
+from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, BYTES_PER_GB, ISDF_HEAVY_Z,
+                                         ISDF_HEAVY_TABULATED_FIX_PER_ATOM,
                                          ISDF_JK_BLOCK_MEMORY_FRACTION,
                                          ISDF_JK_BLOCK_MIN_MB,
                                          ISDF_JK_BLOCK_MIN_ROWS,
                                          ISDF_JK_CHECK_TOL,
                                          ISDF_SCF_KERNEL_MEMORY_FRACTION,
+                                         OVERLAP_NULL_CUT,
                                          SPAN_COUNT_STRAIN)
 from src.Base.geometry.geometry import elements_of
 from src.Base.numerics.numerics import (ISDF_JK_REQUEST_FIELDS, IsdfNumerics,
@@ -93,12 +96,14 @@ from src.Base.factorization.separable_ri import (aux_metric_sqrt,
                                                  refuse_unrepresented_factors,
                                                  require_grid, resolve_grid,
                                                  resolve_isdf_grid)
-from src.Base.geometry.body_frame import BodyFrame
+from src.Base.geometry.body_frame import BodyFrame, frame_kind_matches
 from src.Base.factorization.separable_ri import atomic_frames
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
 from src.Base.utils.parallel.threads import blas_single_threaded
 from src.Base.factorization.separable_ri import points_on_frames
-from src.Base.factorization.ao_product_fit import placed, pivoted_points
+from src.Base.factorization.ao_product_fit import (PIVOT_ORBIT_GROUP, placed,
+                                                  pivoted_points,
+                                                  scf_pivots_per_atom)
 
 
 #: The pair layout an ISDFJK built inside `frozen_pair_layout` fits on,
@@ -168,9 +173,55 @@ class FrozenFrames:
         return self.frames if q is None else self.frames @ q
 
     def to_record(self):
-        """The convention and the reference geometry, for a record."""
+        """The convention, the reference geometry, its frames and its
+        pivoted points, for a record `from_record` reads back: a resumed walk
+        places the recorded points on the recorded frames and pivots nothing
+        again, so a resume on another machine stands on the same grid
+        (`selection` None where the grid is not pivoted)."""
+        held = self.selection
         return {'convention': 'reference-body-fixed',
-                'reference': self.reference.tolist()}
+                'reference': self.reference.tolist(),
+                'body_frame': self.body.mode,
+                'pivot_orbits': (PIVOT_ORBIT_GROUP if self.body.linear
+                                 else None),
+                'pivot_count': (None if held is None else int(len(held[1]))),
+                'frames': np.array(self.frames, dtype=float).tolist(),
+                'selection': (None if held is None else
+                              {'pts_local': held[0], 'owner': held[1]})}
+
+    @classmethod
+    def from_record(cls, record):
+        """The frames `to_record` wrote, with no eigenproblem and no pivoting
+        redone. A record without `frames` (written before they were kept)
+        holds only the convention and the reference, and is refused here:
+        the caller builds its frames afresh (`record_has_points`)."""
+        if not record_has_points(record):
+            raise ValueError(
+                'this frames record holds the convention and the reference '
+                'geometry only, or points placed under another body frame '
+                f'({record.get("body_frame")!r}, now '
+                f'{BodyFrame(np.asarray(record["reference"], float)).mode!r}); '
+                'its frames and pivoted points are derived afresh, not read')
+        out = cls.__new__(cls)
+        out.reference = np.array(record['reference'], dtype=float)
+        out.frames = np.array(record['frames'], dtype=float)
+        out.body = BodyFrame(out.reference)
+        held = record['selection']
+        out.selection = (None if held is None else
+                         ([np.array(p, dtype=float) for p in held['pts_local']],
+                          np.array(held['owner'])))
+        return out
+
+
+def record_has_points(record):
+    """True for a `FrozenFrames.to_record` that holds its frames and pivoted
+    points on the body frame this code builds for its reference; False for
+    the older form (the convention and the reference only) and for points
+    placed under another body frame (`frame_kind_matches`)."""
+    return (record is not None and 'frames' in record and 'selection' in record
+            and frame_kind_matches(record.get('body_frame'),
+                                   record['reference']))
+
 
 
 @contextlib.contextmanager
@@ -457,6 +508,8 @@ class ISDFJK(df.df.DF):
         # inside `frozen_frames`, which a walk's mean field does not enter
         self.test_set = self.numerics.isdf.test_set or ISDF_DUCHEMIN_BLASE
         self.pivot_points = self.numerics.isdf.pivot_points
+        self.pivot_points_per_atom = self.numerics.isdf.pivot_points_per_atom
+        self.pivot_threshold = self.numerics.isdf.pivot_threshold
         # None follows mol.verbose, so the knob that turns on the mean field's
         # output turns on the factorization's too, which can run for minutes
         # to hours.
@@ -552,15 +605,23 @@ class ISDFJK(df.df.DF):
             frames=frames,
             runtime_radii=self.numerics.isdf.runtime_radii)
         if not is_ao_products(self.test_set):
+            heavy_on_tabulated_fit(self.mol)
             return pts, radii, origins
         mol = self.mol
         held = None if frames is None else frames.selection
         if held is None:
             on = (lockstep(atomic_frames(mol)[0]) if frames is None
                   else frames.at(mol.atom_coords()))
+            # the mean field's default count: its per-atom count by basis
+            per_atom = self.pivot_points_per_atom
+            if (per_atom is None and self.pivot_points is None
+                    and self.pivot_threshold is None):
+                per_atom = scf_pivots_per_atom(mol)
             pts_local, owner, _ = pivoted_points(mol, radii, origins, on,
                                                  self.pivot_points,
-                                                 self.numerics)
+                                                 self.numerics,
+                                                 per_atom=per_atom,
+                                                 stop_fraction=self.pivot_threshold)
             held = lockstep((pts_local, owner))
         else:
             on = frames.at(mol.atom_coords())
@@ -896,7 +957,8 @@ def separable_factors_from_jk(mf):
            with_df.coords)
     refuse_unrepresented_factors(
         mf.mol, aux, np.asarray(mf.mo_coeff, float), out[0],
-        out[1], root=root, nocc=occupied_count(mf))
+        out[1], root=root, nocc=occupied_count(mf),
+        solvent=getattr(environment_of(mf), 'screens', True))
     return out
 
 
@@ -945,11 +1007,127 @@ def pyscf_overlap_cut():
     """The overlap eigenvalue below which pyscf itself drops AO combinations
     inside every SCF (pyscf >= 2.13: `scf.hf.overlap_zero_eigenvalue_threshold`
     while `scf.hf.remove_overlap_zero_eigenvalue` is on), or None where it
-    drops none (earlier pyscf, or the removal off)."""
+    drops none (earlier pyscf, the removal off, or a threshold of zero:
+    inside `pyscf_cut_off`)."""
     from pyscf.scf import hf
     if not getattr(hf, 'remove_overlap_zero_eigenvalue', False):
         return None
-    return float(hf.overlap_zero_eigenvalue_threshold)
+    cut = float(hf.overlap_zero_eigenvalue_threshold)
+    return cut if cut > 0 else None
+
+
+def pyscf_cuts_by_itself():
+    """Whether this pyscf drops near-null overlap directions inside its SCF
+    by its own rule (pyscf >= 2.13, `scf.hf.overlap_zero_eigenvalue_threshold`)."""
+    from pyscf.scf import hf
+    return hasattr(hf, 'overlap_zero_eigenvalue_threshold')
+
+
+@contextlib.contextmanager
+def pyscf_cut_off():
+    """pyscf's own cut off (its threshold `scf.hf.overlap_zero_eigenvalue_threshold`
+    at zero, pyscf >= 2.13) for the duration of the block, the previous value
+    restored on leaving it, also on an exception. Nothing changes with an
+    earlier pyscf, which drops no direction by itself."""
+    from pyscf.scf import hf
+    if not pyscf_cuts_by_itself():
+        yield
+        return
+    previous = hf.overlap_zero_eigenvalue_threshold
+    hf.overlap_zero_eigenvalue_threshold = 0.0
+    try:
+        yield
+    finally:
+        hf.overlap_zero_eigenvalue_threshold = previous
+
+
+def keep_every_direction(mf):
+    """`mf` whose SCF never drops overlap directions by pyscf's own rule:
+    the cut is MBPTcode's, taken once (`mbpt_overlap_cut`, `span_confined`),
+    so the count of orbitals stays one along a walk. Returns `mf`.
+
+    pyscf (>= 2.13) reads its threshold in one place only,
+    `check_linear_dependency`, which its SCF kernel (and the second-order
+    solver's) calls once to build the orthogonalizer it hands to the
+    eigensolver and to DIIS; an eigensolver call without one solves in the
+    full basis. That method of this object alone is wrapped to run with the
+    threshold at zero (`pyscf_cut_off`), so the setting is pyscf's again as
+    soon as the call returns and an SCF built elsewhere in the process keeps
+    pyscf's behaviour. A span hook set by `solve_in_span` is wrapped
+    alike and never reads the threshold."""
+    if not pyscf_cuts_by_itself() or getattr(mf, '_keeps_every_direction', False):
+        return mf
+    own = getattr(mf, 'check_linear_dependency', None)
+    if own is None:
+        return mf
+
+    def check_linear_dependency(s, *args, **kwargs):
+        with pyscf_cut_off():
+            return own(s, *args, **kwargs)
+
+    mf.check_linear_dependency = check_linear_dependency
+    mf._keeps_every_direction = True
+    return mf
+
+
+def mbpt_overlap_cut():
+    """The cut a run with no declared one takes, counted once at its input
+    geometry ({'by': 'mbpt'}): OVERLAP_NULL_CUT with every pyscf, the value
+    pyscf >= 2.13 drops below inside every SCF by itself (a cut MBPTcode's
+    SCFs never take: `keep_every_direction`), so that the numbers do not
+    depend on the pyscf version."""
+    return OVERLAP_NULL_CUT
+
+
+def flag_count_change(w, n_kept, cut):
+    """Warn about and flag 'orbital_count_changed' where a cut at `cut`
+    taken afresh at this geometry (overlap eigenvalues `w`) would keep
+    another number of directions than the `n_kept` the run holds (None: the
+    full basis); the held count stays. A cut of None is not checked."""
+    if cut is None:
+        return
+    held = len(w) if n_kept is None else int(n_kept)
+    fresh = int((np.asarray(w) > cut).sum())
+    if fresh != held:
+        flag('orbital_count_changed',
+             f'a cut at {cut:.1e} taken at this geometry would keep {fresh} '
+             f'of {len(w)} overlap eigenvectors; the run holds the {held} it '
+             f'counted at its reference (smallest overlap eigenvalue here '
+             f'{float(np.min(w)):.2e}). The held count stays: one orbital '
+             f'space along the walk.', RuntimeWarning, stacklevel=4)
+
+
+class ISDFHeavyTabulatedFit(RuntimeWarning):
+    """An ISDF-K fit over every point of a tabulated grid holds an atom past
+    argon, whose core it does not resolve."""
+
+
+def heavy_on_tabulated_fit(mol):
+    """Warn, as the named flag 'isdf_heavy_tabulated_fit', where an ISDF-K
+    fit over every point of the tabulated grid (no AO-product pivot) holds
+    an atom past argon (Z > ISDF_HEAVY_Z). Its row never reached the core
+    and core shells cannot be added to an unpivoted fit (ill-conditioned,
+    constants.py): measured BHLYP/def2-TZVPP S0 force against DF,
+    selenoformaldehyde 1.1e-1 Ha/Bohr, CBr2S 7.0e-3, where the pivoted fit
+    on the core-filled parent (`--scf-pivot-points`, test_set 'ao_products')
+    gives 6e-4 at 400 points per light-atom equivalent. On a walk its energy
+    also turns with the fit's frames: a refreeze of selenoformaldehyde moved
+    E_KS by 26 meV at one geometry, 0.4 meV at 600 points an atom. The
+    warning names that count, --scf-pivot-points
+    ISDF_HEAVY_TABULATED_FIX_PER_ATOM x the atom count, as the fix."""
+    heavy = sorted({mol.atom_pure_symbol(ia) for ia in range(mol.natm)
+                    if mol.atom_charge(ia) > ISDF_HEAVY_Z})
+    if heavy:
+        flag('isdf_heavy_tabulated_fit',
+             f'the ISDF-K fit runs over every point of the tabulated grid on '
+             f'{", ".join(heavy)}, past argon, whose core that grid does not '
+             f'resolve (S0 forces off density fitting by 1e-2 to 1e-1 '
+             f'Ha/Bohr, refreeze drifts of tens of meV); pivot it, '
+             f'--scf-pivot-points '
+             f'{ISDF_HEAVY_TABULATED_FIX_PER_ATOM * mol.natm} '
+             f'({ISDF_HEAVY_TABULATED_FIX_PER_ATOM} an atom; the test set '
+             f"'ao_products'), whose parent carries the core shells",
+             ISDFHeavyTabulatedFit, stacklevel=4)
 
 
 @contextlib.contextmanager
@@ -977,7 +1155,10 @@ def frozen_span(basis):
 
 def span_confined(mf, n_kept, cut=None, by='declared'):
     """`mf` solved in a span of `n_kept` overlap eigenvector directions of its
-    molecule (`solve_in_span`), or `mf` untouched where n_kept is None.
+    molecule (`solve_in_span`), or `mf` in the full basis where n_kept is None
+    (held: warned about and flagged 'orbital_count_changed' where a cut taken
+    here, at `cut` or else at OVERLAP_NULL_CUT, would drop directions).
+    pyscf's own cut is never taken (`keep_every_direction`).
 
     The near-null AO combinations of an augmented basis carry virtual orbitals
     with coefficient norms of 30-400, whose densities the separable-RI factors
@@ -995,7 +1176,10 @@ def span_confined(mf, n_kept, cut=None, by='declared'):
     its own SCF counted once, `photophysics.chain.span_choice`).
     """
     if n_kept is None:
-        return mf
+        # a full basis held: warned where a fresh cut would drop directions
+        flag_count_change(np.linalg.eigvalsh(mf.mol.intor('int1e_ovlp')),
+                          None, OVERLAP_NULL_CUT if cut is None else cut)
+        return keep_every_direction(mf)
     if cut is None:
         raise ValueError('a span count names the cut it was taken at')
     S = mf.mol.intor('int1e_ovlp')
@@ -1028,7 +1212,8 @@ def orthonormal_in(frozen, S):
 def span_record(w, n_kept, cut, by, frozen):
     """What a mean field records of its span: the cut, who chose it (`by`),
     the counts, whether the span was frozen, and the overlap eigenvalues `w`
-    (ascending, this geometry's) on either side of its boundary; warned
+    (ascending, this geometry's) on either side of its boundary, with the
+    gap between them and that gap over the smallest kept one; warned
     about and flagged 'span_count_strained' where the count no longer fits
     the cut here (SPAN_COUNT_STRAIN; a cut of None is not checked)."""
     nao = len(w)
@@ -1038,10 +1223,17 @@ def span_record(w, n_kept, cut, by, frozen):
            'smallest_kept_eigenvalue': float(w[first]),
            'largest_dropped_eigenvalue': (float(w[first - 1]) if first
                                           else 0.0)}
+    # the gap the kept span's response to the nuclei is divided by
+    # (`mean_field_surface.span_response_force`)
+    out['gap'] = out['smallest_kept_eigenvalue'] - \
+        out['largest_dropped_eigenvalue']
+    out['relative_gap'] = out['gap'] / out['smallest_kept_eigenvalue']
     strained = cut is not None and (
         w[first] < cut / SPAN_COUNT_STRAIN
         or (first > 0 and w[first - 1] > cut * SPAN_COUNT_STRAIN))
     out['strained'] = bool(strained)
+    # a fresh cut here would keep another count: warned, the count held
+    flag_count_change(w, n_kept, cut)
     if strained:
         flag('span_count_strained',
              f'the span keeps {n_kept} of {nao} overlap eigenvectors, counted '
@@ -1084,6 +1276,19 @@ def own_cut_span(mf):
     mf.span_basis = U[:, first:] / np.sqrt(w[first:])
     mf.span = span_record(w, n, cut, by, False)
     return mf.span_basis
+
+
+def held_canonical_count(mf, n_kept, cut, by):
+    """`mf`, converged by a factory that cut its basis by itself to another
+    number of directions, solved again from its own density in the canonical
+    span of the `n_kept` largest overlap eigenvectors at its own geometry
+    (`span_confined`, recorded as cut there): the count a surface that cuts
+    at every geometry holds (`MeanFieldSurface.held_count`)."""
+    dm = mf.make_rdm1()
+    span_confined(mf, n_kept, cut, by)
+    with blas_single_threaded():
+        mf.kernel(dm0=dm)
+    return mf
 
 
 def held_in_span(mf, frozen, reference):

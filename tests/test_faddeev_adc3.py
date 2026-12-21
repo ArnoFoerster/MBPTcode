@@ -54,7 +54,7 @@ from src.SingleReference.ADC import (ADCSolver, ADCSolverRestricted,
 from src.SingleReference.ADC import adc_r_faddeev as FR
 from src.SingleReference.ADC import adc_u_faddeev as FU
 from src.SingleReference.ADC import cc_amplitudes as CA
-from src.SingleReference.CC import amplitudes as CCA
+from src.SingleReference.CC.ccsdt.ground import amplitudes as CCA
 from src.SingleReference.ADC.adc_u_dense_full import C_2h1p_block, C_2p1h_block
 from src.SingleReference.LinearResponse.pp_rpa import build_pprpa_matrices
 from tests.molecules import WATER

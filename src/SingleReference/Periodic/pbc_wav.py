@@ -356,8 +356,8 @@ def cell_moments(cell, kmesh, law, nang=24, nrad=24, nimg=1):
     function of |k| rather than a periodic function, the half that hangs
     outside is NOT the half that is missing on the opposite edge. Each cell is
     therefore clipped to the zone and its periodic images are added back, which
-    makes the tiling exact for every mesh. (Measured before the fix: the sum
-    was 10% low at 2x2 and 2.5% low at 4x4, and exact at 3x3 -- the parity
+    makes the tiling exact for every mesh. (Without the clipping the sum
+    is 10% low at 2x2 and 2.5% low at 4x4, and exact at 3x3 -- the parity
     signature of precisely this.)
     """
     poly = minibz_polygon(cell, kmesh)

@@ -223,34 +223,63 @@ def subspace_terms_backward(B, WtB, diagonal, pairs, block_gb):
     bits do not depend on the ranks.
     """
     states = list(B)
-    at = {s: n for n, s in enumerate(states)}
-    g = len(states)
     naux, norb = B[states[0]].shape
-    H = np.zeros((norb, g, g))
-    for s in states:
-        H[:, at[s], at[s]] += diagonal[s]
-    for i, j, w in pairs:
-        H[:, at[i], at[j]] += 0.5 * w
-        H[:, at[j], at[i]] += 0.5 * w
     bars = {s: np.empty((naux, norb)) for s in states}
     chi0_bar = np.zeros((naux, naux))
-    block = max(1, min(norb, int(block_gb * 1e9 / (3 * 8 * naux * g))))
-    for q0 in range(0, norb, block):
-        q1 = min(norb, q0 + block)
-        X = np.empty((naux, q1 - q0, g))
+    for q0, q1 in subspace_blocks(naux, norb, len(states), block_gb):
+        H = subspace_weights(states, diagonal, pairs, q0, q1)
+        cols, add = subspace_block({s: B[s][:, q0:q1] for s in states},
+                                   {s: WtB[s][:, q0:q1] for s in states}, H)
+        chi0_bar += add
         for s in states:
-            X[:, :, at[s]] = WtB[s][:, q0:q1]
-        Y = np.empty_like(X)
-        np.matmul(X.transpose(1, 0, 2), H[q0:q1], out=Y.transpose(1, 0, 2))
-        flat = (naux, (q1 - q0) * g)
-        chi0_bar += X.reshape(flat) @ Y.reshape(flat).T
-        for s in states:
-            X[:, :, at[s]] -= B[s][:, q0:q1]
-        np.matmul(X.transpose(1, 0, 2), H[q0:q1], out=Y.transpose(1, 0, 2))
-        for s in states:
-            np.multiply(Y[:, :, at[s]], 2.0, out=bars[s][:, q0:q1])
-        X = Y = None
+            bars[s][:, q0:q1] = cols[s]
+        cols = add = None
     return bars, 0.5 * (chi0_bar + chi0_bar.T)
+
+
+def subspace_blocks(naux, norb, g, block_gb, buffers=3):
+    """[(q0, q1)] the orbital blocks of a subspace of g states: `buffers`
+    (naux, block, g) arrays within block_gb. The same on every rank (sizes
+    only), so a block loop over them runs in step."""
+    block = max(1, min(norb, int(block_gb * 1e9 / (buffers * 8 * naux * g))))
+    return [(q0, min(norb, q0 + block)) for q0 in range(0, norb, block)]
+
+
+def subspace_weights(states, diagonal, pairs, q0, q1):
+    """H[q, s, t] (q1 - q0, g, g) of `subspace_terms_backward` on orbitals
+    q0..q1: the states' own weights on the diagonal, g/2 on both sides of a
+    pair (g on the diagonal for a pair (i, i))."""
+    at = {s: n for n, s in enumerate(states)}
+    g = len(states)
+    H = np.zeros((q1 - q0, g, g))
+    for s in states:
+        H[:, at[s], at[s]] += diagonal[s][q0:q1]
+    for i, j, w in pairs:
+        H[:, at[i], at[j]] += 0.5 * w[q0:q1]
+        H[:, at[j], at[i]] += 0.5 * w[q0:q1]
+    return H
+
+
+def subspace_block(B, WtB, H):
+    """({state: B_bar columns}, chi0_bar addend) of one orbital block: B and
+    WtB {state: (naux, block)} the block's columns, H its weights
+    (`subspace_weights`). The addend is unsymmetrized; the caller sums the
+    blocks in order and symmetrizes once."""
+    states = list(B)
+    at = {s: n for n, s in enumerate(states)}
+    g = len(states)
+    naux, nq = B[states[0]].shape
+    X = np.empty((naux, nq, g))
+    for s in states:
+        X[:, :, at[s]] = WtB[s]
+    Y = np.empty_like(X)
+    np.matmul(X.transpose(1, 0, 2), H, out=Y.transpose(1, 0, 2))
+    flat = (naux, nq * g)
+    add = X.reshape(flat) @ Y.reshape(flat).T
+    for s in states:
+        X[:, :, at[s]] -= B[s]
+    np.matmul(X.transpose(1, 0, 2), H, out=Y.transpose(1, 0, 2))
+    return {s: 2.0 * Y[:, :, at[s]] for s in states}, add
 
 
 def residue_terms_backward(p, omega, Bp, eps, _nocc, residues, sigma_bar,

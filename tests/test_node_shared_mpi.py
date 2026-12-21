@@ -5,9 +5,9 @@
 
 Script, not a pytest module: it initializes MPI. A long run (a geometry walk
 over ranks, a solvent loop) builds a `NodeShared` array per fold call. Each
-one used to split a new node communicator and leave it and its window
-allocated, and an MPI process has only a few thousand contexts (MPICH: 2048),
-so the run aborted after about a thousand calls. Here: more constructions than
+one must not split a new node communicator and leave it and its window
+allocated: an MPI process has only a few thousand contexts (MPICH: 2048),
+so the run would abort after about a thousand calls. Here: more constructions than
 that limit, each filled by the node's first rank and read on every rank; the
 node communicator is split once per parent communicator; the windows held stay
 as few as the arrays alive; a window whose array (or only a view of it) is
@@ -47,8 +47,8 @@ def held(comm):
 
 
 def many(gate, comm, label):
-    """BUILDS constructions through the public interface alone (before the fix
-    MPI aborts in this loop), then the windows the node still holds."""
+    """BUILDS constructions through the public interface alone (a construction that leaks
+    contexts makes MPI abort in this loop), then the windows the node still holds."""
     gate.section(f'{BUILDS} constructions, {label}')
     first, wrong, same = None, 0, True
     for k in range(BUILDS):

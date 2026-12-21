@@ -1,20 +1,17 @@
 """Regression tests for the CCSDT + Lambda-CCSDT + 1-RDM pipeline"""
-import os
-import sys
 import time
 from itertools import permutations
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-
 import numpy as np
 
-from src.SingleReference.CC import lambda1_residual as L1M
-from src.SingleReference.CC import lambda2_residual as L2M
-from src.SingleReference.CC import lambda3_residual as L3M
-from src.SingleReference.CC import d1_blocks as D1M
-from src.SingleReference.CC.integrals import build_spinorbital_integrals, energy_denominators
-from src.SingleReference.CC import amplitudes
-from src.SingleReference.CC import solver
+from src.Base.numerics.numerics import CCSDTIteration
+from src.SingleReference.CC.ccsdt.lambdas import lambda1 as L1M
+from src.SingleReference.CC.ccsdt.lambdas import lambda2 as L2M
+from src.SingleReference.CC.ccsdt.lambdas import lambda3 as L3M
+from src.SingleReference.CC.ccsdt.density import d1_blocks as D1M
+from src.SingleReference.CC.ccsdt.integrals import build_spinorbital_integrals, energy_denominators
+from src.SingleReference.CC.ccsdt.ground import amplitudes
+from src.SingleReference.CC.ccsdt.lambdas import solver
 
 LIH_STO3G = dict(geometry=[('Li', (0, 0, 0)), ('H', (0, 0, 1.5957))], basis='sto-3g')
 
@@ -72,7 +69,7 @@ def _random_amplitudes(nocc, nvir, seed=0):
     return t1, t2, t3, l1, l2, l3, f, g, kd
 
 
-def check_lambda3_antisymmetry():
+def test_lambda3_antisymmetry():
     """The Lambda3 residual must be antisymmetric under exchange of any two
     virtual or any two occupied indices -- a necessary structural property
     that a wrong P(x,y) interpretation silently violates."""
@@ -82,15 +79,11 @@ def check_lambda3_antisymmetry():
 
     r3 = L3M.lambda3_residual(t1, t2, t3, l1, l2, l3, f, g, kd, o, v)
 
-    ok = (np.max(np.abs(r3 + r3.transpose(1, 0, 2, 3, 4, 5))) < 1e-10
-          and np.max(np.abs(r3 + r3.transpose(0, 2, 1, 3, 4, 5))) < 1e-10
-          and np.max(np.abs(r3 + r3.transpose(0, 1, 2, 4, 3, 5))) < 1e-10
-          and np.max(np.abs(r3 + r3.transpose(0, 1, 2, 3, 5, 4))) < 1e-10)
-    print(f"lambda3 residual antisymmetry: {'OK' if ok else 'FAIL'}")
-    return ok
+    for swap in ((1, 0, 2, 3, 4, 5), (0, 2, 1, 3, 4, 5), (0, 1, 2, 4, 3, 5), (0, 1, 2, 3, 5, 4)):
+        assert np.max(np.abs(r3 + r3.transpose(swap))) < 1e-10, swap
 
 
-def check_l3_call_is_fast():
+def test_l3_call_is_fast():
     """Guards against the missing-optimize=True regression: a single call on
     this size system must complete quickly, not stall for minutes."""
     nocc, nvir = 4, 8
@@ -100,13 +93,10 @@ def check_l3_call_is_fast():
     t0 = time.time()
     L3M.lambda3_residual(t1, t2, t3, l1, l2, l3, f, g, kd, o, v)
     elapsed = time.time() - t0
-    ok = elapsed < 10.0
-    print(f"lambda3 single call fast ({elapsed:.2f}s < 10s): {'OK' if ok else 'FAIL'}"
-          + ("" if ok else " -- optimize= regression?"))
-    return ok
+    assert elapsed < 10.0, f"lambda3 single call took {elapsed:.2f}s: optimize= regression?"
 
 
-def check_ccsd_limit_matches_pyscf():
+def test_ccsd_limit_matches_pyscf():
     """At the CCSD level (T3=L3=0), our Lambda1/Lambda2/D1 must reproduce
     pyscf's own trusted GCCSD Lambda/1-RDM. This is the strongest available
     correctness check, since pyscf has no CCSDT to compare Lambda3 against."""
@@ -147,9 +137,8 @@ def check_ccsd_limit_matches_pyscf():
 
     r1 = L1M.lambda1_residual(t1, t2, t3, l1_ref, l2_ref, l3, f, g, o, v)
     r2 = L2M.lambda2_residual(t1, t2, t3, l1_ref, l2_ref, l3, f, g, o, v)
-    ok = np.linalg.norm(r1) < 1e-6 and np.linalg.norm(r2) < 1e-6
-    print(f"Lambda1/2 residual ~0 at pyscf's converged GCCSD-Lambda "
-          f"(|r1|={np.linalg.norm(r1):.2e}, |r2|={np.linalg.norm(r2):.2e}): {'OK' if ok else 'FAIL'}")
+    assert np.linalg.norm(r1) < 1e-6, f"|r1| = {np.linalg.norm(r1):.2e}"
+    assert np.linalg.norm(r2) < 1e-6, f"|r2| = {np.linalg.norm(r2):.2e}"
 
     kd = np.eye(nmo)
     opdm = np.zeros((nmo, nmo))
@@ -164,13 +153,10 @@ def check_ccsd_limit_matches_pyscf():
     dm_pyscf = mycc.make_rdm1(t1=mycc.t1, t2=mycc.t2, l1=l1_ref, l2=l2_ref, with_mf=False)
 
     sym_diff = 0.5 * (my_corr + my_corr.T) - 0.5 * (dm_pyscf + dm_pyscf.T)
-    ok2 = np.max(np.abs(sym_diff)) < 1e-9
-    print(f"CCSD-limit 1-RDM matches pyscf make_rdm1 (max diff {np.max(np.abs(sym_diff)):.2e}): "
-          f"{'OK' if ok2 else 'FAIL'}")
-    return ok and ok2
+    assert np.max(np.abs(sym_diff)) < 1e-9, f"1-RDM max diff {np.max(np.abs(sym_diff)):.2e}"
 
 
-def check_full_ccsdt_lambda_lih_sto3g():
+def test_full_ccsdt_lambda_lih_sto3g():
     """End-to-end: real (nonzero) T3/L3 on LiH/STO-3G. Checks convergence,
     particle-number conservation, and that the density matrix isn't wildly
     non-Hermitian (small antisymmetry is expected for the CC response
@@ -185,31 +171,16 @@ def check_full_ccsdt_lambda_lih_sto3g():
     t2 = np.zeros((nvir, nvir, nocc, nocc))
     t3 = np.zeros((nvir, nvir, nvir, nocc, nocc, nocc))
     t1, t2, t3 = amplitudes.kernel(t1, t2, t3, fock, g, o, v, e_ai, e_abij, e_abcijk,
-                                   ints['hf_energy'], max_iter=100, stopping_eps=1e-9)
-    ok_t3 = np.linalg.norm(t3) > 1e-6
-    print(f"T3 genuinely nonzero for 4-electron LiH (|t3|={np.linalg.norm(t3):.2e}): "
-          f"{'OK' if ok_t3 else 'FAIL'}")
+                                   ints['hf_energy'],
+                                   CCSDTIteration(tol=1e-9, max_cycle=100, diis_space=6, diis_start=2))
+    assert np.linalg.norm(t3) > 1e-6, f"T3 is zero for 4-electron LiH (|t3|={np.linalg.norm(t3):.2e})"
 
     l1, l2, l3 = solver.solve_lambda_ccsdt(t1, t2, t3, fock, g, o, v,
                                            e_ai, e_abij, e_abcijk,
-                                           max_iter=100, stopping_eps=1e-8,
+                                           CCSDTIteration(tol=1e-8, max_cycle=100, diis_space=15, diis_start=2),
                                            verbose=False)
 
     opdm = solver.ccsdt_one_rdm(t1, t2, t3, l1, l2, l3, o, v)
-    ok_tr = abs(np.trace(opdm) - nocc) < 1e-8
-    ok_herm = np.max(np.abs(opdm - opdm.T)) < 1e-3
-    print(f"CCSDT 1-RDM trace == n_electrons ({np.trace(opdm):.10f} vs {nocc}): "
-          f"{'OK' if ok_tr else 'FAIL'}")
-    print(f"CCSDT 1-RDM near-Hermitian (max asym {np.max(np.abs(opdm - opdm.T)):.2e}): "
-          f"{'OK' if ok_herm else 'FAIL'}")
-    return ok_t3 and ok_tr and ok_herm
+    assert abs(np.trace(opdm) - nocc) < 1e-8, f"trace {np.trace(opdm):.10f} vs {nocc}"
+    assert np.max(np.abs(opdm - opdm.T)) < 1e-3, f"max asymmetry {np.max(np.abs(opdm - opdm.T)):.2e}"
 
-
-if __name__ == '__main__':
-    all_ok = True
-    all_ok &= check_lambda3_antisymmetry()
-    all_ok &= check_l3_call_is_fast()
-    all_ok &= check_ccsd_limit_matches_pyscf()
-    all_ok &= check_full_ccsdt_lambda_lih_sto3g()
-    print("\nALL PASSED" if all_ok else "\nFAILURES DETECTED")
-    sys.exit(0 if all_ok else 1)

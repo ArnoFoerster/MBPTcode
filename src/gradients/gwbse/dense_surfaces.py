@@ -28,8 +28,9 @@ import numpy as np
 from pyscf import gto, scf
 from pyscf.df.addons import make_auxmol
 
-from src.Base.numerics.constants import (HARTREE_TO_EV, QP_BLOCK_CORRECTION_TOL,
-                                         QP_DEGENERACY_TOL, QP_ORDER_SEARCH,
+from src.Base.numerics.constants import (QP_KS_BLOCK_SWITCH, QP_OFFDIAGONAL_AT,
+                                         QP_WINDOW_Z_MIN, SPAN_HELD_TOL)
+from src.Base.numerics.constants import (HARTREE_TO_EV, QP_ORDER_SEARCH,
                                          SCF_DIFFERENTIABLE_GRAD_TOL, SCF_MAX_CYCLE,
                                          SCF_TIGHT_CONV_TOL)
 from src.Base.declaration import (ChargedExcitation, Excitation,
@@ -37,39 +38,57 @@ from src.Base.declaration import (ChargedExcitation, Excitation,
 from src.SingleReference.common.eri_blocks import MOEriBlocks, df_eri_mo, mo_eri
 from src.Base.environment_seam import environment_of
 from src.Base.numerics.numerics import required_numerics
-from src.Base.factorization.isdf_jk import exchange_realization
+from src.Base.factorization.isdf_jk import (exchange_realization, frozen_span,
+                                            held_in_span, own_cut_span)
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
+from src.Base.utils.timing import stage
 from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.Base.utils.parallel.threads import blas_single_threaded
-from src.SingleReference.GW.qp_selection import true_degenerate_blocks
 from src.SingleReference.GW.qp_states import valence_qp_states
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
 from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
 from src.gradients.grad_engine import correlation_gradients
 from src.gradients.surface import PotentialEnergySurface
+from src.gradients.evaluation import GeometryCache
+from src.gradients.gwbse.state_following import (CasidaSolution,
+                                                 StateFollower)
 from src.gradients.gwbse.diagnostics import chain_diagnostics
 from src.gradients.rpa.exchange_double_counting import (exx_double_counting_Y,
                                                         exx_double_counting_skeleton)
 from src.gradients.gwbse.static_correction import (qp_xc_correction_Y,
+                                                   qp_xc_correction_matrix,
                                                    qp_xc_correction_skeleton)
+from src.gradients.gwbse.quasi_boson_hamiltonian import (QB_QP_MODES,
+                                                         QBHamiltonian,
+                                                         viable_orbitals)
 from src.SingleReference.GW.qp_solve import static_exchange_diagonal
+from src.gradients.gwbse.qp_ks_block import flag_diagonal_near_degenerate
+from src.gradients.gwbse.qp_frozen_blend import FrozenShiftBlend
 from src.gradients.gwbse.quasi_boson_adjoint import (BSEqbAdjoint as BSEqb,
                                                      QPqbAdjoint as QPqb)
 from src.gradients.gwbse.targets import (add_z_contribution, rpa_ab,
                                          rpa_partials, rpa_partials_tangent,
                                          qp_partials_with_shift, solve_Z)
 from src.gradients.hessian_engine import (correlation_hessian,
+                                          correlation_hessian_vectors,
                                           kohn_sham_correlation_hessian,
                                           mean_field_hessian)
 from src.gradients.orbital_tangents import (MOTangents, refuse_oversized,
                                             refuse_unsupported_mean_field)
 from src.gradients.df_second_derivative import FittedIntegrals
+from src.gradients.gwbse.quasi_boson_tangent import OmegaTangent
+from src.gradients.gwbse.quasi_boson_hamiltonian_tangent import (
+    OmegaHamiltonianTangent)
 
 #: How many virtual orbitals above the Fermi level are searched for the
 #: quasiparticle LUMO; see `constants.QP_ORDER_SEARCH`.
 ATTACHMENT_SEARCH = QP_ORDER_SEARCH
+
+#: The ground states `DenseBSESurface` puts under its excitation: 'rpa'
+#: E_HF[rho] + E_c^dRPA, 'dft' the mean field's own E_KS.
+GROUND_KINDS = ('rpa', 'dft')
 
 # Paper Table I: how the four variants are named and what each one means.
 # (screening of BOTH the G0W0 step and the BSE kernel, BSE eigenproblem)
@@ -284,8 +303,20 @@ def refuse_mismatched_integrals(mf, mol, auxmol, surface):
     `auxbasis`), so only the force is refused.
 
     auxmol: the post-SCF auxiliary molecule, None for exact integrals.
+
+    A Kohn-Sham mean field fitted in its own auxiliary basis under post-SCF
+    integrals fitted in another is a force, not a mismatch: on such a
+    reference the Fock partial and its multipliers are taken on the mean
+    field's own operators (`kohn_sham_correlation_gradients`) and only the
+    target's explicit (pq|rs) partial meets the post-SCF tensor, so each term
+    is differentiated on the integrals it was evaluated with. That is the
+    density-fitted chain's split (the mean field's J and K in its -jkfit set,
+    the GW and BSE factors in -ri). On Hartree-Fock the Fock is folded from
+    the post-SCF tensor and the pair is refused as before.
     """
     kind, mf_aux = mean_field_integrals(mf, mol)
+    if (kind == 'df' and auxmol is not None and xc_hybrid_coeff(mf)[0]):
+        return
     fitted_in = (getattr(getattr(mf, 'with_df', None), 'auxbasis', None)
                  or "pyscf's default JK-fitting set")
     if kind == 'isdf':
@@ -312,6 +343,61 @@ def refuse_mismatched_integrals(mf, mol, auxmol, surface):
         f'force would not be the derivative of the energy this surface '
         f'reports (6e-5 Ha/Bohr off on water/cc-pVDZ). Use an unfitted mean '
         f'field{use} The energies are not refused by this.')
+
+
+def orbital_count(mf):
+    """The mean field's number of orbitals: the AO count, or fewer where its
+    basis was cut (a span, `isdf_jk.span_confined`). Every MO-sized array of
+    the dense surfaces takes this, never `mol.nao`."""
+    return int(np.shape(mf.mo_coeff)[-1])
+
+
+def span_held_factory(factory, mf0):
+    """(factory, hold): `factory` whose every SCF is solved in the span of the
+    reference mean field `mf0`, and `hold(mf)`, a mean field handed in held
+    to that span; `factory` itself and the identity where `mf0` keeps every
+    direction.
+
+    A factory that cuts the basis (`span_confined`) takes the canonical cut
+    at each geometry, so the span turns with the overlap, and the force
+    misses that turning: on HCN cc-pVDZ with one direction cut, the dense
+    BSE force is 1e-3 Ha/Bohr off the finite difference, and 4e-7 off it in
+    the frozen span. The span is therefore frozen at the reference exactly
+    as `ReferenceMeanField.mean_field` freezes it for the chains:
+    `frozen_span` around the factory, or `held_in_span` on a mean field its
+    factory (or pyscf) cut by itself, or one handed in whose orbitals leave
+    the reference's span (solved again there, from its own density). The
+    count is the reference's at every geometry."""
+    basis = getattr(mf0, 'span_basis', None)
+    if basis is None:
+        basis = own_cut_span(mf0)
+    if basis is None:
+        return factory, lambda mf: mf
+    reference = getattr(mf0, 'span', None) or {}
+
+    def hold(mf):
+        C = np.asarray(mf.mo_coeff)
+        S = mf.mol.intor('int1e_ovlp')
+        inside = basis @ np.linalg.solve(basis.T @ S @ basis,
+                                         basis.T @ S @ C)
+        if C.shape[1] == basis.shape[1] and \
+                np.max(np.abs(inside - C)) <= SPAN_HELD_TOL * max(1.0, np.max(np.abs(C))):
+            return mf
+        return held_in_span(mf, basis, reference)
+
+    def held(mol):
+        with frozen_span(basis):
+            mf = factory(mol)
+        if not (getattr(mf, 'span', None) or {}).get('frozen'):
+            mf = held_in_span(mf, basis, reference)
+        return mf
+    return held, hold
+
+
+def mean_field_at(surface, mol, mf):
+    """The mean field a dense surface evaluates on at `mol`: its factory's
+    (`span_held_factory`), or `mf` handed in, held to the surface's span."""
+    return surface._scf(mol) if mf is None else surface._hold(mf)
 
 
 class DenseRPASurface(PotentialEnergySurface):
@@ -357,13 +443,15 @@ class DenseRPASurface(PotentialEnergySurface):
         self.auxbasis = auxbasis
         # The starting point is free -- Kohn-Sham included -- so the functional
         # is read off the mean field rather than assumed.
-        self.physics_ground_state = declared_ground_state(self._scf(mol), 'rpa')
+        mf = self._scf(mol)
+        self.physics_ground_state = declared_ground_state(mf, 'rpa')
+        self._scf, self._hold = span_held_factory(self._scf, mf)
 
     def mean_field(self, mol=None, mf=None):
         """(mol, mf): the mean field this surface evaluates on -- a gas-phase
         surface, so the factory's own; `mf` given is used as it is."""
         mol = self.mol0 if mol is None else mol
-        return mol, (self._scf(mol) if mf is None else mf)
+        return mol, mean_field_at(self, mol, mf)
 
     def scf_factory(self, mol):
         return self._scf(mol)
@@ -374,7 +462,7 @@ class DenseRPASurface(PotentialEnergySurface):
         return float(self._build(mol, mf)[3].qb.e_corr())
 
     def _build(self, mol, mf=None):
-        mf = self._scf(mol) if mf is None else mf
+        mf = mean_field_at(self, mol, mf)
         refuse_a_foreign_mean_field(mf, mol, 'DenseRPASurface')
         refuse_a_solvated_mean_field(mf, 'DenseRPASurface')
         nocc = mol.nelectron // 2
@@ -415,12 +503,12 @@ class DenseRPASurface(PotentialEnergySurface):
         numerics = required_numerics(self.response_numerics,
                                      'DenseRPASurface.total_gradient')
         mol = self.mol0 if mol is None else mol
-        mf = self._scf(mol) if mf is None else mf
+        mf = mean_field_at(self, mol, mf)
         self.force_integrals(mol, mf)
         mf, eri, nocc, qp = self._build(mol, mf)
         e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf, mol,
                                  e_corr=qp.qb.e_corr())
-        g_fock, g_eri = rpa_partials(qp.qb, nocc, mol.nao)
+        g_fock, g_eri = rpa_partials(qp.qb, nocc, orbital_count(mf))
         y_extra, g_extra = kohn_sham_gradient_correction(mol, mf, nocc)
         (g_corr,), (diag,) = correlation_gradients(
             mol, mf, [(g_fock, g_eri, y_extra)], eri_mo=eri,
@@ -446,12 +534,12 @@ class DenseRPASurface(PotentialEnergySurface):
         numerics = required_numerics(self.response_numerics,
                                      'DenseRPASurface.hessian')
         mol = self.mol0 if mol is None else mol
-        mf = self._scf(mol) if mf is None else mf
+        mf = mean_field_at(self, mol, mf)
         self.force_integrals(mol, mf)
         refuse_unsupported_mean_field(mf, 'DenseRPASurface.hessian')
         refuse_oversized(mol, 'DenseRPASurface.hessian')
         mf, eri, nocc, qp = self._build(mol, mf)
-        qb, norb = qp.qb, mol.nao
+        qb, norb = qp.qb, orbital_count(mf)
         e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf, mol,
                                  e_corr=qb.e_corr())
         gammaF, Gamma4 = rpa_partials(qb, nocc, norb)
@@ -540,6 +628,7 @@ class QuasiparticleSurface(PotentialEnergySurface):
         # The starting point is free -- Kohn-Sham included -- so the functional
         # is read off the mean field rather than assumed.
         self.physics_ground_state = declared_ground_state(mf, 'rpa')
+        self._scf, self._hold = span_held_factory(self._scf, mf)
         # The Newton seed is the reference root, frozen: a seed carried from
         # the last evaluation makes the root at a geometry depend on the call
         # history, and from a far step it can land on a satellite.
@@ -552,7 +641,7 @@ class QuasiparticleSurface(PotentialEnergySurface):
         """(mol, mf): the mean field this surface evaluates on -- a gas-phase
         surface, so the factory's own; `mf` given is used as it is."""
         mol = self.mol0 if mol is None else mol
-        return mol, (self._scf(mol) if mf is None else mf)
+        return mol, mean_field_at(self, mol, mf)
 
     def scf_factory(self, mol):
         return self._scf(mol)
@@ -563,7 +652,7 @@ class QuasiparticleSurface(PotentialEnergySurface):
         return float(self._build(mol, mf)[3].qb.e_corr())
 
     def _build(self, mol, mf=None):
-        mf = self._scf(mol) if mf is None else mf
+        mf = mean_field_at(self, mol, mf)
         refuse_a_foreign_mean_field(mf, mol, 'QuasiparticleSurface')
         nocc = mol.nelectron // 2
         auxmol = auxiliary_molecule(mol, self.auxbasis)
@@ -598,7 +687,7 @@ class QuasiparticleSurface(PotentialEnergySurface):
             w = [qp.solve_diag(p)[0] for p in range(nocc)]
             p = int(np.argmax(w))
             return p, w[p]
-        hi = min(mol.nao, nocc + ATTACHMENT_SEARCH)
+        hi = min(orbital_count(mf), nocc + ATTACHMENT_SEARCH)
         w = [qp.solve_diag(p)[0] for p in range(nocc, hi)]
         k = int(np.argmin(w))
         return nocc + k, w[k]
@@ -668,11 +757,11 @@ class QuasiparticleSurface(PotentialEnergySurface):
         numerics = required_numerics(self.response_numerics,
                                      'QuasiparticleSurface.total_gradient')
         mol = self.mol0 if mol is None else mol
-        mf = self._scf(mol) if mf is None else mf
+        mf = mean_field_at(self, mol, mf)
         refuse_a_solvated_mean_field(mf, 'QuasiparticleSurface', force=True)
         self.force_integrals(mol, mf)
         energy, w, mf, eri, nocc, qp, e0 = self._state(mol, mf)
-        norb = mol.nao
+        norb = orbital_count(mf)
 
         g_fock, g_eri, target, weight = qp_partials_with_shift(qp, self.orbital,
                                                                w)
@@ -731,12 +820,54 @@ class QuasiparticleSurface(PotentialEnergySurface):
         return f'{kind} {method}, orbital {self.orbital}'
 
 
+def frozen_shifts(probe):
+    """({p: shift}, record) of the orbitals of a pinned reference solve
+    (`BSEqb` `probe`) whose root has pole strength QP_WINDOW_Z_MIN or less:
+    no quasiparticle, so each carries its root here as a shift on its
+    mean-field energy, shift = root - eps_p, at every geometry (`BSEqb`'s
+    `frozen`). record: [{'orbital', 'side', 'z', 'shift_Ha'}], side
+    'occupied' (an inner-valence orbital whose quasiparticle has broken up
+    among satellites) or 'virtual', flagged 'qp_frozen_shift' with the two
+    sides named apart. An unpinned solve keeps no such root (its
+    `QPWindowMeanField`), so there is nothing to freeze."""
+    frozen, record = {}, []
+    for p in sorted(probe.qp_roots):
+        z = float(probe.qp_z[p])
+        if z <= QP_WINDOW_Z_MIN:
+            frozen[int(p)] = float(probe.qp_roots[p] - probe.eps[p])
+            record.append({'orbital': int(p),
+                           'side': 'occupied' if p < probe.nocc else 'virtual',
+                           'z': z, 'shift_Ha': frozen[int(p)]})
+    if record:
+        sides = '; '.join(
+            f'{side} {[r["orbital"] for r in record if r["side"] == side]} '
+            f'(Z {[round(r["z"], 4) for r in record if r["side"] == side]})'
+            for side in ('occupied', 'virtual')
+            if any(r['side'] == side for r in record))
+        flag('qp_frozen_shift',
+             f'dense quasi-boson BSE: orbitals with roots of pole strength at '
+             f'or below {QP_WINDOW_Z_MIN} at the reference geometry, {sides}; '
+             f'each carries that root as a shift on its mean-field energy and '
+             f'takes no part in the Kohn-Sham pair rule', RuntimeWarning,
+             stacklevel=3)
+    return frozen, record
+
+
 class DenseBSESurface(PotentialEnergySurface):
-    """E_0 + Omega_nu(R) on the dense quasi-boson BSE@G0W0 route.
+    """E_0 + Omega_nu(R) on the dense quasi-boson BSE@G0W0 route, E_0 the
+    plasmon ground state E_HF + E_c^dRPA or the mean field's own E_KS
+    (`ground`).
 
     variant: one of VARIANTS. state: which BSE root, by index at the reference
-    geometry; the root is followed by index thereafter, which is why the paper's
-    systems are chosen so the state of interest is the lowest singlet.
+    geometry. The numerics' `bse.track` says how it is followed thereafter,
+    as on the excited-state chain (`StateFollower.tracked_root`, the same
+    rule, log and record fields): None by its index; 'overlap' by the
+    transported overlap of its Casida vectors with the last geometry a walk
+    accepted (`commit`); 'anchor' by the anchor rule, the state chosen at
+    the first evaluation deciding where two roots cross. Within a walk held
+    in a point group the followed root keeps its irrep. Followed by index,
+    a walk on an upper root that meets a crossing minimises the upper of the
+    two states and ends on their seam, where that energy has a kink.
 
     The quasiparticle set and its roots are frozen at `mol` on construction and
     pinned everywhere else, so the surface is continuous. `refreeze` rebuilds
@@ -748,12 +879,39 @@ class DenseBSESurface(PotentialEnergySurface):
     once a pole drifts across it): a largest-weight root
     decided per geometry jumps branch where two roots share the weight
     (formaldehyde/cc-pVDZ orbital 22, Z 0.19: 20 mHa within 1e-3 Bohr).
+    An orbital of the set with no quasiparticle at `mol` (its root's pole
+    strength QP_WINDOW_Z_MIN or less) is not followed at all: it carries
+    its root at `mol` as a shift on its mean-field energy, eps_p(R) +
+    (root - eps_p)(mol), and takes no part in the Kohn-Sham pair rule
+    (`qp_frozen_shift`, flagged 'qp_frozen_shift'; `BSEqb`'s `frozen`, the
+    pinned set's form of its mean-field energy for such an orbital). A
+    root with no quasiparticle lives among satellites of comparable weight,
+    and the one followed changes branch wherever two poles cross near it
+    (HNO/def2-TZVPP's virtuals above 3 Ha, Z 0.03 to 0.07: Omega steps of
+    1e-8 Ha within 2e-3 Bohr).
+    Two such orbitals on one side of the gap that come within the pair
+    rule's Delta2 of each other in the mean field carry the switch-weighted
+    mean of their shifts (`qp_frozen_blend`, flagged
+    'qp_frozen_shift_blended'): with a shift each, the energy would turn
+    with the pair's rotation where two of them nearly cross (cyanogen's
+    virtuals 106/107 bent 5e-3 Bohr off the axis: Kohn-Sham gap 3e-9 Ha).
 
-    Truly degenerate orbitals of the set (closer than QP_DEGENERACY_TOL
-    at `mol`, with their own reference corrections within
-    QP_BLOCK_CORRECTION_TOL) form blocks frozen with it, each carrying one
-    shared correction (`BSEqb` blocks); `qp_block_record` says why every
-    candidate was kept or rejected.
+    qp_mode (`QB_QP_MODES`): 'diagonal' every orbital of the set on its
+    own root, nothing between them; 'A_sw' and 'full' each orbital on its
+    own root and the couplings between them at the mean-field mid-gap mu
+    (Kotani's mode B) on the exact poles (`quasi_boson_hamiltonian`), the
+    orbitals that take couplings decided at `mol` and frozen with the set
+    (`qp_coupled`; `qp_dropped` the ones whose root has pole strength
+    outside (0, 1] there). The force diagnostics and
+    `qp_hamiltonian_record` name the mode.
+
+    qp_ks_block: the Kohn-Sham pair rule's (Delta1, Delta2) in Ha
+    (QP_KS_BLOCK_SWITCH, `qp_ks_block`), None for none: in 'A_sw' and
+    'full' a coupled pair whose Kohn-Sham gap is below Delta2 is taken at one
+    energy (`qp_ks_block_pairs` each evaluation); 'diagonal' flags such a
+    pair of its set ('qp_diagonal_ks_near_degenerate',
+    `qp_ks_diagonal_pairs`). A constant like the switch's: this route reads
+    no quasiparticle numerics.
     """
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
@@ -766,7 +924,8 @@ class DenseBSESurface(PotentialEnergySurface):
 
     def __init__(self, mol, variant='BSE@GW', state=0, qp_orbs=None,
                  filter_z=False, scf=None, auxbasis=None, eri_blocks=False,
-                 spin='singlet', numerics=None):
+                 spin='singlet', numerics=None, ground='rpa',
+                 qp_mode='diagonal', qp_ks_block=QP_KS_BLOCK_SWITCH):
         """eri_blocks: build only the MO blocks the energy needs.
 
         The full (pq|rs) is nao^4, which is what puts the letter's own basis
@@ -781,7 +940,29 @@ class DenseBSESurface(PotentialEnergySurface):
         numerics: the run's `Numerics`, which the forces' orbital-response
         (multiplier) solve reads; a surface without one gives energies and
         refuses a force.
+
+        ground: the E_0 under the excitation (`GROUND_KINDS`). 'rpa' is
+        E_HF[rho] + E_c^dRPA (letter Eq. 15); 'dft' is the mean field's own
+        energy E_KS, whose force is the mean field's own beside the
+        excitation's (`excitation_gradient`), with no plasmon ground state
+        and no amplitude multiplier for it.
         """
+        if ground not in GROUND_KINDS:
+            raise ValueError(f'ground={ground!r}: one of {GROUND_KINDS}')
+        if qp_mode not in QB_QP_MODES:
+            raise ValueError(f'qp_mode={qp_mode!r}: one of {QB_QP_MODES}')
+        if qp_ks_block is not None:
+            qp_ks_block = tuple(float(x) for x in qp_ks_block)
+            if not (len(qp_ks_block) == 2
+                    and 0.0 <= qp_ks_block[0] < qp_ks_block[1]):
+                raise ValueError(f'qp_ks_block={qp_ks_block!r}: None or '
+                                 f'(Delta1, Delta2) in Ha, 0 <= Delta1 < '
+                                 f'Delta2')
+        self.ground = ground
+        self.qp_mode = qp_mode
+        self.qp_ks_block = qp_ks_block
+        self.qp_ks_block_pairs = None
+        self.qp_ks_diagonal_pairs = None
         self.eri_blocks = eri_blocks
         self.response_numerics = numerics
         self.mol0 = mol
@@ -792,6 +973,20 @@ class DenseBSESurface(PotentialEnergySurface):
         self.spin = spin
         self.state = state
         self.filter_z = filter_z
+        # the following of the state (`StateFollower`), as on the chain:
+        # the last committed state and the first, each (mol, mo_coeff, X, Y),
+        # the state matched at each geometry evaluated until one is committed,
+        # and the log of every match with where it was made
+        self.track = None if numerics is None else numerics.bse.track
+        self.nocc = mol.nelectron // 2
+        self.followed = None
+        self.anchor = None
+        self.anchor_follow = None
+        self.evaluations = GeometryCache()
+        self.follow_log = []
+        self.follow_coords = []
+        self.selection_owner = object()
+        self.follower = StateFollower(self)
         # The starting point is free here too, the letter's second one being
         # Kohn-Sham. A Kohn-Sham reference moves E_0 to E_HF[rho], which
         # `_solve` repairs, and puts <p|Sigma_x - v_xc|p> on every solved
@@ -807,10 +1002,12 @@ class DenseBSESurface(PotentialEnergySurface):
         mf = self.scf_factory(mol)
         # The starting point is free here -- Kohn-Sham included -- so the
         # functional is read off the mean field rather than assumed.
-        self.physics_ground_state = declared_ground_state(mf, 'rpa')
+        self.physics_ground_state = declared_ground_state(mf, ground)
+        self._scf, self._hold = span_held_factory(self._scf, mf)
+        self.n_orbitals = orbital_count(mf)
         nocc = mol.nelectron // 2
         eri = self._eri(mol, mf)
-        window = (qp_window(mol, mol.nao, nocc) if qp_orbs is None
+        window = (qp_window(mol, orbital_count(mf), nocc) if qp_orbs is None
                   else list(qp_orbs))
         # ONE plain Z > 0.5 solve decides the set; everything downstream pins
         # it. filter_z=False keeps the whole window instead, which is what the
@@ -825,15 +1022,16 @@ class DenseBSESurface(PotentialEnergySurface):
         self.seeds = dict(probe.qp_roots)
         self.seed_labels = dict(probe.qp_labels)
         self.qp_z = dict(probe.qp_z)
-        # the probe solves without blocks: its roots are each orbital's own
-        blocks, record = true_degenerate_blocks(
-            mf.mo_energy, {p: w - mf.mo_energy[p] for p, w in
-                           self.seeds.items()},
-            self.qp_set, QP_DEGENERACY_TOL, QP_BLOCK_CORRECTION_TOL)
-        self.qp_blocks = tuple(blocks)
-        self.qp_block_record = dict(
-            record, energy_tol_Ha=QP_DEGENERACY_TOL,
-            correction_tol_Ha=QP_BLOCK_CORRECTION_TOL)
+        # the orbitals that take couplings, decided here and frozen: each
+        # whose root has pole strength in (0, 1] here (`viable_orbitals`)
+        # the orbitals with no quasiparticle here, each decided once: the
+        # root here as a shift on the mean-field energy (`frozen_shifts`)
+        self.qp_frozen, self.qp_frozen_shift = frozen_shifts(probe)
+        self.qp_frozen_blend_record = None
+        self.qp_coupled, self.qp_dropped = (), []
+        if qp_mode != 'diagonal':
+            self.qp_coupled, self.qp_dropped = viable_orbitals(
+                sorted(probe.qp_roots), probe.qp_z)
 
     @property
     def physics_excitation(self):
@@ -885,7 +1083,10 @@ class DenseBSESurface(PotentialEnergySurface):
         energy needs, which is the same numbers without the nao^4 array.
         """
         auxmol = self._auxmol(mol)
-        if self.eri_blocks:
+        if self.eri_blocks or (auxmol is not None
+                               and xc_hybrid_coeff(mf)[0]):
+            # fitted on a Kohn-Sham reference: the blocks and their factors,
+            # which the force contracts in place of the full tensor
             return MOEriBlocks.from_mol(mol, mf.mo_coeff,
                                         mol.nelectron // 2, auxmol=auxmol)
         if auxmol is None:
@@ -896,7 +1097,7 @@ class DenseBSESurface(PotentialEnergySurface):
         """(mol, mf): the mean field this surface evaluates on -- a gas-phase
         surface, so the factory's own; `mf` given is used as it is."""
         mol = self.mol0 if mol is None else mol
-        return mol, (self._scf(mol) if mf is None else mf)
+        return mol, mean_field_at(self, mol, mf)
 
     def excited_states(self, mol=None, mf=None):
         """(omega, X, Y, nocc): every root the dense BSE solved at `mol` (the
@@ -921,6 +1122,9 @@ class DenseBSESurface(PotentialEnergySurface):
         Eq. 19), so E_c^dRPA is zero and the two screening variants sit on
         different ground states.
         """
+        if self.ground == 'dft':
+            return ground_state_energy(declared_ground_state(mf, 'dft'), mf,
+                                       mol)
         return ground_state_energy(
             declared_ground_state(mf, 'rpa'), mf, mol,
             e_corr=b.qp.qb.e_corr() if self.screening == 'rpa' else 0.0)
@@ -933,25 +1137,42 @@ class DenseBSESurface(PotentialEnergySurface):
     def _solve(self, mol, mf):
         refuse_a_foreign_mean_field(mf, mol, 'DenseBSESurface')
         nocc = mol.nelectron // 2
-        eri = self._eri(mol, mf)
-        # the largest-weight roots decided at the reference, followed
+        with stage(None, 't_factors'):
+            eri = self._eri(mol, mf)
+        # the largest-weight roots decided at the reference, followed; BSEqb
+        # clocks its roots ('t_qp') and its Casida step ('t_casida')
+        blend = self._frozen_blend(mf, nocc)
         b = BSEqb(mf, eri, nocc, screening=self.screening, bse_tda=self.bse_tda,
                   qp_orbs=self.qp_set, pinned=True, seeds=self.seeds,
                   seed_labels=self.seed_labels,
+                  frozen=self.qp_frozen if blend is None else blend.shifts,
                   delta=self.xc_shift(mf), spin=self.spin,
-                  blocks=self.qp_blocks)
-        return b, eri, nocc, mol.nao, self._e0(mol, mf, b).total
+                  qp_coupling=self._coupling(mf))
+        b.qp_frozen_blend = blend
+        self.qp_frozen_blend_record = None if blend is None else blend.record()
+        if b.qp_coupling is not None:
+            self.qp_hamiltonian_record = b.qp_coupling.record()
+            # the Kohn-Sham near-degenerate pairs taken at one energy
+            self.qp_ks_block_pairs = b.qp_coupling.ks_pairs
+        else:
+            # no off-diagonal element: a Kohn-Sham near-degenerate pair of
+            # the set is where the diagonal scheme is not invariant
+            self.qp_ks_diagonal_pairs = [
+                {'pair': [p, q], 'ks_gap_Ha': g}
+                for p, q, g in flag_diagonal_near_degenerate(
+                    b.eps, sorted(b.qp_roots), nocc, QP_KS_BLOCK_SWITCH[1])]
+        return b, eri, nocc, orbital_count(mf), self._e0(mol, mf, b).total
 
     def total_energy(self, mol=None, mf=None):
         """E_0 + Omega_nu. E_0 carries E_c^dRPA under RPA screening, so a
         continuum is refused there and not on `excitation`, which
         reports Omega alone."""
         mol = mol or self.mol0
-        mf = mf or self.scf_factory(mol)
-        if self.screening == 'rpa':
+        mf = mean_field_at(self, mol, mf)
+        if self.screening == 'rpa' and self.ground == 'rpa':
             refuse_a_solvated_mean_field(mf, 'DenseBSESurface')
         b, _, _, _, e0 = self._solve(mol, mf)
-        return lockstep(e0 + float(b.Omega[self.state]))
+        return lockstep(e0 + float(b.Omega[self.root_at(mol, mf, b)]))
 
     def excitation(self, mol=None, mf=None):
         """Omega_nu alone, without a force.
@@ -960,9 +1181,9 @@ class DenseBSESurface(PotentialEnergySurface):
         force on it is (`excitation_gradient`).
         """
         mol = mol or self.mol0
-        mf = mf or self.scf_factory(mol)
+        mf = mean_field_at(self, mol, mf)
         b, _, _, _, _ = self._solve(mol, mf)
-        return lockstep(float(b.Omega[self.state]))
+        return lockstep(float(b.Omega[self.root_at(mol, mf, b)]))
 
     @flags_in_diagnostics
     def excitation_gradient(self, mol=None, mf=None):
@@ -972,33 +1193,102 @@ class DenseBSESurface(PotentialEnergySurface):
         Omega carries no E_HF and no E_c, so the two routes mean the same thing
         by it, which is not true of their total energies.
 
-        Refuses a Kohn-Sham `mf` through `BSEqbAdjoint.partials`, per the class
-        docstring: the shift's gradient on a BSE root is not carried here.
+        On a Kohn-Sham `mf` the static shift <p|Sigma_x - v_xc|p> each
+        solved orbital carries travels with its own derivative
+        (`_omega_partials`); E_0's terms are not here.
         """
         numerics = required_numerics(self.response_numerics,
                                      'DenseBSESurface.excitation_gradient')
         mol = mol or self.mol0
-        mf = mf or self.scf_factory(mol)
+        mf = mean_field_at(self, mol, mf)
+        grad, omega, diagnostics, _ = self._omega_force(mol, mf, numerics)
+        return lockstep((grad, omega, diagnostics))
+
+    def _omega_force(self, mol, mf, numerics):
+        """(dOmega/dR, Omega, diagnostics, the solve's tuple) at (mol, mf):
+        the excitation alone, its static shift's terms included and E_0's
+        none."""
         refuse_a_solvated_mean_field(mf, 'DenseBSESurface', force=True)
         self.force_integrals(mol, mf)
-        b, eri, nocc, norb, _ = self._solve(mol, mf)
-        gF, G4, tg, shift = self._omega_partials(b, mf)
-        if self.screening == 'rpa':
-            add_z_contribution(b.qp.qb, solve_Z(b.qp.qb, tg), nocc, norb,
-                               gF, G4)
-        target, g_extra = (gF, G4), 0.0
-        if shift is not None:
-            # Omega alone: the shift's terms, not E_0's double counting
-            target += (qp_xc_correction_Y(mf, shift, nocc),)
-            g_extra = qp_xc_correction_skeleton(mf, shift, nocc,
-                                                numerics=numerics)
-        aux = self._auxmol(mol)
-        Gs, diags = correlation_gradients(mol, mf, [target], eri_mo=eri,
-                                          auxmol=aux, numerics=numerics)
-        omega = float(b.Omega[self.state])
-        return lockstep((Gs[0] + g_extra, omega, {
-            'omega': omega, 'stationarity': float(diags[0]['stationarity']),
-            'n_qp': len(self.qp_set)}))
+        solved = self._solve(mol, mf)
+        b, eri, nocc, norb, _ = solved
+        root = self.root_at(mol, mf, b)
+        thin = (isinstance(eri, MOEriBlocks) and eri.dense is None
+                and eri.factors is not None)
+        with stage(None, 'excitation_gradient'):
+            with stage(None, 't_bse_backward'):
+                gF, G4, tg, shift = self._omega_partials(b, mf, root, thin)
+            if self.screening == 'rpa':
+                with stage(None, 't_screening_backward'):
+                    add_z_contribution(b.qp.qb, solve_Z(b.qp.qb, tg), nocc,
+                                       norb, gF, G4)
+            target, g_extra = (gF, G4), 0.0
+            if shift is not None:
+                # Omega alone: the shift's terms, not E_0's double counting
+                with stage(None, 't_xc_chain'):
+                    target += (qp_xc_correction_Y(mf, shift, nocc),)
+                    g_extra = qp_xc_correction_skeleton(mf, shift, nocc,
+                                                        numerics=numerics)
+            aux = self._auxmol(mol)
+            with stage(None, 't_orbital'):
+                Gs, diags = correlation_gradients(mol, mf, [target],
+                                                  eri_mo=eri, auxmol=aux,
+                                                  numerics=numerics)
+        omega = float(b.Omega[root])
+        return Gs[0] + g_extra, omega, {
+            'omega': omega, 'root': int(root), 'stationarity': float(diags[0]['stationarity']),
+            'n_qp': len(self.qp_set), 'qp_frozen_shift': self.qp_frozen_shift,
+            **self._mode_record()}, solved
+
+    def _mode_record(self):
+        """{'qp_mode', 'qp_offdiagonal_at', 'qp_ks_block',
+        'qp_frozen_shift_blended'}: the
+        quasiparticle treatment, for the diagnostics, in the chain's words:
+        'qp_offdiagonal_at' 'mu' (the couplings at the mean-field mid-gap)
+        and 'qp_ks_block' the pair rule's [Delta1, Delta2] (None without it)
+        in the coupled modes, both None in the diagonal mode;
+        'qp_frozen_shift_blended' the last evaluation's blended frozen pairs
+        (`qp_frozen_blend`), None where none."""
+        coupled = self.qp_mode != 'diagonal'
+        return {'qp_mode': self.qp_mode,
+                'qp_offdiagonal_at': QP_OFFDIAGONAL_AT if coupled else None,
+                'qp_ks_block': (list(self.qp_ks_block)
+                                if coupled and self.qp_ks_block is not None
+                                else None),
+                'qp_frozen_shift_blended': self.qp_frozen_blend_record}
+
+    def _coupling(self, mf):
+        """This evaluation's quasiparticle Hamiltonian (`QBHamiltonian`), or
+        None in the diagonal mode. Its static block <p|Sigma_x - v_xc|q> is
+        the mean field's on a Kohn-Sham reference and absent on Hartree-Fock,
+        where it is round-off, as the diagonal shift's derivative is."""
+        if self.qp_mode == 'diagonal':
+            return None
+        return QBHamiltonian(self.qp_mode, self.qp_coupled,
+                             static=self._static(mf),
+                             ks_block=self.qp_ks_block,
+                             frozen=self.qp_frozen)
+
+    def _frozen_blend(self, mf, nocc):
+        """This geometry's `FrozenShiftBlend` of the frozen orbitals'
+        shifts, or None where no two of them are near-degenerate in the mean
+        field (or the pair rule is off): the reference's shifts as they are."""
+        if not self.qp_frozen or self.qp_ks_block is None:
+            return None
+        blend = FrozenShiftBlend(mf.mo_energy, self.qp_frozen, nocc,
+                                 self.qp_ks_block)
+        if not blend.active:
+            return None
+        blend.flag()
+        return blend
+
+    @staticmethod
+    def _static(mf):
+        """<p|Sigma_x - v_xc|q> over every orbital on a Kohn-Sham `mf`,
+        None on Hartree-Fock."""
+        if not xc_hybrid_coeff(mf)[0]:
+            return None
+        return qp_xc_correction_matrix(mf, range(mf.mo_coeff.shape[1]))
 
     def _auxmol(self, mol):
         """The auxiliary basis on THIS geometry (`auxiliary_molecule`)."""
@@ -1009,7 +1299,7 @@ class DenseBSESurface(PotentialEnergySurface):
         differentiate (`refuse_mismatched_integrals`), without a post-SCF
         step: what a driver checks before its first walk."""
         mol = mol or self.mol0
-        mf = mf or self.scf_factory(mol)
+        mf = mean_field_at(self, mol, mf)
         refuse_mismatched_integrals(mf, mol, self._auxmol(mol),
                                     'DenseBSESurface')
 
@@ -1018,11 +1308,24 @@ class DenseBSESurface(PotentialEnergySurface):
         numerics = required_numerics(self.response_numerics,
                                      'DenseBSESurface.total_gradient')
         mol = mol or self.mol0
-        mf = mf or self.scf_factory(mol)
+        mf = mean_field_at(self, mol, mf)
+        if self.ground == 'dft':
+            # E_KS is variational in the orbitals: its force is the mean
+            # field's own, and the excitation carries everything else
+            g_omega, omega, diagnostics, solved = self._omega_force(
+                mol, mf, numerics)
+            e0 = self._e0(mol, mf, solved[0])
+            with stage(None, 'mean_field_force'):
+                g_mf = mean_field_skeleton_force(mf)
+            return lockstep((g_mf + g_omega,
+                             e0.total + omega,
+                             dict(diagnostics, e0=e0.total,
+                                  e0_terms=e0.terms)))
         refuse_a_solvated_mean_field(mf, 'DenseBSESurface', force=True)
         self.force_integrals(mol, mf)
         b, eri, nocc, norb, e0 = self._solve(mol, mf)
-        gF, G4, tg, shift = self._omega_partials(b, mf)
+        root = self.root_at(mol, mf, b)
+        gF, G4, tg, shift = self._omega_partials(b, mf, root)
         if self.screening == 'rpa':
             gFd, G4d = rpa_partials(b.qp.qb, nocc, norb)
             gF += gFd
@@ -1038,21 +1341,191 @@ class DenseBSESurface(PotentialEnergySurface):
         Gs, diags = correlation_gradients(mol, mf, [target], eri_mo=eri,
                                           auxmol=self._auxmol(mol),
                                           numerics=numerics)
-        omega = float(b.Omega[self.state])
+        omega = float(b.Omega[root])
         return lockstep((mean_field_skeleton_force(mf) + Gs[0] + g_extra,
                          e0 + omega,
-                         {'omega': omega, 'e0': e0,
+                         {'omega': omega, 'root': int(root), 'e0': e0,
                           'e0_terms': self._e0(mol, mf, b).terms,
                           'stationarity': float(diags[0]['stationarity']),
-                          'n_qp': len(self.qp_set)}))
+                          'n_qp': len(self.qp_set),
+                          'qp_frozen_shift': self.qp_frozen_shift,
+                          **self._mode_record()}))
 
-    def _omega_partials(self, b, mf):
-        """(gammaF, Gamma4, t_grad, shift weights) of Omega_state; the weights
+    @flags_in_diagnostics
+    def hessian(self, mol=None, mf=None):
+        """(d2E/dR dR as (natm, natm, 3, 3), E, diagnostics), fully analytic:
+        the mean field's own Hessian plus the correlation's
+        (`hessian_engine.correlation_hessian`) on Omega_state's partials, with
+        E_c^dRPA's beside them under RPA screening and ground 'rpa'.
+
+        Omega's target tangent is `quasi_boson_tangent.OmegaTangent`; its
+        quasiparticle roots are defined on the canonical orbitals, so its
+        orbital tangents are the canonical ones (`MOTangents.canonical`),
+        and the mean field's Hessian keeps its own.
+
+        A Hartree-Fock or Kohn-Sham reference (LDA, GGA, global hybrids),
+        exact or fitted integrals, every qp_mode: the diagonal one, and the
+        quasiparticle Hamiltonian of 'A_sw' and 'full' (mode B with the
+        Kohn-Sham pair rule and its pole gate) through
+        `quasi_boson_hamiltonian_tangent.OmegaHamiltonianTangent`. On
+        Kohn-Sham the correlation Hessian is `kohn_sham_correlation_hessian`,
+        which carries the moving grid, the exact-exchange double counting of
+        ground 'rpa' and the static shift <p|Sigma_x - v_xc|q> with its
+        weights' tangent. A solvated mean field, a degenerate root and a
+        degenerate orbital pair are refused, each with its reason."""
+        what = 'DenseBSESurface.hessian'
+        mol, mf, numerics, parts = self._hessian_parts(mol, mf, what)
+        tangents = parts['tangents'].canonical(what)
+        if parts['shift_weights'] is None:
+            h_corr = correlation_hessian(
+                mol, mf, parts['gammaF'], parts['Gamma4'], parts['tangent'],
+                parts['eri'], numerics=numerics, tangents=tangents,
+                fit=parts['fit'])
+        else:
+            nocc = mol.nelectron // 2
+            double_counting = self.ground == 'rpa'
+            y_extra = qp_xc_correction_Y(mf, parts['shift_weights'], nocc)
+            if double_counting:
+                y_extra = y_extra + exx_double_counting_Y(mf, nocc)
+            h_corr = kohn_sham_correlation_hessian(
+                mol, mf, parts['gammaF'], parts['Gamma4'], parts['tangent'],
+                parts['eri'], y_extra, numerics=numerics, tangents=tangents,
+                fit=parts['fit'], shift_weights=parts['shift_weights'],
+                double_counting=double_counting)
+        h_mf = mean_field_hessian(mf, parts['tangents'])
+        return lockstep((h_mf + h_corr, parts['energy'], parts['record']))
+
+    def hessian_vectors(self, vectors, mol=None, mf=None):
+        """(H v as (3 natm, k), E, diagnostics): the Hessian of `hessian`
+        applied to k nuclear directions, the columns of `vectors` (Cartesian,
+        atom-major). The correlation's tangents, multiplier solves and
+        target tangents are taken along each direction alone
+        (`hessian_engine.correlation_hessian_vectors`); the mean field's
+        Hessian and the fixed-density second derivatives are whole."""
+        # the flags the call raises join its diagnostics, as a force's do
+        return flags_in_diagnostics(
+            lambda surface, at, held: surface._hessian_vectors(vectors, at,
+                                                               held))(
+            self, mol, mf)
+
+    def _hessian_vectors(self, vectors, mol, mf):
+        what = 'DenseBSESurface.hessian_vectors'
+        mol = mol or self.mol0
+        mf = mean_field_at(self, mol, mf)
+        if xc_hybrid_coeff(mf)[0]:
+            raise NotImplementedError(
+                f'{what}: a Kohn-Sham reference has no Hessian-vector product '
+                f'on this route; take the whole Hessian (`hessian`)')
+        mol, mf, numerics, parts = self._hessian_parts(mol, mf, what)
+        vectors = np.asarray(vectors, float)
+        hv = correlation_hessian_vectors(
+            mol, mf, parts['gammaF'], parts['Gamma4'], parts['tangent'],
+            parts['eri'], vectors, numerics=numerics,
+            tangents=parts['tangents'].canonical(what), fit=parts['fit'])
+        natm = mol.natm
+        h_mf = mean_field_hessian(mf, parts['tangents']).transpose(
+            0, 2, 1, 3).reshape(3 * natm, 3 * natm)
+        return lockstep((h_mf @ vectors + hv, parts['energy'],
+                         parts['record']))
+
+    def _hessian_parts(self, mol, mf, what):
+        """(mol, mf, numerics, parts): what `hessian` and `hessian_vectors`
+        share -- the refusals, the solve, the target's partials and their
+        tangent, the mean field's orbital tangents."""
+        numerics = required_numerics(self.response_numerics, what)
+        mol = mol or self.mol0
+        mf = mean_field_at(self, mol, mf)
+        refuse_a_solvated_mean_field(mf, what, force=True)
+        self.force_integrals(mol, mf)
+        refuse_unsupported_mean_field(mf, what)
+        refuse_oversized(mol, what)
+        if self.eri_blocks:
+            raise NotImplementedError(f'{what}: needs the full (pq|rs), not '
+                                      f'eri_blocks')
+        b, eri, nocc, norb, e0 = self._solve(mol, mf)
+        auxmol = self._auxmol(mol)
+        if not isinstance(eri, np.ndarray):
+            # fitted on a Kohn-Sham reference the solve held the blocks; the
+            # tangent reads the same numbers as one tensor
+            eri = df_eri_mo(mol, auxmol, mf.mo_coeff)
+        root = self.root_at(mol, mf, b)
+        omega = (OmegaTangent(b, root, eri) if b.qp_coupling is None
+                 else OmegaHamiltonianTangent(b, root, eri))
+        ks = bool(xc_hybrid_coeff(mf)[0])
+        if ks:
+            gammaF, Gamma4, shift_weights = omega.partials_with_shift()
+        else:
+            gammaF, Gamma4 = omega.partials()
+            shift_weights = None
+        with_ec = self.ground == 'rpa' and self.screening == 'rpa'
+        qb = b.qp.qb
+        if with_ec:
+            gF_c, G4_c = rpa_partials(qb, nocc, norb)
+            gammaF = gammaF + gF_c
+            Gamma4 = Gamma4 + G4_c
+
+        def tangent(dF, deri, ddelta=None):
+            if ddelta is None:
+                dgF, dG4 = omega.tangent(dF, deri)
+            else:
+                dgF, dG4, dw = omega.tangent_with_shift(dF, deri, ddelta)
+            if with_ec:
+                dA, dB = rpa_ab(dF, deri, nocc)
+                tF, t4 = rpa_partials_tangent(qb, dA, dB, nocc, norb)
+                dgF, dG4 = dgF + tF, dG4 + t4
+            return (dgF, dG4) if ddelta is None else (dgF, dG4, dw)
+
+        fit = None if auxmol is None else FittedIntegrals(mol, auxmol)
+        value = float(b.Omega[root])
+        return mol, mf, numerics, {
+            'gammaF': gammaF, 'Gamma4': Gamma4, 'tangent': tangent,
+            'shift_weights': shift_weights, 'eri': eri, 'fit': fit,
+            'tangents': MOTangents(mf, eri, numerics, fit=fit),
+            'energy': e0 + value,
+            'record': {'omega': value, 'root': int(root), 'e0': e0,
+                       'root_gap': omega.root_gap,
+                       'n_qp': len(self.qp_set),
+                       'qp_frozen_shift': self.qp_frozen_shift,
+                       **self._mode_record()}}
+
+    def _omega_partials(self, b, mf, root, thin=False):
+        """(gammaF, Gamma4, t_grad, shift weights) of Omega_root; the weights
         are None on Hartree-Fock, where the shift is round-off and the
-        (F, ERI, t) partials are the whole derivative."""
+        (F, ERI, t) partials are the whole derivative. thin: Gamma4 held as
+        its blocks (`OVGamma4`)."""
         if not xc_hybrid_coeff(mf)[0]:
-            return b.partials(self.state) + (None,)
-        return b.partials_with_shift(self.state)
+            return b.partials(root, thin=thin) + (None,)
+        return b.partials_with_shift(root, thin=thin)
+
+    def root_at(self, mol, mf, b):
+        """The root of the solve `b` at (mol, mf) that is the state this
+        surface follows: `state` followed by index, else the one
+        `StateFollower.tracked_root` matches (every root is solved here, so
+        there is no wider solve to fall back on), decided once per geometry
+        and mean field."""
+        if self.track is None:
+            return self.state
+        held = self.follower.held(mol, mf)
+        if held is not None and 'qb_root' in held.__dict__:
+            return held.qb_root
+        solution = CasidaSolution(np.asarray(b.Omega, float),
+                                  np.asarray(b.X, float),
+                                  np.asarray(b.Y, float), {})
+        root = self.follower.tracked_root(mol, mf, None, solution,
+                                          widen=False)[0]
+        self.follower.held(mol, mf).qb_root = int(root)
+        return int(root)
+
+    def commit(self, mol):
+        """A walk accepted `mol`: the state matched there is what every later
+        geometry is matched against (`StateFollower.commit`)."""
+        return self.follower.commit(mol)
+
+    def following(self):
+        """(followed, anchor) a surface rebuilt from this one follows on from
+        (`StateFollower.following`), None when it follows by index or
+        nothing is committed yet."""
+        return self.follower.following()
 
     def diagnostics(self, mol, mf=None, posteriori=False):
         """This surface's bookkeeping of its state at `mol`, the record fields
@@ -1070,17 +1543,55 @@ class DenseBSESurface(PotentialEnergySurface):
         full nao^4 tensor at the next geometry. The largest-weight roots are
         decided again at `mol`, the branch the walk follows from there.
         """
-        return DenseBSESurface(mol, self.variant, self.state,
-                               qp_orbs=self._qp_orbs_in,
-                               filter_z=self.filter_z, scf=self._scf,
-                               auxbasis=self.auxbasis,
-                               eri_blocks=self.eri_blocks, spin=self.spin,
-                               numerics=self.response_numerics)
+        rebuilt = DenseBSESurface(mol, self.variant, self.state,
+                                  qp_orbs=self._qp_orbs_in,
+                                  filter_z=self.filter_z, scf=self._scf,
+                                  auxbasis=self.auxbasis,
+                                  eri_blocks=self.eri_blocks, spin=self.spin,
+                                  numerics=self.response_numerics,
+                                  ground=self.ground, qp_mode=self.qp_mode,
+                                  qp_ks_block=self.qp_ks_block)
+        # the followed state, not its index: the rebuilt surface's first
+        # evaluation matches this one's committed state by overlap
+        if self.following() is not None:
+            rebuilt.follower.hand_over(self.following())
+        return rebuilt
 
     def identity(self):
-        """None: this surface freezes nothing that its forces could be told
-        apart by (`surface_identity`)."""
-        return None
+        """What a force of this surface is a force of (`surface_identity`):
+        its declaration and the discrete conventions it froze at
+        construction -- the quasiparticle set and the pole labels each root
+        is followed between, the orbitals carrying a frozen shift, the
+        orbitals that take couplings and those dropped from them. The
+        frozen roots' values are left out: they are the reference's, and a
+        surface rebuilt at the same geometry may differ in their last bits
+        without being another surface."""
+        numerics = self.response_numerics
+        return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
+                'variant': self.variant, 'state': int(self.state),
+                'spin': self.spin, 'ground': self.ground,
+                'qp_mode': self.qp_mode,
+                'qp_ks_block': (None if self.qp_ks_block is None
+                                else list(self.qp_ks_block)),
+                'filter_z': bool(self.filter_z), 'auxbasis': self.auxbasis,
+                'numerics': None if numerics is None else numerics.identity(),
+                'qp_set': [int(p) for p in self.qp_set],
+                'seed_labels': [[int(p), _plain(self.seed_labels[p])]
+                                for p in sorted(self.seed_labels)],
+                'qp_frozen': sorted(int(p) for p in self.qp_frozen),
+                'qp_coupled': [int(p) for p in self.qp_coupled],
+                'qp_dropped': sorted(int(d['orbital'])
+                                     for d in self.qp_dropped)}
 
     def label(self):
         return f'{self.variant}[S{self.state + 1}]'
+
+
+def _plain(value):
+    """A pole label (an index, a tuple of them, None) as plain Python ints
+    and lists, for a record."""
+    if value is None:
+        return None
+    if isinstance(value, (tuple, list, np.ndarray)):
+        return [_plain(v) for v in value]
+    return int(value)

@@ -1,11 +1,22 @@
-"""A walk that follows its state by the anchor stays on the state it started
-on through a crossing that step-to-step following passes onto another state.
+"""A walk that follows its state by the anchor follows the adiabatic root
+while it keeps the start state through a gradual mixing (at least
+ROOT_PAIR_OVERLAP_MIN of it); at an abrupt crossing it takes the anchor's
+root; below the floor it drops to a lower anchor root, or refuses an upper
+one with the remedies.
 
 `StateFollower.tracked_root` with `track='overlap'` matches each geometry
 against the last committed one: a state that turns into another in small
 steps keeps a large overlap at every step, and the walk ends on the other
-state. With `track='anchor'` the overlap with the state chosen at the first
-evaluation decides, and the step overlap is only logged.
+state without a word. With `track='anchor'` the overlap with the state chosen
+at the first evaluation is what tells. Through a gradual mixing (an avoided
+crossing passed in small steps) the adiabatic root is smooth and is the
+surface a minimum search can optimize; the diabatic hop onto the upper root
+would be a jump up in energy, which no trust-region walk crosses. So the
+anchor mode stays on the root that continues the step while that root holds
+ROOT_PAIR_OVERLAP_MIN of the start state, and refuses the jump up once it
+holds less. Where the character changes abruptly between two steps (a true
+crossing), no root continues the step, and the anchor takes its root: a walk
+in small steps still cannot ratchet onto another state.
 
 The Casida step is planted, as in `test_root_following_refusal`: the roots are
 rotations of two columns of one orthogonal matrix at one geometry, so each
@@ -20,13 +31,13 @@ import pytest
 from pyscf import gto, scf
 
 from src.Base.numerical_flags import collecting
-from src.Base.numerics.constants import ROOT_ANCHOR_MARGIN_MIN
-from src.Base.numerics.numerics import Numerics
-from src.gradients.evaluation import GeometryCache
-from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
-from src.gradients.gwbse.state_following import CasidaSolution
+from src.Base.numerics.constants import (ROOT_ANCHOR_MARGIN_MIN,
+                                         ROOT_FOLLOW_WEIGHT_MIN,
+                                         ROOT_PAIR_OVERLAP_MIN)
+from src.gradients.gwbse.state_following import (CasidaSolution,
+                                                 RootFollowingLost)
 from tests.molecules import WATER_AT_ORIGIN
+from tests.chain_standin import chain_standin
 
 #: Roots solved at every step.
 NROOTS = 3
@@ -56,16 +67,8 @@ def basis(mean_field):
 
 def follower(mol, track):
     """A following chain with nothing built but what following reads."""
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.settings = Numerics()
-    chain.conventions = FrozenConventions()
-    chain.track, chain.state, chain.nroots = track, 0, NROOTS
-    chain.nocc = mol.nelectron // 2
-    chain.followed = chain.anchor = None
-    chain.evaluations, chain.selection_owner = GeometryCache(), object()
-    chain.follow_log, chain.follow_coords = [], []
-    chain.timer = None
-    return chain
+    return chain_standin(track=track, state=0, nroots=NROOTS,
+                         nocc=mol.nelectron // 2)
 
 
 def turned(basis, degrees):
@@ -109,18 +112,49 @@ def test_step_following_passes_onto_the_other_state(mean_field, basis):
     assert all('rule' not in s for s in chain.follow_log)
 
 
-def test_the_anchor_keeps_the_state_it_started_on(mean_field, basis):
-    chain, roots = walk('anchor', mean_field, basis, ANGLES)
-    # past 45 deg the upper root holds more of the starting state
-    assert roots == [0 if a < 45 else 1 for a in ANGLES]
-    last = chain.follow_log[-1]
-    assert last['rule'] == 'anchor'
-    assert last['anchor'] == pytest.approx(1.0, abs=1e-10)
-    assert last['weight'] == last['anchor']
-    switched = [s for s in chain.follow_log[1:] if 'step_best' in s]
-    # where the anchor overrides the step, the step's own best is logged
-    assert [s['index'] for s in switched] == [1]
-    assert switched[0]['step_best'] == 0
+def test_the_anchor_follows_a_gradual_mixing_adiabatically(mean_field, basis):
+    """The two roots turn into each other 18 degrees a step: every step is
+    continued by the lower root (cos 18), which holds cos(angle) of the start
+    state. It is followed while that is ROOT_PAIR_OVERLAP_MIN or more (72
+    degrees: 0.31), and at 90 degrees, where it holds none and the start
+    state is the upper root, the jump up is refused with the remedies."""
+    mol, mf = mean_field
+    chain = follower(mol, 'anchor')
+    flags = []
+    with collecting(flags), pytest.warns(RuntimeWarning, match='spread'):
+        roots = [step(chain, mol, mf, turned(basis, a)) for a in ANGLES[:-1]]
+    assert roots == [0] * (len(ANGLES) - 1)
+    assert np.cos(np.radians(ANGLES[-2])) >= ROOT_PAIR_OVERLAP_MIN
+    kept = [s for s in chain.follow_log[1:] if s.get('pair_kept')]
+    # past 45 degrees the upper root holds more of the start state
+    assert [s['anchor_best'] for s in kept] == [1, 1]
+    assert 'pair_followed' in {f['flag'] for f in flags}
+    with pytest.raises(RootFollowingLost, match='--hold-point-group'):
+        step(chain, mol, mf, turned(basis, ANGLES[-1]))
+
+
+def test_the_anchor_takes_its_root_at_an_abrupt_crossing(mean_field, basis):
+    """Between two steps the character changes abruptly: no root continues
+    the last step (best step overlap below ROOT_FOLLOW_WEIGHT_MIN), and the
+    anchor takes the root holding the start state, above the others in
+    energy, as before -- a walk cannot ratchet onto another state."""
+    mol, mf = mean_field
+    chain = follower(mol, 'anchor')
+    step(chain, mol, mf, turned(basis, 0))
+    n = basis.shape[1]
+    b = basis
+    # the walk is on a root of mixed character, beside the start state b0
+    last = (0.4 * b[:, 1] + 0.4 * b[:, 2] + np.sqrt(0.68) * b[:, 4])[:, None]
+    chain.follower.hand_over(((mol, mf.mo_coeff, last, np.zeros((n, 1))),
+                              chain.anchor))
+    roots = np.stack([0.45 * b[:, 1] + np.sqrt(1 - 0.45 ** 2) * b[:, 3],
+                      b[:, 0], b[:, 2]], axis=1)
+    step_overlaps = np.abs(last[:, 0] @ roots)
+    assert step_overlaps.max() < ROOT_FOLLOW_WEIGHT_MIN
+    assert step(chain, mol, mf, roots) == 1
+    entry = chain.follow_log[-1]
+    assert entry['anchor'] == pytest.approx(1.0)
+    assert 'pair_kept' not in entry and entry['step_best'] == 2
 
 
 def test_a_small_anchor_margin_is_flagged(mean_field, basis):
@@ -154,7 +188,8 @@ def test_roots_the_anchor_cannot_tell_apart_are_told_by_the_step(
 def test_the_overlap_mode_logs_what_it_logged(mean_field, basis):
     chain, _ = walk('overlap', mean_field, basis, ANGLES[:2])
     assert set(chain.follow_log[-1]) == {'index', 'weight', 'margin',
-                                         'anchor', 'omega', 'identity'}
+                                         'anchor', 'omega', 'identity',
+                                         'character'}
 
 
 if __name__ == '__main__':

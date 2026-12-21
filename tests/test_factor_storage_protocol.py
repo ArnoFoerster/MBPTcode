@@ -9,7 +9,7 @@ test the class themselves. Two kinds of check:
     in the syntax tree, with a planted call that the scan must catch;
   * the answers: each function on a whole array, a whole (X_mo, D, X_ao,
     coords) tuple, sliced factors on 2 and 3 simulated ranks and tiles, equal
-    to what the class tests used to compute (shapes, rows, copies and gathers
+    to what the class methods compute (shapes, rows, copies and gathers
     verbatim, so no route moves a bit).
 
 Run: pytest tests/test_factor_storage_protocol.py

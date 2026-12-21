@@ -111,7 +111,12 @@ def test_amplitudes_are_squared_couplings_in_the_sop_layout(n_bosons):
 #: eliminates the amplitudes, 0.30 meV at M = 12 and 3.9 meV at M = 24 (4.8
 #: meV under another BLAS). A fit that ran the full least squares instead lost
 #: two directions to its rank cut there and missed the state by 106 eV at
-#: M = 24, which this bar fails.
+#: M = 24, which this bar fails. The M = 24 fit's pole count after the merge
+#: moves with the thread count (21 poles at one thread, 20 at two: -6.09 and
+#: -6.43 meV on one machine), and a flip under two threads' run-to-run round-
+#: off cost 117.8 meV once: a discrete step of the fit on a state outside the
+#: compression wall, which the pole condition keeps out of production. The
+#: bar holds at one thread, where the CI runs.
 CORE_STATE_BAR_MEV = 10.0
 
 

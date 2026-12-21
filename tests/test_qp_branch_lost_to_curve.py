@@ -15,7 +15,9 @@ above. Before, the walk went on on that satellite.
   the pole that annihilated it the quasiparticle is back (the cause);
 - such a branch is logged `lost` and flagged 'qp_branch_lost_to_curve', no
   'qp_branch_flipped'; a frontier orbital, or an orbital of a set that is no
-  admitted one, is kept and flagged 'qp_branch_flipped' with the reason;
+  admitted one, cannot move out, and its satellite (Z at or below
+  qp.sop_refit_z_min) is refused as a lost model (`QuasiparticleModelLost`,
+  'qp_model_lost') instead of kept;
 - the conventions record the lost slots once and leave them out of the
   record while none is lost;
 - a walk's trial geometry raises `QPBranchLost` where the surface records a
@@ -29,6 +31,7 @@ import numpy as np
 import pytest
 
 from src.Base.numerical_flags import collecting
+from src.Base.step_failed import QuasiparticleModelLost
 from src.Base.numerics.constants import QP_WINDOW_Z_MIN
 from src.Solvers.qp_equation import solve_qp_equation_poles
 from src.gradients.gwbse.conventions import FrozenConventions
@@ -118,11 +121,11 @@ def test_a_lost_branch_is_logged_lost_and_flagged(case):
 @pytest.mark.parametrize('chain, why', [
     (_Chain(admitted=False), 'no admitted set'),
     (_Chain(nocc=SLOT + 1), 'frontier')])
-def test_a_lost_branch_the_set_cannot_move_out_is_kept_flagged(case, chain, why):
-    log, names = _logged(case, chain)
-    assert names == ['qp_branch_flipped']
-    (entry,) = log
-    assert 'lost' not in entry and why in entry['lost_kept']
+def test_a_lost_branch_the_set_cannot_move_out_is_refused(case, chain, why):
+    with pytest.raises(QuasiparticleModelLost):
+        _logged(case, chain)
+    (entry,) = chain.qp_branch_log
+    assert 'lost' not in entry and why in entry['lost_kept'] and entry['model_lost']
 
 
 def test_the_conventions_record_a_loss_once():

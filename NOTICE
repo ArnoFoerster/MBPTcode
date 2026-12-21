@@ -18,7 +18,7 @@ Licensed under the Apache License, Version 2.0.
     Unmodified copy of the DIIS implementation from the pdaggerq package.
     The original Apache-2.0 header is retained at the top of the file.
 
-  * src/SingleReference/CC/amplitudes.py
+  * src/SingleReference/CC/ccsdt/ground/amplitudes.py
     Adapted from pdaggerq's full_cc_codes/ccsdt.py example. Modifications
     are limited to contraction bookkeeping (a memoizing einsum wrapper and
     explicit contraction ordering) and are described in the file's module
@@ -61,3 +61,23 @@ Licensed under the Apache License, Version 2.0.
     20 points; a finite-temperature (IR) backend added behind the same
     interface, which is not GreenX-derived. The per-point regularized
     least-squares fit and its target function follow the original.
+
+--------------------------------------------------------------------------
+PySCF
+Copyright 2014-2025 The PySCF Developers. All Rights Reserved.
+https://github.com/pyscf/pyscf
+Licensed under the Apache License, Version 2.0.
+
+  * src/SingleReference/CC/ccsdt/ground/device.py
+    The CUDA kernels in KERNEL_SRC (unpacking T3 blocks from the packed
+    i <= j <= k storage, accumulating them back, the in-place spin
+    summation) are ports of the routines in pyscf's lib/ccsdt/rccsdt.c
+    (authors Yu Jin and Huanchen Zhai). The per-iteration steps
+    (update_amps, update_eris, update_fock, finalize_r3) and _einsum follow
+    pyscf/cc/rccsdt.py. Modifications: the C loops are written as CUDA
+    kernels with one thread per output element, on arrays that may be stored
+    as row slabs on several devices or in float32; the whole-array steps run
+    row by row; the CC loop and its DIIS history are replaced. pyscf's own
+    module is imported and run with some of its globals replaced; it is not
+    distributed here. The Apache-2.0 notice is retained at the top of the
+    file.

@@ -155,7 +155,9 @@ intermediates shared across their amplitude chains, which the generator does
 not build yet. At four commutators the restricted module is about 40 MB of
 generated Python (about 2.5 minutes to generate); importing it compiles the
 code and peaks at about 4.5 GB of memory, more than any array of a small
-molecule needs.
+molecule needs. `GenerateUCC(spec, workers=n)` writes the same module with its
+blocks generated in n processes (call it under `if __name__ == '__main__':`
+on macOS, where the workers are spawned).
 
 The generator tests skip when pdaggerq is missing. The diagram engine
 (`src/CodeGeneration/diagrammatic`) and the QDPT generator also need `networkx`

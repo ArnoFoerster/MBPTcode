@@ -55,7 +55,7 @@ class MOEriBlocks:
     same row-major I = i * nvirt + a the rest of the route uses.
     """
 
-    def __init__(self, ovov, oovv, pqov, nocc, dense=None):
+    def __init__(self, ovov, oovv, pqov, nocc, dense=None, factors=None):
         self.ovov = ovov
         self.oovv = oovv
         self.pqov = pqov
@@ -66,6 +66,9 @@ class MOEriBlocks:
         # The full tensor when there is one -- the gradient path needs it, and
         # keeping it here is what lets one object serve both routes.
         self.dense = dense
+        # (J_mo, K_mo) of a fitted set, (pq|rs) = sum_P J_pq^P K_rs^P: what a
+        # density-fitted gradient contracts in place of the full tensor
+        self.factors = factors
         expected = {'ovov': (nocc, self.nvirt, nocc, self.nvirt),
                     'oovv': (nocc, nocc, self.nvirt, self.nvirt),
                     'pqov': (self.norb, self.norb, nocc, self.nvirt)}
@@ -114,7 +117,7 @@ class MOEriBlocks:
                              optimize=True),
                    np.einsum('pqP,iaP->pqia', J_mo, K_mo[occ, virt],
                              optimize=True),
-                   nocc)
+                   nocc, factors=(J_mo, K_mo))
 
     @property
     def vovo(self):
@@ -122,7 +125,11 @@ class MOEriBlocks:
         return self.ovov.transpose(1, 0, 3, 2)
 
     def require_dense(self, what):
-        """The full tensor, or a refusal naming what asked for it."""
+        """The full tensor, or a refusal naming what asked for it. A fitted
+        set builds it once from its factors, as `df_eri_mo` does."""
+        if self.dense is None and self.factors is not None:
+            J_mo, K_mo = self.factors
+            self.dense = np.einsum('pqP,rsP->pqrs', J_mo, K_mo, optimize=True)
         if self.dense is None:
             raise NotImplementedError(
                 f'{what} needs the full (pq|rs), which this integral set does '
@@ -191,7 +198,7 @@ def mo_eri(mf, mol):
     The BARE interaction: no environment is consulted, so a route that builds
     E_c^dRPA from this reports the correlation energy of v alone.
     """
-    n = mol.nao
+    n = mf.mo_coeff.shape[1]
     return ao2mo.general(mol, (mf.mo_coeff,) * 4,
                          compact=False).reshape((n,) * 4)
 

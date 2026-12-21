@@ -34,7 +34,10 @@ from src.Base.numerics.constants import (
     QP_GRAPHICAL_TOL, QP_GRAPHICAL_N_OMEGA, QP_GRAPHICAL_MAX_BISECTION,
     QP_POLE_OFFSET, QP_SUBSPACE_TOL, QP_SUBSPACE_MAX_ITER,
     QP_WINDOW_Z_MIN, QP_Z_DERIV_STEP,
-    QB_QP_END_BLOCK_BYTES, QB_QP_ROOT_TOL, QP_POLE_INTERVAL_SAMPLES,
+    QB_QP_END_BLOCK_BYTES, QB_QP_ENCLOSURE_CELLS, QB_QP_ENCLOSURE_NEAR,
+    QB_QP_ENCLOSURE_SLACK, QB_QP_ROOT_TOL, QP_POLE_INTERVAL_SAMPLES,
+    QB_FOLLOW_Z_RATIO, QB_LABEL_WEIGHT_FLOOR,
+    QP_NEWTON_CONTRACTION, QP_NEWTON_F_FLOOR,
     QP_SCAN_HIDDEN_CELLS, QP_SCAN_ROOT_SAME, QP_SCAN_SECANT_MIN,
     QP_SCAN_SPLIT_DEPTH,
     QP_WEIGHT_SUM_SLACK, SOP_QP_REFIT_Z_MIN,
@@ -254,6 +257,12 @@ def find_qp_root(source, a, follow=None, z_min=QP_WINDOW_Z_MIN, label='',
                 (w, z)), label)
         return _flag_outside(QPRoot(w, z, quasiparticle_weight(z, z_min), (),
                                     labels, largest or None, True), label)
+    if got is not None and getattr(source, 'outweighs', None) is not None \
+            and source.outweighs(got[1]):
+        # the followed root is the largest weight: the search would find it
+        w, z, labels, _ = got
+        return _flag_outside(QPRoot(w, z, quasiparticle_weight(z, z_min),
+                                    ((w, z),), labels, (w, z), True), label)
     try:
         # no root of largest weight beside a followed one is no event
         best, failed = _largest_root(source, a, z_min, label,
@@ -363,12 +372,12 @@ def _weighed_roots(source, lo, hi, a, enough=-np.inf):
     while start < order.size and bound[order[start]] > best:
         batch = order[start:start + size]
         batch = batch[bound[batch] > best]
-        tight = np.minimum(bound[batch], source.tighten(brackets, batch))
+        tight = np.minimum(bound[batch], source.tighten(brackets, batch, best))
         for k in np.argsort(-tight, kind='stable'):
             if tight[k] <= best:
                 break
-            got = source.solve(brackets[batch[k]])
-            labels = source.labels_of(brackets[batch[k]])
+            got = source.solve(brackets[int(batch[k])])
+            labels = source.labels_of(brackets[int(batch[k])])
             solved[int(batch[k])] = [(w, z, labels) for w, z in got]
             for _, z in got:
                 if quasiparticle_weight(z, 0.0) and z > best:
@@ -463,6 +472,17 @@ def branch_warning(label, got):
             f'{got.z:.4f};{big}{low} the branch is kept.')
 
 
+def step_contracted(f_before, f_after):
+    """Whether a Newton step that came out below the root tolerance is a
+    converged one: f at its end is at most QP_NEWTON_CONTRACTION of f at
+    its start, or at most QP_NEWTON_F_FLOOR (a root to round-off). A step
+    is small where f' is huge (beside a weak pole, across a steep rise) with
+    f still far from zero, and a quadratically converging step contracts f,
+    so the one test separates the two for every bracketed Newton loop."""
+    return abs(f_after) <= max(QP_NEWTON_CONTRACTION * abs(f_before),
+                               QP_NEWTON_F_FLOOR)
+
+
 def _bracketed_newton(fval, l, r, sl, tol, max_iter, to_last_bit=False):
     """The root of f in (l, r), f of sign sl at l and -sl at r, by Newton on
     the slope fval returns with f, safeguarded by the bracket: a step that
@@ -478,7 +498,12 @@ def _bracketed_newton(fval, l, r, sl, tol, max_iter, to_last_bit=False):
     stalled or oscillating Newton) is a bisection, Newton steps that converge
     are never interrupted, and a step below `tol` that stays in the closed
     bracket ends it (the last point evaluated is an end of the bracket, and
-    the step may round to it), so a root costs a few evaluations of f."""
+    the step may round to it), so a root costs a few evaluations of f.
+
+    A converged step (below `tol`) is accepted only if f has contracted
+    across it (`step_contracted`; f at round-off needs no check): one more
+    evaluation of f per root, which the old return of the same point did not
+    take."""
     if sl == 0.0:
         return float(l)
     w = 0.5 * (l + r)
@@ -494,7 +519,9 @@ def _bracketed_newton(fval, l, r, sl, tol, max_iter, to_last_bit=False):
         dw = -f / fp
         if abs(dw) < tol and ((l < w + dw < r) if to_last_bit
                               else (l <= w + dw <= r)):
-            return float(w + dw)
+            if (abs(f) <= QP_NEWTON_F_FLOOR
+                    or step_contracted(f, fval(w + dw)[0])):
+                return float(w + dw)
         mid = 0.5 * (l + r)
         if not l < mid < r:
             break                                 # bracket one ulp wide
@@ -539,7 +566,13 @@ class PoleSum:
 
     Each pole kept is labelled by its index in num as given (`label`; a
     merged pole by its first), so a walk names an interval by the two poles
-    that bound it wherever they have moved (`labels_of`, `follow_root`).
+    that bound it wherever they have moved (`labels_of`, `follow_root`). A
+    label is found by its position among the poles as given (`at`), pruned
+    or not: a position is defined whatever its weight, and the coupling a
+    symmetric reference gives one member of a degenerate pair can pass to
+    the other once the symmetry breaks, leaving the labelled pole at
+    machine-noise weight that the prune keeps on one machine and drops on
+    another.
     """
 
     def __init__(self, num, pol, a, tol=QB_QP_ROOT_TOL, prune=False,
@@ -547,6 +580,7 @@ class PoleSum:
         self.exact = exact
         num = np.asarray(num, float).ravel()
         pol = np.asarray(pol, float).ravel()
+        self.at = pol
         label = np.arange(num.size)
         self.signed = bool((num < 0.0).any())
         if self.signed:
@@ -564,9 +598,19 @@ class PoleSum:
         self.label = label
         self.n = num.size
         self._bounds = None
+        self._prefix = None
 
     def windows(self, a):
         return [(-np.inf, np.inf)]
+
+    def outweighs(self, z):
+        """Whether a root of valid pole strength z carries more weight than
+        any other root can: with positive weights every root's Z lies in
+        (0, 1] and they sum to one, so no other exceeds 1 - z, and z above
+        that by QP_WEIGHT_SUM_SLACK makes the root the largest weight
+        without a search."""
+        return (not self.signed and quasiparticle_weight(z, 0.0)
+                and z > 1.0 - z + QP_WEIGHT_SUM_SLACK)
 
     def exhaustive(self):
         """This sum with every interval at a negative weight searched whole,
@@ -575,7 +619,7 @@ class PoleSum:
             return None
         other = PoleSum.__new__(PoleSum)
         other.__dict__.update(self.__dict__)
-        other.exact, other._bounds = True, None
+        other.exact, other._bounds, other._prefix = True, None, None
         return other
 
     def brackets(self, lo, hi):
@@ -585,21 +629,42 @@ class PoleSum:
         bound = np.full(max(n + 1, 1), np.inf)
         if n > 1:
             bound[1:-1] = self._interval_data()[0]
-        return list(range(-1, n)) or [-1], bound
+        return np.arange(-1, max(n, 0)), bound
 
-    def tighten(self, brackets, batch):
-        """`end_value_bounds` on the certified inner intervals of the batch."""
-        ms = np.asarray(brackets)[batch]
+    def tighten(self, brackets, batch, best=-np.inf):
+        """`end_value_bounds` on the certified inner intervals of the batch.
+
+        With positive weights, an interval whose enclosed bound
+        (`enclosed_end_value_bounds`, a few hundred terms a pole end instead
+        of every pole) is already at or below `best` keeps that bound: it is
+        no lower than the exact one, so the interval is passed over just as
+        the exact bound would pass it over. Only the rest pay for the exact
+        bound, and every interval the search goes on to solve carries the
+        same bound, in the same order, as without the enclosure."""
+        ms = brackets[batch]
         out = np.full(ms.size, np.inf)
         if self.n < 2:
             return out
         _, slack, certified = self._interval_data()
         inner = (ms >= 0) & (ms < self.n - 1)
         inner[inner] = certified[ms[inner]] & (slack[ms[inner]] < 1.0)
-        if inner.any():
+        if not inner.any():
+            return out
+        ms = ms[inner]
+        if self.signed or not np.isfinite(best):
             out[inner] = end_value_bounds(
-                self.num, self.pol, self.a, ms[inner],
-                slack=slack[ms[inner]] if self.signed else None)
+                self.num, self.pol, self.a, ms,
+                slack=slack[ms] if self.signed else None)
+            return out
+        if self._prefix is None:
+            self._prefix = np.concatenate([[0.0], np.cumsum(self.num)])
+        got = enclosed_end_value_bounds(self.num, self.pol, self.a, ms,
+                                        self._prefix)
+        exact = got > best
+        if exact.any():
+            got[exact] = end_value_bounds(self.num, self.pol, self.a,
+                                          ms[exact])
+        out[inner] = got
         return out
 
     def solve(self, m):
@@ -618,6 +683,20 @@ class PoleSum:
         return (None if m < 0 else int(self.label[m]),
                 None if m + 1 >= self.n else int(self.label[m + 1]))
 
+    def strong_labels_of(self, m):
+        """(lo, hi): the labels of the nearest poles at or below interval
+        m's lower end and at or above its upper end whose weight is at least
+        QB_LABEL_WEIGHT_FLOOR of the largest, None where there is none on
+        that side. With signed weights every pole counts."""
+        if self.n == 0:
+            return None, None
+        strong = (np.ones(self.n, bool) if self.signed else
+                  self.num >= QB_LABEL_WEIGHT_FLOOR * self.num.max())
+        below = np.flatnonzero(strong[:max(m + 1, 0)])
+        above = np.flatnonzero(strong[m + 1:])
+        return (None if below.size == 0 else int(self.label[below[-1]]),
+                None if above.size == 0 else int(self.label[m + 1 + above[0]]))
+
     def follow_root(self, follow, labels, a):
         """(root, Z, labels, None) of valid weight nearest `follow` between the
         poles labelled `labels` -- every interval between them where poles
@@ -626,34 +705,44 @@ class PoleSum:
         `follow`, the branch decided by energy."""
         if self.n == 0:
             return self.a, 1.0, (None, None), None
-        span = self._span(follow, labels)
-        if span is None:
+        found = self._span(follow, labels)
+        if found is None:
             return None
+        span, lo, hi = found
         got = [(w, z, m) for m in span for w, z in self.solve(m)
-               if quasiparticle_weight(z, 0.0)]
+               if quasiparticle_weight(z, 0.0) and lo < w < hi]
         if not got:
             return None
+        if len(span) > 1 and not self.signed:
+            # the satellites weak poles inside the bracket split off
+            top = max(z for _, z, _ in got)
+            got = [g for g in got if g[1] >= QB_FOLLOW_Z_RATIO * top]
         w, z, m = min(got, key=lambda wzm: abs(wzm[0] - follow))
-        return w, z, self.labels_of(m), None
+        return w, z, self.strong_labels_of(m), None
 
     def _span(self, follow, labels):
-        """The intervals m between the poles labelled (lo, hi), or the one
-        holding `follow` when labels is None; None if a label is no pole
-        here or the two are out of order."""
+        """(intervals m, lo, hi): the intervals of the poles kept that meet
+        (lo, hi), the positions of the poles labelled `labels` among the poles
+        as given (`at`, pruned or not; -inf / inf for None), and the roots
+        followed lie strictly between them. labels None: the interval holding
+        `follow`, unbounded. None if a label names no pole or the two
+        positions are out of order."""
         if labels is None:
-            return [int(np.searchsorted(self.pol, follow)) - 1]
+            return [int(np.searchsorted(self.pol, follow)) - 1], -np.inf, np.inf
         ends = []
-        for side, lab in zip((-1, self.n), labels):
+        for side, lab in zip((-np.inf, np.inf), labels):
             if lab is None:
                 ends.append(side)
-                continue
-            at = np.flatnonzero(self.label == int(lab))
-            if at.size != 1:
+            elif 0 <= int(lab) < self.at.size:
+                ends.append(float(self.at[int(lab)]))
+            else:
                 return None
-            ends.append(int(at[0]))
-        if ends[0] >= ends[1]:
+        lo, hi = ends
+        if not lo < hi:
             return None
-        return range(ends[0], ends[1])
+        first = int(np.searchsorted(self.pol, lo, side='right')) - 1
+        last = int(np.searchsorted(self.pol, hi, side='left')) - 1
+        return range(first, last + 1), lo, hi
 
     def _interval_data(self):
         """(bound on Z, bound on the negative weights' slope, whether one root
@@ -850,8 +939,13 @@ def root_between(num, pol, a, m, tol):
             lo = w
         dw = -f / fp
         if abs(dw) < tol and lo < w + dw < hi:
-            w += dw
-            return w, 1.0 / secular(num, pol, a, w)[1]
+            # A step below tol is a converged Newton step only if it brings f
+            # down with it: beside a weak pole f' is huge and the step tiny
+            # while f is far from zero (num/delta^2 with delta -> 0), and
+            # accepting it returns the pole's neighbourhood for the root.
+            f_new, fp_new = secular(num, pol, a, w + dw)
+            if step_contracted(f, f_new):
+                return w + dw, 1.0 / fp_new
         mid = 0.5 * (lo + hi)
         if not lo < mid < hi:
             break                                      # bracket one ulp wide
@@ -933,6 +1027,94 @@ def end_value_bounds(num, pol, a, intervals, slack=None):
     if slack is None:
         return 1.0 / (1.0 + lift)
     return 1.0 / np.maximum(1.0, 1.0 - slack + lift)
+
+
+def enclosed_end_value_bounds(num, pol, a, intervals, prefix,
+                              near=QB_QP_ENCLOSURE_NEAR,
+                              cells=QB_QP_ENCLOSURE_CELLS):
+    """Upper bounds on Z of the roots in `intervals`, each no lower than
+    `end_value_bounds` gives, from an enclosure of the end values instead of
+    their full sums; positive weights only.
+
+    The end value at pole j, pol_j - a - sum_(i != j) num_i/(pol_j - pol_i),
+    is summed exactly over the `near` poles on each side of j. The poles
+    beyond are taken in runs of consecutive poles, each run about 1/`cells`
+    of its distance from j in count, so a few hundred runs cover them all:
+    a run of weight W wholly on one side of pol_j adds between W over its
+    farthest pole's distance and W over its nearest's, and `prefix`
+    (the cumulative weights, prefix[k] = num[:k].sum()) gives W at once. The
+    enclosure is widened by QB_QP_ENCLOSURE_SLACK of the sum of magnitudes,
+    far beyond the rounding of either sum, and the bound on Z is taken at
+    its weaker end (`end_value_bounds`' floor at the end of the enclosure
+    nearer zero). An end where another pole coincides with pol_j, or where
+    the enclosure does not exclude zero, bounds nothing (Z <= 1).
+    """
+    n = pol.size
+    ends = np.unique(np.concatenate([intervals, intervals + 1]))
+    # the run ends counted from j: near, then each run 1/cells of its distance
+    reach = [near]
+    while reach[-1] < n:
+        reach.append(reach[-1] + max(1, reach[-1] // cells))
+    reach = np.array(reach)
+    side = np.concatenate([-np.arange(near, 0, -1), np.arange(1, near + 1)])
+    lo_v, hi_v, bad = (np.empty(ends.size), np.empty(ends.size),
+                       np.empty(ends.size, bool))
+    rows = max(1, QB_QP_END_BLOCK_BYTES // (8 * 8 * (side.size + reach.size)))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        for r0 in range(0, ends.size, rows):
+            j = ends[r0:r0 + rows, None]
+            x = pol[j]
+            i = j + side[None, :]
+            ok = (i >= 0) & (i < n)
+            i = np.minimum(np.maximum(i, 0), n - 1)
+            d = x - pol[i]
+            hit = ok & (d == 0.0)
+            t = np.where(ok & ~hit, num[i] / d, 0.0)
+            s = t.sum(1)
+            size = np.abs(t).sum(1)
+            lo_s, hi_s, flagged = s.copy(), s.copy(), hit.any(1)
+            for sign in (-1, 1):
+                # runs [lo, hi) of consecutive poles beyond the near ones
+                if sign < 0:
+                    lo, hi = j - reach[None, 1:], j - reach[None, :-1]
+                else:
+                    lo, hi = j + reach[None, :-1] + 1, j + reach[None, 1:] + 1
+                lo = np.minimum(np.maximum(lo, 0), n)
+                hi = np.minimum(np.maximum(hi, 0), n)
+                live = hi > lo
+                w = prefix[hi] - prefix[lo]
+                near_i, far_i = (hi - 1, lo) if sign < 0 else (lo, hi - 1)
+                d_near = x - pol[np.minimum(np.maximum(near_i, 0), n - 1)]
+                d_far = x - pol[np.minimum(np.maximum(far_i, 0), n - 1)]
+                hit = live & (d_near == 0.0)
+                use = live & ~hit
+                t_near = np.where(use, w / d_near, 0.0)
+                t_far = np.where(use, w / d_far, 0.0)
+                # left of pol_j both terms are positive and the farthest pole
+                # gives the smaller; right of it both are negative and the
+                # nearest gives the more negative
+                lo_s += np.minimum(t_near, t_far).sum(1)
+                hi_s += np.maximum(t_near, t_far).sum(1)
+                size += np.maximum(np.abs(t_near), np.abs(t_far)).sum(1)
+                flagged |= hit.any(1)
+            widen = QB_QP_ENCLOSURE_SLACK * size
+            lo_v[r0:r0 + rows] = pol[ends[r0:r0 + rows]] - a - hi_s - widen
+            hi_v[r0:r0 + rows] = pol[ends[r0:r0 + rows]] - a - lo_s + widen
+            bad[r0:r0 + rows] = flagged
+    reg_lo = dict(zip(ends.tolist(), lo_v.tolist()))   # the end value's
+    reg_hi = dict(zip(ends.tolist(), hi_v.tolist()))   # enclosure
+    unknown = dict(zip(ends.tolist(), bad.tolist()))
+    il = intervals.tolist()
+    lo_l = np.array([reg_lo[m] for m in il])
+    hi_h = np.array([reg_hi[m + 1] for m in il])
+    skip = np.array([unknown[m] or unknown[m + 1] for m in il], bool)
+    width = pol[intervals + 1] - pol[intervals]
+    g_lo = lo_l - num[intervals + 1] / width            # g at pol[m], below
+    g_hi = hi_h + num[intervals] / width                # g at pol[m+1], above
+    floor = np.where(g_lo > 0, g_lo, np.where(g_hi < 0, -g_hi, 0.0))
+    floor[skip | ~(np.isfinite(g_lo) & np.isfinite(g_hi))] = 0.0
+    lift = floor ** 2 / (num[intervals] + num[intervals + 1])
+    return 1.0 / (1.0 + lift)
 
 
 def _interval_bounds(num, pol, a, neighbours=16, window=None):
@@ -1200,7 +1382,7 @@ class SampledEquation:
                                self.split_depth)
         return out, np.full(len(out), np.inf)
 
-    def tighten(self, brackets, batch):
+    def tighten(self, brackets, batch, best=-np.inf):
         return np.full(len(batch), np.inf)
 
     def outward(self, lo, hi, a, f=None):
@@ -1636,8 +1818,16 @@ def bracketed_root(num, pol, a, w0, labels=None, tol=QB_QP_ROOT_TOL, out=None):
     the reference root) wherever they have moved, or, labels None, in the
     interval holding w0. A warning where the largest weight has left it;
     out: a dict that receives its branch instead (`_note_branch`,
-    'flipped')."""
-    got = find_qp_root(PoleSum(num, pol, a, tol), a, follow=(w0, labels))
+    'flipped').
+
+    The poles are pruned as `largest_weight_root` prunes them (Weyl's
+    inequality: no root moves more than tol), so the root followed and the
+    labels it is followed by are those of the equation the reference solved:
+    a coupling zero by symmetry leaves a pole of weight ~1e-30 that is no
+    pole of f, and a bracket labelled by such poles would follow them, not
+    the root, onto a root of Z ~ 1e-28 where they drift across it."""
+    got = find_qp_root(PoleSum(num, pol, a, tol, prune=True), a,
+                       follow=(w0, labels))
     _note_branch(got, '', tol, out)
     return float(got.w), float(got.z)
 
@@ -1645,9 +1835,14 @@ def bracketed_root(num, pol, a, w0, labels=None, tol=QB_QP_ROOT_TOL, out=None):
 def bracket_labels(num, pol, a, w):
     """(lo, hi): the labels of the poles bounding the root w of the pole sum
     (`PoleSum.labels_of`), which `bracketed_root` follows at other
-    geometries; None for the unbounded side of an outer interval."""
-    poles = PoleSum(num, pol, a)
-    return poles.labels_of(int(np.searchsorted(poles.pol, w)) - 1)
+    geometries; None for the unbounded side of an outer interval. The poles
+    pruned as `bracketed_root` prunes them, so a label names a pole of f,
+    and only poles of weight at least QB_LABEL_WEIGHT_FLOOR of the largest
+    (`PoleSum.strong_labels_of`): a weaker one, a coupling zero by symmetry
+    left at machine noise, is no feature of the root to follow, and which
+    noise poles exist moves with the machine."""
+    poles = PoleSum(num, pol, a, prune=True)
+    return poles.strong_labels_of(int(np.searchsorted(poles.pol, w)) - 1)
 
 
 def solve_qp_hamiltonian(newton_step, seed, tol=QP_SUBSPACE_TOL,

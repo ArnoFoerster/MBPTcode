@@ -52,6 +52,32 @@ def test_the_group_is_detected_and_its_projector_is_one():
         held_point_group(molecule(PLANAR + 0.1 * field))
 
 
+@pytest.mark.parametrize('atoms, group', [
+    # trans-bent acetylene (C2h), the S1 shape of its 1Delta_u state
+    ('C 0 0.66 0; C 0 -0.66 0; H 1.0 1.3 0; H -1.0 -1.3 0', 'C2h'),
+    # ethylene (D2h)
+    ('C 0 0 0.667; C 0 0 -0.667; H 0 0.923 1.237; H 0 -0.923 1.237; '
+     'H 0 0.923 -1.237; H 0 -0.923 -1.237', 'D2h'),
+])
+def test_a_centrosymmetric_group_is_held(atoms, group):
+    """pyscf's inversion is the scalar -1: the hold carries it as -1 (3x3)."""
+    from pyscf import gto
+    mol = gto.M(atom=atoms, basis='sto-3g', verbose=0)
+    hold = held_point_group(mol)
+    assert hold.group == group
+    assert hold.rotations.shape == (len(hold.rotations), 3, 3)
+    for r in hold.rotations:
+        assert np.abs(r @ r.T - np.eye(3)).max() < 1e-14, 'orthogonal'
+    assert any(np.abs(r + np.eye(3)).max() < 1e-14 for r in hold.rotations), \
+        'the inversion is held'
+    x = np.asarray(mol.atom_coords(), float)
+    assert hold.asymmetry(x) < 1e-10, 'the start keeps its group'
+    rng = np.random.default_rng(5)
+    field = rng.standard_normal(x.shape)
+    assert hold.asymmetry(x + 0.1 * hold.project(field)) < 1e-12
+    assert hold.asymmetry(hold.symmetrize(x + 1e-6 * field)) < 1e-12
+
+
 def test_the_hold_is_scoped_to_its_walk():
     hold = held_point_group(molecule(PLANAR))
     assert held() is None

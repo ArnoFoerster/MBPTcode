@@ -285,6 +285,11 @@ def blas_single_threaded(min_threads=BLAS_WRAP_MIN_THREADS):
     threadpoolctl absent, a thread other than the main one -- the count is
     process-global -- and a BLAS pool already below `min_threads`, where there
     is nothing to win and a re-associated sum to lose.
+
+    So the limit holds on the main thread only. A real MPI rank is a main
+    thread, and no src path fits poles on a worker thread; the simulated
+    ranks of the tests are threads, where a wrapped stage runs at the pool's
+    count (tests/threads_helper.py `one_blas_thread`).
     """
     if not pool_is_ours():
         return contextlib.nullcontext()

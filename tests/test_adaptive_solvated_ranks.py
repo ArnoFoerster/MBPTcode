@@ -91,7 +91,11 @@ def test_sliced_continuation_screens_bare(serial, size):
         d_post = max(abs(post[p] - post0[p]) for p in post0)
         print(f'\n{size} ranks, rank {rank}: selection AC {d_ac:.2e} eV, '
               f'check AC {d_post:.2e} eV, S1 {abs(om - om0):.2e} Ha')
-        assert set(ac) == set(ac0) and d_ac < AC_SPLIT_TOL_EV, rank
-        assert set(post) == set(post0) and d_post < AC_SPLIT_TOL_EV, rank
-        assert part == part0, rank
-        assert abs(om - om0) < RANK_SPLIT_ENERGY_TOL, rank
+        assert set(ac) == set(ac0), ('selection AC states', rank, sorted(ac),
+                                     sorted(ac0))
+        assert d_ac < AC_SPLIT_TOL_EV, ('selection AC', rank, d_ac)
+        assert set(post) == set(post0), ('check AC states', rank, sorted(post),
+                                         sorted(post0))
+        assert d_post < AC_SPLIT_TOL_EV, ('check AC', rank, d_post)
+        assert part == part0, ('partition', rank, part, part0)
+        assert abs(om - om0) < RANK_SPLIT_ENERGY_TOL, ('S1', rank, om, om0)

@@ -14,6 +14,7 @@ from src.SingleReference.CC.ucc.cache import UCCSpec
 from src.SingleReference.CC.ucc.dyson import DysonUCC
 from src.SingleReference.CC.ucc.folded import FoldNotConverged, folded_self_energy
 from src.SingleReference.CC.ucc.ucc import IPUCC
+from tests.pole_form_root import diagonal_root
 
 
 #: the pole form against the dense partitioning (Ha)
@@ -59,7 +60,7 @@ def test_fold_of_the_dyson_matrix(dyson22):
     # every orbital here mixes with one of its symmetry in the other sector (2p with the virtual 3p, 2s and 3s with
     # each other), which the diagonal equation drops: 7e-4 Ha for the 2p HOMO
     for p in (dy.homo(), 0, dy.lumo()):
-        root, z = fold.diagonal_root(p)
+        root, z = diagonal_root(fold, p)
         assert abs(root - dy.principal_root(p)[0]) < DIAGONAL_TOL
 
 
@@ -76,7 +77,7 @@ def test_fold_of_the_cation_matrix(neon):
     roots, _ = fold.roots()
     for e in w[np.sum(v[:n1] ** 2, axis=0) > ucc.numerics.ucc.fold_weight_min]:
         assert np.min(np.abs(roots - e)) < ROOT_TOL
-    root, _ = fold.diagonal_root(ucc.homo())
+    root, _ = diagonal_root(fold, ucc.homo())
     assert abs(root - ucc.principal_ip(ucc.homo())[0]) < ROOT_TOL
 
 

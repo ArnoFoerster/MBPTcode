@@ -138,8 +138,15 @@ def spectrum_block(omegas, n_states):
     return block
 
 
-def frontier_block(eps_qp, eps, nocc):
-    """The quasiparticle HOMO, LUMO and gap, and the orbitals about them, eV."""
+def frontier_block(eps_qp, eps, nocc, qp_h=None):
+    """The quasiparticle HOMO, LUMO and gap, and the orbitals about them, eV.
+
+    Under a quasiparticle Hamiltonian (`qp_h`) a degenerate pair that H couples
+    is reported by the eigenvalues of its block, which the BSE reads and which
+    do not depend on how the mean field rotates the pair into itself; the
+    members' own diagonal elements do."""
+    if qp_h is not None:
+        eps_qp = qp_h.block_energies(eps_qp, eps)
     lo = max(0, nocc - VERTICAL_FRONTIER_LISTED)
     hi = min(len(eps), nocc + VERTICAL_FRONTIER_LISTED)
     return {'homo_eV': float(eps_qp[nocc - 1] * HARTREE_TO_EV),
@@ -273,7 +280,7 @@ def vertical_arm(declaration, arm, max_memory):
     spec = chain.chain_spec(d, env)
     states = reported_states(d)
     log(f'{d.system.name}: {mol.natm} atoms, nao {mol.nao_nr()}, '
-        f'{d.reference}/{mol.basis}, {d.mean_field_name} mean field, factors '
+        f'{d.reference}/{mol.basis}, {d.mean_field_fit} mean field, factors '
         f'{d.numerics.isdf.level}, environment {d.environment}, arm {arm}')
     rec = dict(kind='vertical_arm', system=d.system.name, natm=mol.natm,
                nao=mol.nao_nr(), basis=mol.basis, reference=d.reference,
@@ -322,7 +329,8 @@ def vertical_arm(declaration, arm, max_memory):
     walls['sop_forward_and_bse'] = time.time() - t0
     eps = np.asarray(shared.eps, float)
     sop = dict(spectrum_block(omegas, d.n_states),
-               **frontier_block(np.asarray(shared.eps_qp, float), eps, nocc))
+               **frontier_block(np.asarray(shared.eps_qp, float), eps, nocc,
+                                  shared.qp_h))
     log(f'SOP ({d.qp_states.kind}): S1 {sop["S1"]:.4f} T1 {sop["T1"]:.4f} '
         f'dEST {sop["dEST"]:.4f} QP gap {sop["gap_eV"]:.4f} eV', t0)
     rec['e_ks'] = float(mf.e_tot)

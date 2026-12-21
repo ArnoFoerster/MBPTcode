@@ -1,15 +1,15 @@
-"""EOM-CCSDT (EE/IP/EA) regression tests: src/SingleReference/CC/eom.py.
+"""EOM-CCSDT (EE/IP/EA) regression tests: src/SingleReference/CC/ccsdt/eom/eom.py.
 
 Architecture (see eom.py's module docstring): generated sigma-vector
-equations (src/SingleReference/CC/generated_eom/, produced by
+equations (src/SingleReference/CC/ccsdt/generated/spin_orbital/, produced by
 the generator) diagonalized with pyscf's non-Hermitian Davidson
 (pyscf.lib.davidson_nosym1) -- the same matvec+diag+davidson_nosym1
 architecture pyscf's own eom_rccsd/eom_gccsd use.
 
-Oracle: full CCSDT vs determinant_space. EOM-CCSD is not implemented here
-(use pyscf's); level='ccsd' is refused, which check_ccsd_level_is_refused gates.
+Oracle: full CCSDT vs determinant_space. EOM-CCSD is not in this class
+(use pyscf's or drivers.ee); level='ccsd' is refused, which check_ccsd_level_is_refused gates.
   Full CCSDT (level='ccsdt', genuinely nonzero T3) vs
-     src/SingleReference/CC/determinant_space.py, an exact (exponential-scaling,
+     tests/determinant_space.py, an exact (exponential-scaling,
      small-system-only) determinant-space diagonalization of the SAME
      projected Hbar -- the only available check on the triples-containing
      sigma equations, since pyscf has no EOM-CCSDT.
@@ -26,18 +26,33 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import numpy as np
+import pytest
 from pyscf import gto, scf, fci
 
-from src.SingleReference.CC.eom import EOMCC
-from src.SingleReference.CC import determinant_space as ds
+from src.Base.numerics.numerics import CCSDTIteration, Numerics
+from src.SingleReference.CC.ccsdt.eom.eom import EOMCC
+from tests import determinant_space as ds
 from src.Base.pyscf.pyscf_interface import get_dipole_integrals
+
+TIGHT_GROUND = Numerics().derive('a tight ground state', ccsdt={'ref_tol': 1e-11})
+TIGHT_EOM = Numerics().derive('a tight EOM eigenvalue',
+                              ccsdt={'eom_tol': 1e-12, 'eom_max_cycle': 200, 'eom_max_space': 40})
+WIDE_EOM = Numerics().derive('a larger EOM space', ccsdt={'eom_max_space': 60})
 
 LIH_STO3G = dict(atom='Li 0 0 0; H 0 0 1.5957', basis='sto-3g', verbose=0)
 H2_STO3G = dict(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
 
 
+def spin_orbital_only(eom):
+    """The spin-orbital realization for every sector of `eom` (the private switch, set through a
+    MonkeyPatch the caller undoes)."""
+    mp = pytest.MonkeyPatch()
+    mp.setattr(eom, '_restricted_sectors', ())
+    return mp
+
+
 def check_ccsd_level_is_refused():
-    """EOM-CCSD is not implemented here (use pyscf's): level='ccsd' is refused."""
+    """EOM-CCSD is not in this class (use pyscf's or drivers.ee): level='ccsd' is refused."""
     mf = scf.RHF(gto.M(**H2_STO3G)).run()
     try:
         EOMCC(mf, level='ccsd')
@@ -52,28 +67,33 @@ def check_ccsd_level_is_refused():
 def check_left_right_consistency():
     mol = gto.M(**LIH_STO3G)
     mf = scf.RHF(mol).run()
-    eom = EOMCC(mf, level='ccsdt', t_stopping_eps=1e-10, max_iter=200)
+    # at CCSDT the EA roots need the tighter settings the determinant-space
+    # check uses (default tol/max_space leaves 4e-7 between the sides)
+    eom = EOMCC(mf, level='ccsdt', numerics=TIGHT_EOM)
+    # the spin-orbital realization on both sides (right IP/EA roots otherwise come from the
+    # restricted one, which holds each spin state once: test_eom_ccsdt_restricted.py)
+    mp = spin_orbital_only(eom)
     all_ok = True
     for sector in ('ee', 'ip', 'ea'):
-        # at CCSDT the EA roots need the tighter settings the determinant-space
-        # check uses (default tol/max_space leaves 4e-7 between the sides)
-        opts = dict(tol=1e-12, max_cycle=200, max_space=40)
-        res_r = eom.kernel(sector, nroots=4, left=False, **opts)
-        res_l = eom.kernel(sector, nroots=4, left=True, **opts)
+        res_r = eom.kernel(sector, nroots=4, left=False)
+        res_l = eom.kernel(sector, nroots=4, left=True)
         d = np.max(np.abs(np.sort(res_r.omega) - np.sort(res_l.omega)))
         ok = d < 1e-7
         all_ok &= ok
         print(f"{sector.upper()} left/right eigenvalue consistency (max diff {d:.2e}): "
               f"{'OK' if ok else 'FAIL'}")
+    mp.undo()
     return all_ok
 
 
 def check_ccsdt_vs_determinant_space():
     mol = gto.M(**LIH_STO3G)
     mf = scf.RHF(mol).run()
-    eom = EOMCC(mf, level='ccsdt', t_stopping_eps=1e-10, max_iter=200)
+    eom = EOMCC(mf, level='ccsdt')
     no, nv = eom.nocc, eom.nvir
     norb = no + nv
+    # spin-orbital roots, degenerate spin states repeated as in the determinant space
+    mp = spin_orbital_only(eom)
     t1, t2, t3 = eom.t1, eom.t2, eom.t3
     ok_t3 = np.linalg.norm(t3) > 1e-3
     print(f"T3 genuinely nonzero for LiH (|t3|={np.linalg.norm(t3):.2e}): {'OK' if ok_t3 else 'FAIL'}")
@@ -85,9 +105,16 @@ def check_ccsdt_vs_determinant_space():
     # default tol.
     nstates_ee = 6
     margin = 4
-    res_ee = eom.kernel('ee', nroots=nstates_ee + margin, max_space=60)
+    # one EOMCC per Numerics (an EOMCC keeps the one it was constructed
+    # with), on the same amplitudes
+    wide, tight = (EOMCC(mf, level='ccsdt', t_amps=(t1, t2, t3), numerics=n)
+                   for n in (WIDE_EOM, TIGHT_EOM))
+    mps = [spin_orbital_only(e) for e in (wide, tight)]
+    res_ee = wide.kernel('ee', nroots=nstates_ee + margin)
     res_ip = eom.kernel('ip', nroots=4)
-    res_ea = eom.kernel('ea', nroots=4, tol=1e-12, max_cycle=200, max_space=40)
+    res_ea = tight.kernel('ea', nroots=4)
+    for m in mps:
+        m.undo()
 
     basis_ee = ds.SectorBasis(norb, no, no)
     Hbar_ee, _, _ = ds.build_hbar(basis_ee, eom.ints['soei'], eom.ints['g'], t1, t2, t3, no)
@@ -113,21 +140,22 @@ def check_ccsdt_vs_determinant_space():
     print(f"CCSDT EE vs determinant_space (max diff {d_ee:.2e}): {'OK' if d_ee < 1e-6 else 'FAIL'}")
     print(f"CCSDT IP vs determinant_space (max diff {d_ip:.2e}): {'OK' if d_ip < 1e-6 else 'FAIL'}")
     print(f"CCSDT EA vs determinant_space (max diff {d_ea:.2e}): {'OK' if d_ea < 1e-6 else 'FAIL'}")
+    mp.undo()
     return ok and ok_t3
 
 
 def check_transition_density_vs_determinant_space():
-    """rho_n(pq)/rho_star_n(pq) (from the generated_eom/ee_density.py
+    """rho_n(pq)/rho_star_n(pq) (from the ccsdt/generated/spin_orbital/ee_density.py
     equations, see eom.py's transition_densities()) vs the exact
     determinant_space sandwich <(1+Lambda)|e^-T p^dag q e^T|R_n>, full
     CCSDT level, LiH/sto-3g."""
-    from src.SingleReference.CC import solver as ccsolver
-    from src.SingleReference.CC.integrals import energy_denominators
-    from src.SingleReference.CC.generated_eom import ee_density as ED
+    from src.SingleReference.CC.ccsdt.lambdas import solver as ccsolver
+    from src.SingleReference.CC.ccsdt.integrals import energy_denominators
+    from src.SingleReference.CC.ccsdt.generated.spin_orbital import ee_density as ED
 
     mol = gto.M(**LIH_STO3G)
     mf = scf.RHF(mol).run()
-    eom = EOMCC(mf, level='ccsdt', t_stopping_eps=1e-10, max_iter=200)
+    eom = EOMCC(mf, level='ccsdt')
     no, nv = eom.nocc, eom.nvir
     norb = no + nv
     o, v = slice(None, no), slice(no, None)
@@ -135,7 +163,9 @@ def check_transition_density_vs_determinant_space():
     e_ai, e_abij, e_abcijk = energy_denominators(eom.ints['fock'], no, nv)
     lam1, lam2, lam3 = ccsolver.solve_lambda_ccsdt(t1, t2, t3, eom.ints['fock'], eom.ints['g'],
                                                     o, v, e_ai, e_abij, e_abcijk,
-                                                    stopping_eps=1e-9, verbose=False)
+                                                    CCSDTIteration(tol=1e-9, max_cycle=300, diis_space=15,
+                                                                   diis_start=2),
+                                                    verbose=False)
 
     res_r = eom.kernel('ee', nroots=4)
     n = 3
@@ -182,7 +212,7 @@ def check_polarizability_vs_finite_field_fci():
     shared code path with rho_n/transition_densities at all."""
     mol = gto.M(**H2_STO3G)
     mf = scf.RHF(mol).run()
-    eom = EOMCC(mf, level='ccsdt', t_stopping_eps=1e-11, max_iter=200)
+    eom = EOMCC(mf, level='ccsdt', numerics=TIGHT_GROUND)
     res_r = eom.kernel('ee', nroots=4)
     dip_so = get_dipole_integrals(mf.mol, mf, representation='spin')
     alpha = res_r.polarizability(dip_so, omega_grid=[0.0])[0]

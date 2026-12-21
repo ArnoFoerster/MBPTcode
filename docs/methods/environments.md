@@ -105,9 +105,11 @@ energy G; with the slow charges of another state held, it gives the
 non-equilibrium energy of an absorption or emission. State models exist for
 Hartree-Fock and Kohn-Sham (`HFState`), MP2 (`MP2State`), ADC(2)
 (`ADC2State`) and GW-BSE (`GWBSEState`), so the same loop serves every
-method. A loop writes a checkpoint after every cycle and resumes from it to
-the same bits; a loop that runs out of cycles keeps its last cycle, warns
-(`SolvationNotConverged`) and is flagged.
+method. A loop writes a checkpoint after every cycle and resumes from it,
+also after its state model rebuilt its surface in the loop; the photophysics
+driver keeps one per loop of a stage, so a run stopped inside its vertical
+energies resumes the loop it stopped in. A loop that runs out of cycles
+keeps its last cycle, warns (`SolvationNotConverged`) and is flagged.
 
 Each state model also gives its nuclear force in the fixed field, so
 `SolvatedSurface` (`src/gradients/solvated_surface.py`) makes an

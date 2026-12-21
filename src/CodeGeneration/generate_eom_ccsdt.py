@@ -23,13 +23,14 @@ import os
 
 from src.CodeGeneration.pdaggerq_interface import pq_helper, assemble_function, infer_output_order
 from src.CodeGeneration.codegen_common import (
-    CC_OUT_DIR, DENSITY_BLOCKS, density_insert, density_out_idx, density_shape, generated_header, write_module)
+    CC_OUT_DIR, DENSITY_BLOCKS, density_insert, density_out_idx, density_shape, generated_header, term_has_factor,
+    write_module)
 
-OUT_DIR = os.path.join(CC_OUT_DIR, 'generated_eom')
+OUT_DIR = os.path.join(CC_OUT_DIR, 'ccsdt', 'generated', 'spin_orbital')
 
 _IMPORTS = ("import numpy as np\n\n"
             "from src.Base.utils.cached_einsum import einsum\n"
-            "from ..parallel_accum import pacc\n")
+            "from src.SingleReference.CC.parallel_accum import pacc\n")
 _HEADER = generated_header('generate_eom_ccsdt.py', "See that module's docstring for the equations/conventions.")
 
 R_ARGS = ['r1', 'r2', 'r3', 't1', 't2', 't3', 'f', 'g', 'o', 'v']
@@ -167,6 +168,33 @@ def generate_sector(name):
 DENSITY_ARGS_RHO = ['lam1', 'lam2', 'lam3', 'r1', 'r2', 'r3', 't1', 't2', 't3', 'kd', 'o', 'v']
 DENSITY_ARGS_RHO_STAR = ['l1', 'l2', 'l3', 't1', 't2', 't3', 'kd', 'o', 'v']
 
+# Singles-doubles variants of the same densities (T, Lambda, R and L without their triples parts), written by the
+# same call from the same terms: a term that holds a triples array is dropped from the term list, so no source text
+# is edited. The functions take the einsum and the accumulator as their last two arguments, so that the spin-orbital
+# check (tests/sd_density.py) and the spin-block evaluation
+# (src/SingleReference/CC/ccsdt/density/sd_density_blocks.py) read the same terms and differ only in what they pass.
+# d1_* is the ground-state density <(1+Lambda)|e^-T p^+ q e^T|0>.
+TRIPLES_FACTORS = ('lam3', 'r3', 't3', 'l3')
+SD_ARGS_RHO = ['lam1', 'lam2', 'r1', 'r2', 't1', 't2', 'kd', 'o', 'v', 'einsum', 'pacc']
+SD_ARGS_RHO_STAR = ['l1', 'l2', 't1', 't2', 'kd', 'o', 'v', 'einsum', 'pacc']
+SD_ARGS_D1 = ['t1', 't2', 'l1', 'l2', 'kd', 'o', 'v', 'einsum', 'pacc']
+SD_DENSITY_VERSION = 1
+_SD_IMPORTS = "import numpy as np\n"
+_SD_HEADER = generated_header(
+    'generate_eom_ccsdt.py',
+    f"Version: {SD_DENSITY_VERSION} (the emission format of the singles-doubles density functions).",
+    "Inputs: pdaggerq terms of <(1+Lambda)|e^-T e1(p,q) e^T|R>, <L|e^-T e1(p,q) e^T|0> and",
+    "<(1+Lambda)|e^-T e1(p,q) e^T|0>, every term that holds a triples array dropped.",
+    "Arguments: the amplitudes, kd, the o and v slices, then the einsum and the accumulator to use.")
+
+
+def _sd_function(name, args, block, terms):
+    """The function `name` of the singles-doubles terms of a density block."""
+    kept = [t for t in terms if not any(term_has_factor(t, f) for f in TRIPLES_FACTORS)]
+    return assemble_function(name, args, 'rho', density_shape(block), kept, density_out_idx(block),
+                             accumulator='pacc')
+
+
 
 
 def _density_generate(left_ops, right_ops, insert_op):
@@ -181,7 +209,7 @@ def _density_generate(left_ops, right_ops, insert_op):
 
 
 def generate_density():
-    funcs = []
+    funcs, sd_funcs = [], []
     # out_indices are the e1(p,q) insertion's own argument order (density_out_idx),
     # not a first-occurrence guess: the 'vv' block's two free indices are both
     # virtual, so letter type alone cannot tell rho[e,f] from rho[f,e]
@@ -198,6 +226,7 @@ def generate_density():
         funcs.append(assemble_function(f'rho_{block}', DENSITY_ARGS_RHO, 'rho',
                                        density_shape(block), renamed_terms, out_idx,
                                        accumulator='pacc'))
+        sd_funcs.append(_sd_function(f'rho_{block}', SD_ARGS_RHO, block, renamed_terms))
 
     for block in DENSITY_BLOCKS:
         terms = _density_generate([['l1'], ['l2'], ['l3']], [['1']], density_insert(block))
@@ -206,8 +235,16 @@ def generate_density():
         funcs.append(assemble_function(f'rho_star_{block}', DENSITY_ARGS_RHO_STAR, 'rho',
                                        density_shape(block), terms, out_idx,
                                        accumulator='pacc'))
+        sd_funcs.append(_sd_function(f'rho_star_{block}', SD_ARGS_RHO_STAR, block, terms))
+
+    for block in DENSITY_BLOCKS:
+        terms = _density_generate([['1'], ['l1'], ['l2'], ['l3']], [['1']], density_insert(block))
+        print(f"d1_{block}: {len(terms)} terms")
+        sd_funcs.append(_sd_function(f'd1_{block}', SD_ARGS_D1, block, terms))
 
     write_module(os.path.join(OUT_DIR, 'ee_density.py'), funcs, _HEADER, imports=_IMPORTS,
+                 package_init=True)
+    write_module(os.path.join(OUT_DIR, 'sd_density_terms.py'), sd_funcs, _SD_HEADER, imports=_SD_IMPORTS,
                  package_init=True)
 
 

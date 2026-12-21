@@ -147,3 +147,16 @@ convergence flags, and the singlet-triplet gap. A rerun reuses the SCF density
 (`scf.npz`) and every finished channel (`channel_<spin>.json`). `--environment
 toluene` puts the molecule in a continuum, and `--estimate-only` prints the
 memory a run would need. `--help` lists every option.
+
+**On a GPU** — `--device gpu` (or `numerics.layout.device='gpu'`; CuPy and a
+GPU are required, and a missing one is refused before any work) puts the
+folded ADC(2) operator on the device: the MP1 amplitude pass and the Laplace
+fold-diagonal sums, every product of the operator with the factors resident on
+the device, the orbital-response kernel of the Z-vector equations, and the
+occupied tiles of the excited-state relaxed density. Each result comes back to
+the host once. The same option drives a geometry optimization,
+`python -m src.photophysics solvated --method adc2 --device gpu`; the whole run
+stays on the device. The sums that feed a result are taken in a fixed order,
+so one device gives the same bits at every rank count. An operator whose
+factors and one tile's working set do not fit the free device memory is
+refused. See [Parallel runs](../parallel.md).

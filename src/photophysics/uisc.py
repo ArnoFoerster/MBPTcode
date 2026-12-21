@@ -40,6 +40,13 @@ the centre's by the one rule for the same state at another geometry
 index meaningless across geometries, and an orbital free to come back from
 the displaced SCF with the other sign.
 
+The dominant mode's slope is taken again at dq/2 at each minimum: a Richardson
+estimate above VIB_DQ_RICHARDSON_MAX, or a Condon |V| within
+VIB_SOC_NOISE_FACTOR of the operator's element noise, is warned about and
+flagged 'vib_derivative_noise' and the derivative kept (`vib_noise_check`).
+The loop over modes and the check are method-free (`crossing_derivative`); the
+ADC(2) driver's vib stage runs the same one on its own evaluation.
+
 The displaced manifolds are solved on the chain of the run (the declared
 mean field, the quasiparticle set, the continuum and the frozen conventions),
 rebuilt once at each crossing's centre so that every displaced point shares
@@ -56,7 +63,9 @@ from typing import NamedTuple
 
 import numpy as np
 
-from src.Base.numerics.constants import HARTREE_TO_CM, HARTREE_TO_EV
+from src.Base.numerical_flags import flag
+from src.Base.numerics.constants import (HARTREE_TO_CM, HARTREE_TO_EV, VIB_DQ_RICHARDSON_MAX,
+                                         VIB_SOC_ELEMENT_NOISE, VIB_SOC_NOISE_FACTOR)
 from src.Base.orbital_spaces import occupied_count
 from src.photophysics import rate_models
 from src.photophysics.declaration import UiscModel
@@ -185,35 +194,101 @@ def block_norm(t_vec, model):
     return float(np.sqrt((t_vec[:ns, :nt] ** 2).sum())), ns, nt
 
 
-def crossing_derivative(run, chain_, centre, modes, picked, model, label):
-    """(v0, dv_dq, overlap) of one crossing at its minimum `centre`: the
-    Condon |V| of the block, |dV/dq_k| for each picked mode k by the
-    difference of V^2 (module docstring), and the smallest overlap of any
-    followed root with its centre root, per mode."""
-    singlet0, triplet0, t0, at0 = solve_at(run, chain_, centre)
+def vib_noise_check(v0, dv_dq, dv_half, one_electron):
+    """(info, message or None) of one crossing's vib derivative: its Condon
+    |V| against the declared operator's element noise floor
+    (VIB_SOC_ELEMENT_NOISE, VIB_SOC_NOISE_FACTOR times it), and the
+    Richardson error estimate |dv(dq) - dv(dq/2)| / 3 of the dominant mode's
+    slope against VIB_DQ_RICHARDSON_MAX. A message names what failed; the
+    caller warns and flags it ('vib_derivative_noise'), the derivative kept
+    (the policy: refuse inputs, warn numerics)."""
+    floor = VIB_SOC_ELEMENT_NOISE.get(one_electron)
+    spread = abs(float(dv_dq) - float(dv_half)) / 3.0
+    rel = spread / abs(float(dv_half)) if dv_half else (np.inf if spread else 0.0)
+    info = {'v0': float(v0), 'noise_floor': floor, 'dominant_dv_dq': float(dv_dq),
+            'dominant_dv_dq_half': float(dv_half), 'richardson_rel': float(rel)}
+    why = []
+    if floor is not None and v0 < VIB_SOC_NOISE_FACTOR * floor:
+        why.append(f'|V| {v0:.1e} Ha within {VIB_SOC_NOISE_FACTOR:g} times the '
+                   f'{one_electron} element noise ({floor:.0e} Ha)')
+    if rel > VIB_DQ_RICHARDSON_MAX:
+        why.append(f'the dominant slope moves by a Richardson estimate of {rel:.1%} '
+                   f'from dq to dq/2 (bar {VIB_DQ_RICHARDSON_MAX:.0%})')
+    return info, ('; '.join(why) or None)
+
+
+def crossing_derivative(solve, match, centre, modes, picked, model, label,
+                        one_electron):
+    """(v0, dv_dq, overlap, noise) of one crossing at its minimum `centre`,
+    for any method: the Condon |V| of the block, |dV/dq_k| for each picked
+    mode k by the difference of V^2 (module docstring), the smallest overlap
+    of any followed root with its centre root per mode, and the
+    `vib_noise_check` of the dominant mode re-evaluated at dq/2 ('vib_
+    derivative_noise' warned and flagged where it fails, the derivative kept).
+
+    solve(mol) -> (t, point): the spin-orbit table t of the lowest singlets
+    by the lowest triplets (n_s, n_t[, 3]) at `mol` and whatever `match`
+    needs of that geometry. match(point0, point) -> ((order, cosine) of the
+    singlets, the same of the triplets): displaced root order[i] is centre
+    root i, `state_identity`'s rule. `one_electron` names the declared
+    operator's one-electron term (the noise floor's key)."""
+    t0, point0 = solve(centre)
     v0, ns, nt = block_norm(t0, model)
-    dv, overlap = [], []
-    for k in picked:
-        w_k = float(modes.omega[k])
+
+    def v2_along(k, dq):
         v2, worst = {}, 1.0
         for sign in (+1, -1):
             t_start = time.time()
             m = lockstep_geometry(displace_along_mode(
-                centre, modes.modes, modes.masses, modes.omega, k,
-                sign * model.dq))
-            singlet, triplet, t_vec, at = solve_at(run, chain_, m)
-            o_s, p_s, c_s = follow(at0, singlet0, at, singlet)
-            o_t, p_t, c_t = follow(at0, triplet0, at, triplet)
+                centre, modes.modes, modes.masses, modes.omega, k, sign * dq))
+            t_vec, point = solve(m)
+            (o_s, c_s), (o_t, c_t) = match(point0, point)
             worst = min(worst, float(c_s[:ns].min()), float(c_t[:nt].min()))
-            t_vec = (t_vec[np.ix_(o_s, o_t)] * p_s[:, None, None]
-                     * p_t[None, :, None])
-            v2[sign] = float((t_vec[:ns, :nt] ** 2).sum())
+            v2[sign] = float((t_vec[np.ix_(o_s, o_t)][:ns, :nt] ** 2).sum())
             log(f'vib {label} minimum, mode {k} '
-                f'({w_k * HARTREE_TO_CM:7.1f} cm^-1) '
+                f'({float(modes.omega[k]) * HARTREE_TO_CM:7.1f} cm^-1) '
                 f'{"+" if sign > 0 else "-"}dq  overlap {worst:.3f}', t_start)
+        return v2, worst
+
+    dv, overlap = [], []
+    for k in picked:
+        v2, worst = v2_along(k, model.dq)
         dv.append(slope_from_squares(v2[+1], v2[-1], v0 ** 2, model.dq))
         overlap.append(worst)
-    return v0, np.array(dv), np.array(overlap)
+    dv = np.array(dv)
+    noise = None
+    if len(picked):
+        j = int(np.argmax(np.abs(dv)))
+        v2h, _ = v2_along(picked[j], 0.5 * model.dq)
+        half = slope_from_squares(v2h[+1], v2h[-1], v0 ** 2, 0.5 * model.dq)
+        info, why = vib_noise_check(v0, dv[j], half, one_electron)
+        noise = dict(info, mode=int(picked[j]), flagged=why)
+        if why is not None:
+            flag('vib_derivative_noise', f'vib at the {label} minimum: {why}; the '
+                 f'derivative is kept', RuntimeWarning)
+    return v0, dv, np.array(overlap), noise
+
+
+def vib_crossings(centres, modes, picked, model, electronics, one_electron):
+    """The vib record's derivative part for both `CROSSINGS`: ({'dv_dq_<c>',
+    'v0_<c>', 'overlap_<c>', 'noise_<c>'}, {'vib_derivative_noise': [texts]}
+    or {}). electronics(crossing) -> (solve, match) of `crossing_derivative`
+    for that crossing's minimum."""
+    out, flags = {}, {}
+    for crossing in CROSSINGS:
+        solve, match = electronics(crossing)
+        v0, dv, overlap, noise = crossing_derivative(
+            solve, match, centres[crossing.state], modes, picked, model,
+            crossing.state, one_electron)
+        out.update({f'dv_dq_{crossing.name}': dv, f'v0_{crossing.name}': v0,
+                    f'overlap_{crossing.name}': overlap,
+                    f'noise_{crossing.name}': noise})
+        if noise is not None and noise['flagged']:
+            flags.setdefault('vib_derivative_noise', []).append(
+                f'{crossing.state} minimum: {noise["flagged"]}')
+        log(f'vib {crossing.state} minimum: Condon |V| {v0 * HARTREE_TO_CM:.5f} '
+            f'cm^-1, rms |dV/dq| {np.sqrt((dv ** 2).mean()) * HARTREE_TO_CM:.5f}')
+    return out, flags
 
 
 def vib(run):
@@ -253,25 +328,33 @@ def vib(run):
         modes.masses)
     picked = promoting_modes(s_k, modes.omega, model)
     log(f'vib: {len(picked)} promoting modes, chosen by Huang-Rhys weight; '
-        f'{4 * len(picked)} displaced GW-BSE + SOC solves follow, at the S1 '
-        f'and the T1 minimum')
+        f'{4 * len(picked) + 4} displaced GW-BSE + SOC solves follow, at the S1 '
+        f'and the T1 minimum, the dominant mode again at dq/2')
     for k in picked:
         log(f'    mode {k:4d}  {modes.omega[k] * HARTREE_TO_CM:8.1f} cm^-1  '
             f'S_k {s_k[k]:8.4f}')
     out = {'modes': np.array(picked, int), 'omega': modes.omega[picked],
            'huang_rhys': s_k[picked]}
-    for crossing in CROSSINGS:
-        where = crossing.state
-        centre = centres[where]
+
+    def electronics(crossing):
+        centre = centres[crossing.state]
         chain_ = chain_at(run, centre, records[crossing.stage])
-        v0, dv, overlap = crossing_derivative(run, chain_, centre, modes,
-                                              picked, model, where)
-        out.update({f'dv_dq_{crossing.name}': dv,
-                    f'v0_{crossing.name}': v0,
-                    f'overlap_{crossing.name}': overlap})
-        log(f'vib {where} minimum: Condon |V| {v0 * HARTREE_TO_CM:.5f} '
-            f'cm^-1, rms |dV/dq| '
-            f'{np.sqrt((dv ** 2).mean()) * HARTREE_TO_CM:.5f}')
+
+        def solve(mol):
+            singlet, triplet, t_vec, at = solve_at(run, chain_, mol)
+            return t_vec, (singlet, triplet, at)
+
+        def match(point0, point):
+            (s0, t0, at0), (s, t, at) = point0, point
+            (o_s, _, c_s), (o_t, _, c_t) = (follow(at0, s0, at, s),
+                                            follow(at0, t0, at, t))
+            return (o_s, c_s), (o_t, c_t)
+        return solve, match
+
+    derivative, flags = vib_crossings(
+        centres, modes, picked, model, electronics,
+        declared_operator(d.numerics)['one_electron'])
+    out.update(derivative, numerical_flags=flags)
     out['seconds'] = time.time() - t_all
     run.write('vib', out)
     return run.read('vib')
@@ -370,5 +453,5 @@ def print_uisc_table(system, environment, table):
 
 
 __all__ = ['SamantaRow', 'Crossing', 'SAMANTA_REFERENCE', 'CROSSINGS',
-           'VIB_KEYS', 'follow', 'vib', 'uisc_rate_table',
+           'VIB_KEYS', 'follow', 'vib', 'vib_crossings', 'vib_noise_check', 'uisc_rate_table',
            'print_uisc_table']

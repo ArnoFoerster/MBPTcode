@@ -21,8 +21,8 @@ walked the same surface again to fail the same way. Now:
   starting a new walk from its geometry.
 
 A first walk whose start fails to evaluate is still a reported status.
-Before the fix the failure tests raise the toy's exception, and the resume
-tests find no state with `rebuild`.
+The failure tests expect the status, not the toy's exception, and the resume
+tests expect a state with `rebuild`.
 """
 from types import SimpleNamespace
 

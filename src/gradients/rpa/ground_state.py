@@ -30,6 +30,8 @@ from typing import Any
 
 import numpy as np
 
+from src.Base.numerical_flags import flag
+from src.gradients.reference_mean_field import recorded_scf_fit
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting, rpa_counts
 from src.Base.declaration import SurfacePhysics
 from src.environments.environment import environment_label
@@ -400,16 +402,20 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
 
     def to_record(self):
         """Everything this surface froze, for `from_record`: the reference
-        geometry, its settings, the factorization and the reference mean
-        field's ISDF-K pair layout. The `Numerics` is the one asked for and
-        the resolved quadrature is `carried`, as a refreeze carries it."""
+        geometry, its settings, the factorization, the reference mean
+        field's ISDF-K pair layout and the atomic frames and pivoted points
+        its ISDF-K fit stands on (`scf_frames`, None without one). The
+        `Numerics` is the one asked for and the resolved quadrature is
+        `carried`, as a refreeze carries it."""
         return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
                 'mol0_coords': np.array(self.mol0.atom_coords(), float),
                 'settings': self.settings_record(),
                 'numerics': self.settings,
                 'carried': self.carried_grids(),
                 'factorization': self.factorization.to_record(),
-                'scf_layout': self.scf_layout()}
+                'scf_layout': self.scf_layout(),
+                'scf_frames': (None if self.scf_frames is None
+                               else self.scf_frames.to_record())}
 
     @classmethod
     def from_record(cls, record, mol, scf_factory, environment=None, mf=None,
@@ -418,12 +424,26 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
         convention again: one SCF at its reference geometry (or `mf`), the
         recorded factorization (or `factorization`, the same one another half
         already read back) and the resolved quadratures."""
-        chain = cls(molecule_at(mol, record['mol0_coords']), scf_factory,
-                    environment=environment, mf=mf,
-                    factorization=(FrozenFactorization.from_record(
-                        record['factorization']) if factorization is None
-                        else factorization),
-                    numerics=record['numerics'], carried=record.get('carried'))
+        # the reference SCF fits on the recorded frames, points and pair
+        # layout, so a resume (on any machine) pivots nothing again, also for
+        # a surface a refreeze loop's pass 2 rebuilt on a held fit
+        frames, fit = recorded_scf_fit(record)
+        with fit:
+            chain = cls(molecule_at(mol, record['mol0_coords']), scf_factory,
+                        environment=environment, mf=mf,
+                        factorization=(FrozenFactorization.from_record(
+                            record['factorization']) if factorization is None
+                            else factorization),
+                        numerics=record['numerics'],
+                        carried=record.get('carried'))
+        if (frames is None and chain.scf_frames is not None
+                and 'scf_frames' not in record):
+            flag('scf_pivots_not_recorded',
+                 'this chain record was written before the reference SCF\'s '
+                 'frames and pivoted points were kept: they are derived afresh '
+                 'at the reference geometry, which equals the recorded run on '
+                 'one BLAS stack and can differ in near-tied pivots across '
+                 'machines', RuntimeWarning, stacklevel=3)
         chain.hold_scf_layout(record['scf_layout'])
         return chain
 

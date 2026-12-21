@@ -44,7 +44,7 @@ from src.Base.pyscf.pyscf_interface import (get_antisymmetrized_spin_integrals,
                                             get_orbital_energies)
 from src.SingleReference.ADC.eeADC import ee_utils
 from src.SingleReference.ADC.isr_engine import lowdin_sqrt_inv_series
-from src.SingleReference.CC.determinant_space import apply_ops
+from tests.determinant_space import apply_ops
 from tests.exact_isr_oracle import rspt_series, series_reciprocal
 from tests.lambda_oracle import LambdaSelfEnergyOracle
 

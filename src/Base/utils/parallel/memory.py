@@ -47,43 +47,77 @@ def left_mb(max_memory):
 
 
 def allocation_max_memory_mb(fraction=ALLOCATION_MEMORY_FRACTION, default=None):
-    """The MB pyscf's `max_memory` should target on this job, or `default` off one.
+    """The MB (1e6 bytes, pyscf's unit) pyscf's `max_memory` should target on this job, or `default` off one.
 
-    Reads what SLURM actually gave the job -- `SLURM_MEM_PER_NODE`, else
-    `SLURM_MEM_PER_CPU * (SLURM_CPUS_PER_TASK or 1)` -- and scales it by
-    `fraction`, since `max_memory` bounds only pyscf's own buffers (the DF
-    tensor, the numint grid) and not the mo_coeff/ISDF-factor arrays and
-    python overhead the rest of the process holds beside them: the probe that
-    found the pentacene regression measured 7.8 GB RSS at anthracene with
-    `max_memory` capped at 4000 MB. A whole-node allocation (`--mem=0`) can
-    leave both SLURM variables unset, or `SLURM_MEM_PER_NODE` at `0`, which a
-    whole-node cc-pVDZ job once had read back as pyscf's 4000 MB default and
-    died in the DF build on a node with hundreds of GB free; inside a SLURM
-    job (`SLURM_JOB_ID` set), that case reads the node's own physical memory
-    instead. Off SLURM (no `SLURM_JOB_ID`), neither variable set still returns
-    `default` unchanged, so a run outside SLURM keeps whatever pyscf's own
-    default or a caller's own value was. The per-node figure and a whole node's physical
-    memory are the NODE's, shared by every rank SLURM places on it
-    (`tasks_per_node`), so with eight ranks per node each process targets an
-    eighth; the per-CPU form is already per task.
+    The job's memory per node (`slurm_node_memory_bytes`), shared by the ranks SLURM places on the node
+    (`tasks_per_node`), scaled by `fraction`: `max_memory` bounds only pyscf's own buffers (the DF tensor, the numint
+    grid), not the mo_coeff/ISDF-factor arrays and python overhead the rest of the process holds beside them (at
+    anthracene with `max_memory` capped at 4000 MB the process held 7.8 GB). A whole-node allocation (`--mem=0`) reads
+    the node's own memory, so such a job does not fall back to pyscf's 4000 MB default and stream its DF tensor from
+    disk on a node with hundreds of GB free. Off SLURM (no allocation in the environment) `default` comes back
+    unchanged and unscaled, so a run outside SLURM keeps pyscf's own default or the caller's value.
     """
-    node_mb = os.environ.get('SLURM_MEM_PER_NODE')
-    if node_mb is not None and float(node_mb) > 0:
-        total_mb = float(node_mb) / tasks_per_node()
-    else:
-        cpu_mb = os.environ.get('SLURM_MEM_PER_CPU')
-        if cpu_mb is not None:
-            cpus = float(os.environ.get('SLURM_CPUS_PER_TASK', 1))
-            total_mb = float(cpu_mb) * cpus
-        elif 'SLURM_JOB_ID' in os.environ:
-            total_mb = (os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
-                        / 2 ** 20) / tasks_per_node()
-        else:
-            return default
-    return int(total_mb * fraction)
+    granted = slurm_node_memory_bytes()
+    if granted is None:
+        return default
+    return int(granted / tasks_per_node() / 1e6 * fraction)
 
 
-def tasks_per_node():
+#: bytes in one of SLURM's memory units: SLURM_MEM_PER_NODE / SLURM_MEM_PER_CPU are in MiB
+SLURM_MEMORY_UNIT_BYTES = 2 ** 20
+_SLURM_SUFFIX = {'': 1, 'K': 2 ** -10, 'M': 1, 'G': 2 ** 10, 'T': 2 ** 20}
+
+
+def _slurm_mib(text):
+    """A SLURM memory figure in MiB (a bare number, or one with a K/M/G/T suffix); None when unset or unreadable."""
+    match = re.fullmatch(r'\s*([0-9]+(?:\.[0-9]*)?)\s*([KMGT]?)B?\s*', text or '', re.IGNORECASE)
+    if match is None:
+        return None
+    return float(match.group(1)) * _SLURM_SUFFIX[match.group(2).upper()]
+
+
+def node_memory_bytes(proc_cgroup='/proc/self/cgroup', root='/sys/fs/cgroup'):
+    """The memory of this node a job may hold, bytes: the smallest cgroup limit of this process's cgroup and its
+    parents (`_cgroup_levels`), else the node's physical memory (page size x physical pages, /proc/meminfo's
+    MemTotal on Linux)."""
+    limits = [lim for lim, _ in _cgroup_levels(proc_cgroup, root) if lim is not None]
+    physical = float(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES'))
+    return min(limits + [physical])
+
+
+def slurm_node_memory_bytes(environ=None, proc_cgroup='/proc/self/cgroup', root='/sys/fs/cgroup'):
+    """The memory SLURM granted this job on each node, bytes; None outside a SLURM job.
+
+    The one reader of the job's memory, for `allocation_max_memory_mb` (pyscf's budget) and `host_free_gb` (what the
+    job may still take). SLURM writes its figures in MiB:
+      * `--mem`: SLURM_MEM_PER_NODE;
+      * `--mem-per-cpu`: SLURM_MEM_PER_CPU x the job's CPUs on the node (SLURM_CPUS_ON_NODE, else
+        SLURM_CPUS_PER_TASK (default 1) x `tasks_per_node`);
+      * `--mem=0` / `--mem-per-cpu=0` (a figure of 0), or a job (SLURM_JOB_ID) that sets neither: the whole node,
+        `node_memory_bytes`. A figure of 0 is never read as no memory.
+    """
+    environ = os.environ if environ is None else environ
+    per_node = _slurm_mib(environ.get('SLURM_MEM_PER_NODE'))
+    per_cpu = _slurm_mib(environ.get('SLURM_MEM_PER_CPU'))
+    if per_node is not None and per_node > 0:
+        return per_node * SLURM_MEMORY_UNIT_BYTES
+    if per_node is None and per_cpu is not None and per_cpu > 0:
+        cpus = _slurm_count(environ.get('SLURM_CPUS_ON_NODE'))
+        if cpus is None:
+            cpus = (_slurm_count(environ.get('SLURM_CPUS_PER_TASK')) or 1) * tasks_per_node(environ)
+        return per_cpu * cpus * SLURM_MEMORY_UNIT_BYTES
+    if per_node is not None or per_cpu is not None or 'SLURM_JOB_ID' in environ:
+        return node_memory_bytes(proc_cgroup, root)
+    return None
+
+
+def _slurm_count(text):
+    """A positive integer SLURM variable, None when unset or unreadable."""
+    text = (text or '').strip()
+    return int(text) if text.isdigit() and int(text) > 0 else None
+
+
+def tasks_per_node(environ=None):
     """Ranks SLURM places on each node of this job, 1 when it does not say.
 
     `SLURM_NTASKS_PER_NODE` is set when the job asked for it
@@ -91,10 +125,11 @@ def tasks_per_node():
     reads like `8(x2)` or `8,4`, whose leading integer is the count on the
     first node and, for the homogeneous layouts used here, on every node.
     """
-    explicit = os.environ.get('SLURM_NTASKS_PER_NODE', '').strip()
+    environ = os.environ if environ is None else environ
+    explicit = environ.get('SLURM_NTASKS_PER_NODE', '').strip()
     if explicit.isdigit():
         return max(int(explicit), 1)
-    match = re.match(r'\s*(\d+)', os.environ.get('SLURM_TASKS_PER_NODE', ''))
+    match = re.match(r'\s*(\d+)', environ.get('SLURM_TASKS_PER_NODE', ''))
     return max(int(match.group(1)), 1) if match else 1
 
 
@@ -143,3 +178,64 @@ def tile_width(per_index_bytes, cap, numerics):
     if tile_gb is None:
         raise ValueError('tile_width needs numerics.layout.tile_gb')
     return fits(tile_gb, per_index_bytes, cap)
+
+
+def _cgroup_levels(proc_cgroup='/proc/self/cgroup', root='/sys/fs/cgroup'):
+    """(limit, use) in bytes of this process's cgroup and of every parent up to the root (cgroup v2, then v1); a level
+    without a numeric limit has limit None. SLURM sets the job's limit on the job's cgroup, not on the step's."""
+    levels = []
+    try:
+        with open(proc_cgroup) as f:
+            lines = [x.strip().split(':', 2) for x in f]
+    except OSError:
+        return levels
+    for base, rel, files in ((root, [x[2] for x in lines if x[1] == ''][:1], ('memory.max', 'memory.current')),
+                             (f'{root}/memory', [x[2] for x in lines if 'memory' in x[1].split(',')][:1],
+                              ('memory.limit_in_bytes', 'memory.usage_in_bytes'))):
+        for path in rel:
+            parts = path.strip('/').split('/') if path.strip('/') else []
+            for depth in range(len(parts), 0, -1):
+                folder = os.path.join(base, *parts[:depth])
+                try:
+                    with open(os.path.join(folder, files[1])) as use:
+                        used = float(use.read())
+                except OSError:
+                    continue
+                try:
+                    with open(os.path.join(folder, files[0])) as lim:
+                        text = lim.read().strip()
+                except OSError:
+                    text = ''
+                limit = float(text) if text.isdigit() and float(text) < 2 ** 60 else None
+                levels.append((limit, used))
+            if levels:
+                return levels
+    return levels
+
+
+def host_free_gb(proc_cgroup='/proc/self/cgroup', root='/sys/fs/cgroup', meminfo='/proc/meminfo', environ=None):
+    """The host memory this job may still take, GB (1e9 bytes): the smallest of (limit - use) over the cgroup limits of
+    this process's cgroup and its parents (cgroup v2, then v1: memory.max / memory.limit_in_bytes, with the use of the
+    cgroup that carries the limit), the SLURM allocation (`slurm_node_memory_bytes`; a whole-node `--mem=0` job is the
+    node's memory) less the job cgroup's use, and the node's MemAvailable. The node's free memory alone is never the
+    budget of a job that has a limit; None where none of them can be read (Linux only)."""
+    candidates = []
+    levels = _cgroup_levels(proc_cgroup, root)
+    for limit, used in levels:
+        if limit is not None:
+            candidates.append((limit - used) / 1e9)
+    granted = slurm_node_memory_bytes(environ, proc_cgroup, root)
+    if granted is not None:
+        granted /= 1e9
+        # the use of the job: the cgroup that carries the limit (its parents, e.g. slurmstepd.scope, hold every job of the node),
+        # else this process's own cgroup
+        used = next((u for lim, u in levels if lim is not None), levels[0][1] if levels else 0.0)
+        candidates.append(granted - used / 1e9)
+    try:
+        with open(meminfo) as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    candidates.append(float(line.split()[1]) * 1024 / 1e9)
+    except OSError:
+        pass
+    return min(candidates) if candidates else None

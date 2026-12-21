@@ -83,6 +83,7 @@ from src.SingleReference.LinearResponse.davidson_shared import (
     action_working_bytes, check_preconditioner, correction, guess_indices,
     preconditioner_diagonal, real_eig_space, tracked_roots,
     trial_space_memory)
+from src.Base.stability_record import measuring, record_min_eig_amb
 from src.SingleReference.LinearResponse.probe import (
     AmbProbeNotConverged, lowest_amb_from_action)
 from src.SingleReference.LinearResponse.trial_space import (SUBSPACE_PIECES,
@@ -377,6 +378,20 @@ def solve_casida_davidson(lr_solver, nocc, numerics=None,
                                 stats=stats, comm=comm)
         if stats is not None:
             stats['min_eig_amb'] = amb
+        record_min_eig_amb(amb)
+    elif measuring() and not tda:
+        # asked for by a loop (`measured_min_eig_amb`): the value alone, no
+        # refusal, on the same block action
+        try:
+            amb = float(lowest_amb_from_action(apply_AB, diag_d,
+                                               comm=comm)[0])
+        except AmbProbeNotConverged:
+            # no value this solve; the roots stand, as without the loop
+            amb = None
+        if amb is not None:
+            if stats is not None:
+                stats['min_eig_amb'] = amb
+            record_min_eig_amb(amb)
     return omega, X, Y
 
 
@@ -452,9 +467,10 @@ def with_one_body(apply_AB, one_body, comm=None):
     """`apply_AB` with an off-diagonal one-body term added to A.
 
     one_body: ((o, H_oo), (v, H_vv)), occupied and virtual positions (into
-    the pair space's occupied and virtual axes) with symmetric blocks whose
-    diagonal is zero: A_ia,jb gains delta_ij H_ab - delta_ab H_ij, the
-    quasiparticle Hamiltonian's coupling the diagonal eps leaves out. B is
+    the pair space's occupied and virtual axes) with symmetric blocks:
+    A_ia,jb gains delta_ij H_ab - delta_ab H_ij, the quasiparticle
+    Hamiltonian's coupling the diagonal eps leaves out (and on the blocks'
+    diagonal a correction to eps, where one is held there). B is
     untouched. None returns `apply_AB` itself.
 
     The term is formed whole on every rank, from blocks and trial vectors

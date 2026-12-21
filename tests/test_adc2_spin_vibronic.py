@@ -21,8 +21,8 @@ cc-pvdz-ri, the two 1s cores frozen, roots to 1e-12 Ha. Checks:
      1e-6), with the production X2C and RI-SOMF to 3e-3 (measured 6.7e-4,
      the X2C decoupling's noise in the element's own difference);
   4. `from_adc2_spectrum` fills soc_dv_cart (natm, 3, 3) and soc_dv_paths
-     {'triplet2', 'singlet2'} (their sum plus D), the rate layer no longer
-     refuses the Herzberg-Teller term, and derivatives=False leaves both None;
+     {'triplet2', 'singlet2'} (their sum plus D), the rate layer accepts
+     the Herzberg-Teller term, and derivatives=False leaves both None;
   5. on two simulated ranks the couplings and D are every rank's same bits
      and the serial tiled route's numbers to 1e-10, both on an SCF converged
      to an orbital gradient of 1e-12 (the serial and the distributed SCF

@@ -30,14 +30,14 @@ from src.Base.numerics.constants import (SCF_MAX_CYCLE, SCF_OPTIMIZATION_CONV_TO
                                          UISC_N_MODES)
 from src.photophysics.cli import rate_model_of
 from src.Base.numerics.numerics import Numerics
-from src.photophysics.method_plugins import ADC2Plugin
+from src.photophysics.method_plugins import ADC2Plugin, CC2Plugin
 from src.photophysics.method_stages import (HESSIAN_ROUTES, MethodRun, STAGE_ORDER,
                                             run_stages)
 from src.environments.medium import parse as parse_medium
 from src.photophysics.store import Store
 
 #: The method plug-ins by name.
-PLUGINS = {'adc2': ADC2Plugin}
+PLUGINS = {'adc2': ADC2Plugin, 'cc2': CC2Plugin}
 
 
 def parser():

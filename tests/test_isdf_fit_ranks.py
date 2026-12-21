@@ -83,6 +83,7 @@ from pyscf import df, gto, scf
 
 from tests.archive_radii import install_current_radii
 from src.Base.factorization import separable_ri
+from src.Base.numerics.constants import RANK_THREAD_STACK
 from src.Base.numerics.numerics import Numerics
 from src.Base.factorization.separable_ri import (ao_l_labels, ao_blocks, atomic_grid,
                                                  build_separable_ri,
@@ -116,11 +117,12 @@ RANKS = (2, 3)
 FIT_TOL = 5e-7
 
 REPO = Path(__file__).resolve().parents[1]
-#: The fit before its element-wise work ran in `row_map`'s threads -- the
-#: pass with one `aux_e2` call and one whole co-density block per shell
-#: block, the Gram matrix combined, mirrored and balanced as whole arrays:
-#: every M it returned is the M this tree must still return, to a few ulp.
-ONE_THREAD_COMMIT = 'e578ea7e10b33e02b9b4f75bfbb8b95a7f33dd44'
+#: The fit as the shell-pair screen left it (the commit that moved the
+#: kept columns to whole shell pairs): every M it returned is the M this
+#: tree must still return, to a few ulp. The earlier reference, the pass
+#: with one `aux_e2` call and one whole co-density block per shell block,
+#: kept other columns and no longer applies.
+ONE_THREAD_COMMIT = '761763318a170c5f6c3ec5c944db5d282ebc233f'
 #: Bytes of one slab in the kernel gate: seven rows of thirteen doubles, so
 #: every kernel runs ragged slabs over ragged thread ranges.
 KERNEL_SLAB_BYTES = 8 * 7 * 13
@@ -130,6 +132,12 @@ PROBE_SIZES = (None, 1, 2, 3)
 FIT_PROBE = '''
 import sys
 import warnings
+import threading
+
+# Rank threads get the stack the current tree gives them, an archived tree's
+# too: the C library's default (2 MiB under glibc with an unlimited stack
+# limit) can overflow in the threaded LAPACK of a rank's fit.
+threading.stack_size({stack!r})
 
 sys.path.insert(0, {tree!r})
 
@@ -346,7 +354,8 @@ def extracted(tmp_path_factory, commit):
     require_commit(REPO, commit)
     unpack_commit(REPO, commit, tar, out)
     install_current_radii(out)
-    assert (out / 'src' / 'Base' / 'separable_ri.py').is_file()
+    assert any((out / 'src' / 'Base' / d / 'separable_ri.py').is_file()
+               for d in ('factorization', '.'))
     return out
 
 
@@ -357,6 +366,7 @@ def probe_fits(tree, tmp_path, omp_threads):
     script = tmp_path / f'fits_{tag}.py'
     out = tmp_path / f'fits_{tag}.npz'
     script.write_text(FIT_PROBE.format(tree=str(tree), cases=CASES,
+                                       stack=RANK_THREAD_STACK,
                                        sizes=PROBE_SIZES, out=str(out),
                                        counts=counts_at('cc-pvdz', TEST_GRID_LEVEL)))
     env = dict(os.environ, **THREAD_CAPS_WITHOUT_OMP,

@@ -195,8 +195,8 @@ def main():
                                  f"to run without")
 
     # 6. The payoff: Delta S^(3) is what unblocked the order-general U^(n) ISR
-    #    at n=4. u_dot_orb_isr used to REFUSE n>=4 ("would be silently
-    #    TRUNCATED"); it now runs in strict mode, and n=3 must be untouched.
+    #    at n=4. u_dot_orb_isr runs n>=4 in strict mode (a truncated
+    #    expansion would be refused as "silently TRUNCATED"), and n=3 must be untouched.
     print("\n=== u_dot_orb_isr at n=4 (U^(4), the last ADC(5) coupling) ===")
     from src.SingleReference.ADC.sigma_driver import u3_dot_orb
     from tests.u_isr_oracle import u_dot_orb_isr

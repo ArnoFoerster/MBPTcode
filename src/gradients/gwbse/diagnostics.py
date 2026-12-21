@@ -217,7 +217,13 @@ def qp_bookkeeping(surface, mol):
     Hamiltonian at the last forward (poles, pole strengths, Newton steps);
     None otherwise. `switched` (qp.switch only): the units the switched
     pairs coupled at the last forward and s of each; `switch_blends`, the
-    inside-scissor pairs that shared their shifts. `offdiagonal`
+    inside-scissor pairs that shared their shifts. `ks_block` (mode B with
+    off-diagonal elements): the Kohn-Sham near-degenerate pairs taken at one
+    energy at the last forward (`qp_ks_block`: the pair, its Kohn-Sham gap,
+    the blend b, the switch s, the mean root and the pair's levels);
+    `ks_near_degenerate_diagonal` (no off-diagonal elements): the set's
+    pairs within the rule's range of each other in the mean field, with
+    their gaps, flagged 'qp_diagonal_ks_near_degenerate'. `offdiagonal`
     (qp.offdiagonal only): the window frozen at the reference
     (`qp_offdiagonal_record`: window, cut, members, the orbitals left out).
     `conventions` (cubic only): `FrozenConventions.record`,
@@ -230,7 +236,7 @@ def qp_bookkeeping(surface, mol):
         return None
     view, frozen = ((chain.resolved, chain.conventions) if cubic
                     else (chain, chain))
-    norb = int(len(chain.mf0.mo_energy)) if cubic else int(mol.nao)
+    norb = int(len(chain.mf0.mo_energy)) if cubic else int(chain.n_orbitals)
     explicit = sorted(int(p) for p in view.qp_set)
     outside = [p for p in range(norb) if p not in set(explicit)]
     roots = {int(p): float(w) for p, w in
@@ -247,6 +253,16 @@ def qp_bookkeeping(surface, mol):
         record['switched'] = links
         # the inside-scissor pairs whose frozen shifts were blended, and s
         record['switch_blends'] = getattr(chain, 'qp_switch_blends', [])
+    block = getattr(chain, 'qp_ks_block_pairs', None)
+    if block is not None:
+        # the Kohn-Sham near-degenerate pairs of mode B taken at one energy
+        # (`qp_ks_block`): each pair, its gap, b, s, ebar and its levels
+        record['ks_block'] = block
+    diagonal = getattr(chain, 'qp_ks_diagonal_pairs', None)
+    if diagonal is not None:
+        # without off-diagonal elements, the set's Kohn-Sham near-degenerate
+        # pairs and their gaps ('qp_diagonal_ks_near_degenerate')
+        record['ks_near_degenerate_diagonal'] = diagonal
     window = getattr(frozen, 'qp_offdiagonal_record', None)
     if window is not None:
         # the off-diagonal window the energies were taken on
@@ -270,7 +286,9 @@ def qp_bookkeeping(surface, mol):
         sop = {'n_poles_asked': int(chain.n_poles),
                'sop_stride': chain.sop_stride,
                'poles_per_state': {p: int(len(v)) for p, v in poles.items()},
-               'poles_hartree': {p: v.tolist() for p, v in poles.items()}}
+               'poles_hartree': {p: v.tolist() for p, v in poles.items()},
+               'pattern': {int(p): dict(v) for p, v in
+                           (view.sop_pattern or {}).items()}}
     record.update(
         outside_treatment='scissor' if scissored else None,
         outside_scissor=getattr(chain, 'outside_scissor', 'tiers'),

@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.numerics.constants import QP_MODE_A_RESUMED
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import HARTREE_TO_MEV
 from src.gradients.gwbse.excited_state import ExcitedStateChain
@@ -79,7 +80,8 @@ def chain(mol, mf, qp_hamiltonian=False):
     return ExcitedStateChain(
         mol, rhf_df_jkfit_differentiable_checked, mf=mf,
         numerics=g1_numerics(mol, Numerics(qp={'window': WINDOW, 'residue_route': 'sop', 'hamiltonian': qp_hamiltonian,
-                                                   'switch': None},
+                                                   'switch': None,
+                                                   'offdiagonal_at': QP_MODE_A_RESUMED},
                                            bse={'solver': 'dense'})))
 
 

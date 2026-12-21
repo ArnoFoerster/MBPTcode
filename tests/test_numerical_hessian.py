@@ -30,7 +30,8 @@ from src.Base.factorization.isdf_jk import FrozenFrames, frozen_frames, isdf_gri
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.Base.factorization.separable_ri import (SHELL_ORDER, atomic_points,
                                                  resolve_isdf_grid)
-from src.properties.hessian import (check_step_scaling, displacement_list,
+from src.properties.hessian import (HessianStepScaling, check_step_scaling,
+                                    displacement_list,
                                     gradient_at, hessian_from_gradients,
                                     numerical_hessian, translation_residual)
 from src.gradients.mean_field_surface import mean_field_force
@@ -141,11 +142,11 @@ def test_shards_assemble_to_the_same_hessian(water, both):
     for k, (ia, x, sign) in enumerate(jobs):
         if k % 3 != 1:                       # one shard of three
             continue
-        grads[(ia, x, sign)] = gradient_at(water, build, ia, x, sign)
+        grads[(ia, x, sign)] = gradient_at(water, build, ia, x, sign, NUCLEAR_FD_STEP)
     assert len(grads) == len(jobs) // 3
     for k, (ia, x, sign) in enumerate(jobs):
         if k % 3 != 1:
-            grads[(ia, x, sign)] = gradient_at(water, build, ia, x, sign)
+            grads[(ia, x, sign)] = gradient_at(water, build, ia, x, sign, NUCLEAR_FD_STEP)
     assembled = hessian_from_gradients(grads, water.natm, NUCLEAR_FD_STEP)
     assert np.allclose(assembled, h_num, atol=1e-12, rtol=0)
 
@@ -204,15 +205,17 @@ def test_the_floor_grid_reproduces_the_fitted_frequencies(xc, bound):
     assert np.abs(w_isdf - w_df).max() * HARTREE_TO_CM < bound
 
 
-def test_the_step_check_refuses_a_surface_rough_on_the_step_scale():
+def test_the_step_check_flags_a_surface_rough_on_the_step_scale():
     """The asymmetries measured on formaldehyde/cc-pVDZ/B3LYP at h = 1e-3 and
     2e-3. The 148-point grid grows it by 2.38, a surface still rough at the
     step; Hartree-Fock on the floor grid by 3.85, the h^2 truncation. The
-    check reads two numbers, so it is gated on them directly.
+    check reads two numbers, so it is gated on them directly; the first is
+    flagged, not raised.
     """
     coarse = {'step': 1e-3, 'asymmetry': 1.365e-1, 'asymmetry_2h': 3.252e-1}
-    with pytest.raises(RuntimeError, match='grows by 2.38'):
+    with pytest.warns(HessianStepScaling, match='grows by 2.38'):
         check_step_scaling(coarse)
+    assert coarse['hessian_step_scaling']
     floor = {'step': 1e-3, 'asymmetry': 2.493e-5, 'asymmetry_2h': 9.600e-5}
     check_step_scaling(floor)
     assert abs(floor['step_ratio'] - 3.85) < 0.01

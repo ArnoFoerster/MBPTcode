@@ -34,7 +34,7 @@ def water():
 
 def test_cc_amplitudes_out_of_cycles_warn_and_flag(water):
     out = {}
-    with pytest.warns(ADCNotConverged, match='CCD did not converge'):
+    with pytest.warns(ADCNotConverged, match='CCD: .*did not converge'):
         mycc = cc_amplitudes.run_cc(water, 'ccd', None, out=out, max_cycle=1)
     assert out == {'converged': False} and not mycc.converged
     assert np.all(np.isfinite(mycc.t2))

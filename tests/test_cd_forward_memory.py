@@ -43,6 +43,7 @@ from src.gradients.gwbse.qp_space_time import qp_set_gradient
 from tests.isdf_test_grid import g1
 from tests.pins import CROSS_PATH_RTOL
 from tests.molecules import WATER
+from tests.threads_helper import one_blas_thread
 
 #: the synthetic screening: auxiliary size, orbitals, slices, frequencies
 NAUX, NORB, NSLICE, NFREQ_SYNTH = 40, 300, 24, 3
@@ -54,9 +55,13 @@ ROWS_BLOCK = 16
 SIZES = [1, 2, 3]
 #: Where a set member takes the explicit residues, its chi0 and the adjoints
 #: it reaches are reduced over the ranks in another order than the serial
-#: sum: 1-2 ulp measured on this water set at 2 and 3 ranks, compared within
-#: 4 ulp. Everything else, and one rank, stays bitwise.
-EXPLICIT_REDUCED_RTOL = 1e-15
+#: sum. On this water set at 2 and 3 ranks, one thread, under twelve OpenBLAS
+#: kernel and numpy dispatch choices on one machine: the member's Z within
+#: 1.6e-16, eps_bar and the adjoint tiles within 8.7e-16 of their largest
+#: element; another runner moved past 1e-15. Compared within eight times the
+#: measured worst; a failure prints how far each name moved. Everything else,
+#: and one rank, stays bitwise.
+EXPLICIT_REDUCED_RTOL = 7e-15
 
 
 def synthetic_screening():
@@ -142,16 +147,19 @@ def census(w, seen, comm=None):
 
 
 def moved_bits(out, serial, rank, size, seen):
-    """The names whose arrays left the serial ones on this rank: bitwise on
-    one rank and for everything the explicit residues do not reach; within
-    EXPLICIT_REDUCED_ULP where a set member takes them, whose chi0 and
+    """{name: largest move over the largest serial element} for the arrays
+    that left the serial ones on this rank: bitwise on one rank and for
+    everything the explicit residues do not reach; within
+    EXPLICIT_REDUCED_RTOL where a set member takes them, whose chi0 and
     adjoints are reduced over the ranks (`ColumnRealScreening`)."""
     explicit = seen.get('explicit') or []
     moved = []
+    gaps = {}
     for name, a in out.items():
         b = serial[name]
         if a.tobytes() == b.tobytes():
             continue
+        gaps[name] = float(np.abs(a - b).max() / np.abs(b).max())
         if size > 1 and explicit:
             if name in ('w', 'z'):
                 keep = [i for i in range(len(a)) if i not in explicit]
@@ -166,7 +174,8 @@ def moved_bits(out, serial, rank, size, seen):
         moved.append(name)
     if moved:
         print(size, rank, moved[:6])
-    return moved
+    # name: largest move over the largest serial element
+    return {name: gaps[name] for name in moved}
 
 
 @pytest.mark.parametrize('size', SIZES)
@@ -181,17 +190,22 @@ def test_no_rank_holds_the_set(water, size, monkeypatch):
         return real(run)
 
     monkeypatch.setattr(qp_space_time.QPSetPass, 'direct_terms', counted)
-    with distributed(None):
-        serial = census(water, {})
-    seen[0].clear()
-    ranks = run_simulated(lambda comm: census(water, seen[comm.Get_rank()],
-                                              comm), size)
+    # serial and ranks at one BLAS thread: the sop census places its poles at
+    # one thread on the main thread and at the pool's count on a simulated
+    # rank; see `one_blas_thread`
+    with one_blas_thread():
+        with distributed(None):
+            serial = census(water, {})
+        seen[0].clear()
+        ranks = run_simulated(lambda comm: census(water, seen[comm.Get_rank()],
+                                                  comm), size)
     for rank, out in enumerate(ranks):
         start, stop = contiguous_block(n, rank, size)
         held = {k: seen[rank].get(k) for k in ('B_p_bar', 'B_p', 'tape')}
         assert held == dict.fromkeys(('B_p_bar', 'B_p', 'tape'),
                                      stop - start), (size, rank, seen[rank])
-        assert not any(moved_bits(out, serial, rank, size, seen[rank]))
+        moved = moved_bits(out, serial, rank, size, seen[rank])
+        assert not moved, (size, rank, seen[rank].get('explicit'), moved)
     print(f'[info] {size} rank(s): slices held per rank '
           f'{[seen[r]["tape"] for r in range(size)]} of {n}')
 

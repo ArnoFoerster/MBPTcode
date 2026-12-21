@@ -198,6 +198,15 @@ class FragmentCanonical:
     and map every pair block onto itself, so the partition is solved here, on
     the exact zeroth-order diagonal e_a - e_i, and its vectors are returned
     in the local basis.
+
+    The basis does not depend on which local orbitals the localization
+    returned inside a fragment (it fixes each fragment's subspace, the
+    orbitals inside it only up to a rotation that follows the arithmetic's
+    rounding): within a fragment it is the eigenbasis of the Fock block,
+    each orbital signed so that its largest coefficient over the mean
+    field's orbitals is positive (`mo_vectors`). It is unique where the
+    fragment's zeroth-order energies are distinct; a degenerate pair keeps
+    a rotation the local orbitals choose.
     """
 
     def __init__(self, orbitals, eps):
@@ -208,6 +217,8 @@ class FragmentCanonical:
                                               orbitals.occ_labels)
         self.r_vir, self.e_vir = self._rotate(orbitals.u_vir, eps[n:],
                                               orbitals.vir_labels)
+        self.v_occ = orbitals.u_occ @ self.r_occ
+        self.v_vir = orbitals.u_vir @ self.r_vir
 
     @staticmethod
     def _rotate(u, eps, labels):
@@ -219,7 +230,18 @@ class FragmentCanonical:
             w, v = np.linalg.eigh(f[np.ix_(idx, idx)])
             r[np.ix_(idx, idx)] = v
             e[idx] = w
+        # each working orbital's sign: its largest coefficient over the mean
+        # field's orbitals positive, whatever local orbitals it came from
+        m = u @ r
+        top = np.abs(m).argmax(axis=0)
+        r *= np.where(m[top, np.arange(m.shape[1])] < 0.0, -1.0, 1.0)[None, :]
         return r, e
+
+    def mo_vectors(self):
+        """(occupied, virtual) working orbitals over the mean field's
+        orbitals, (nocc, nocc) and (nvir, nvir): what the basis is,
+        independently of the local orbitals it was formed from."""
+        return self.v_occ, self.v_vir
 
     def diagonal(self):
         """(n_ov,) e_a - e_i: the zeroth-order part of K, exactly."""
@@ -500,7 +522,8 @@ class FragmentPartition:
 
         if checkpoint is not None:
             checkpoint.bind(operator, orbitals, operator.eps, sites, ct,
-                            dict(tol=tol, margin=margin, dense_max=dense_max))
+                            dict(tol=tol, margin=margin, dense_max=dense_max),
+                            work)
 
         blocks = [((k, k), n, f'site {k}') for k, n in sorted(sites.items())]
         blocks += [((k, l), n, f'ct {k}->{l}') for (k, l), n in

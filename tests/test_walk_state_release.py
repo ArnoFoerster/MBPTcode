@@ -16,8 +16,15 @@ steps 0.01 Angstrom apart.
      first step's S0 model nor its triplet model is alive; `last_ground` is
      the second step's S0 model afterwards (the force reads it).
 
+Both walks run with the cycle collector off: a model or operator that is
+released only by it sits in a reference cycle, and whether gc happens to run
+between two steps depends on the interpreter, the packages and what ran
+before, so a release the collector does is not counted as one.
+
 Run: python -m pytest -q tests/test_walk_state_release.py
 """
+import contextlib
+import gc
 import os
 import sys
 import weakref
@@ -41,6 +48,19 @@ MOL2 = molecule(ATOMS, shift=np.full((len(ATOMS), 3), 0.01 / 0.529177210903),
                 basis='cc-pvdz')
 
 
+@contextlib.contextmanager
+def collector_off():
+    """The cycle collector off inside, restored after."""
+    was = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was:
+            gc.enable()
+
+
 def walk():
     built, ops, alive = [], [], []
     init = ee_ri_fold.RIFoldADC2.__init__
@@ -59,11 +79,12 @@ def walk():
 
     ee_ri_fold.RIFoldADC2.__init__ = recorded
     try:
-        surf = SolvatedSurface(MOL1, NoMedium, make_state, label='S1 gas', numerics=NUMERICS)
-        surf.total_gradient(MOL1)
-        start = surf.fold_start
-        n_ops = len(ops)
-        surf.total_gradient(MOL2)
+        with collector_off():
+            surf = SolvatedSurface(MOL1, NoMedium, make_state, label='S1 gas', numerics=NUMERICS)
+            surf.total_gradient(MOL1)
+            start = surf.fold_start
+            n_ops = len(ops)
+            surf.total_gradient(MOL2)
     finally:
         ee_ri_fold.RIFoldADC2.__init__ = init
     return surf, built, n_ops, alive, start
@@ -105,8 +126,9 @@ def walk_noneq():
     shift = np.full((len(ATOMS), 3), 0.01 / 0.529177210903)
     surf = SolvatedSurface(molecule(ATOMS), toluene, make_state, label='T1 toluene neq',
                            make_ground=make_ground, noneq=True, numerics=NUMERICS)
-    surf.total_gradient(molecule(ATOMS))
-    surf.total_gradient(molecule(ATOMS, shift=shift))
+    with collector_off():
+        surf.total_gradient(molecule(ATOMS))
+        surf.total_gradient(molecule(ATOMS, shift=shift))
     return surf, grounds, alive
 
 

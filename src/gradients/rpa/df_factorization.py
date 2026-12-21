@@ -203,7 +203,11 @@ class DFFactorization:
 
     It answers the fields a factor chain reads off its factorization
     (`factor_chain.factorization_field`): what a separable grid would hold
-    (counts, radii, points, frames, layout) is None here."""
+    (counts, radii, points, frames, layout) is None here.
+
+    It holds the factors of the last mean field it was asked for
+    (`factors_at`), so the two halves of a composed surface on one
+    factorization read one B per geometry, as they read one ISDF fit."""
 
     sliced = False
     fit = None
@@ -218,6 +222,14 @@ class DFFactorization:
         if chi0 not in CHI0_MODES:
             raise ValueError(f'chi0={chi0!r}: one of {CHI0_MODES}')
         self.basis, self.auxbasis, self.chi0 = basis, auxbasis, chi0
+        # (mean field, its DFFactors), the last one asked for
+        self._held = None
+
+    def release_displaced(self, mol0, mf0):
+        """Drop the factors held of a mean field other than the reference's
+        (`FrozenFactorization.release_displaced` is the separable one's)."""
+        if self._held is not None and self._held[0] is not mf0:
+            self._held = None
 
     @classmethod
     def of(cls, mol, numerics, chi0='frequency'):
@@ -246,6 +258,10 @@ class DFFactorization:
         """Nothing is frozen at a geometry: the same factorization."""
         return self
 
+    def held_at(self, mol):
+        """Nothing is fitted at a geometry: the same factorization."""
+        return self
+
     def can_grow(self):
         return False
 
@@ -266,3 +282,10 @@ class DFFactorization:
     def factors(self, mol, mf):
         """`df_factors` of the converged mean field `mf` at `mol`."""
         return df_factors(mol, mf, self.auxbasis)
+
+    def factors_at(self, mol, mf):
+        """`factors` of `mf` at `mol`, held for the last mean field asked
+        for: every chain on this factorization reads the same B."""
+        if self._held is None or self._held[0] is not mf:
+            self._held = (mf, self.factors(mol, mf))
+        return self._held[1]

@@ -23,6 +23,14 @@ rotate into each other. Each orbital keeps its root (or its group's H) on
 the diagonal, so far apart (every gap above Delta2) nothing changes, and the
 cost is the close pairs' elements alone.
 
+Lone orbitals that are near-degenerate in the mean field (the Kohn-Sham pair
+rule's range, `qp_ks_block`) show the switch a weighted mean of their roots
+in place of their own (`KSEnergyBlend`): where two of them rotate into each
+other their roots trade characters, and read one by one they would move the
+s of every link to a partner while the pair itself does not change
+(acetylene, aug-cc-pVDZ, bent S1: the pi pair's roots swing by 0.15 eV over
+1e-2 bohr, gmax 0.29 Eh/bohr where the surface has 6e-3).
+
 The force: the elements' adjoint is the BSE's scaled by s, and s moves with
 the energies, dE/de_k = sum_UV c_UV ds_UV/de_k with c_UV = 2 sum_ab
 h_bar_ab (H0_ab [+ env_ab]); on a lone orbital that is a seed on its
@@ -53,6 +61,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from src.Base.utils.smoothstep import quintic_step
+
 
 def switch(delta, d1, d2):
     """(s, ds/dDelta) of the quintic smoothstep: 1 at or below d1, 0 at or
@@ -62,9 +72,8 @@ def switch(delta, d1, d2):
         return 1.0, 0.0
     if x >= 1.0:
         return 0.0, 0.0
-    s = 1.0 - x ** 3 * (10.0 - 15.0 * x + 6.0 * x * x)
-    ds = -30.0 * x * x * (1.0 - x) ** 2 / (d2 - d1)
-    return s, ds
+    w, dw = quintic_step(x)
+    return 1.0 - w, -dw / (d2 - d1)
 
 
 def unit_switch(e_u, e_v, d1, d2):
@@ -102,6 +111,76 @@ def unit_links(units, nocc, d1, d2):
             if s > 0.0:
                 out.append((i, j, s, gi, gj))
     return out
+
+
+@dataclass(eq=False)
+class KSEnergyBlend:
+    """The energies a Kohn-Sham near-degenerate set shows the switch.
+
+    Each orbital p of a lone unit reads, in place of its own root w_p,
+
+        w~_p = (w_p + sum_q b_pq w_q) / (1 + sum_q b_pq),
+
+    over the other lone orbitals q on its side of the gap, b_pq the Kohn-Sham
+    pair rule's weight on |eps_q - eps_p| (`qp_ks_block.ks_gap_weight`,
+    QP_KS_BLOCK_SWITCH). Two orbitals of a degenerate pair (b = 1) rotate
+    into each other with their roots trading characters; read alone, each
+    root moves its links' s and the pair's switched couplings do not rotate
+    with it. At b = 1 both read their mean, so every partner sees one s for
+    the pair; b is C2 in the gap, so w~ is as smooth as the roots. rows:
+    {p: [(q, b_pq, db_pq/d(eps_q - eps_p))]}, q the partner."""
+
+    rows: dict
+
+    def apply(self, w):
+        """{p: w~_p} of {p: w_p} for the orbitals in `rows`."""
+        out = {}
+        for p, terms in self.rows.items():
+            num = w[p] + sum(b * w[q] for q, b, _ in terms)
+            out[p] = num / (1.0 + sum(b for _, b, _ in terms))
+        return out
+
+    def backward(self, seed, w, norb):
+        """({q: adjoint on w_q}, eps_bar (norb,)) of seeds {p: adjoint on
+        w~_p}."""
+        tilde = self.apply(w)
+        w_bar, eps_bar = {}, np.zeros(norb)
+        for p, g in seed.items():
+            terms = self.rows.get(p)
+            if terms is None:
+                w_bar[p] = w_bar.get(p, 0.0) + g
+                continue
+            den = 1.0 + sum(b for _, b, _ in terms)
+            w_bar[p] = w_bar.get(p, 0.0) + g / den
+            for q, b, db in terms:
+                w_bar[q] = w_bar.get(q, 0.0) + g * b / den
+                b_bar = g * (w[q] - tilde[p]) / den
+                eps_bar[q] += b_bar * db
+                eps_bar[p] -= b_bar * db
+        return w_bar, eps_bar
+
+
+def ks_energy_blend(orbitals, eps, nocc, rule):
+    """The `KSEnergyBlend` of the lone orbitals `orbitals` under the pair
+    rule's (Delta1, Delta2), or None where no two of them on one side of the
+    gap lie closer than Delta2 in the mean field (or there is no rule)."""
+    if rule is None:
+        return None
+    d1, d2 = rule
+    orbitals = [int(p) for p in orbitals]
+    rows = {}
+    for i, p in enumerate(orbitals):
+        for q in orbitals[i + 1:]:
+            if (p < nocc) != (q < nocc):
+                continue
+            gap = float(eps[q] - eps[p])
+            b, db = switch(abs(gap), d1, d2)
+            if b <= 0.0:
+                continue
+            db = db * (np.sign(gap) if gap else 1.0)
+            rows.setdefault(p, []).append((q, b, db))
+            rows.setdefault(q, []).append((p, b, -db))
+    return KSEnergyBlend(rows) if rows else None
 
 
 def chained(units, links):
@@ -174,6 +253,8 @@ class SwitchedCoupling:
     full: dict
     blend: object = None
     static_pairs: tuple = ()
+    energy_blend: object = None
+    roots: dict = None
 
     def scale(self):
         """{(a, b): s_UV} of the switched elements."""

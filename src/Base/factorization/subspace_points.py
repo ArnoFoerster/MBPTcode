@@ -44,6 +44,7 @@ from scipy.linalg import qr
 from scipy.linalg.lapack import dpstrf
 
 from src.Base.factorization.separable_ri import (ao_values, molecular_points_covariant,
+                                                 points_on_frames,
                                                  resolve_grid)
 from src.Base.orbital_spaces import gauge_rotation
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root
@@ -67,9 +68,14 @@ class SubspaceVectors(NamedTuple):
     record: dict
 
 
-def grid_points(mol, isdf):
-    """(M, 3) coordinates of the interpolation grid `isdf` names for `mol`."""
+def grid_points(mol, isdf, frames=None):
+    """(M, 3) coordinates of the interpolation grid `isdf` names for `mol`:
+    each atom's shells on its covariant frame (`molecular_points_covariant`),
+    or on `frames` (natm, 3, 3), rows the axes, where given (the frozen
+    frames of a force's reference, `isdf_jk.FrozenFrames.at`)."""
     radii, origins, _, _ = resolve_grid(mol, isdf, where='the grid subspace')
+    if frames is not None:
+        return np.asarray(points_on_frames(mol, radii, origins, frames))
     return np.asarray(molecular_points_covariant(mol, radii, origin_by_element=origins))
 
 

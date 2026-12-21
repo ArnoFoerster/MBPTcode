@@ -320,6 +320,11 @@ def test_explicit_route_refused_where_a_rank_share_does_not_fit(system,
         assert "'sop'" in message and '--max-memory' in message, message
     monkeypatch.setattr(qp_space_time, 'left_mb',
                         lambda max_memory: need * MB_PER_GB)
+    # this leg is the explicit route's boundary alone: the reverse pass's own
+    # working set (`require_working_set_fits`, checked after the forward
+    # solve's refusals) needs more than the explicit block left here
+    monkeypatch.setattr(qp_space_time, 'require_working_set_fits',
+                        lambda *a, **kw: 0.0)
     out, ro = qp_set_gradient(s, 'explicit', weights, max_memory=1)
     assert 'explicit' in ro['routes'].values()
     ro = {}

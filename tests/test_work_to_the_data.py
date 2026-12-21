@@ -14,9 +14,10 @@ residues' columns are read there.
 In the AO-product fit every shell-run block was broadcast inside its node, a
 block hundreds of times the products each tile reads from it.
 
-  * `streamed_pair_contraction` in teams of two fetches a batch's slices
-    before any member solves, and its contractions are the direct solves'
-    bit for bit;
+  * `streamed_pair_contraction` in teams of two fetches a right chunk's
+    slices to its colour before any member solves, then passes the left
+    state by column blocks; its diagonal contractions are the direct solves'
+    bit for bit and the tile's within a summation order of them;
   * `OwnedSlices.fetch_batch` in teams of three over six ranks hands a
     batch's m-th slice to the ranks of colour m alone, the owner's bits, an
     owner of another colour through its team's rank of that colour;
@@ -112,19 +113,24 @@ def test_team_members_fetch_their_batch_before_solving(monkeypatch):
             log(('fetch', int(i)))
             return super().fetch(i)
 
-        def fetch_batch(self, items, team):
+        def fetch_columns(self, i, q0, q1):
+            log(('fetch', int(i)))
+            return super().fetch_columns(i, q0, q1)
+
+        def fetch_batch(self, items, team, columns=None):
             for i in items:
-                log(('fetch', int(i)))
-            return super().fetch_batch(items, team)
+                if i is not None:
+                    log(('fetch', int(i)))
+            return super().fetch_batch(items, team, columns=columns)
     solver = contour_deformation.screening_solver
 
     def logged_solver(m):
         solve = solver(m)
 
-        def run(b):
+        def run(b, **kw):
             j = next(j for j, B in enumerate(slices()) if np.array_equal(B, b))
             log(('solve', j))
-            return solve(b)
+            return solve(b, **kw)
         return run
     monkeypatch.setattr(contour_deformation, 'screening_solver', logged_solver)
     chi0 = chi0s()
@@ -145,14 +151,23 @@ def test_team_members_fetch_their_batch_before_solving(monkeypatch):
         for k in range(2):
             solve = solver(eye - chi0[k])
             want = np.einsum('Pq,Pq->q', B[i], solve(B[j]) - B[j])
-            assert np.array_equal(total[n][k], want), (i, j, k)
+            if i == j:
+                assert np.array_equal(total[n][k], want), (i, j, k)
+            else:
+                assert np.allclose(total[n][k], want, rtol=1e-13,
+                                   atol=1e-13 * np.abs(want).max()), (i, j, k)
+    solvers = 0
     for name, seq in events.items():
         fetched = [j for what, j in seq if what == 'fetch']
-        # slices 0 and 1 (with slice 1's partner 0), then slice 2
-        assert fetched == [0, 1, 0, 2], (name, seq)
-        first_solve = next(n for n, (what, _) in enumerate(seq)
-                           if what == 'solve')
-        assert first_solve == 3, (name, seq)
+        # the right chunk's members 0, 1 and 2 (slot by slot), then the
+        # left state 0 of the tile (0, 1), one column block
+        assert fetched == [0, 1, 2, 0], (name, seq)
+        solves = [n for n, (what, _) in enumerate(seq) if what == 'solve']
+        if solves:
+            solvers += 1
+            assert solves[0] == 3, (name, seq)
+    # the chunk is one colour's: one rank of each team of two
+    assert solvers == 2, events
 
 
 def test_run_blocks_stay_with_their_owners(water, monkeypatch):

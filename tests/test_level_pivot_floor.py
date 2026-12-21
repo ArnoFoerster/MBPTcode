@@ -40,7 +40,7 @@ from tests.molecules import WATER
 
 BASIS, AUXBASIS = 'cc-pvdz', 'cc-pvdz-ri'
 #: The floor put on cc-pVDZ G1 (points per atom), above water's default count.
-PER_ATOM = 300
+PER_ATOM = 600
 
 
 def water(basis=BASIS):

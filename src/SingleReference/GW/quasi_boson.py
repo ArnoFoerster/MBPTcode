@@ -155,6 +155,20 @@ class QPqb:
                 f'quasiparticle; the quasiparticle {w:.10f} Ha (Z = {z:.4f}) '
                 f'is kept and logged in branch_log', RuntimeWarning,
                 stacklevel=2)
+        elif seen.get('followed') is False:
+            largest = seen.get('largest')
+            self.branch_log.append({
+                'orbital': int(p), 'w': w, 'z': z, 'w0': float(w0),
+                'largest': (None if largest is None
+                            else [float(x) for x in largest]),
+                'labels': None, 'lost': labels})
+            flag('qp_branch_lost',
+                f'quasi-boson orbital {p}: the bracket followed from '
+                f'{float(w0):.10f} Ha (poles {labels}) is gone here, its two '
+                f'poles out of order or holding no root of valid weight; the '
+                f'root of largest weight {w:.10f} Ha (Z = {z:.4f}) is taken '
+                f'instead and logged in branch_log', RuntimeWarning,
+                stacklevel=2)
         elif seen.get('flipped'):
             largest = seen.get('largest')
             self.branch_log.append({

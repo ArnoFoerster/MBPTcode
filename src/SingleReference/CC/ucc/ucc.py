@@ -33,7 +33,9 @@ from pyscf import ao2mo, lib, scf
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import numerics_or_default
-from src.SingleReference.CC.integrals import refuse_environment
+from src.Base.pyscf.pyscf_interface import spin_orbital_chemist
+from src.SingleReference.CC.antisymmetric import perm_sign
+from src.SingleReference.CC.ccsdt.integrals import refuse_environment
 from src.SingleReference.CC.ucc.cache import UCCSpec, equations, same_spin_groups, spin_blocks
 from src.Solvers.davidson import overlap_pick, solve_symmetric
 
@@ -62,9 +64,9 @@ class SpinOrbitalHamiltonian:
         spin = np.concatenate([np.zeros(nocc), np.ones(nocc), np.zeros(nv), np.ones(nv)]).astype(int)
         same = (spin[:, None] == spin[None, :]).astype(float)
         eri = eri if eri.ndim == 4 else ao2mo.restore(1, eri, n)
-        # <pq|rs> = (pr|qs) delta(s_p, s_r) delta(s_q, s_s)
-        pqrs = eri[np.ix_(spat, spat, spat, spat)].transpose(0, 2, 1, 3)
-        pqrs = pqrs * same[:, None, :, None] * same[None, :, None, :]
+        # <pq|rs> = (pr|qs) delta(s_p, s_r) delta(s_q, s_s): the interleaved spin-orbital (pq|rs) in this ordering
+        order = 2 * spat + spin
+        pqrs = spin_orbital_chemist(eri)[np.ix_(order, order, order, order)].transpose(0, 2, 1, 3)
         self.g = pqrs - pqrs.transpose(0, 1, 3, 2)
         self.no, self.nv = 2 * nocc, 2 * nv
         self.o, self.v = slice(0, self.no), slice(self.no, self.no + self.nv)
@@ -142,7 +144,7 @@ class AntisymmetricBlock:
         self.combos = [np.array(list(combinations(range(self.shape[g[0]]), len(g))), dtype=int).reshape(-1, len(g))
                        for g in self.groups]
         self.size = int(np.prod([len(c) for c in self.combos]))
-        self.perms = [[(p, _perm_sign(p)) for p in permutations(range(len(g)))] for g in self.groups]
+        self.perms = [[(p, perm_sign(p)) for p in permutations(range(len(g)))] for g in self.groups]
 
     def _index(self, choice):
         idx = [None] * len(self.shape)
@@ -197,6 +199,10 @@ class IPUCC:
                  numerics=None):
         if manifold not in MANIFOLDS:
             raise ValueError(f'manifold={manifold!r}: one of {MANIFOLDS}')
+        if dyson:
+            raise ValueError('dyson=True: IPUCC solves the non-Dyson cation matrix and would run the Dyson equations '
+                             'as if they were that matrix; the Dyson form is the class DysonUCC '
+                             '(SingleReference.CC.ucc.dyson)')
         self.spec = UCCSpec(rank=rank, bch=bch, kmax=kmax, sector=manifold, dyson=dyson, spin=spin)
         self.numerics = numerics_or_default(numerics)
         self.eqs = equations(self.spec)
@@ -226,6 +232,7 @@ class IPUCC:
         self.roots = {}
         self.numerical_flags = []
         self._inter = None
+        self._bare = None
 
     @property
     def ranks(self):
@@ -286,6 +293,7 @@ class IPUCC:
         self.ground = dict(t=self.all_blocks(t), e0=e0, residual=rmax, iterations=it,
                            converged=bool(rmax < num.conv_tol))
         self._inter = None
+        self._bare = None
         self.roots = {}
         return e0 + h.e_core
 
@@ -301,9 +309,13 @@ class IPUCC:
             blocks = {(k, l) for k in range(1, self.spec.kmax + 1) for l in range(1, self.spec.kmax + 1)}
             self._inter = self.eqs.build_intermediates(blocks, *self._args)
 
-    def matvec(self, x):
-        """(Hbar_M - E_0) x on the packed ion vector."""
+    def matvec(self, x, bare33=False):
+        """(Hbar_M - E_0) x on the packed ion vector. bare33 (restricted, kmax 3): the 3h2p-3h2p block replaced by
+        <I| H - E_HF |J> of the untransformed Hamiltonian, every other block exact (the first stage of the two-step
+        root search)."""
         self._ready()
+        if bare33:
+            self._ready_bare()
         kmax = self.spec.kmax
         r = [b.unpack(x[self.offsets[i]:self.offsets[i + 1]]) for i, b in enumerate(self.blocks)]
         by_class = {l: [r[i] for i, (k, _, _) in enumerate(self.ion) if k == l] for l in range(1, kmax + 1)}
@@ -311,9 +323,24 @@ class IPUCC:
         for i, (k, p, block) in enumerate(self.ion):
             s = -self.class_energy(k) * r[i]
             for l in range(1, kmax + 1):
+                if bare33 and k == l == 3:
+                    # E_0 subtracted above becomes E_HF on this block
+                    s = s + (self.ground['e0'] - self._e_hf) * r[i] + getattr(self._bare, f'sigma33_{p}')(
+                        *by_class[3], *self._args, self._bare_inter)
+                    continue
                 s = s + getattr(self.eqs, f'sigma{k}{l}{self._suffix(p)}')(*by_class[l], *self._args, self._inter)
             out.append(block.pack(s))
         return np.concatenate(out)
+
+    def _ready_bare(self):
+        """The bare 3h2p-3h2p equations (UCCSpec truncation 'bare33') and the active Hartree-Fock energy."""
+        if not (self.restricted and self.spec.kmax == 3 and self.spec.truncation == 'full'):
+            raise ValueError('the bare 3h2p block (two_step) is built for the restricted kmax 3 IP-UCC')
+        if getattr(self, '_bare', None) is None:
+            self._bare = equations(UCCSpec(rank=2, bch=2, kmax=3, spin='restricted', truncation='bare33'))
+            self._bare_inter = self._bare.build_intermediates({(3, 3)}, *self._args)
+            zero = self.amp_args([np.zeros_like(t) for t in self.ground['t']])
+            self._e_hf = float(self.eqs.energy(*zero))
 
     def class_energy(self, k):
         """E_0 subtracted from the diagonal block of ion class k (the same for every class here)."""
@@ -342,13 +369,18 @@ class IPUCC:
         """The hole index of the highest occupied (alpha) orbital, the Koopmans determinant of the first IP."""
         return self.ham.no - 1 if self.restricted else self.ham.no // 2 - 1
 
-    def principal_ip(self, hole):
+    def principal_ip(self, hole, two_step=False):
         """The root of largest weight on the Koopmans determinant of `hole`, a spin orbital (restricted: an active
         occupied orbital): (IP in Hartree, the ion vector, its 1h weight). Only the determinants of the hole's M_s
         enter, so a root never mixes with its degenerate partner of the other spin. Dense (eigh) when that sector has
         at most ucc.dense_limit determinants, else Davidson following the Koopmans vector (the matrix conserves M_s).
         self.roots[hole] records whether the root converged; an unconverged one is kept and flagged
-        'ucc_root_unconverged'."""
+        'ucc_root_unconverged'.
+
+        two_step (restricted, kmax 3, Davidson branch): the root is first converged with the 3h2p-3h2p block of the
+        bare Hamiltonian (a few bare-integral terms, while the transformed block holds hundreds of contractions),
+        then the Davidson continues with the full matrix from that vector, following it. The result is the full root;
+        self.roots[hole]['two_step'] holds the bare-block IP and the products of each stage."""
         num = self.numerics.ucc
         if not (isinstance(hole, (int, np.integer)) and 0 <= hole < self.ham.no):
             raise ValueError(f'hole={hole!r}: an occupied orbital index below {self.ham.no}')
@@ -356,7 +388,7 @@ class IPUCC:
         ms = self.ion_ms()
         sector = np.flatnonzero(ms == ms[hole])
         koopmans = np.eye(1, self.dim, hole)[0]
-        converged = True
+        converged, stages = True, {}
         if sector.size <= num.dense_limit:
             a = np.column_stack([self.matvec(np.eye(1, self.dim, j)[0])[sector] for j in sector])
             w, v = np.linalg.eigh(0.5 * (a + a.T))
@@ -364,11 +396,21 @@ class IPUCC:
             ip, x = float(w[b]), np.zeros(self.dim)
             x[sector] = v[:, b]
         else:
-            e, X, conv = solve_symmetric(self.matvec, self.diagonal(), nroots=1, x0=koopmans,
-                                         pick=overlap_pick(koopmans), tol_residual=num.root_residual_tol,
+            start = koopmans
+            if two_step:
+                start, stages = self._bare_stage(koopmans)
+            count = [0]
+
+            def full(v):
+                count[0] += 1
+                return self.matvec(v)
+            e, X, conv = solve_symmetric(full, self.diagonal(), nroots=1, x0=start,
+                                         pick=overlap_pick(start), tol_residual=num.root_residual_tol,
                                          tol_eig=num.root_eig_tol, max_cycle=num.root_max_cycle,
                                          max_subspace=num.root_max_subspace, label='IP-UCC')
             ip, x, converged = float(e[0]), np.asarray(X[:, 0]), bool(conv[0])
+            if two_step:
+                stages['two_step']['products_full'] = count[0]
             if not converged:
                 flag('ucc_root_unconverged',
                      f'IP-UCC root of hole {hole} not converged in {num.root_max_cycle} Davidson cycles '
@@ -377,8 +419,25 @@ class IPUCC:
                      into=self.numerical_flags)
         n1 = self.blocks[0].size
         z = float(np.sum(x[:n1] ** 2))
-        self.roots[int(hole)] = dict(ip=ip, z=z, converged=converged)
+        self.roots[int(hole)] = dict(ip=ip, z=z, converged=converged, **stages)
         return ip, x, z
+
+    def _bare_stage(self, koopmans):
+        """(start vector, stage record) of the two-step search: the root of the bare-3h2p matrix following the
+        Koopmans vector."""
+        num = self.numerics.ucc
+        self._ready_bare()
+        count = [0]
+
+        def bare(v):
+            count[0] += 1
+            return self.matvec(v, bare33=True)
+        e, X, conv = solve_symmetric(bare, self.diagonal(), nroots=1, x0=koopmans, pick=overlap_pick(koopmans),
+                                     tol_residual=num.root_residual_tol, tol_eig=num.root_eig_tol,
+                                     max_cycle=num.root_max_cycle, max_subspace=num.root_max_subspace,
+                                     label='IP-UCC bare 3h2p')
+        return np.asarray(X[:, 0]), dict(two_step=dict(ip_bare=float(e[0]), converged_bare=bool(conv[0]),
+                                                        products_bare=count[0]))
 
     def ion_ms(self):
         """Twice the M_s of every packed ion determinant (removing an alpha electron gives -1); the restricted
@@ -446,15 +505,8 @@ def antisymmetrize(x, groups=None):
             axes = list(range(x.ndim))
             for src, dst in zip(g, p):
                 axes[src] = dst
-            out += _perm_sign([g.index(k) for k in p]) * x.transpose(axes)
+            out += perm_sign([g.index(k) for k in p]) * x.transpose(axes)
         x = out / len(perms)
     return x
 
 
-def _perm_sign(p):
-    s = 1
-    for i in range(len(p)):
-        for j in range(i + 1, len(p)):
-            if p[i] > p[j]:
-                s = -s
-    return s

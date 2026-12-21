@@ -1,4 +1,4 @@
-# Threads and MPI
+# Threads, MPI and GPUs
 
 ## Threads
 
@@ -35,6 +35,43 @@ the device runs out of memory or cuSOLVER refuses the size; `cpu` never uses the
 GPU, `gpu` always does, at any size, and raises where it cannot. The served ranks
 stay idle through a GPU solve.
 `tests/test_eigh_device.py` pins the device solve to the host's.
+
+`numerics.layout.device` (`cpu` by default, or `gpu`) puts array work on one GPU
+per rank through `src/Base/utils/device.py`: the rank takes the GPU of its local
+index among the node's ranks, `gpu` is refused where CuPy or a GPU is missing,
+and a sum that feeds a result is fixed-order, so one device gives the same bits
+at every rank count. The ADC(2) walk driver takes it as `--device`; the folded
+operator's products then run on the GPU, in the call and in the force alike:
+the whole column (singles, dressed factor, doubles, both back-transformations)
+with the factors resident on the device and one copy back per product batch.
+An operator whose factors and one tile's working set do not fit the GPU's free
+memory is refused; more ranks, one GPU each, split the largest factor.
+The rank counts are checked on simulated ranks only; MPI ranks sharing a GPU are
+not yet checked, so a GPU walk runs on one rank.
+The coupled-cluster codes (EE-CC3, CCSDT) take the same `device` setting and plan
+the device's memory and the page-locked host memory of a run once
+(`src/Base/utils/device_budget.py`); what does not fit the device stays on the
+host (see [Coupled cluster](methods/coupled-cluster.md)).
+
+## Memory of a job
+
+pyscf's `max_memory` is 4000 MB unless it is set, whatever the machine holds,
+and a density-fitting tensor above it is streamed from a scratch file at every
+build. Inside a SLURM job `src/Base/utils/parallel/memory.py` reads what the
+job was given and sets the run's budget from it, one reading for every part of
+the code:
+
+- `--mem` gives the memory of the node (`SLURM_MEM_PER_NODE`) and `--mem-per-cpu`
+  that of one task; the node's figure is shared by the ranks on the node, so
+  with eight ranks per node each rank plans for an eighth;
+- `--mem=0` asks for the whole node: SLURM then leaves the figure out or sets it
+  to 0, and the node's physical memory is read instead;
+- only a fraction of the figure goes to `max_memory`, because the arrays pyscf
+  does not count (orbital coefficients, factors, the interpreter) live beside
+  them;
+- outside SLURM nothing is read and pyscf's own default, or the value you set,
+  stays. Photophysics runs take `--max-memory` or `PYSCF_MAX_MEMORY` there, and
+  warn (`memory_budget_unknown`) when none is given.
 
 Rank 0 runs the script alone; the other ranks wait to serve its eigensolves.
 Open and close the script with

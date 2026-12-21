@@ -78,15 +78,14 @@ from src.gradients.gwbse.reaction_field_adjoint import static_screening
 from src.SingleReference.LinearResponse.space_time import static_screening_grid
 from src.gradients.rpa.space_time_adjoint import (polarizability_tau,
                                                   rpa_energy_and_adjoint,
-                                                  screened_interaction_tau_backward,
-                                                  selfenergy_diag_backward)
+                                                  screened_interaction_tau_backward)
 from src.Base.utils.grids.time_frequency import sigma_transforms
-from src.SingleReference.GW.imaginary_time import selfenergy_diag
 from src.SingleReference.GW.imaginary_time import screened_interaction_tau
 from tests.test_isdf_fit_ranks import FIT_TOL
 from tests.test_simulated_ranks import NFREQ, NTAU, REL, SIGMA_REL, close
 from tests.isdf_test_grid import DUCHEMIN_BLASE_FIT, g1, g1_kw
 from tests.pins import assert_same
+from tests.threads_helper import one_blas_thread
 from tests.molecules import WATER
 
 SIZES = [2, 3, 8]
@@ -117,7 +116,6 @@ def water():
                 D=factors[1], eps=eps, grid=grid, nu=nu, wt=wt, mu=mu,
                 transforms=transforms, w_grid=static_screening_grid(eps, nocc),
                 states=[nocc - 2, nocc - 1, nocc, nocc + 1],
-                sigma_states=[nocc - 1, nocc],
                 weights=np.array([0.3, -1.1, 0.8, 0.45]))
 
 
@@ -133,10 +131,6 @@ def _kernels(w):
     ctw = w['transforms'][0]
     wt_bar = np.random.default_rng(3).normal(size=(ctw.shape[0],)
                                              + proj.shape[1:])
-    sig_args = (w['X'], w['D'], w['eps'], nocc, w['grid'], w['sigma_states'],
-                w['transforms'], w['mu'])
-    a_shape = (len(w['sigma_states']), len(w['grid'].omega_points))
-    a_re, a_im = np.random.default_rng(4).normal(size=(2,) + a_shape)
 
     def window(comm):
         t = {}
@@ -144,11 +138,6 @@ def _kernels(w):
             w['mf'], w['mol'], nocc, np.array([nocc - 1, nocc]),
             factors=w['factors'], timings=t, comm=comm)
         return qp, t['nranks']
-
-    def selfenergy(comm):
-        sig, cache = selfenergy_diag(*sig_args, comm=comm)
-        return (sig,) + selfenergy_diag_backward(a_re, a_im, *sig_args, cache,
-                                                 comm=comm)
 
     return {
         'window': window,
@@ -170,7 +159,6 @@ def _kernels(w):
             screened_interaction_tau(proj, w['grid'], ctw, comm=comm),
             screened_interaction_tau_backward(wt_bar, proj, w['grid'], ctw,
                                               comm=comm)),
-        'selfenergy_diag': selfenergy,
         'static_screening': lambda comm: static_screening(
             w['X'], w['D'], w['eps'].copy(), nocc, w['w_grid'], comm=comm),
     }
@@ -214,12 +202,20 @@ BITWISE_LEAVES = {'window': [0], 'qp_set_gradient': [0],
 #: The screened interaction's second leaf sits at 4e-11 to 1.1e-10 of the serial
 #: one over 2, 3 and 8 ranks on the shipped radii: the conditioning of the fit
 #: turns a reordered sum into that, so its gate has a factor three over it.
-LEAF_REL = {'screened_interaction_tau': 3 * SIGMA_REL,
-            'selfenergy_diag': SIGMA_REL}
+LEAF_REL = {'screened_interaction_tau': 3 * SIGMA_REL}
+
+
+@pytest.fixture
+def _one_blas_thread():
+    """Serial and ranks at one BLAS thread: the sop kernel places its poles at
+    one thread on the main thread and at the pool's count on a simulated rank
+    (7.85e-6 Ha on its root at two threads); see `one_blas_thread`."""
+    with one_blas_thread():
+        yield
 
 
 @pytest.mark.parametrize('size', SIZES)
-def test_kernels_find_the_context(water, size):
+def test_kernels_find_the_context(water, size, _one_blas_thread):
     """Without `comm=`, inside `run_simulated`: the explicit-comm call's numbers
     on every rank, and the serial answer at this suite's standard."""
     kernels = _kernels(water)
@@ -274,7 +270,7 @@ def test_fit_finds_the_context(water, size):
 
 
 @pytest.mark.parametrize('size', SIZES)
-def test_serial_region_inside_the_context(water, size):
+def test_serial_region_inside_the_context(water, size, _one_blas_thread):
     """`distributed(None)` inside a rank is the serial call, to a few ulp, and no
     kernel in it communicates."""
     kernels = _kernels(water)

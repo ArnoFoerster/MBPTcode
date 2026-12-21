@@ -27,7 +27,9 @@ src/Base/                      the foundation
                                (grids, quadratures, solver settings);
                                constants.py: every named number
     pyscf/                     pyscf_interface.py (integrals, the mean field's
-                               pieces), spin_orbit_mean_field.py (the
+                               pieces), cc_run.py (running a pyscf coupled-cluster
+                               object and flagging an unconverged run),
+                               spin_orbit_mean_field.py (the
                                two-electron spin-orbit mean-field operator),
                                scf_convergence.py, scaled_diis.py (the SCF
                                DIIS on its scaled DIIS matrix), dispersion.py
@@ -64,12 +66,25 @@ src/Base/                      the foundation
                                finite-temperature (IR) grids, analytic
                                continuation, the exponential sum for 1/x
                                and 1/x^2 on one range (exponential_sum.py)
+    utils/device.py            the device of a run (numerics.layout.device):
+                               NumPy or CuPy arrays, copies, pinned host
+                               buffers, fixed-order sums, the identity pins
+                               are read under
+    utils/contract.py          the one contraction entry point of the device
+                               coupled-cluster codes
+    utils/device_budget.py     one memory plan per run for device memory and
+                               page-locked host memory
+    utils/device_profile.py    a timing hook for contractions and kernel
+                               launches (off by default, free when off)
+    utils/transfer.py          a pool of pinned host buffers and a prefetcher
+                               that streams blocks to the device in a known
+                               read order
     utils/finite_difference.py the central-difference stencil and the
                                displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov
                                solvers, the distributed ELPA eigensolve
     utils/parallel/            the MPI region (mpi_grid.py), thread pools,
-                               memory budgets
+                               the memory a job holds (memory.py)
     utils/record_compat.py     every rule for reading a record an earlier
                                form of the code wrote
     utils/record_io.py         JSON records and checkpoints, the code id a
@@ -112,7 +127,29 @@ src/SingleReference/
                                src.SingleReference.ADC.eeADC` runs the
                                vertical ADC(2) singlets and triplets of a
                                molecule
-    CC/                        CCSDT amplitudes, Lambda, EOM-CCSDT
+    CC/                        coupled cluster, one folder per method;
+                               imports go drivers -> mlcc -> cc3 -> ccsd ->
+                               cc2 -> dfbase, and ccsdt, ucc stand apart
+    CC/drivers/                ee.py: CC2, its triples correction, EOM-CCSD,
+                               CCSDR(3), CC3 and multilevel CC3 singlets and
+                               triplets on density-fitted integrals (runner
+                               tools/ee_cc3/run_cc2_triples.py); ip_ea.py:
+                               ionization energies and electron affinities
+                               by EOM-CCSDT, IP-UCC2 and IP-UCC3
+    CC/dfbase/                 what the density-fitted models share: the
+                               space, the Hamiltonian from the factors, GPU
+                               arrays, packing, checkpoints
+    CC/fno.py                  frozen natural virtuals for every truncated
+                               coupled-cluster run: the virtual density of
+                               the ground state and of each target state,
+                               and the natural orbitals kept from it
+    CC/cc2/, CC/ccsd/,         RI-CC2; DF CCSD and EOM-CCSD (RI-CCSD
+    CC/cc3/, CC/mlcc/          kernel); CC3, its batched triples and the
+                               triples corrections; multilevel CC3
+    CC/ccsdt/                  CCSDT on four-index integrals: ground state,
+                               Lambda, EOM-CCSDT (IP/EA/EE, host and GPU),
+                               one-particle density, determinant check,
+                               generated terms
     CC/ucc/                    ionization potentials and electron
                                affinities from unitary coupled cluster with
                                a commutator-truncated transform, on
@@ -224,6 +261,8 @@ src/autograd_oracle/           an optional torch reference for the GW-BSE
                                forces, used by the tests only
 src/CodeGeneration/            the pdaggerq code generators (see
                                installation.md)
+src/CodeGeneration/generate_ee_cc3_terms.py
+                               the EE-CC3 term lists (pdaggerq)
 src/CodeGeneration/ucc/        the unitary coupled-cluster generator: its own
                                commutator engine, spin integration and sigma
                                emitter, no pdaggerq

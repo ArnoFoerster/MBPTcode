@@ -100,22 +100,28 @@ from pyscf import df as pyscf_df
 
 from src.Base.numerical_flags import flag
 from src.Base.basis.ri_fallback import element_basis_name
+from src.Base.geometry.body_frame import is_linear
 from src.Base.geometry.geometry import grid_key
 from src.Base.numerics.constants import (AO_PRODUCT_BLOCK_SHARE, BYTES_PER_GB,
                                          FIT_CHOLESKY_BLOCK,
                                          ISDF_GRID_PIVOTS_PER_ATOM,
+                                         ISDF_CORE_SHELLS, ISDF_HEAVY_PIVOT_WEIGHT,
+                                         ISDF_CORE_Z,
+                                         ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON,
                                          ISDF_PIVOT_CANDIDATES,
                                          ISDF_PIVOT_FRACTION,
                                          ISDF_PIVOT_GROWTH,
                                          ISDF_PIVOT_MAX_GB,
                                          ISDF_PIVOT_PARENT_FACTOR,
-                                         ISDF_PIVOT_POINTS_PER_ATOM)
+                                         ISDF_PIVOT_POINTS_PER_ATOM,
+                                         ISDF_REFUSED_ORBITALS_NAMED)
 from src.Base.factorization.separable_ri import (Held, RowFit,
                                                  UnrepresentedOrbitals,
                                                  ao_values,
                                                  atomic_points, auxmol_key,
                                                  backward_tiles,
                                                  cholesky_tiles, content_key,
+                                                 core_filled,
                                                  fit_settings, point_tiles,
                                                  row_layout,
                                                  tile_collocation,
@@ -164,6 +170,19 @@ def _made(key, build, comm=None):
     return value
 
 
+def release_geometries(keep):
+    """Drop the pivots and fits `_made` holds of every geometry but those of
+    the molecules `keep`, matched by content. A finite difference that never
+    asks a displaced geometry twice calls it between its points (through
+    `FactorChain.release_displaced`), so a point is built beside the
+    reference's alone; a geometry asked again is fitted again. Every rank
+    drops the same keys, so the agreement `_made` takes stays in step."""
+    kept = {content_key(m) for m in keep}
+    with _MADE_LOCK:
+        for key in [k for k in _MADE if k[2] not in kept]:
+            del _MADE[key]
+
+
 def _array_key(a):
     return (np.shape(a), np.ascontiguousarray(a, dtype=float).tobytes())
 
@@ -188,6 +207,13 @@ class ISDFPivotsGrown(RuntimeWarning):
     the parent (`grown_pivot_count`)."""
 
 
+class ISDFOrbitalsUnrepresented(RuntimeWarning):
+    """After factors were served, the separable-RI factors miss an orbital
+    density beyond the bar on a pivot count that can grow no further (the
+    whole parent, its numerical rank, or an explicit count): the run goes on
+    with them."""
+
+
 # ---------------------------------------------------------------- the parent
 
 def densified_radii(shell_radii, factor=ISDF_PIVOT_PARENT_FACTOR):
@@ -207,6 +233,19 @@ def densified_radii(shell_radii, factor=ISDF_PIVOT_PARENT_FACTOR):
     return out
 
 
+def heavy_core(mol, key, shell_radii):
+    """`shell_radii` (one grid key's tabulated row) with the core of an
+    element past neon filled in on ISDF_CORE_SHELLS (`core_filled`; the
+    radii search never reached its core, constants.py), before the parent
+    densifies it; the row itself for elements up to neon."""
+    z = next(int(mol.atom_charge(ia)) for ia in range(mol.natm)
+             if grid_key(mol, ia) == key)
+    if z <= ISDF_CORE_Z:
+        return shell_radii
+    return {k: (core_filled(z, v) if k in ISDF_CORE_SHELLS else v)
+            for k, v in shell_radii.items()}
+
+
 def parent_layout(mol, element_radii, origins=None,
                   factor=ISDF_PIVOT_PARENT_FACTOR):
     """(pts_local, owner): the parent's atom-local clouds, per atom, and the
@@ -214,7 +253,8 @@ def parent_layout(mol, element_radii, origins=None,
     is read in). element_radii: {element: {sub-shell: radii}} of the
     tabulated grid; origins: {element: whether its grid samples the
     nucleus}."""
-    dense = {el: densified_radii(r, factor) for el, r in element_radii.items()}
+    dense = {el: densified_radii(heavy_core(mol, el, r), factor)
+             for el, r in element_radii.items()}
     pts_local, owner = [], []
     for ia in range(mol.natm):
         el = grid_key(mol, ia)
@@ -727,12 +767,21 @@ def pivot_gb(n_parent, count, comm=None):
 
 
 def column_pivots(mol, coords, count, numerics=None, comm=None,
-                  candidates=None, timings=None):
+                  candidates=None, timings=None, stop_fraction=None, minimum=0,
+                  orbits=None, scores=None):
     """The first `count` pivots of the pivoted Cholesky factorization of the
     balanced AO-product Gram matrix G over `coords` (the largest remaining
     diagonal first, ties to the lowest index), stopping early where the
     largest remaining diagonal falls to n eps max(diag G) (LAPACK dpstrf's
     rule; warned, `ISDFPivotShort`).
+
+    stop_fraction: the relative threshold that stops the pivot (`pivot_threshold`):
+    it ends, silently, at the first pivot whose residual diagonal is at most
+    stop_fraction x the largest diagonal of G, once `minimum` pivots are taken;
+    `count` is then the ceiling (the parent's size), the factor columns grow
+    in steps up to the pivot's own count and a step that would hold more than
+    ISDF_PIVOT_MAX_GB on one rank is refused. The pivots of a threshold run
+    are the first ones of the count run, in the same order and bits.
 
     G is never formed: column p, G[:, p] = (X x_p)^2 d d_p + reg e_p, is
     made from the pivot's collocation row, and only the factor's columns are
@@ -758,6 +807,18 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
     fit's regularization (`fit_settings`). timings: filled with the seconds
     of each part ('pivot_candidates', 'pivot_gather', 'pivot_block_gram',
     'pivot_block', 'pivot_update') and the block count ('pivot_blocks').
+
+    orbits: (n, m) parent indices, each point's images under a symmetry the
+    parent carries (-1 where it has none; `c4_orbits`), or None. A point the
+    selection takes then brings its whole orbit: its images are taken next,
+    whatever their residuals (above n eps max(diag G)), and the candidates
+    of a block are closed under the orbits, so the kept points are closed
+    too. A count is then a floor: the last orbit is finished, up to m points
+    past it. None is the plain pivot, bit for bit.
+
+    scores: a list, or None; given, each pivot's residual diagonal when it
+    was taken is appended in pivot order (for a report of where two
+    selections part; nothing reads it back).
     """
     regularization, = fit_settings(numerics, 'regularization')
     comm = current_comm() if comm is None else comm
@@ -770,6 +831,11 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
                            'pivot_update'), 0.0)
     n = len(coords)
     mine = own_tiles(n, comm)
+    # the rows of factor columns held: all of them, or (a stop_fraction) as many
+    # as a block can need, grown as the pivot goes on
+    extra = 0 if orbits is None else int(np.shape(orbits)[1])
+    cap0 = (min(n, count + extra) if stop_fraction is None
+            else min(count, max(int(minimum), 4 * ncand)))
     X, d, r, L = {}, {}, {}, {}
     for t, t0, t1 in mine:
         X[t] = np.ascontiguousarray(ao_values(mol, coords[t0:t1]))
@@ -778,13 +844,15 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
         # a tie of every point, goes to the lowest index whatever the
         # rounding
         r[t] = np.full(t1 - t0, 1.0 + regularization)
-        L[t] = np.zeros((count, t1 - t0))
+        L[t] = np.zeros((cap0, t1 - t0))
+    held = cap0
     nao = mol.nao_nr()
     index = (np.concatenate([np.arange(t0, t1) for _, t0, t1 in mine])
              if mine else np.empty(0, dtype=int))
     local = max((float(v.max()) for v in r.values()), default=-np.inf)
     largest = local if comm is None else max(comm.allgather(local))
     tol = n * np.finfo(float).eps * largest
+    stop_at = None if stop_fraction is None else float(stop_fraction) * largest
     order, short, blocks = [], False, 0
     while len(order) < count and not short:
         j0 = len(order)
@@ -808,6 +876,8 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
             else (-np.inf, np.inf)
         cands = cands[:ncand]
         cands = cands[cands[:, 0] > -np.inf]
+        if orbits is not None and len(cands):
+            cands = _orbit_closed(cands, orbits, r, mine, comm)
         pts = cands[:, 1].astype(int)
         owner = np.array([tile_owner(p // FIT_CHOLESKY_BLOCK, comm)
                           for p in pts], dtype=int)
@@ -817,6 +887,19 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
         clock['pivot_candidates'] += time.time() - _t
         _t = time.time()
         nc = len(pts)
+        if stop_fraction is not None and j0 + min(nc, count - j0) > held:
+            # every rank grows alike: the sizes come from the gathered
+            # candidates and the count
+            held = min(count, max(j0 + min(nc, count - j0), 2 * held))
+            gb = pivot_gb(n, held, comm)
+            if gb > ISDF_PIVOT_MAX_GB:
+                raise MemoryError(
+                    f'the pivot holds {held} factor columns over the parent '
+                    f'rows one rank owns ({n} parent points), {gb:.3g} GB, '
+                    f'above ISDF_PIVOT_MAX_GB = {ISDF_PIVOT_MAX_GB:g} GB; '
+                    'run it over more ranks or give a larger threshold')
+            for t, t0, t1 in mine:
+                L[t] = np.vstack([L[t], np.zeros((held - len(L[t]), t1 - t0))])
         rows = np.empty((nc, nao + 1 + j0))
         for i in np.flatnonzero(owner == rank):
             tp = pts[i] // FIT_CHOLESKY_BLOCK
@@ -843,29 +926,80 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
         R[np.diag_indices(nc)] = value
         clock['pivot_block_gram'] += time.time() - _t
         _t = time.time()
-        res = value.copy()
-        room = min(nc, count - j0)
-        Lb = np.zeros((room, nc))
-        chosen, roots = [], []
-        for s in range(room):
-            top = float(res.max())
-            k = int(pts[res == top].min())
-            k = int(np.flatnonzero(pts == k)[0])
-            if s and not (top > tau[0] or (top == tau[0] and pts[k] < tau[1])):
-                break
-            if top <= tol:
-                flag('isdf_pivot_rank_short',
-                     f'the parent grid spans the AO products to numerical '
-                     f'rank {j0 + s}, below the {count} points asked for: '
-                     f'{j0 + s} points are kept', ISDFPivotShort)
-                short = True
-                break
-            col = R[:, k] - Lb[:s].T @ Lb[:s, k] if s else R[:, k].copy()
-            roots.append(np.sqrt(top))
-            Lb[s] = col / roots[-1]
-            res -= Lb[s] * Lb[s]
-            res[k] = -np.inf
-            chosen.append(k)
+        if orbits is None:
+            res = value.copy()
+            room = min(nc, count - j0)
+            Lb = np.zeros((room, nc))
+            chosen, roots = [], []
+            for s in range(room):
+                top = float(res.max())
+                k = int(pts[res == top].min())
+                k = int(np.flatnonzero(pts == k)[0])
+                if s and not (top > tau[0] or (top == tau[0] and pts[k] < tau[1])):
+                    break
+                if (stop_at is not None and top <= stop_at and top > tol
+                        and j0 + s >= minimum):
+                    # the threshold decides the count: not a short pivot
+                    short = True
+                    break
+                if top <= tol:
+                    flag('isdf_pivot_rank_short',
+                         f'the parent grid spans the AO products to numerical '
+                         f'rank {j0 + s}, below the {count} points asked for: '
+                         f'{j0 + s} points are kept', ISDFPivotShort)
+                    short = True
+                    break
+                col = R[:, k] - Lb[:s].T @ Lb[:s, k] if s else R[:, k].copy()
+                roots.append(np.sqrt(top))
+                Lb[s] = col / roots[-1]
+                res -= Lb[s] * Lb[s]
+                res[k] = -np.inf
+                chosen.append(k)
+        else:
+            # the orbit pivot: a point the plain rule takes brings its
+            # images next (`forced`), whatever tau and the threshold say
+            res = value.copy()
+            room = min(nc, held - j0)
+            Lb = np.zeros((room, nc))
+            chosen, roots, forced = [], [], []
+            where = {int(p): i for i, p in enumerate(pts)}
+            while len(chosen) < room:
+                s = len(chosen)
+                if forced:
+                    k = forced.pop(0)
+                    top = float(res[k])
+                    if top <= tol:
+                        continue
+                else:
+                    if j0 + s >= count:
+                        break
+                    top = float(res.max())
+                    k = int(pts[res == top].min())
+                    k = where[k]
+                    if s and not (top > tau[0]
+                                  or (top == tau[0] and pts[k] < tau[1])):
+                        break
+                    if (stop_at is not None and top <= stop_at and top > tol
+                            and j0 + s >= minimum):
+                        short = True
+                        break
+                    if top <= tol:
+                        flag('isdf_pivot_rank_short',
+                             f'the parent grid spans the AO products to '
+                             f'numerical rank {j0 + s}, below the {count} '
+                             f'points asked for: {j0 + s} points are kept',
+                             ISDFPivotShort)
+                        short = True
+                        break
+                    forced = [where[int(q)] for q in orbits[pts[k]]
+                              if q >= 0 and int(q) in where
+                              and res[where[int(q)]] > -np.inf]
+                col = R[:, k] - Lb[:s].T @ Lb[:s, k] if s else R[:, k].copy()
+                roots.append(np.sqrt(top))
+                Lb[s] = col / roots[-1]
+                res -= Lb[s] * Lb[s]
+                res[k] = -np.inf
+                chosen.append(k)
         chosen = np.array(chosen, dtype=int)
         b = len(chosen)
         clock['pivot_block'] += time.time() - _t
@@ -895,6 +1029,8 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
                 r[t] -= L[t][j0 + s] * L[t][j0 + s]
             r[t][p_pts[inside] - t0] = -np.inf
         order.extend(int(p) for p in p_pts)
+        if scores is not None:
+            scores.extend(float(v) ** 2 for v in roots)
         blocks += 1
         clock['pivot_update'] += time.time() - _t
     if timings is not None:
@@ -903,21 +1039,89 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
     return np.array(order, dtype=int)
 
 
-def pivot_count(natm, n_parent):
+def _orbit_closed(cands, orbits, r, mine, comm):
+    """The candidate rows (residual, point) of a block with every image of a
+    candidate added (`column_pivots`' orbits) at its residual, gathered over
+    the ranks; images already taken (residual -inf) are left out."""
+    have = set(int(p) for p in cands[:, 1])
+    extra = sorted({int(q) for p in cands[:, 1] for q in orbits[int(p)]
+                    if q >= 0 and int(q) not in have})
+    if not extra:
+        return cands
+    vals = np.full(len(extra), -np.inf)
+    for i, q in enumerate(extra):
+        t = q // FIT_CHOLESKY_BLOCK
+        if t in r:
+            vals[i] = r[t][q - t * FIT_CHOLESKY_BLOCK]
+    if comm is not None and comm.Get_size() > 1:
+        vals = np.max(np.array(comm.allgather(vals)), axis=0)
+    add = np.column_stack([vals, np.array(extra, float)])[vals > -np.inf]
+    return np.vstack([cands, add])
+
+
+def c4_orbits(pts_local, scale=1.0):
+    """(n_parent, 3) parent indices: each point's images under the rotations
+    by 90, 180 and 270 degrees about its cloud's first local axis (-1 where
+    the cloud has no point there within 1e-9 `scale`), the clouds of
+    `parent_layout` in order. A linear reference's clouds sit on its axis
+    (`separable_ri.atomic_frames`), and a Lebedev cloud carries these
+    rotations, so every point has its three images."""
+    from scipy.spatial import cKDTree
+    out, start = [], 0
+    for cloud in pts_local:
+        cloud = np.asarray(cloud, float)
+        img = np.full((len(cloud), 3), -1, dtype=int)
+        if len(cloud):
+            tree = cKDTree(cloud)
+            tol = 1e-9 * max(scale, float(np.abs(cloud).max()))
+            for j, t in enumerate((0.5 * np.pi, np.pi, 1.5 * np.pi)):
+                c, s = np.cos(t), np.sin(t)
+                rot = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+                d, i = tree.query(cloud @ rot.T)
+                ok = d <= tol
+                img[ok, j] = i[ok] + start
+        out.append(img)
+        start += len(cloud)
+    return np.vstack(out) if out else np.zeros((0, 3), dtype=int)
+
+
+def pivot_atoms(mol):
+    """The atoms a per-atom pivot count is multiplied by: each atom past
+    neon (Z > ISDF_CORE_Z, whose parent carries core shells) counts
+    ISDF_HEAVY_PIVOT_WEIGHT atoms, every other atom one (constants.py has
+    the measurement); mol.natm for a molecule of elements up to neon."""
+    heavy = sum(1 for ia in range(mol.natm) if mol.atom_charge(ia) > ISDF_CORE_Z)
+    return int(mol.natm) + (ISDF_HEAVY_PIVOT_WEIGHT - 1) * heavy
+
+
+def scf_pivots_per_atom(mol):
+    """The per-atom count of an ISDF-K mean field's default pivot count:
+    ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON when the molecule holds an atom past
+    neon, ISDF_PIVOT_POINTS_PER_ATOM otherwise (constants.py has the
+    measurements)."""
+    if any(mol.atom_charge(ia) > ISDF_CORE_Z for ia in range(mol.natm)):
+        return ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON
+    return ISDF_PIVOT_POINTS_PER_ATOM
+
+
+def pivot_count(natm, n_parent, per_atom=None):
     """The point count pivoted where none is asked for:
-    max(ISDF_PIVOT_FRACTION x n_parent, ISDF_PIVOT_POINTS_PER_ATOM x natm),
-    at most the parent (constants.py has the measurements)."""
+    max(ISDF_PIVOT_FRACTION x n_parent, per_atom x natm), at most the parent
+    (constants.py has the measurements). per_atom: the input's
+    `pivot_points_per_atom`; None is ISDF_PIVOT_POINTS_PER_ATOM."""
+    per_atom = ISDF_PIVOT_POINTS_PER_ATOM if per_atom is None else int(per_atom)
     want = max(int(np.ceil(ISDF_PIVOT_FRACTION * n_parent)),
-               ISDF_PIVOT_POINTS_PER_ATOM * int(natm))
+               per_atom * int(natm))
     return min(int(n_parent), want)
 
 
-def level_pivot_floor(mol, level, basis=None):
+def level_pivot_floor(mol, level, basis=None, per_atom=None):
     """The default pivot count's floor that a named accuracy level carries:
     the sum over the atoms of ISDF_GRID_PIVOTS_PER_ATOM of `level` at each
     atom's basis (`basis`, `mol`'s where None; a per-element or per-atom map
     gives each atom its own), an atom whose basis carries none counting the
-    default count's ISDF_PIVOT_POINTS_PER_ATOM, so it never takes the total
+    default count's per-atom count (`per_atom`, None
+    ISDF_PIVOT_POINTS_PER_ATOM), so it never takes the total
     below what those atoms get by default; None where no atom's basis
     carries one. The floor only raises the default count
     (`pivoted_points`' floor, `FrozenFactorization.pivots_grown`). Only a
@@ -927,14 +1131,17 @@ def level_pivot_floor(mol, level, basis=None):
     later defined at its counts."""
     if not isinstance(level, str) or ',' in level:
         return None
+    default = ISDF_PIVOT_POINTS_PER_ATOM if per_atom is None else int(per_atom)
     basis, name = basis or mol.basis, level.strip().upper()
-    per_atom = [ISDF_GRID_PIVOTS_PER_ATOM.get(
+    carried = [ISDF_GRID_PIVOTS_PER_ATOM.get(
         element_basis_name(basis, grid_key(mol, ia)), {}).get(name)
         for ia in range(mol.natm)]
-    if all(n is None for n in per_atom):
+    if all(n is None for n in carried):
         return None
-    return sum(ISDF_PIVOT_POINTS_PER_ATOM if n is None else int(n)
-               for n in per_atom)
+    weight = [ISDF_HEAVY_PIVOT_WEIGHT if mol.atom_charge(ia) > ISDF_CORE_Z else 1
+              for ia in range(mol.natm)]
+    return sum(w * (default if n is None else int(n))
+               for w, n in zip(weight, carried))
 
 
 def grown_pivot_count(count, n_parent):
@@ -956,6 +1163,27 @@ def pivots_grown(count, grown, n_parent, exc):
          f'relative Coulomb residual {exc.residuals[worst]:.3g}); the points '
          f'are pivoted again, {grown} of the {n_parent} parent points',
          ISDFPivotsGrown, stacklevel=3)
+
+
+def orbitals_unrepresented(exc, count, n_parent):
+    """Warn, as the named flag 'isdf_orbitals_unrepresented', that the factors
+    on `count` pivoted points (of the parent's `n_parent`, None where it is
+    not known) miss the orbital densities `exc` (`UnrepresentedOrbitals`)
+    names, on a count that can grow no further, and that the run goes on with
+    these factors. The orbitals and their relative residuals are in the
+    text; a kernel built on them can bind spurious pairs below the gap."""
+    named = ', '.join(f'{int(p)} ({exc.residuals[int(p)]:.3g})'
+                      for p in exc.orbitals[:ISDF_REFUSED_ORBITALS_NAMED])
+    more = ('' if len(exc.orbitals) <= ISDF_REFUSED_ORBITALS_NAMED else
+            f' and {len(exc.orbitals) - ISDF_REFUSED_ORBITALS_NAMED} more')
+    parent = '' if n_parent is None else f' of the {n_parent}-point parent'
+    flag('isdf_orbitals_unrepresented',
+         f'the separable-RI factors on {count} pivoted points{parent}, a '
+         f'count that cannot grow, miss {len(exc.orbitals)} orbital '
+         f'densities (relative Coulomb residual above the bar; orbital '
+         f'(residual): {named}{more}); the run goes on with these factors, '
+         f'whose kernel can bind spurious pairs below the gap',
+         ISDFOrbitalsUnrepresented, stacklevel=3)
 
 
 def refused_on_parent(exc, count, n_parent):
@@ -989,17 +1217,35 @@ def on_grown_pivots(attempt, count, n_parent, explicit, spent=None):
             count = grown
 
 
-def pivot_key(mol, coords, count, numerics, comm):
+def pivot_key(mol, coords, count, numerics, comm, stop_fraction=None, minimum=0,
+              orbits=False):
     """The key a pivot is kept under (`_made`): this rank's place, the
     molecule, the placed parent, the count and the fit's regularization
-    (`fit_settings` of `numerics`)."""
+    (`fit_settings` of `numerics`); a threshold run also its threshold and
+    the pivots it takes at least; an orbit pivot (`pivot_orbits`) its group."""
     regularization, = fit_settings(numerics, 'regularization')
-    return ('pivot', _rank_key(comm), content_key(mol), _array_key(coords),
-            int(count), float(regularization))
+    key = ('pivot', _rank_key(comm), content_key(mol), _array_key(coords),
+           int(count), float(regularization))
+    key = key if stop_fraction is None else key + (float(stop_fraction), int(minimum))
+    return key + (PIVOT_ORBIT_GROUP,) if orbits else key
+
+
+#: The group a linear molecule's pivots are closed under (`pivot_orbits`).
+PIVOT_ORBIT_GROUP = 'C4'
+
+
+def pivot_orbits(mol, pts_local):
+    """The orbits a pivot of `mol`'s parent clouds `pts_local` closes its
+    points under (`column_pivots`): the C4 rotations about the axis of a
+    linear molecule (`body_frame.is_linear`, the clouds on its principal-axis
+    frame, `separable_ri.atomic_frames`), None for any other."""
+    if mol.natm < 2 or not is_linear(mol.atom_coords()):
+        return None
+    return c4_orbits(pts_local)
 
 
 def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
-                   comm=None, floor=None):
+                   comm=None, floor=None, per_atom=None, stop_fraction=None):
     """(pts_local, owner, parent_size): the `count` points pivoted from the
     parent grid (`parent_layout` on `element_radii` and `origins`, placed on
     `frames`) for the AO-product test set (`column_pivots`), each kept with
@@ -1007,7 +1253,11 @@ def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
     `FrozenFactorization.coords` reads them. count None is `pivot_count`'s,
     or `floor` where that is larger (a default count grown before,
     `grown_pivot_count`), at most the parent; `floor` is refused beside an
-    explicit count.
+    explicit count. per_atom: the per-atom count of that default
+    (`pivot_count`). stop_fraction: the relative threshold that chooses the count
+    instead (`column_pivots`): the pivot stops where it is reached, at least
+    at `floor` points (a count grown before) and at most the parent; refused
+    beside an explicit count and beside per_atom.
 
     A count above the parent's size, and a pivot whose factor columns would
     exceed ISDF_PIVOT_MAX_GB on one rank, are refused before anything is
@@ -1017,11 +1267,35 @@ def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
     comm = current_comm() if comm is None else comm
     pts_local, owner = parent_layout(mol, element_radii, origins)
     n_parent = len(owner)
+    orbits = pivot_orbits(mol, pts_local)
     if floor is not None and count is not None:
         raise ValueError(f'floor={floor} grows the default count; an explicit '
                          f'pivot_points={count} is never grown')
+    if stop_fraction is not None and (count is not None or per_atom is not None):
+        raise ValueError(
+            f'pivot_threshold={stop_fraction} beside pivot_points={count} / '
+            f'pivot_points_per_atom={per_atom}: the count is chosen by the '
+            'threshold or given, not both')
+    if stop_fraction is not None:
+        minimum = min(n_parent, 0 if floor is None else int(floor))
+        gb = pivot_gb(n_parent, max(minimum, 1), comm)
+        if gb > ISDF_PIVOT_MAX_GB:
+            raise MemoryError(
+                f'the pivot holds {minimum} factor columns over the parent '
+                f'rows one rank owns ({n_parent} parent points), {gb:.3g} GB, '
+                f'above ISDF_PIVOT_MAX_GB = {ISDF_PIVOT_MAX_GB:g} GB; run it '
+                'over more ranks or give a larger threshold')
+        coords = placed(mol, pts_local, frames)
+        keep = np.sort(_made(
+            pivot_key(mol, coords, n_parent, numerics, comm, stop_fraction,
+                      minimum, orbits is not None),
+            lambda: column_pivots(mol, coords, int(n_parent), numerics, comm,
+                                  stop_fraction=stop_fraction, minimum=minimum,
+                                  orbits=orbits),
+            comm))
+        return _kept_points(mol, pts_local, owner, keep, n_parent)
     if count is None:
-        count = min(n_parent, max(pivot_count(mol.natm, n_parent),
+        count = min(n_parent, max(pivot_count(pivot_atoms(mol), n_parent, per_atom),
                                   0 if floor is None else int(floor)))
     if count > n_parent:
         raise ValueError(
@@ -1035,9 +1309,17 @@ def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
             f'ISDF_PIVOT_MAX_GB = {ISDF_PIVOT_MAX_GB:g} GB; run it over more '
             'ranks or ask for fewer points')
     coords = placed(mol, pts_local, frames)
-    keep = np.sort(_made(pivot_key(mol, coords, count, numerics, comm),
+    keep = np.sort(_made(pivot_key(mol, coords, count, numerics, comm,
+                                   orbits=orbits is not None),
                          lambda: column_pivots(mol, coords, int(count),
-                                               numerics, comm), comm))
+                                               numerics, comm, orbits=orbits),
+                         comm))
+    return _kept_points(mol, pts_local, owner, keep, n_parent)
+
+
+def _kept_points(mol, pts_local, owner, keep, n_parent):
+    """(pts_local, owner, parent_size) of the parent points `keep` (sorted
+    indices), each with its atom."""
     starts = np.concatenate([[0], np.cumsum([len(p) for p in pts_local])])
     local = []
     for ia in range(mol.natm):

@@ -141,7 +141,8 @@ def test_an_untied_twin_runs_every_loop_to_its_tolerances():
                  "fully converged loop's", f'{miss:.1e} Ha/Bohr')
 
 
-LOG_FIELDS = {'coords', 'mode', 'cycles', 'bar', 'estimate', 'kappa', 'continued'}
+LOG_FIELDS = {'coords', 'mode', 'cycles', 'bar', 'estimate', 'kappa', 'continued',
+              'densities'}
 
 
 def test_a_fixed_loop_is_logged_at_every_gradient():

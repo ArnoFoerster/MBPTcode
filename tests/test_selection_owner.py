@@ -10,14 +10,12 @@ import copy
 
 from src.gradients.gwbse import adaptive_selection
 from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
+from tests.chain_standin import chain_standin
 
 
 def selecting_chain():
     """A chain holding a selection it opened, nothing else built."""
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.__dict__.update(conventions=FrozenConventions(qp_set=[]),
-                          selection_owner=object())
+    chain = chain_standin(conventions=FrozenConventions(qp_set=[]))
     chain.selecting = {'owner': chain.selection_owner,
                         'verify_pending': True, 'candidates': ()}
     return chain

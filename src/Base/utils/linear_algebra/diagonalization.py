@@ -70,11 +70,8 @@ def _cupy():
     global _CP, _CP_TRIED
     if not _CP_TRIED:
         _CP_TRIED = True
-        try:
-            import cupy
-            _CP = cupy if cupy.is_available() else None
-        except ImportError:
-            _CP = None
+        from src.Base.utils.device import cupy_module  # noqa: PLC0415 -- CuPy is looked for on first use
+        _CP = cupy_module()
     return _CP
 
 

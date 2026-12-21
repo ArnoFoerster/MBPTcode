@@ -81,7 +81,7 @@ NOCC_TIER = 5
 
 
 def _old_qp_window(mol, norb, nocc):
-    """`dense_surfaces.qp_window` verbatim, as it stood before the move."""
+    """`dense_surfaces.qp_window` verbatim, as a reference copy."""
     ncore = chemcore(mol)
     n_vir = min(norb - nocc, nocc + 10)
     return list(range(ncore, nocc)) + list(range(nocc, nocc + n_vir))

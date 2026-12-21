@@ -69,10 +69,9 @@ Benzene: the SI's (6,6) Frobenius norms of vtilde and its
 SI does not give its own; the tests at the end of this module say what that
 leaves to compare.
 
-The prototype pins (tests/data/downfolding_prototype_pins.json) are the
-user's independent PySCF prototype (~/PhD/ClaudeProjects/workdir/downfold,
-frozen by its freeze_pins.py; file hashes, env and conventions in the JSON's
-provenance): ethylene (2,2) and benzene (6,6) pi spaces, cc-pVDZ, HF,
+The prototype pins (tests/data/downfolding_prototype_pins.json) come from an
+independent PySCF prototype (frozen by its freeze_pins.py; file hashes, env
+and conventions in the JSON's provenance): ethylene (2,2) and benzene (6,6) pi spaces, cc-pVDZ, HF,
 screenings bare, cRPA, cRPAph. The pins hold the prototype's mo_coeff and
 mo_energy, and the mean field here is rebuilt on exactly those orbitals, not
 on a new SCF: benzene's active space holds degenerate pi pairs (canonical

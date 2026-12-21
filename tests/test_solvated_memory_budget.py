@@ -31,7 +31,7 @@ from src.environments.reaction_field import NoMedium
 from src.photophysics import solvated
 from tests.adc_common import ATOMS
 
-SLURM = ('SLURM_JOB_ID', 'SLURM_MEM_PER_NODE', 'SLURM_MEM_PER_CPU', 'SLURM_CPUS_PER_TASK',
+SLURM = ('SLURM_JOB_ID', 'SLURM_MEM_PER_NODE', 'SLURM_MEM_PER_CPU', 'SLURM_CPUS_PER_TASK', 'SLURM_CPUS_ON_NODE',
          'SLURM_NTASKS_PER_NODE', 'SLURM_TASKS_PER_NODE', 'PYSCF_MAX_MEMORY')
 
 
@@ -53,7 +53,7 @@ def test_allocation_share(clean_env):
     clean_env.setenv('SLURM_NTASKS_PER_NODE', '4')
     flags = []
     got = solvated.memory_budget(None, flags)
-    assert got == int(60000 * ALLOCATION_MEMORY_FRACTION) and flags == []
+    assert got == int(240000 * 2 ** 20 / 1e6 / 4 * ALLOCATION_MEMORY_FRACTION) and flags == []
 
 
 def test_unknown_budget_is_flagged(clean_env):

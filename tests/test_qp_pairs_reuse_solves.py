@@ -1,12 +1,13 @@
-"""The quasiparticle-Hamiltonian pairs' reverse pass takes each paired state's
-screening solves from the diagonal pass (`QPSetPass._reverse_group`).
+"""The quasiparticle-Hamiltonian pairs' reverse pass solves each paired state
+once a frequency on its pass and once a frequency and orbital block when its
+subspace closes (`QPSetPass._reverse_group`, `close`).
 
 Every held frequency's [1 - chi0(i.nu)]^-1 is applied once per state of the
-reverse pass's active set, whether or not the state is in a pair: a pair's
-off-diagonal adjoint reads the solves its two states already made, so a group
-of g states costs g solves per frequency, not g + g(g + 1). A subspace's
-terms at one frequency, its states' own and its pairs', are taken at once
-(`subspace_terms_backward`), the sum of the terms one by one to round-off.
+reverse pass's active set, and a subspace of g states adds g solves of its
+slices' columns a block: g solves of whole slices a frequency, not g + g(g + 1)
+for pair by pair, and no solve kept whole. A subspace's terms at one frequency,
+its states' own and its pairs', are taken at once (`subspace_terms_backward`,
+by blocks `subspace_block`), the sum of the terms one by one to round-off.
 
 Formaldehyde/cc-pVDZ (C 0.1 Bohr out of plane), Hartree-Fock, SOP on orbitals
 4-17 with the quasiparticle Hamiltonian on: the subspace (12, 13), as in
@@ -36,14 +37,21 @@ def test_each_state_solves_once_per_frequency(monkeypatch):
         solve, n = factorize(eps_mat), len(solves)
         solves.append(0)
 
-        def counted(b):
+        def counted(b, **kw):
             solves[n] += 1
-            return solve(b)
+            return solve(b, **kw)
         return counted
 
     def recorded(self, *a, **kw):
         active.append(len(self.active))
         return group(self, *a, **kw)
+    blocks, cut = [], qp_space_time.subspace_blocks
+
+    def counted_blocks(*a, **kw):
+        out = cut(*a, **kw)
+        blocks.append(len(out))
+        return out
+    monkeypatch.setattr(qp_space_time, 'subspace_blocks', counted_blocks)
     monkeypatch.setattr(qp_space_time, 'screening_solver', counted_solver)
     monkeypatch.setattr(qp_space_time.QPSetPass, '_reverse_group', recorded)
     ch = chain(qp_hamiltonian=True)
@@ -51,7 +59,12 @@ def test_each_state_solves_once_per_frequency(monkeypatch):
     assert ch.resolved.qp_subspaces[1] == (PAIR,)
     assert np.isfinite(grad).all()
     assert solves and set(active) == {active[0]}, (solves, active)
-    assert set(solves) == {active[0]}, (set(solves), active[0])
+    # each unpaired state once a frequency on its pass; a paired state is not
+    # solved there: its subspace solves all its states' columns of each
+    # orbital block in one call when it closes
+    assert blocks and set(blocks) == {blocks[0]}, blocks
+    assert set(solves) == {active[0] - len(PAIR) + blocks[0]}, (
+        set(solves), active[0], blocks)
 
 
 def test_the_subspace_terms_are_the_sum_of_the_terms():

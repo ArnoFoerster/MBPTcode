@@ -52,6 +52,16 @@ the tiled route as the MP2 model's force_route decides (state_models
 shared out (solve_ee_adc under the current communicator) and every call and
 force returns rank 0's bits on every rank (state_models docstring).
 
+A call of a gas walk's step (`defer_densities`, set by
+gradients.solvated_surface for the step's call where the medium has no sites,
+and only on an unscaled model) builds neither the MP2 relaxed density nor the
+excited relaxed density nor the state dipole, none of which a gas loop reads
+(no charges to equilibrate; the force builds its own densities): its energy is
+E_HF + E_MP2 + omega with E_MP2 of the fold's MP1 pass, info['densities'] is
+'not evaluated', its delta_dipole is NaN and its dm_eff an empty array. Every
+other call, including the converged point's energy evaluation and the vertical
+loops, builds them as before.
+
 A call after another starts the fold's block from the last call's roots
 (fold_start, carried between geometries by a walk). Such a warm solve checks
 completeness with its seeded search alone, which finds a state the fold model
@@ -116,6 +126,10 @@ class ADC2State:
         # seeded search alone, for confirm; the call's 'fold_root_crossed'
         # flags
         self.unchecked, self.crossed = None, []
+        # set by a gas walk's step (gradients.solvated_surface): the call
+        # leaves out the MP2 and excited relaxed densities and the state
+        # dipole (module docstring)
+        self.defer_densities = False
 
     @property
     def numerics(self):
@@ -137,7 +151,8 @@ class ADC2State:
 
     def __call__(self, h, e):
         self.solved = None
-        r = self.mp2(h, e)
+        skip = self.defer_densities and self.mp2.scaling is None
+        r = self.mp2.hf(h, e) if skip else self.mp2(h, e)
         mf = self.mp2.mf
         flags = list(r.info.get('flags', []))
         start = self._start(mf)
@@ -180,6 +195,9 @@ class ADC2State:
                               f'ADC(2) {self.spin} (overlap following)', flags)
         self.y_follow = FollowedRoot(self.mol, T[k])
         conv = bool(conv.all())
+        if skip:
+            return self._without_densities(r, res, mf, h, e, k, omega_all, y,
+                                           t1_all, conv, flags)
         # the relaxed density of the root kept, and of no other
         dflags = []
         with cphf_flags_into(dflags):
@@ -199,6 +217,25 @@ class ADC2State:
             r.info, omega=omega, index=k, omega_all=omega_all,
             t1=float(t1_all[k]), converged=conv, flags=flags,
             delta_dipole=-np.einsum('xmn,mn->x', r_dip, d_rel)))
+
+    def _without_densities(self, r, res, mf, h, e, k, omega_all, y, t1_all, conv,
+                           flags):
+        """The call's result of a gas walk's step (module docstring): the
+        energy E_HF + E_MP2 + omega with E_MP2 of the fold's own MP1 pass, no
+        relaxed density (dm_eff is an empty (0, 0) array, which a medium with
+        sites cannot take: the surface sets the switch for no medium alone) and
+        a NaN state dipole; info['densities'] says 'not evaluated'. The force
+        at this call's field is solved on the same operator as after a full
+        call."""
+        omega = float(omega_all[k])
+        self.called = (np.array(h, float), float(e), omega, self.y_follow.copy())
+        self.solved = (self.called[0], float(e), np.array(mf.mo_coeff, float),
+                       res.operator, k, np.array(y[:, k]), omega)
+        e_mp2 = float(res.operator.e_mp2)
+        return StateResult(r.energy + e_mp2 + omega, np.zeros((0, 0)), dict(
+            r.info, e_mp2=e_mp2, omega=omega, index=k, omega_all=omega_all,
+            t1=float(t1_all[k]), converged=conv, flags=flags,
+            delta_dipole=np.full(3, np.nan), densities='not evaluated'))
 
     def confirm(self, mol):
         """Flags ({'flag', 'message'} each, empty when none) that the last
@@ -247,13 +284,17 @@ class ADC2State:
                     spin=self.spin, root=self.root, nroots=self.nroots,
                     follow=self.follow, lr=self.lr_environment is not None)
 
+    @staticmethod
+    def followed_root(mol, T):
+        """The followed root on `mol` with the amplitude `T` a model kept
+        (`checkpoint`): already normalized, which `FollowedRoot()` would do
+        again."""
+        return FollowedRoot.kept(mol, T)
+
     def restore(self, saved):
         self.mp2.restore(saved)
         if saved.get('y_follow') is not None:
-            # already normalized: FollowedRoot() would normalize it again
-            y = FollowedRoot.__new__(FollowedRoot)
-            y.mol, y.T = self.mol, np.array(saved['y_follow'], float)
-            self.y_follow = y
+            self.y_follow = self.followed_root(self.mol, saved['y_follow'])
         if saved.get('fold_start') is not None:
             # the warm count starts again: the next full check comes
             # EE_FOLD_FULL_CHECK_EVERY warm calls after the restart
@@ -298,7 +339,16 @@ class ADC2State:
                                          solved=solved,
                                          spin_scaling=self.mp2.scaling)
         F, dm, lr = lockstep((F, info['dm_eff'], list(info.get('lr', ()))))
-        flags = ref_flags + cphf + list(info.get('flags', []))
+        # a flag raised through the force's own list also reaches the
+        # Z-vector's block: each entry is kept once
+        counted = list(cphf)
+        own = []
+        for f in info.get('flags', []):
+            if f in counted:
+                counted.remove(f)
+            else:
+                own.append(f)
+        flags = ref_flags + cphf + own
         if info.get('index') is not None:
             self._same_root(h, e, info, flags)
         return F, dict(info, dm_eff=dm, lr=lr,

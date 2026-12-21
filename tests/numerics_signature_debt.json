@@ -188,9 +188,6 @@
  "src/SingleReference/GW/imaginary_axis.py::solve_qp_energy_imaginary_axis": [
   "w0"
  ],
- "src/SingleReference/GW/imaginary_time.py::__init__": [
-  "block_memory_gb"
- ],
  "src/SingleReference/GW/imaginary_time.py::screened_chunk": [
   "nfreq"
  ],
@@ -202,12 +199,6 @@
  ],
  "src/SingleReference/GW/imaginary_time.py::self_energy_matrix_imaginary_time": [
   "block_memory_gb"
- ],
- "src/SingleReference/GW/imaginary_time.py::selfenergy_block": [
-  "tile_gb"
- ],
- "src/SingleReference/GW/imaginary_time.py::selfenergy_diag": [
-  "tile_gb"
  ],
  "src/SingleReference/GW/imaginary_time.py::sigma_blocks": [
   "block_memory_gb"
@@ -463,12 +454,6 @@
   "tile_gb"
  ],
  "src/gradients/rpa/space_time_adjoint.py::screened_interaction_tau_backward": [
-  "tile_gb"
- ],
- "src/gradients/rpa/space_time_adjoint.py::selfenergy_block_backward": [
-  "tile_gb"
- ],
- "src/gradients/rpa/space_time_adjoint.py::selfenergy_diag_backward": [
   "tile_gb"
  ],
  "src/gradients/rpa/space_time_adjoint.py::three_index_ov_backward": [
@@ -1113,46 +1098,8 @@
  "src/SingleReference/ADC/solve.py::apply_inverse_sqrt": [
   "tol"
  ],
- "src/SingleReference/CC/amplitudes.py::kernel": [
-  "diis_size",
-  "max_iter"
- ],
- "src/SingleReference/CC/eom.py::__init__": [
-  "max_iter"
- ],
- "src/SingleReference/CC/eom.py::lambda_amplitudes": [
-  "max_iter"
- ],
- "src/SingleReference/CC/eom.py::kernel": [
-  "max_cycle",
-  "nroots",
-  "tol"
- ],
- "src/SingleReference/CC/fixed_point.py::iterate": [
-  "diis_size",
-  "max_iter"
- ],
- "src/SingleReference/CC/fixed_point.py::solve_lambda": [
-  "diis_size",
-  "max_iter"
- ],
- "src/SingleReference/CC/pipeline.py::solve_ccsdt_1rdm_from_ints": [
-  "max_iter"
- ],
- "src/SingleReference/CC/restricted_solver.py::kernel_t_restricted": [
-  "diis_size",
-  "max_iter"
- ],
- "src/SingleReference/CC/restricted_solver.py::solve_lambda_ccsdt_restricted": [
-  "diis_size",
-  "max_iter"
- ],
- "src/SingleReference/CC/restricted_solver.py::solve_ccsdt_1rdm_restricted_from_ints": [
-  "max_iter"
- ],
- "src/SingleReference/CC/solver.py::solve_lambda_ccsdt": [
-  "diis_size",
-  "max_iter"
+ "src/SingleReference/CC/ccsdt/eom/eom.py::kernel": [
+  "nroots"
  ],
  "src/SingleReference/DensityMatrix/generated_mpn_restricted/mp3_t3_laplace_restricted.py::t1_3_aa_t3crossspin_laplace": [
   "ntau"

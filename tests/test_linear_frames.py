@@ -39,6 +39,7 @@ from pyscf import dft, gto, scf
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from src.Base.factorization.ao_product_fit import c4_orbits
 from src.Base.geometry.body_frame import BodyFrame, principal_spreads
 from src.Base.numerical_flags import collecting
 from src.Base.numerics.numerics import Numerics
@@ -221,16 +222,77 @@ def test_a_nearly_linear_reference_keeps_its_force_the_slope():
     warnings.simplefilter('ignore')
     numerics = numerics_of_fit('ao_products')
     ref = bent_by(linear('acetylene'), 2e-3)
-    flags = []
-    with collecting(flags):
-        surface = MeanFieldSurface(ref, pbe0(numerics), numerics=numerics)
-        surface.total_energy(ref)
-    assert 'bent_reference_on_axis_frame' in [f['flag'] for f in flags]
-    assert surface.mean_field(ref)[1].with_df.frozen_frames.body.linear
+    surface = MeanFieldSurface(ref, pbe0(numerics), numerics=numerics)
+    surface.total_energy(ref)
+    assert surface.mean_field(ref)[1].with_df.frozen_frames.body.mode == 'axial'
     here = bent_by(ref, 1e-4, plane=90.0)
     g = surface.total_gradient(here)[0]
     assert worst_miss(surface.total_energy, g, here, directions(here)) \
         < isdf_gradient_bar()
+
+
+def hf_surface(mol, numerics):
+    def factory(m):
+        mf = isdf_jk_with_force(scf.RHF(m), auxbasis=BASIS + '-ri',
+                                numerics=numerics)
+        mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-14, 1e-12, 400
+        mf.kernel()
+        return mf
+    return MeanFieldSurface(mol, factory, numerics=numerics)
+
+
+@pytest.mark.parametrize('pivot', [{'pivot_points': 250},
+                                   {'pivot_threshold': 1e-4}])
+def test_a_linear_molecules_pivots_are_closed_under_c4(pivot):
+    """A linear molecule's clouds sit on its axis frame, and its pivots,
+    counted or thresholded, bring every point's images under the rotations by
+    90 degrees about the axis: the kept clouds are closed, and the record
+    names the group and the count."""
+    warnings.simplefilter('ignore')
+    numerics = Numerics(isdf=dict(level='G1', test_set='ao_products', **pivot),
+                        scf={'grid_level': 'G1'})
+    mol = linear('hcn')
+    surface = hf_surface(mol, numerics)
+    surface.total_energy(mol)
+    frozen = surface.mean_field(mol)[1].with_df.frozen_frames
+    record = frozen.to_record()
+    assert record['pivot_orbits'] == 'C4' and record['body_frame'] == 'axial'
+    clouds = frozen.selection[0]
+    assert record['pivot_count'] == sum(len(c) for c in clouds)
+    if 'pivot_points' in pivot:
+        assert 250 <= record['pivot_count'] <= 253
+    images = c4_orbits(clouds)
+    assert (images >= 0).all()
+    assert np.allclose(frozen.frames, frozen.frames[0])
+
+
+def test_a_linear_geometry_has_no_bending_force():
+    """On the line the force has no component across it: the C4-closed
+    clouds leave the energy even in a bend to the order the fit holds."""
+    warnings.simplefilter('ignore')
+    numerics = numerics_of_fit('ao_products')
+    mol = linear('acetylene')
+    g = hf_surface(mol, numerics).total_gradient(mol)[0]
+    assert np.abs(g[:, :2]).max() < 1e-8
+
+
+@pytest.mark.parametrize('ratio', [3e-3, 3e-2])
+def test_a_bent_geometry_on_a_linear_reference_is_invariant(ratio):
+    """Off the line the axial frame follows the twist, so a rigid motion of a
+    bent geometry moves its energy by no more than the C4 clouds' exposure
+    to the twist left untracked (BODY_FRAME_TWIST_GAMMA0: 2e-12 Ha at a bend
+    of 1e-3, growing as the bend to the fourth power, 1.6e-10 at 3e-3; 3e-10
+    Ha)."""
+    warnings.simplefilter('ignore')
+    numerics = numerics_of_fit('ao_products')
+    mol = linear('acetylene')
+    surface = hf_surface(mol, numerics)
+    here = bent_by(mol, ratio, plane=35.0)
+    x = here.atom_coords()
+    c = x.mean(axis=0)
+    e0 = surface.total_energy(here)
+    e1 = surface.total_energy(at(mol, (x - c) @ rotation().T + c + SHIFT))
+    assert abs(e1 - e0) < 3e-10
 
 
 if __name__ == '__main__':

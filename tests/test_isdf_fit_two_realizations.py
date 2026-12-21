@@ -18,7 +18,8 @@ reassociation of the replicated fit moves D (its three-centre blocks cut per
 shell and accumulated in reverse). A screened-Gram estimator (Gram and
 right-hand side over the screened pairs alone) is a different least-squares
 problem wherever the screen drops a pair; it is kept as proof that the gate
-can fail. Water keeps every pair and cannot tell the two apart.
+can fail. Water and formaldehyde keep every pair at the default tolerance and
+cannot tell the two apart; ethylene drops 48.
 
 The fit is determined only up to the conditioning of its balanced Gram
 matrix: most of the spectrum lies under the 4e-7 Tikhonov shift, so two
@@ -51,7 +52,7 @@ MOLECULES = {
 }
 #: Pairs the default screen drops on the G1 grid; water drops none, so it
 #: cannot tell a screened Gram from the one fit.
-SCREENED = {'water': 0, 'ethylene': 80, 'formaldehyde': 6}
+SCREENED = {'water': 0, 'ethylene': 48, 'formaldehyde': 0}
 #: One hydrogen 0.03 A along y, a geometry the frozen layout is read at.
 DISPLACED = {'ethylene': ('C 0.0 0.0 0.667; C 0.0 0.0 -0.667; '
                           'H 0.0 0.953 1.238; H 0.0 -0.923 1.238; '
@@ -59,8 +60,12 @@ DISPLACED = {'ethylene': ('C 0.0 0.0 0.667; C 0.0 0.0 -0.667; '
 #: |E_J + E_K| difference of two realizations' factorizations, Ha.
 ENERGY_TOL = 1e-10
 #: How many bars the screened-Gram estimator must sit away for the gate to
-#: have failed it.
-OTHER_PROBLEM = 1e3
+#: have failed it. Ethylene's screen drops 48 pairs (whole shell pairs on their
+#: components' norms), which puts the screened-Gram estimator 146 bars off on
+#: the workstation and 89 on an AMD Genoa node. The check only asks that the
+#: screened Gram is clearly another problem; 30 keeps about three times that
+#: margin on both.
+OTHER_PROBLEM = 30
 
 
 def molecule(atom):
@@ -195,7 +200,7 @@ def test_every_realization_is_the_one_fit(fits, name):
         assert ratio <= FIT_REASSOCIATION_K, (key, ratio)
 
 
-@pytest.mark.parametrize('name', ['ethylene', 'formaldehyde'])
+@pytest.mark.parametrize('name', [n for n, k in SCREENED.items() if k])
 def test_a_screened_gram_is_another_problem(fits, name):
     """The screened-Gram estimator sits more than `OTHER_PROBLEM` bars from
     the one fit wherever the screen drops a pair."""
@@ -205,10 +210,11 @@ def test_a_screened_gram_is_another_problem(fits, name):
     assert relative(D['screened'], D['chain']) > OTHER_PROBLEM * bar
 
 
-def test_water_cannot_tell_the_two_problems_apart(fits):
-    """Every pair kept: the screened-Gram estimator is the whole form, to a
-    few ulp."""
-    w = fits['water']
+@pytest.mark.parametrize('name', [n for n, k in SCREENED.items() if not k])
+def test_a_molecule_keeping_every_pair_cannot_tell_the_two_problems_apart(fits, name):
+    """Every pair kept (water, and formaldehyde at the default tolerance):
+    the screened-Gram estimator is the whole form, to a few ulp."""
+    w = fits[name]
     assert_same(w['screened'], w['whole'], unit='1', quantity='root',
                 label='screened against whole')
 

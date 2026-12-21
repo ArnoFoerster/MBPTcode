@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from src.gradients.gwbse.conventions import FrozenConventions
-from src.gradients.gwbse.excited_state import ExcitedStateChain
+from tests.chain_standin import chain_standin
 
 EPS = np.array([-20.0, -10.0, -5.0, -1.0, 1.0, 2.0, 3.0, 9.0])
 NOCC = 4
@@ -26,12 +26,9 @@ CARRIED = ((4, 5), (5, 6))
 
 
 def planted():
-    chain = ExcitedStateChain.__new__(ExcitedStateChain)
-    chain.conventions = FrozenConventions(
+    return chain_standin(conventions=FrozenConventions(
         key_mo=np.eye(len(EPS)), nocc=NOCC, qp_set=SET,
-        carried_subspaces=CARRIED)
-    chain.nocc = NOCC
-    return chain
+        carried_subspaces=CARRIED), nocc=NOCC)
 
 
 def test_a_carried_member_outside_the_set_is_recorded():

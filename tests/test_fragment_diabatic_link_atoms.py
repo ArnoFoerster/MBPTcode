@@ -13,6 +13,7 @@ the dressed elements:
     lever rule (`QMMMBoundary.project`), is the central finite difference of
     the elements in the QM atoms' positions with the link atom following its
     Q1 and the MM atoms fixed (`QMMMBoundary.displace`), Richardson-extrapolated
+    from FD_STEPS.
 """
 import numpy as np
 import pytest
@@ -29,6 +30,14 @@ from tests.test_fragment_diabatic import (AUX, BASIS, BOTH_CT, CHARGES, DIMER,
                                           OMEGA0_CHARGED, PINNED_SET, SITES,
                                           factory)
 
+#: The central-difference steps (Bohr) the Richardson value comes from. At
+#: 2.5e-4 the difference of element (1,1) sits in the rounding floor of A_eff
+#: (~3.5e-12 over the step): at 8 threads, D(h) - analytic is -1.77e-8,
+#: -2.6e-9, +6.8e-9 at h = 1e-3, 5e-4, 2.5e-4, so the pair (5e-4, 2.5e-4)
+#: missed the bar by up to 8 % at 8 threads, on main as well, while the
+#: pair (1e-3, 5e-4) gives -2.3e-9 to -2.5e-9 on three fresh chains, four
+#: times inside it.
+FD_STEPS = (1e-3, 5e-4)
 #: the replaced hydrogen (index in DIMER) and its carbon
 H_LINK, Q1 = 2, 0
 G = 1.090 / 1.526
@@ -90,7 +99,7 @@ def test_elements_through_the_link_atom_match_finite_differences(cut):
     fd = [diabatic_derivative(BSEFragmentMethod(chain), fragments, SITES,
                               boundary.displace(d), BOTH_CT,
                               omega0=OMEGA0_CHARGED, step=h)[0]['a_eff']
-          for h in (5e-4, 2.5e-4)]
+          for h in FD_STEPS]
     fd = (4.0 * fd[1] - fd[0]) / 3.0
     scale = np.abs(fd).max()
     n = len(grad.partition.labels)

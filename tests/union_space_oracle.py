@@ -42,8 +42,8 @@ from pyscf import gto, scf
 
 from src.CodeGeneration.diagrammatic import exact_oracle as EO
 from src.SingleReference.ADC.isr_engine import lowdin_sqrt_inv_series
-from src.SingleReference.CC.determinant_space import (
-    SectorBasis, build_hamiltonian, apply_ops, occupied_orbitals)
+from tests.determinant_space import (SectorBasis, build_hamiltonian, apply_ops,
+                                                                occupied_orbitals)
 
 # complex probe frequencies: the imaginary part keeps every lambda disc and
 # every fold away from the poles

@@ -32,12 +32,15 @@ fixed orbital coefficients, and dD = 2 (C U_o Co^T + Co U_o^T C^T) the density's
 tangent. This is the four-index route: every two-electron tensor is norb^4
 per coordinate, which is what decides how far it goes.
 """
+import copy
+
 import numpy as np
 from pyscf import hessian as _pyscf_hessian  # registers mf.Hessian()
 from pyscf.qmmm import itrf as qmmm_itrf
 from pyscf.scf import hf as pyscf_hf
 
-from src.Base.numerics.constants import BYTES_PER_GB, DENSE_HESSIAN_MAX_GB
+from src.Base.numerics.constants import (BYTES_PER_GB, DENSE_HESSIAN_MAX_GB,
+                                         HESSIAN_DEGENERATE_ORBITAL_TOL)
 from src.Base.numerics.numerics import required_numerics
 from src.Base.pyscf import cphf
 from src.gradients.one_electron import one_electron_gradient
@@ -269,4 +272,78 @@ class MOTangents:
             de = mo_transform(deri_ao[x], C) + rotate_four(self.eri_mo, U)
             dF = fock_tangent(self.mf, U, self.f1[iatm][x], self.response)
             out.append((U, dh, de, dF))
+        return out
+
+    def along_vector(self, v):
+        """(U, dh_mo, deri_mo, dF_mo) along one nuclear direction v (3 natm,
+        Cartesian, atom-major): the coordinates' tangents combined, every
+        one linear in the direction."""
+        v = np.asarray(v, float).reshape(self.mol.natm, 3)
+        if not np.any(v):
+            raise ValueError('along_vector: a zero direction')
+        C = self.C
+        nmo = C.shape[1]
+        U = np.zeros((nmo, nmo))
+        dh_ao = 0.0
+        deri_ao = 0.0
+        f1 = 0.0
+        for iatm in range(self.mol.natm):
+            if not np.any(v[iatm]):
+                continue
+            h = self._hgen(iatm)
+            d = (eri_derivative(self.mol, iatm) if self.fit is None
+                 else self.fit.eri_derivative(iatm))
+            for x in range(3):
+                if v[iatm, x] == 0.0:
+                    continue
+                U = U + v[iatm, x] * self.rotations[iatm][x]
+                dh_ao = dh_ao + v[iatm, x] * h[x]
+                deri_ao = deri_ao + v[iatm, x] * d[x]
+                f1 = f1 + v[iatm, x] * self.f1[iatm][x]
+        dh = C.T @ dh_ao @ C + U.T @ self.h_mo + self.h_mo @ U
+        de = mo_transform(deri_ao, C) + rotate_four(self.eri_mo, U)
+        dF = fock_tangent(self.mf, U, f1, self.response)
+        return U, dh, de, dF
+
+    def canonical(self, what):
+        """The same tangents in the canonical gauge: the occupied-occupied
+        and virtual-virtual blocks of every U chosen so that the Fock
+        matrix stays diagonal along each coordinate,
+
+            U_pq = (eps_q S^y_pq - f_pq) / (eps_p - eps_q),   U_pp = -S^y_pp / 2,
+
+        f_pq the Fock tangent's part without U's own terms (module
+        docstring). A target defined on the canonical orbitals (diagonal
+        quasiparticle roots) is not invariant under those rotations, so its
+        tangent needs this gauge; the occupied-virtual blocks are
+        unchanged. A pair of one side closer than
+        HESSIAN_DEGENERATE_ORBITAL_TOL has no canonical rotation and is
+        refused (what: the caller, for the message)."""
+        eps = self.mf.mo_energy
+        nocc = self.nocc
+        norb = len(eps)
+        side = np.arange(norb) < nocc
+        same = (side[:, None] == side[None, :]) & ~np.eye(norb, dtype=bool)
+        gap = eps[:, None] - eps[None, :]
+        close = same & (np.abs(gap) < HESSIAN_DEGENERATE_ORBITAL_TOL)
+        if close.any():
+            p, q = (int(k) for k in np.argwhere(np.triu(close))[0])
+            raise ValueError(
+                f'{what}: orbitals {p} and {q} are degenerate within '
+                f'{abs(gap[p, q]):.3e} Ha; a target defined on the canonical '
+                f'orbitals (the quasiparticle roots) has no canonical '
+                f'rotation between them, so its Hessian is not defined '
+                f'without a rule invariant under that rotation')
+        den = np.where(same, gap, 1.0)
+        out = copy.copy(self)
+        out.rotations = []
+        for iatm, Us in enumerate(self.rotations):
+            new = Us.copy()
+            for x, U in enumerate(Us):
+                s1 = -(U + U.T)
+                dF = fock_tangent(self.mf, U, self.f1[iatm][x], self.response)
+                f = dF + 0.5 * (eps[:, None] + eps[None, :]) * s1
+                Uc = (eps[None, :] * s1 - f) / den
+                new[x] = np.where(same, Uc, U)
+            out.rotations.append(new)
         return out

@@ -40,6 +40,7 @@ from pyscf import mp
 from src.Base.numerics.constants import ADC2_SPIN_SCALING
 from src.Base.numerics.numerics import Numerics
 from src.Base.pyscf.pyscf_interface import DFIntegrals, get_orbital_energies
+from src.Base.utils.device import cupy_module
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.ADC.eeADC import ee_fold, ee_ri_fold, ee_u_dense_full, ee_utils
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
@@ -215,8 +216,8 @@ def check_driver(mf, F):
 
 def check_gpu(F):
     """Check 6."""
-    if ee_ri_fold.cp is None:
-        print('  [skip] GPU kernel: CuPy is not importable')
+    if cupy_module() is None:
+        print('  [skip] GPU kernel: CuPy and a GPU are not available')
         return True
     ok = True
     U = np.random.default_rng(7).standard_normal((F.no * F.nv, 2))

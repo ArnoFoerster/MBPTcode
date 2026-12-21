@@ -91,6 +91,28 @@ def test_water_without_symmetry_has_the_symmetric_labels():
     assert labels(mol, mf, nocc, omega, X) is None
 
 
+#: cyanogen at a Delta_u minimum of a walk (BHandHLYP BSE@GW, def2-TZVPP), a
+#: few 1e-4 Angstrom off linear: pyscf finds Coov, then its C2v subgroup's
+#: atom matching fails
+NEARLY_LINEAR_NCCN = '''C -0.00027861758433  0.00019139973876  0.64797962025053
+C  0.00044031908741 -0.00024458303680 -0.64802231386230
+N  0.00012069911786 -0.00009896252652  1.85593024726803
+N -0.00028240062054  0.00015214582731 -1.85588755365885'''
+
+
+def test_nearly_linear_geometry_has_no_labels():
+    mol = gto.M(atom=NEARLY_LINEAR_NCCN, basis='sto-3g', verbose=0)
+    assert characters.symmetric_copy(mol) is None
+    nocc = mol.nelectron // 2
+    nmo = mol.nao
+    X = np.zeros((nocc * (nmo - nocc), 1))
+    assert characters.symmetry_labels(mol, np.eye(nmo), np.arange(nmo), nocc,
+                                      np.zeros(1), X, X) is None
+    linear = gto.M(atom='C 0 0 0.648; C 0 0 -0.648; N 0 0 1.856; '
+                        'N 0 0 -1.856', basis='sto-3g', verbose=0)
+    assert characters.symmetric_copy(linear).groupname == 'D2h'
+
+
 def test_the_vert_record_labels_both_spins(tmp_path):
     run = run_at_r0(tmp_path, declaration('--properties', 'energies'))
     rec = stages.vertical(run)['root_symmetry']

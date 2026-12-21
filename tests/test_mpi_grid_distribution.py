@@ -12,6 +12,8 @@ them, the broadcasts keep their bits and the reductions agree to a few ulp; a
 broadcast into a reused buffer, which skips the stage, keeps them too.
 The sliced ordered sum is the chained one bit for bit over MPI ranks too,
 owners in runs or round-robin, broadcast or kept by one root.
+`exchange_blocks` cut into rounds at the artificial limit hands back the one
+call's pieces bit for bit, with no Alltoallv count or displacement past it.
 
     python tests/test_mpi_grid_distribution.py           # partition algebra
     mpirun -n 3 python tests/test_mpi_grid_distribution.py   # the real check
@@ -38,7 +40,8 @@ from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.GW.space_time import (solve_qp_energy_space_time,
                                                separable_factors)
 from src.Base.numerics.constants import HARTREE_TO_EV
-from tests.test_proj_rows import LIMIT, collectives
+from tests.test_proj_rows import (EXCHANGE_CASES, LIMIT, collectives,
+                                  exchange_block, exchanged)
 from tests.test_sliced_factors import (rank_partials, reassociation_bar,
                                        scatter_shapes)
 from tests.isdf_test_grid import g1
@@ -287,6 +290,51 @@ else:
     for s in (2, 3, 5):
         all_ok &= check(claims_ok(run_simulated(claims_cover, s)),
                         f'over {s} simulated ranks')
+
+if rank == 0:
+    print(f'\n-- exchange_blocks in rounds at MPI_COUNT_MAX = {LIMIT}: the one '
+          'call\'s pieces bit for bit, no count or displacement past it')
+
+
+class _Logged:
+    """The MPI communicator, its Alltoallv calls logged as (doubles sent,
+    furthest send element, doubles received, furthest receive element)."""
+
+    def __init__(self, c):
+        self.c, self.log = c, []
+
+    def __getattr__(self, name):
+        return getattr(self.c, name)
+
+    def Alltoallv(self, send, recv):
+        (_, sc, sd, _), (_, rc, rd, _) = send, recv
+        reach = lambda n, d: max([0] + [x + k for x, k in zip(d, n)])
+        self.log.append((sum(sc), reach(sc, sd), sum(rc), reach(rc, rd)))
+        return self.c.Alltoallv(send, recv)
+
+
+if size > 1:
+    bad = []
+    for case in EXCHANGE_CASES:
+        whole = exchanged(comm, case)
+        logged = _Logged(comm)
+        saved = mpi_grid.MPI_COUNT_MAX
+        mpi_grid.MPI_COUNT_MAX = LIMIT
+        try:
+            cut = exchanged(logged, case)
+        finally:
+            mpi_grid.MPI_COUNT_MAX = saved
+        for r, (a, b) in enumerate(zip(whole, cut)):
+            want = exchange_block(case, r, rank)
+            if not (np.array_equal(a, want) and np.array_equal(b, want)):
+                bad.append(f'{case}: rank {rank} from {r}')
+        if len(logged.log) < 2 or max(map(max, logged.log)) > LIMIT:
+            bad.append(f'{case}: rank {rank} calls {logged.log}')
+    bad = [m for own in comm.allgather(bad) for m in own]
+    all_ok &= check(not bad, f'over {size} MPI ranks', f'differs: {bad}')
+else:
+    check(True, 'serial: nothing is exchanged',
+          'tests/test_proj_rows.py gates it on simulated ranks')
 
 if rank == 0:
     print(f'\n-- QP energy, {size} rank(s)')

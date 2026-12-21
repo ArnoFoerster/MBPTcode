@@ -296,7 +296,7 @@ def solve_ladder_amplitudes_restricted(eps, nocc, B_aa=None, eri_chemist=None,
         return R, lad
 
     t = -V / D
-    diis = DIIS(diis_space, start_iter=2)
+    diis = DIIS(diis_space, 'legacy', start_iter=2)
     for it in range(max_iter + 1):
         R, lad = terms(t)
         rmax = float(np.max(np.abs(R)))
@@ -305,7 +305,7 @@ def solve_ladder_amplitudes_restricted(eps, nocc, B_aa=None, eri_chemist=None,
         if rmax < conv_tol or it == max_iter:
             break
         t_new = t - R / D
-        t = diis.compute_new_vec(t_new.ravel(), (t_new - t).ravel()).reshape(t.shape)
+        t = diis.update(t_new.ravel(), (t_new - t).ravel()).reshape(t.shape)
     converged = rmax < conv_tol
     if not converged:
         flag('ladder_amplitudes_not_converged', f"ladder CCD not converged in {max_iter} iterations (max|R| = "

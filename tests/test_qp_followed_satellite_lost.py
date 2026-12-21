@@ -13,8 +13,10 @@ Planted branches, one orbital each, on the admitted set [18, 19, 21, 22]
   - followed, Z at or below qp.sop_refit_z_min (0.1) and the largest weight
     no more: logged `lost` and `stranded`, flagged 'qp_branch_lost_to_curve',
     no 'qp_branch_flipped';
-  - the same on a set that is no admitted one, or on a frontier orbital:
-    kept, flagged 'qp_branch_flipped' with the reason;
+  - the same on a set that is no admitted one, or on a frontier orbital,
+    which cannot move out: refused as a lost model (`QuasiparticleModelLost`,
+    'qp_model_lost'), and so is a satellite followed beside a root that is
+    no quasiparticle either (Z 0.30): the walk fits the model afresh;
   - followed on a quasiparticle (Z 0.93), on a weak quasiparticle above the
     bar (acetylene's deep orbital 3 at Z 0.427, after a refreeze), or on a
     weak root while another root carries more than the bar: nothing is lost;
@@ -32,6 +34,7 @@ import numpy as np
 import pytest
 
 from src.Base.numerical_flags import collecting
+from src.Base.step_failed import QuasiparticleModelLost
 from src.gradients.gwbse.conventions import FrozenConventions
 from src.gradients.gwbse.qp_set import QuasiparticleSet
 from tests.test_qp_branch_lost_to_curve import _Chain, _View
@@ -74,18 +77,17 @@ def test_a_followed_satellite_with_no_quasiparticle_is_lost(z, largest):
 @pytest.mark.parametrize('chain, why', [
     (_Chain(admitted=False), 'no admitted set'),
     (_Chain(nocc=SLOT + 1), 'frontier')])
-def test_a_followed_satellite_the_set_cannot_move_out_is_kept(chain, why):
-    log, names = _logged(0.0108, (0.68, 0.0108), chain)
-    assert names == ['qp_branch_flipped']
-    (entry,) = log
-    assert 'lost' not in entry and why in entry['lost_kept']
+def test_a_followed_satellite_the_set_cannot_move_out_is_refused(chain, why):
+    with pytest.raises(QuasiparticleModelLost):
+        _logged(0.0108, (0.68, 0.0108), chain)
+    (entry,) = chain.qp_branch_log
+    assert 'lost' not in entry and why in entry['lost_kept'] and entry['model_lost']
 
 
 @pytest.mark.parametrize('z, largest, flipped', [
     (0.93, (0.68, 0.93), False),
     (0.30, (0.31, 0.62), True),
     (0.427, (0.68, 0.427), False),
-    (0.0108, (0.25, 0.30), True),
     (0.0108, (0.31, 0.99), True),
     (1.026, (0.68, 1.026), False)])
 def test_a_branch_with_a_quasiparticle_somewhere_is_not_lost(z, largest,
@@ -93,6 +95,12 @@ def test_a_branch_with_a_quasiparticle_somewhere_is_not_lost(z, largest,
     log, names = _logged(z, largest, flipped=flipped)
     assert not any(e.get('lost') for e in log)
     assert 'qp_branch_lost_to_curve' not in names
+
+
+def test_a_satellite_beside_a_weak_root_is_a_lost_model():
+    # the root of largest weight (Z 0.30) is no quasiparticle either
+    with pytest.raises(QuasiparticleModelLost):
+        _logged(0.0108, (0.25, 0.30), flipped=True)
 
 
 class _Held:

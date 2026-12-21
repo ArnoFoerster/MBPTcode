@@ -27,11 +27,16 @@ from src.Base.utils.parallel.memory import (allocation_max_memory_mb, current_me
                                             describe_df_storage, tasks_per_node)
 from tests.molecules import WATER
 
+_real_cgroup_levels = memory._cgroup_levels
+
 #: SLURM_* variables the parser reads; cleared before every case so a test
 #: run under an actual allocation does not leak into these, and cleared after
 #: it so the values a case sets do not leak into the rest of a pytest session.
-SLURM_VARS = ('SLURM_MEM_PER_NODE', 'SLURM_MEM_PER_CPU', 'SLURM_CPUS_PER_TASK',
+SLURM_VARS = ('SLURM_MEM_PER_NODE', 'SLURM_MEM_PER_CPU', 'SLURM_CPUS_PER_TASK', 'SLURM_CPUS_ON_NODE',
               'SLURM_JOB_ID', 'SLURM_NTASKS_PER_NODE', 'SLURM_TASKS_PER_NODE')
+
+#: SLURM's memory unit (MiB) in pyscf's MB (1e6 bytes)
+MIB_IN_MB = 2 ** 20 / 1e6
 
 
 @pytest.fixture(autouse=True)
@@ -48,18 +53,18 @@ def test_per_node_wins_over_per_cpu():
     os.environ['SLURM_MEM_PER_NODE'] = '128000'
     os.environ['SLURM_MEM_PER_CPU'] = '99999'
     os.environ['SLURM_CPUS_PER_TASK'] = '99'
-    assert allocation_max_memory_mb(fraction=0.6) == int(128000 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(128000 * MIB_IN_MB * 0.6)
 
 
 def test_per_cpu_times_cpus_per_task():
     os.environ['SLURM_MEM_PER_CPU'] = '4000'
     os.environ['SLURM_CPUS_PER_TASK'] = '16'
-    assert allocation_max_memory_mb(fraction=0.6) == int(4000 * 16 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(4000 * 16 * MIB_IN_MB * 0.6)
 
 
 def test_per_cpu_without_cpus_per_task_assumes_one_cpu():
     os.environ['SLURM_MEM_PER_CPU'] = '4000'
-    assert allocation_max_memory_mb(fraction=0.6) == int(4000 * 1 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(4000 * 1 * MIB_IN_MB * 0.6)
 
 
 def test_neither_variable_returns_the_default_unscaled():
@@ -72,22 +77,28 @@ def test_neither_variable_returns_the_default_unscaled():
 
 def test_fraction_is_applied_to_the_allocation():
     os.environ['SLURM_MEM_PER_NODE'] = '100000'
-    assert allocation_max_memory_mb(fraction=0.5) == 50000
-    assert allocation_max_memory_mb(fraction=0.25) == 25000
+    assert allocation_max_memory_mb(fraction=0.5) == int(100000 * MIB_IN_MB * 0.5)
+    assert allocation_max_memory_mb(fraction=0.25) == int(100000 * MIB_IN_MB * 0.25)
 
 
 def test_result_is_an_integer_number_of_mb():
-    os.environ['SLURM_MEM_PER_NODE'] = '100001'      # odd, so 0.6x is fractional
+    os.environ['SLURM_MEM_PER_NODE'] = '100001'      # 62915.19 MB at 0.6
     result = allocation_max_memory_mb(fraction=0.6)
     assert isinstance(result, int)
-    assert result == 60000                            # int() truncates, not rounds
+    assert result == 62915                            # int() truncates, not rounds
 
 
 def test_the_shipped_fraction_is_the_constants_module_value():
     """The argparse-style default `fraction=ALLOCATION_MEMORY_FRACTION` is
     read from `constants.py`, not re-spelled here."""
     os.environ['SLURM_MEM_PER_NODE'] = '100000'
-    assert allocation_max_memory_mb() == int(100000 * ALLOCATION_MEMORY_FRACTION)
+    assert allocation_max_memory_mb() == int(100000 * MIB_IN_MB * ALLOCATION_MEMORY_FRACTION)
+
+
+@pytest.fixture
+def no_cgroup_limit(monkeypatch):
+    """The node's memory is the monkeypatched sysconf of a case, never a cgroup limit of the machine running it."""
+    monkeypatch.setattr(memory, '_cgroup_levels', lambda *a, **k: [])
 
 
 def _sysconf(page_size, phys_pages):
@@ -96,7 +107,7 @@ def _sysconf(page_size, phys_pages):
     return lambda name: values[name]
 
 
-def test_whole_node_allocation_inside_slurm_both_unset(monkeypatch):
+def test_whole_node_allocation_inside_slurm_both_unset(monkeypatch, no_cgroup_limit):
     """A whole-node `--mem=0` allocation can leave both SLURM_MEM_PER_NODE and
     SLURM_MEM_PER_CPU unset; inside a SLURM job (`SLURM_JOB_ID` set) that
     reads the node's own physical memory rather than falling through to
@@ -105,18 +116,18 @@ def test_whole_node_allocation_inside_slurm_both_unset(monkeypatch):
     free."""
     os.environ['SLURM_JOB_ID'] = '12345'
     monkeypatch.setattr(os, 'sysconf', _sysconf(4096, 2 ** 20))
-    physical_mb = 4096 * 2 ** 20 / 2 ** 20     # = 4096 MB, by construction
+    physical_mb = 4096 * 2 ** 20 / 1e6
     assert (allocation_max_memory_mb(fraction=0.6, default=8000)
             == int(physical_mb * 0.6))
 
 
-def test_whole_node_allocation_inside_slurm_node_var_zero(monkeypatch):
+def test_whole_node_allocation_inside_slurm_node_var_zero(monkeypatch, no_cgroup_limit):
     """SLURM can also report SLURM_MEM_PER_NODE=0 for a whole-node request:
     the same whole-node case, not literally zero memory."""
     os.environ['SLURM_JOB_ID'] = '12345'
     os.environ['SLURM_MEM_PER_NODE'] = '0'
     monkeypatch.setattr(os, 'sysconf', _sysconf(4096, 2 ** 20))
-    physical_mb = 4096 * 2 ** 20 / 2 ** 20
+    physical_mb = 4096 * 2 ** 20 / 1e6
     assert (allocation_max_memory_mb(fraction=0.6, default=8000)
             == int(physical_mb * 0.6))
 
@@ -127,9 +138,9 @@ def test_per_node_memory_is_shared_by_the_ranks_on_the_node():
     rank per node (the case every earlier job had) nothing changes."""
     os.environ['SLURM_MEM_PER_NODE'] = '122880'
     os.environ['SLURM_NTASKS_PER_NODE'] = '8'
-    assert allocation_max_memory_mb(fraction=0.6) == int(122880 / 8 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(122880 * MIB_IN_MB / 8 * 0.6)
     os.environ['SLURM_NTASKS_PER_NODE'] = '1'
-    assert allocation_max_memory_mb(fraction=0.6) == int(122880 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(122880 * MIB_IN_MB * 0.6)
 
 
 def test_tasks_per_node_reads_the_slurm_layout_string():
@@ -140,19 +151,19 @@ def test_tasks_per_node_reads_the_slurm_layout_string():
     os.environ['SLURM_TASKS_PER_NODE'] = '8(x2)'
     assert tasks_per_node() == 8
     os.environ['SLURM_MEM_PER_NODE'] = '122880'
-    assert allocation_max_memory_mb(fraction=0.6) == int(122880 / 8 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(122880 * MIB_IN_MB / 8 * 0.6)
     os.environ['SLURM_TASKS_PER_NODE'] = 'nonsense'
     assert tasks_per_node() == 1
 
 
-def test_whole_node_physical_memory_is_shared_by_the_ranks_on_the_node(monkeypatch):
+def test_whole_node_physical_memory_is_shared_by_the_ranks_on_the_node(monkeypatch, no_cgroup_limit):
     """The whole-node fallback is the node's physical memory, shared the same
     way: eight ranks on an exclusive --mem=0 node each get an eighth."""
     os.environ['SLURM_JOB_ID'] = '12345'
     os.environ['SLURM_NTASKS_PER_NODE'] = '8'
     monkeypatch.setattr(os, 'sysconf', _sysconf(4096, 2 ** 20))
     assert (allocation_max_memory_mb(fraction=0.6, default=8000)
-            == int(4096 / 8 * 0.6))
+            == int(4096 * 2 ** 20 / 1e6 / 8 * 0.6))
 
 
 def test_per_cpu_form_is_already_per_task():
@@ -161,7 +172,10 @@ def test_per_cpu_form_is_already_per_task():
     os.environ['SLURM_MEM_PER_CPU'] = '7680'
     os.environ['SLURM_CPUS_PER_TASK'] = '16'
     os.environ['SLURM_NTASKS_PER_NODE'] = '8'
-    assert allocation_max_memory_mb(fraction=0.6) == int(7680 * 16 * 0.6)
+    assert allocation_max_memory_mb(fraction=0.6) == int(7680 * 16 * MIB_IN_MB * 0.6)
+    # with SLURM_CPUS_ON_NODE (the node's 128 CPUs of the job) the node's grant is shared by its 8 ranks: the same
+    os.environ['SLURM_CPUS_ON_NODE'] = '128'
+    assert allocation_max_memory_mb(fraction=0.6) == int(7680 * 16 * MIB_IN_MB * 0.6)
 
 
 def test_outside_slurm_both_unset_still_returns_the_default():
@@ -174,12 +188,12 @@ def test_outside_slurm_both_unset_still_returns_the_default():
 
 @pytest.fixture(scope='module')
 def water_df():
-    """Water/cc-pVDZ DF-RHF at pyscf's own default max_memory (4000 MB):
+    """Water/cc-pVDZ DF-RHF at max_memory 4000 MB, pyscf's default, set on
+    the molecule so a PYSCF_MAX_MEMORY in the environment does not move it:
     far too small a system for the 900-MB-per-.9 threshold `DF.build` gates
     on, so this is the in-core branch."""
     warnings.simplefilter('ignore')
-    mol = gto.M(atom=WATER,
-               basis='cc-pvdz', verbose=0)
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0, max_memory=4000)
     mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-ri')
     mf.kernel()
     return mf
@@ -228,6 +242,89 @@ def test_without_psutil_it_is_pyscfs_reading(monkeypatch):
     plain install read pyscf's number."""
     monkeypatch.setattr(memory, 'psutil', None)
     assert current_memory_mb() == pyscf_lib.current_memory()[0]
+
+
+def _fake_cgroup(tmp_path, job_limit, job_used, step_limit='max', step_used=None):
+    """A cgroup v2 tree /<job>/<step> under tmp_path as SLURM sets it: the limit on the job's cgroup, 'max' on the step's."""
+    root = tmp_path / 'cg'
+    step = root / 'scope' / 'job_1' / 'step_0'
+    step.mkdir(parents=True)
+    (root / 'scope' / 'memory.max').write_text('max')              # the scope holds every job of the node: 209 GB in use
+    (root / 'scope' / 'memory.current').write_text(str(209 * 10 ** 9))
+    (root / 'scope' / 'job_1' / 'memory.max').write_text(str(int(job_limit)))
+    (root / 'scope' / 'job_1' / 'memory.current').write_text(str(int(job_used)))
+    (step / 'memory.max').write_text(step_limit)
+    (step / 'memory.current').write_text(str(int(job_used if step_used is None else step_used)))
+    proc = tmp_path / 'cgroup'
+    proc.write_text('0::/scope/job_1/step_0\n')
+    meminfo = tmp_path / 'meminfo'
+    meminfo.write_text('MemTotal: 800000000 kB\nMemAvailable: 700000000 kB\n')
+    return dict(proc_cgroup=str(proc), root=str(root), meminfo=str(meminfo))
+
+
+def test_host_free_is_the_job_limit_not_the_node_free_memory(tmp_path, monkeypatch):
+    """The limit lives on the job's cgroup (the step says max): 180 GB limit, 60 GB used -> 120 GB, not the node's 700 GB."""
+    got = memory.host_free_gb(**_fake_cgroup(tmp_path, 180e9, 60e9), environ={})
+    assert abs(got - 120.0) < 1e-6
+    # with the SLURM grant too (184320 MB): the job's own use counts, not the 209 GB of the scope that holds every job of the node
+    both = memory.host_free_gb(**_fake_cgroup(tmp_path / 'b', 180e9, 60e9), environ={'SLURM_MEM_PER_NODE': '184320'})
+    assert abs(both - 120.0) < 1e-6
+    # a whole-node job (--mem=0) is the node's memory (the job's cgroup limit below the node's 800 GB), never 0 GB
+    monkeypatch.setattr(os, 'sysconf', _sysconf(1024, 800000000))
+    whole = memory.host_free_gb(**_fake_cgroup(tmp_path / 'c', 180e9, 60e9), environ={'SLURM_MEM_PER_NODE': '0'})
+    assert abs(whole - 120.0) < 1e-6
+
+
+def test_host_free_takes_the_smaller_of_the_cgroup_and_the_slurm_grant(tmp_path):
+    """No cgroup limit at all: SLURM_MEM_PER_NODE (MiB) less the use; both given: the smaller; the node's free memory
+    caps both."""
+    paths = _fake_cgroup(tmp_path, 2 ** 62, 30e9)           # a limit of 'no limit' (>= 2**60)
+    mib = 2 ** 20 / 1e9
+    assert abs(memory.host_free_gb(**paths, environ={'SLURM_MEM_PER_NODE': '360000'}) - (360000 * mib - 30)) < 1e-6
+    assert abs(memory.host_free_gb(**paths, environ={'SLURM_MEM_PER_CPU': '5000', 'SLURM_CPUS_ON_NODE': '32'})
+               - (160000 * mib - 30)) < 1e-6
+    paths = _fake_cgroup(tmp_path / 'b', 100e9, 10e9)
+    assert abs(memory.host_free_gb(**paths, environ={'SLURM_MEM_PER_NODE': '360000'}) - 90.0) < 1e-6
+    assert abs(memory.host_free_gb(**paths, environ={}) - 90.0) < 1e-6
+    big = _fake_cgroup(tmp_path / 'c', 900e9, 0)            # a limit above the node's free memory: the node caps it
+    assert abs(memory.host_free_gb(**big, environ={}) - 716.8) < 1e-6                         # MemAvailable 700000000 kB
+
+
+def test_host_free_without_cgroup_or_slurm_is_the_node_free_memory_or_none(tmp_path):
+    none = dict(proc_cgroup=str(tmp_path / 'absent'), root=str(tmp_path), meminfo=str(tmp_path / 'absent2'))
+    assert memory.host_free_gb(**none, environ={}) is None
+    info = tmp_path / 'mi'
+    info.write_text('MemAvailable: 1000000 kB\n')
+    assert abs(memory.host_free_gb(**{**none, 'meminfo': str(info)}, environ={}) - 1.024) < 1e-9
+
+
+def test_one_reader_converts_mib_and_reads_zero_as_the_whole_node(tmp_path, monkeypatch, no_cgroup_limit):
+    """`slurm_node_memory_bytes` is the one reader behind both budgets: SLURM's MiB (a bare number or with a suffix)
+    in bytes; a figure of 0 (`--mem=0`, `--mem-per-cpu=0`) the node's memory, the smallest cgroup limit when one is
+    set, else the physical memory; None outside a job."""
+    read = memory.slurm_node_memory_bytes
+    assert read({}) is None
+    assert read({'SLURM_MEM_PER_NODE': '184320'}) == 184320 * 2 ** 20
+    assert read({'SLURM_MEM_PER_NODE': '180G'}) == 180 * 2 ** 30
+    assert read({'SLURM_MEM_PER_CPU': '2000', 'SLURM_CPUS_ON_NODE': '24'}) == 2000 * 24 * 2 ** 20
+    assert read({'SLURM_MEM_PER_CPU': '2000', 'SLURM_CPUS_PER_TASK': '3', 'SLURM_NTASKS_PER_NODE': '4'}) \
+        == 2000 * 12 * 2 ** 20
+    monkeypatch.setattr(os, 'sysconf', _sysconf(4096, 2 ** 20))
+    for whole in ({'SLURM_MEM_PER_NODE': '0'}, {'SLURM_MEM_PER_CPU': '0'}, {'SLURM_JOB_ID': '7'}):
+        assert read(whole) == 4096 * 2 ** 20
+    paths = _fake_cgroup(tmp_path, 3e9, 1e9)
+    monkeypatch.setattr(memory, '_cgroup_levels', _real_cgroup_levels)     # no_cgroup_limit off: read the fake tree
+    got = read({'SLURM_MEM_PER_NODE': '0'}, proc_cgroup=paths['proc_cgroup'], root=paths['root'])
+    assert got == 3e9
+
+
+def test_a_whole_node_job_keeps_its_memory_for_pyscf(monkeypatch, no_cgroup_limit):
+    """`--mem=0` gives pyscf a share of the node, never 0 MB (which would send every buffer to disk)."""
+    os.environ['SLURM_JOB_ID'] = '12345'
+    os.environ['SLURM_MEM_PER_NODE'] = '0'
+    os.environ['SLURM_NTASKS_PER_NODE'] = '2'
+    monkeypatch.setattr(os, 'sysconf', _sysconf(4096, 2 ** 22))
+    assert allocation_max_memory_mb(fraction=0.5) == int(4096 * 2 ** 22 / 1e6 / 2 * 0.5) > 0
 
 
 if __name__ == '__main__':

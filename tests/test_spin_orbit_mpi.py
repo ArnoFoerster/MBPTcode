@@ -180,7 +180,7 @@ def main(comm):
                        f'{len(own or ())} own, {len(out[1] or ())} during')
             dealt = (threads._MPOL_INTERLEAVE, frozenset(nodes))
             gate.check(policy is None or len(nodes) < 2
-                       or not mpi_grid._genuine_mpi(comm) or out[2] == dealt,
+                       or not mpi_grid.genuine_mpi(comm) or out[2] == dealt,
                        'its memory interleaved over every node',
                        f'{len(nodes)} nodes, policy {out[2]}')
         else:

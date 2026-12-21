@@ -21,6 +21,7 @@ from src.gradients.gwbse.qp_window import (WindowCoupling, attach_amplitudes,
                                            broadened, broadened_divided,
                                            broadened_slope, build_units,
                                            cross_pairs, window_members)
+from src.gradients.gwbse.qp_space_time import gather_rows
 
 NORB, NOCC, NFREQ, NPOLES = 9, 3, 10, 4
 ETA = 0.01
@@ -147,6 +148,10 @@ def test_the_adjoint_is_the_derivative(degenerate):
 
     c, _ = coupling_of(eps, nu, poles_of, roots, group, wc, static)
     wc_bar, eps_bar, seeds, lam = c.backward(h_bar, eps, NOCC)
+    # the adjoints come by column blocks; every frequency's row on one rank
+    gather_rows(list(wc_bar.values()), range(NFREQ), None)
+    wc_bar = {ab: np.array([w[k] for k in range(NFREQ)])
+              for ab, w in wc_bar.items()}
 
     def central(shift):
         return (shift(STEP) - shift(-STEP)) / (2 * STEP)

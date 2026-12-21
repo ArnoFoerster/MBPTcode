@@ -5,11 +5,14 @@ The fit is `separable_ri.fit_M_streaming`'s estimator (the Gram matrix over
 every product pair, F D^T over the screened pairs), which the ISDF-K SCF, the
 space-time GW and the ISDF BSE run, and the gradient chain runs and
 differentiates serially (the replicated fit, `fit_M_streaming` itself on the
-frozen pair layout) and under ranks (the row fit, `fit_rows`). Water keeps
-every pair, so the gates run on ethylene/cc-pVDZ (70 to 74 of 2304 pairs
-screened, by the route's grid) and formaldehyde/cc-pVDZ (6 of 1444), both
-with a seeded distortion so no symmetry zeroes a component, on a
-density-fitted Hartree-Fock reference (no xc quadrature floor):
+frozen pair layout) and under ranks (the row fit, `fit_rows`). The gates run
+on ethylene/cc-pVDZ, whose screen (whole shell pairs on their components'
+norms, `separable_ri.shell_pair_mask`) drops 48 of 2304 pairs, so the
+screened estimator is the one differentiated (SCREENED, asserted), and on
+formaldehyde/cc-pVDZ, which keeps every pair at the default tolerance (a
+chain differentiates the default fit only), both with a seeded distortion so
+no symmetry zeroes a component, on a density-fitted Hartree-Fock reference
+(no xc quadrature floor):
 
   (a) the dRPA ground-state force and the BSE@GW singlet force of the
       space-time route (contour-deformation residues) and of the SOP route
@@ -57,6 +60,9 @@ from tests.isdf_test_grid import DUCHEMIN_BLASE_FIT, g1, g1_kw, g1_numerics
 from tests.pins import assert_same, isdf_gradient_bar
 
 BASIS, AUX = 'cc-pvdz', 'cc-pvdz-ri'
+#: The molecules whose screen drops pairs at the default tolerance, where the
+#: gate is also one of the screened estimator.
+SCREENED = ('ethylene',)
 MOLECULES = {
     'ethylene': ('C 0.0 0.0 0.667; C 0.0 0.0 -0.667; H 0.0 0.923 1.238; '
                  'H 0.0 -0.923 1.238; H 0.0 0.923 -1.238; '
@@ -194,7 +200,8 @@ def test_the_chain_force_follows_its_energy(route, name):
         serial = ROUTES[route](mol)
         assert serial.chain.fit == 'replicated' and not serial.chain.sliced
         screened = len(product_pairs(mol)[0]) - len(serial.chain.layout[0])
-        assert screened > 0, 'the screen drops no pair: no gate of the fit'
+        if name in SCREENED:
+            assert screened > 0, 'the screen drops no pair: no gate of the fit'
         force = serial.force()
         fd = difference(serial, mol, COMPONENTS[name], h)
     lines = [f'{screened} pairs screened, serial '

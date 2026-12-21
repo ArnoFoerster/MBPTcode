@@ -23,7 +23,8 @@ fitted references, G0W0-BSE on the G1 grid.
      equals its composed form too.
   4. scheme B: the force of the dRPA S1 model in fixed toluene charges
      with its transition environment (`GWBSEState.force`) equals the
-     composed force within FORCE_BAR: the excited half dresses the
+     composed force within FORCE_BAR (the loop converged to LOOP_TOL_Q,
+     above its noise floor): the excited half dresses the
      interaction, so the ground's D adjoint joins its bare gauge. Both
      relaxed densities of the converged cycle solved their multipliers, and
      the force sums them (`SummedMultiplier`): it solves none, and it
@@ -63,6 +64,12 @@ from tests.molecules import WATER_ROUNDED
 BASIS = 'cc-pvdz'
 FORCE_BAR = 1e-10
 REFERENCE_BAR = 1e-12
+#: The scheme-B loop's tolerances (e, h of the force check): above its noise
+#: floor, where max|dq| stalls at ~2e-9 (AMD Genoa, 2 threads), and under the
+#: production loop's (SOLVATION_LOOP_TOL_Q 1e-7).
+#: The force check does not rest on them: both routes are built on one
+#: evaluation of the model at the charges handed to `GWBSEState.force`.
+LOOP_TOL_Q, LOOP_TOL_ENERGY = 1e-8, 1e-10
 #: The row fit's tile, in grid points (water's 444 points in 7 tiles).
 TILE = 64
 
@@ -155,8 +162,8 @@ def scheme_b_s1(water):
     the S0 loop's charges its start."""
     numerics = Numerics(bse={'solver': 'dense'}, isdf={'counts': g1(water)},
                         qp={**QP_SCHEME_D, 'residue_route': 'explicit'},
-                        solvent={'loop_tol_q': 1e-10,
-                                 'loop_tol_energy': 1e-12})
+                        solvent={'loop_tol_q': LOOP_TOL_Q,
+                                 'loop_tol_energy': LOOP_TOL_ENERGY})
     field = ContinuumField.from_environment(
         SolventScreening(water, solvent='toluene'))
     s0 = GWBSEState(water, factory('bhandhlyp'), numerics=numerics,

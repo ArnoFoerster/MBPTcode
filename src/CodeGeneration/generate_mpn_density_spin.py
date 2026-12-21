@@ -12,7 +12,7 @@ One recursion, two spin models (SpinModel):
 - RESTRICTED: only the alpha-majority blocks are stored ('_aa', '_aaaa',
   '_abab', '_aaaaaa', '_aabaab', '_abbabb', ...); a '_bb'-type leaf a raw
   equation references is numerically its '_aa'-type twin and is aliased at call
-  time (restricted_solver.py's convention); one shared orbital window
+  time (ground/restricted.py's convention); one shared orbital window
   (o, v, nv, no); the density insertion is derived for the alpha block only
   (off-diagonal spin blocks vanish, the spatial density is twice it).
 - UNRESTRICTED: every spin block is its own array (the all-beta block is not a

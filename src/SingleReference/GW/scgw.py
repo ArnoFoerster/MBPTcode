@@ -244,7 +244,7 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     alpha = kwargs.get('mixing', LINEAR_MIXING)
     diis_size = kwargs.get('diis_size', DIIS_SIZE)
     diis_start = kwargs.get('diis_start', DIIS_START)
-    diis = DIIS(diis_size, start_iter=0) if diis_size > 0 else None
+    diis = DIIS(diis_size, 'legacy', start_iter=0) if diis_size > 0 else None
 
     # Weight of the Sigma block in the DIIS error, see pack_sigma_F.
     sigma_weight = 1.0 / np.sqrt(len(freq_points))
@@ -324,7 +324,7 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
         x_new = None
         if diis is not None and it >= diis_start:
             try:
-                x_new = diis.compute_new_vec(x_out, error)
+                x_new = diis.update(x_out, error)
                 step = 'DIIS'
             except np.linalg.LinAlgError:
                 # Near convergence the error vectors can become linearly

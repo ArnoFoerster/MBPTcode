@@ -51,7 +51,7 @@ from pyscf import gto, scf
 from src.Base.numerics.constants import HARTREE_TO_EV
 from src.Base.numerics.numerics import Numerics
 from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
-                                            get_orbital_energies)
+                                            get_orbital_energies, spin_orbital_chemist)
 from src.SingleReference.LinearResponse import linear_response
 from src.SingleReference.LinearResponse.casida import CasidaSolver
 from src.SingleReference.LinearResponse.linear_response import (
@@ -130,12 +130,7 @@ def dense_theta(eps, coeff, W_aux, nocc, ladders=True):
 def spin_orbital_w(coeff, W_aux):
     """W_pq,rs = sum_PQ B_P,pq W_PQ B_Q,rs over spin orbitals, spins interleaved
     (spin orbital 2p, 2p + 1 = spatial p alpha, beta), zero across spin in a pair."""
-    w_sp = np.einsum('Ppq,PQ,Qrs->pqrs', coeff, W_aux, coeff)
-    idx = np.arange(2 * w_sp.shape[0])
-    sp, sg = idx // 2, idx % 2
-    same = sg[:, None] == sg[None, :]
-    return w_sp[np.ix_(sp, sp, sp, sp)] * same[:, :, None, None] \
-        * same[None, None, :, :]
+    return spin_orbital_chemist(np.einsum('Ppq,PQ,Qrs->pqrs', coeff, W_aux, coeff))
 
 
 def singlet_triplet(X):

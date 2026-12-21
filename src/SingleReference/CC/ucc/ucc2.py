@@ -25,10 +25,11 @@ root of largest weight on the chosen hole.
 Holes are spatial indices of the active occupied orbitals (alpha); spin orbitals are interleaved (alpha, beta).
 """
 import numpy as np
-from scipy.linalg import eigh, expm
+from scipy.linalg import eigh
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import numerics_or_default
+from src.SingleReference.CC.ucc.rotation import rotate, semicanonicalize
 from src.SingleReference.CC.ucc.ucc import active_space
 
 
@@ -70,7 +71,7 @@ class IPUCC2:
         residual, the rotations taken, the norm of the occupied-virtual rotation and whether the singles condition was
         met (an unmet one keeps the last orbitals, flagged 'ucc2_rotation_unconverged')."""
         num = self.numerics.ucc
-        o, n = self.no, self.nmo
+        o = self.no
         r = np.inf
         for it in range(num.max_cycle):
             self._build()
@@ -84,12 +85,7 @@ class IPUCC2:
                      f'conv_tol {num.conv_tol:.1e} Ha. The orbitals are the last iterate; raise ucc.max_cycle.',
                      UCC2RotationNotConverged, into=self.numerical_flags)
                 break
-            e = self.eps
-            step = -res / (e[None, o:] - e[:o, None])
-            K = np.zeros((n, n))
-            K[o:, :o] = step.T
-            K[:o, o:] = -step
-            self.U = self.U @ expm(K)
+            self.U = rotate(self.U, res.T, self.eps[:o], self.eps[o:])
         self.ground = dict(energy=self.energy(), residual=r, iterations=it, rotation=self.rotation_norm(),
                            converged=bool(not self.rotate or r < num.conv_tol))
         self.roots = {}
@@ -111,16 +107,7 @@ class IPUCC2:
     def _build(self):
         """Fock operator of the rotated determinant, semicanonical orbitals, rotated integrals, first-order doubles."""
         o = self.no
-        D = self.U[:, :o] @ self.U[:, :o].T
-        f = (self.h1 + 2 * np.einsum('pqrs,rs->pq', self.eri, D, optimize=True)
-             - np.einsum('prsq,rs->pq', self.eri, D, optimize=True))
-        fr = self.U.T @ f @ self.U
-        eo, vo = eigh(fr[:o, :o])
-        ev, vv = eigh(fr[o:, o:])
-        V = np.zeros_like(fr)
-        V[:o, :o], V[o:, o:] = vo, vv
-        self.U = self.U @ V
-        self.f = V.T @ fr @ V
+        self.U, self.f, eo, ev = semicanonicalize(self.U, self.h1, self.eri, o)
         self.eps = np.concatenate([eo, ev])
         g = np.einsum('pqrs,pi,qj,rk,sl->ijkl', self.eri, self.U, self.U, self.U, self.U, optimize=True)
         self.g = g.transpose(0, 2, 1, 3)                    # <pq|rs>

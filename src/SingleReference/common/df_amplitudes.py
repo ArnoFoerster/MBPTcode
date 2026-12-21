@@ -73,9 +73,10 @@ def amplitude_fock(lam, A):
     return oo, vv
 
 
-def tile_amplitude_fock(lam, A):
+def tile_amplitude_fock(lam, A, einsum=np.einsum):
     """amplitude_fock on one tile of rows, the swap symmetry of lam and A
-    putting both terms of each block on the tile's first index."""
-    oo = 2.0 * np.einsum('lckd,lcjd->kj', lam, A, optimize=True)
-    vv = -2.0 * np.einsum('kcld,kbld->cb', lam, A, optimize=True)
+    putting both terms of each block on the tile's first index; einsum that
+    of the arrays' module (a device's for device arrays)."""
+    oo = 2.0 * einsum('lckd,lcjd->kj', lam, A, optimize=True)
+    vv = -2.0 * einsum('kcld,kbld->cb', lam, A, optimize=True)
     return oo, vv

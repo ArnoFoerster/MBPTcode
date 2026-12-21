@@ -6,8 +6,7 @@ test_gw_density_keywords.
   <i|Sigma_x - v_xc|a> = F_HF[gamma_KS]_ia, since F_KS_ia = 0.
 - Spin factors: per channel the dynamic terms carry the restricted
   w-normalization 2 and the static term none; the spatial density is the spin
-  sum 2 of the per-channel blocks, so the static term enters it at 2x (it was
-  4x before the fix).
+  sum 2 of the per-channel blocks, so the static term enters it at 2x (not 4x).
 - 'dyson' and 'zvector' coincide on an HF reference (the HF kernel is the
   reference's own), on exact and on density-fitted integrals: the HF-kernel
   object shares the mean field's J/K backend.
@@ -78,7 +77,7 @@ def test_static_term_is_hf_fock_gradient(pbe0):
 def test_spin_factor(pbe0):
     """The spatial density is 2x the per-channel blocks; per channel the
     dynamic ov carries the w-normalization 2, and the static term enters the
-    spatial ov at 2x (not 4x, as before the fix)."""
+    spatial ov at 2x (not 4x)."""
     ks = pbe0
     mol = ks.mol
     nocc = mol.nelectron // 2

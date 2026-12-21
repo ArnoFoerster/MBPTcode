@@ -37,6 +37,7 @@ import time
 
 import numpy as np
 
+from src.Base.stability_record import record_min_eig_amb
 from src.Base.numerics.constants import (
     BSE_SOLVERS, HARTREE_TO_EV, KAPPA, SEPARABLE_AUX_GAUGE)
 from src.Base.numerics.numerics import numerics_or_default
@@ -88,7 +89,7 @@ SHARED_KWARGS = ('probe', 'gw_kwargs', 'tda')
 
 
 def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
-              integrals='isdf', qp='G0W0', spin='singlet',
+              integrals='isdf', qp='G0W0', spin=None,
               self_consistency='G0W0', screen_at='mean-field', **route_kwargs):
     """BSE excitation energies: mean field in, (omega, X, Y, info) out.
 
@@ -107,9 +108,14 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
     qp:         'G0W0' (default) puts the route's own quasiparticle energies on
                 the BSE diagonal; an ARRAY of energies is used directly;
                 False/None solves BSE@mean-field.
-    spin:       'singlet' (kappa = 2) or 'triplet' (kappa = 0, the bare-exchange
-                term absent); the screened term is spin-independent. Every route
-                supports both.
+    spin:       'singlet' (kappa = 2, the default) or 'triplet' (kappa = 0, the
+                bare-exchange term absent); the screened term is
+                spin-independent. Every route supports both. On an
+                unrestricted (UHF/UKS) mean field: 'conserving' (dMs = 0, the
+                default), 'flip_up' (dMs = +1) or 'flip_down' (dMs = -1), run by
+                `BSE.unrestricted.unrestricted_bse` (integrals 'df' or 'isdf';
+                `nocc`, `probe`, `self_consistency` and `screen_at` keep their
+                defaults there).
     self_consistency: 'G0W0' (default), or 'evGW' to converge the spectrum
                 first and screen W with that fixed point.
     screen_at:  which spectrum builds W when `qp` is an explicit array,
@@ -151,6 +157,11 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
     """
     mol = mf.mol if mol is None else mol
     require_closed_shell_or_unrestricted(mf, 'solve_bse', mol=mol)
+    if np.asarray(mf.mo_coeff).ndim == 3:
+        return _solve_bse_unrestricted(mf, mol, nocc, numerics, solver,
+                                       integrals, qp, spin, self_consistency,
+                                       screen_at, route_kwargs)
+    spin = 'singlet' if spin is None else spin
     nocc = mol.nelectron // 2 if nocc is None else nocc
     solver = str(solver).lower()
     integrals = str(integrals).lower()
@@ -160,13 +171,6 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
         raise ValueError(f"integrals={integrals!r}; choose one of {list(INTEGRALS)}.")
     if spin not in KAPPA:
         raise ValueError(f"spin={spin!r}; choose one of {sorted(KAPPA)}.")
-    if np.asarray(mf.mo_coeff).ndim == 3:
-        raise NotImplementedError(
-            'every BSE route here is restricted-spin: the kernels are spin '
-            'adapted through kappa and the quasiparticle diagonals come from '
-            'the restricted GW routes. An open-shell reference needs the '
-            'unrestricted Casida path (LinearResponseSolver with '
-            "spin_mode='unrestricted'), which has no Davidson action.")
     if solver == 'auto':
         # Resolved here and nowhere else, so every check below -- and every
         # route, keyword and info key -- sees a real solver.
@@ -209,6 +213,32 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
     if spin != 'singlet':
         info['oscillator_strength'] = info['transition_dipole'] = None
     return omega, X, Y, info
+
+
+def _solve_bse_unrestricted(mf, mol, nocc, numerics, solver, integrals, qp,
+                            spin, self_consistency, screen_at, route_kwargs):
+    """`solve_bse` on an unrestricted mean field (`BSE.unrestricted`)."""
+    from src.SingleReference.BSE.unrestricted import unrestricted_bse
+    spin = 'conserving' if spin is None else spin
+    if nocc is not None:
+        raise ValueError('nocc on an unrestricted reference: the occupations '
+                         'of both spins are read from the mean field')
+    if str(self_consistency).lower() not in ('g0w0', 'none') or screen_at != 'mean-field':
+        raise NotImplementedError(
+            'an unrestricted BSE screens at the mean field with G0W0 (or an '
+            'explicit qp array); evGW and screen_at are restricted-only')
+    allowed = {'tda', 'factors', 'gw_kwargs', 'progress'}
+    unknown = sorted(set(route_kwargs) - allowed)
+    if unknown:
+        raise TypeError(f'unexpected keyword(s) for an unrestricted BSE: {unknown}')
+    solver = str(solver).lower()
+    if solver == 'auto':
+        n = np.asarray(mf.mo_coeff).shape[-1]
+        na, nb = (int(np.count_nonzero(o > 0.5)) for o in np.asarray(mf.mo_occ))
+        solver = solver_choice(na * (n - na) + nb * (n - nb))
+    return unrestricted_bse(mf, mol, numerics=numerics, solver=solver,
+                            integrals=str(integrals).lower(), qp=qp, spin=spin,
+                            **route_kwargs)
 
 
 def _check_route_kwargs(solver, integrals, route_kwargs):
@@ -324,6 +354,7 @@ def _solve_bse_dense(mf, mol, nocc, integrals, nroots, numerics, qp='G0W0',
     amb = None
     if probe and not tda:
         amb = float(np.linalg.eigvalsh(A - B).min())
+        record_min_eig_amb(amb)
         if amb <= 0:
             raise unstable_reference(amb, 'before the solve')
 

@@ -15,7 +15,7 @@ Gates, on water (C1 geometry):
     flags it; three simulated ranks give the one-rank selection bit for bit
     and its projection and fit to rounding, the same bits on every rank;
   * the Numerics fields refuse what no route realizes; a named grid with no
-    test set is the AO-product fit on `pivot_count` points (600 on water at
+    test set is the AO-product fit on `pivot_count` points (1200 on water at
     G1), in its identity too, and the Duchemin-Blase fit, named, keeps the
     identity it had before the fields existed (as does the ISDF-K mean
     field's grid named alone, which keeps its fit);
@@ -303,15 +303,18 @@ DUCHEMIN_BLASE_G3_IDENTITY = ('2e21e170ecbf1fc5962f080d6eb3c804'
 def old_identity(numerics):
     """The identity written before test_set and pivot_points existed."""
     values = numerics.values()
-    for name in ('test_set', 'pivot_points', 'runtime_radii', 'subspace'):
+    for name in ('test_set', 'pivot_points', 'pivot_points_per_atom',
+                 'pivot_threshold', 'runtime_radii', 'subspace'):
         values['isdf'].pop(name)
-    for name in ('loop_force_fraction', 'loop_multi_start', 'loop_start_spread'):
+    for name in ('loop_force_fraction', 'loop_multi_start', 'loop_start_spread',
+                 'loop_density', 'loop_qp_branch'):
         values['solvent'].pop(name)                # left out at their default
-    for name in ('test_set', 'pivot_points'):      # left out at their default
+    for name in ('test_set', 'pivot_points', 'pivot_points_per_atom'):  # at their default
         values['scf'].pop(name)
     for name in ('offdiagonal', 'offdiagonal_eta', 'switch', 'beyond_reach',
                  'curve_core', 'sop_refit_z_min', 'f_ov', 'static_update',
-                 'matrix_levels', 'matrix_valence'):
+                 'matrix_levels', 'matrix_valence', 'offdiagonal_at',
+                 'ks_block'):
         values['qp'].pop(name)                     # left out at their default
     for section, name, held in NUMERICS_RETIRED:   # written then, at the value held
         values[section][name] = held
@@ -346,10 +349,10 @@ def test_the_pivot_count_rule():
     """max(ISDF_PIVOT_FRACTION x parent, ISDF_PIVOT_POINTS_PER_ATOM x atoms),
     at most the parent: the counts the validated emitters get at the G3
     parent (888 points per atom)."""
-    assert apf.pivot_count(62, 55056) == 12400        # CBP
-    assert apf.pivot_count(60, 53280) == 12000        # PXZ-TRZ
-    assert apf.pivot_count(21, 18648) == 4200         # DMABN
-    assert apf.pivot_count(3, 2664) == 600            # water
+    assert apf.pivot_count(62, 55056) == 24800        # CBP
+    assert apf.pivot_count(60, 53280) == 24000        # PXZ-TRZ
+    assert apf.pivot_count(21, 18648) == 8400         # DMABN
+    assert apf.pivot_count(3, 2664) == 1200           # water
     assert apf.pivot_count(1, 150) == 150             # never above the parent
     assert apf.pivot_count(2, 20000) == 3200          # the fraction decides
 
@@ -360,7 +363,7 @@ def test_a_named_level_pivots_the_ao_product_fit(water):
     n_parent = len(apf.parent_layout(mol, radii, origins)[1])
     fz = FrozenFactorization(mol, Numerics(isdf={'level': 'G1'}))
     assert fz.test_set == 'ao_products' and fz.layout is None
-    assert fz.M == apf.pivot_count(mol.natm, n_parent) == 600
+    assert fz.M == apf.pivot_count(mol.natm, n_parent) == 1200
     old = FrozenFactorization(mol, Numerics(isdf={'level': 'G1',
                                                   'test_set': 'duchemin_blase'}))
     assert old.layout is not None and 2 * old.M == n_parent   # the grid as is

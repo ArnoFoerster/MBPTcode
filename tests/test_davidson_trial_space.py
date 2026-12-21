@@ -75,6 +75,12 @@ BENZENE_ROOTS, BENZENE_TOL, BENZENE_TILE = 12, 1e-9, 64
 #: budget holds serially (the whole solve needs 450).
 BENZENE_CAP, BENZENE_BUDGET = 150, 600
 BENZENE_SIZES = [1, 2, 3, 5]
+#: cycles the budgeted benzene solve may differ by between rank counts: the
+#: re-associated reductions converge the last roots a cycle or two earlier or
+#: later on another count (since 76176331's fit, 34 to 37 at 1 BLAS thread)
+BENZENE_CYCLE_SPREAD = 3
+#: MB, pyscf's own default MAX_MEMORY (pyscf.__config__)
+PYSCF_DEFAULT_MAX_MEMORY_MB = 4000
 #: The model's 1200 pairs in 12 tiles: at 16 ranks four own none.
 MODEL_TILE = 100
 BOUND_SIZES = [2, 3, 8, 16]
@@ -84,7 +90,7 @@ MODEL_BUDGET = 200
 CENSUS_BATCH = 7
 #: Bytes of Python objects a traced allocation carries beyond its arrays.
 TRACE_SLACK = 64 << 10
-#: MB a node is taken to hold in the simulated SLURM allocation, over two
+#: MiB (SLURM's unit) a node is taken to hold in the simulated SLURM allocation, over two
 #: tasks: small enough that the model's budget binds.
 SLURM_NODE_MB, SLURM_TASKS = 40, 2
 
@@ -292,9 +298,16 @@ def test_the_bound_is_never_below_pyscfs_own(n_pair):
     assert bound(NROOTS, n_pair, 1, 1.0, 1e12) >= own[1]
 
 
-def test_the_dimer_pair_space_is_no_longer_collapsed_every_few_cycles():
+def test_the_dimer_pair_space_is_no_longer_collapsed_every_few_cycles(
+        monkeypatch):
     """At the pair space where pyscf's own bound is a handful of cycles, the
-    fallback is DAVIDSON_SPACE_GB's worth of trial pairs."""
+    fallback is DAVIDSON_SPACE_GB's worth of trial pairs.
+
+    pyscf's MAX_MEMORY is held at its own default, PYSCF_DEFAULT_MAX_MEMORY_MB:
+    the environment may raise it (PYSCF_MAX_MEMORY; the workstation's run
+    wrapper sets 1000 MB per booked GB), and at 8000 MB pyscf's bound here is
+    227 pairs, no longer a handful of cycles."""
+    monkeypatch.setattr(davidson.param, 'MAX_MEMORY', PYSCF_DEFAULT_MAX_MEMORY_MB)
     own = davidson_shared.real_eig_space(davidson.param.MAX_MEMORY, NROOTS,
                                    DIMER_PAIRS)
     assert own[1] < 10 * NROOTS
@@ -398,12 +411,15 @@ def test_every_rank_holds_rank_zeros_bound(model, monkeypatch, size):
 def test_a_collapsing_solve_is_held_whole_at_every_rank_count(benzene_runs):
     """Benzene collapses under the forced cap; under the budget it is held
     whole at every rank count: no collapse, its subspace within the bound,
-    the same cycles at every count and the same trial vectors on every rank
-    of one count. The trial vectors are not the same across counts: the
-    re-associated reductions move |r| by ~2% where the converged roots sit at
-    9e-10 against BENZENE_TOL, and at 5 ranks the last cycle but one lifts
-    four of them back over it and corrects them again (8 more vectors, the
-    same cycles and roots)."""
+    the same cycles and trial vectors on every rank of one count. Across
+    counts the re-associated reductions move |r| by ~2% where the converged
+    roots sit at 9e-10 against BENZENE_TOL, so the last roots converge a
+    cycle or two earlier or later: the counts' cycles stay within
+    BENZENE_CYCLE_SPREAD of each other (the same cycles at every count held
+    by rounding on the fit before 76176331, whose shell-pair screening keeps
+    other ISDF columns for benzene: 35 and 36 at 2 BLAS threads, 34, 36 and 37
+    at one). The roots agreeing across counts is the guard
+    (`test_the_whole_solve_sits_on_the_capped_roots`)."""
     om_c, t_c, _ = benzene_runs['capped']
     assert t_c['davidson_max_space'] == BENZENE_CAP
     assert t_c['davidson_collapses'] > 0
@@ -415,11 +431,12 @@ def test_a_collapsing_solve_is_held_whole_at_every_rank_count(benzene_runs):
             assert t['davidson_collapses'] == 0
             assert t['davidson_subspace_max'] <= t['davidson_max_space']
             assert t['davidson_max_space'] >= BENZENE_BUDGET
-            cycles.add(t['davidson_iterations'])
         assert len({t['davidson_max_space'] for _, t, _ in out}) == 1
         assert len({t['davidson_vectors_applied'] for _, t, _ in out}) == 1
-    assert len(cycles) == 1
-    assert cycles.pop() < t_c['davidson_iterations']
+        assert len({t['davidson_iterations'] for _, t, _ in out}) == 1, size
+        cycles.add(out[0][1]['davidson_iterations'])
+    assert max(cycles) - min(cycles) <= BENZENE_CYCLE_SPREAD, sorted(cycles)
+    assert max(cycles) < t_c['davidson_iterations']
     assert benzene_runs['budgeted'][1][0][1]['davidson_max_space'] == \
         BENZENE_BUDGET
 
@@ -513,7 +530,7 @@ def test_the_allocation_sizes_the_space_inside_slurm(model, monkeypatch):
         max_memory=12345)) is None
     slurm_job(monkeypatch)
     share = allocation_max_memory_mb()
-    assert share == int(SLURM_NODE_MB / SLURM_TASKS * 0.6)
+    assert share == int(SLURM_NODE_MB * 2 ** 20 / 1e6 / SLURM_TASKS * 0.6)
     inside = {}
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')

@@ -4,7 +4,12 @@ transition-density exchange at eps_inf (`src/environments/split_equilibrium.py`)
 WHAT EACH GATE IS FOR:
 
 - eps_static = eps_inf: split, full and non-equilibrium are one object, bit
-  for bit in the energy and the force;
+  for bit in the energy and the force, all three on ONE mean field: a
+  separately converged SCF, differing only in its last bits, can change the
+  number of poles the pole-model fit keeps for an orbital, which moves the S1
+  force by ~1.4e-6 Ha/Bohr (water/cc-pVDZ), so the gate is not tightened back
+  onto separate SCFs; at one thread, since a threaded library repeats no sum
+  bit for bit, which the pole fit amplifies the same way;
 - a triplet has no exchange term, so split and full agree (to the roundoff of
   carrying W_s through T = R_inf^-1 R_s into the optical gauge) in the energy
   AND the force -- the gate that T and both roots' adjoints are right;
@@ -23,6 +28,7 @@ import pytest
 from pyscf import gto
 
 from tests.pins import assert_same
+from src.Base.utils.parallel import threads
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import HARTREE_TO_MEV, KAPPA
 from src.environments.environment import equilibrium_environment
@@ -54,18 +60,32 @@ def water():
     return gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
 
 
-def test_equal_constants_collapse_every_mode_bitwise(water):
+@pytest.fixture
+def one_thread():
+    """The BLAS and OpenMP pools at one thread for one test: a library that
+    splits a sum over threads adds the pieces in arrival order, and the pole
+    fit turns a last-bit difference into a different pole count."""
+    if threads.threadpool_limits is None:
+        yield
+        return
+    with threads.threadpool_limits(limits=1):
+        yield
+
+
+def test_equal_constants_collapse_every_mode_bitwise(water, one_thread):
     env = SolventScreening(water, eps=1.7764, eps_static=1.7764)
+    # one mean field for every mode (module docstring)
+    mf = rhf_tight(water)
     out = {}
     for name, e in environments(env).items():
         chain = ExcitedStateChain(
-            water, rhf_tight, environment=e,
+            water, rhf_tight, environment=e, mf=mf,
             numerics=g1_numerics(water, Numerics(bse={'solver': 'dense'})))
         out[name] = (chain.excitation_gradient(water)[0],
                      chain.excitation(water))
     for name in ('full', 'split'):
-        # a few ulp on the recording BLAS (separate SCF solves per mode); the
-        # gradient and energy class bars on another
+        # a few ulp on the recording BLAS; the gradient and energy class bars
+        # on another
         assert_same(out[name][0], out['neq'][0], quantity='gradient',
                     label=name)
         assert_same(out[name][1], out['neq'][1], label=name)

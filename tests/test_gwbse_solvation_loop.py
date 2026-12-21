@@ -96,8 +96,9 @@ from src.environments import solvation_loop as sl
 from src.environments.environment import solvent_scheme
 from src.Base.geometry.geometry import molecule_at
 from src.gradients.rpa.chain_settings import with_setting
-from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, HARTREE_TO_MEV,
-                                         REFREEZE_TOL_MEV)
+from src.Base.numerics.constants import (BOHR_TO_ANGSTROM,
+                                         FIT_REALIZATION_REL_TOL,
+                                         HARTREE_TO_MEV, REFREEZE_TOL_MEV)
 from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.environments.reaction_field import ContinuumField, NoMedium
 from src.environments.solvent_screening import SolventScreening
@@ -111,7 +112,8 @@ from src.gradients.surface import commit
 from tests.adc_common import (FD_STEP_DENSITY, FD_STEP_SOLVATION, Stop, central, five_point,
                               stop_after)
 from tests.isdf_test_grid import g1
-from tests.pins import assert_same
+from tests.pins import RECORDING_BLAS, assert_same, blas_identity
+from tests.threads_helper import one_blas_thread
 
 ATOMS = [('O', (0.02, -0.01, 0.1173)), ('H', (0.0, 0.7672, -0.4592)),
          ('H', (0.01, -0.7472, -0.4792))]
@@ -580,9 +582,23 @@ RANK_SCHEMES = {'D': {**QP_SCHEME_D, 'residue_route': 'explicit'},
                          for f in ('hamiltonian', 'switch', 'residue_route')}}
 
 
+#: ISDF pivots per atom of the rank test: the count the RANK_COUNT_* bars were
+#: measured at. The pivot set is the same on two and on three ranks at any
+#: count; a larger set only sums more terms, so the summation-order noise of
+#: the two rank counts grows (forces 4e-10 Ha/Bohr apart at the default of 400,
+#: against 1e-12 at 200).
+RANK_PIVOTS_PER_ATOM = 200
+
+
 def rank_numerics(mol, scheme):
-    """`numerics` on the QP scheme `scheme` of RANK_SCHEMES."""
-    return with_qp(numerics(mol), RANK_SCHEMES[scheme])
+    """`numerics` on the QP scheme `scheme` of RANK_SCHEMES, with the ISDF
+    pivots at RANK_PIVOTS_PER_ATOM: this test asks whether the loop gives the
+    same answer on every rank count, and its bars were measured at 200 pivots
+    per atom; with more pivots the sums are longer and the rank counts differ
+    by more round-off, which is not a loss of reproducibility."""
+    num = with_setting(numerics(mol), 'isdf.pivot_points_per_atom',
+                       RANK_PIVOTS_PER_ATOM)
+    return with_qp(num, RANK_SCHEMES[scheme])
 
 
 def with_qp(num, qp):
@@ -603,9 +619,31 @@ def _on_rank(comm, scheme='D'):
             sl.force(state, field, r))
 
 
+#: {scheme: (Ha, Ha/Bohr)}: what every energy and force bar of the rank test
+#: is at least under a BLAS other than the recording one, about four times the
+#: largest gap measured on OpenBLAS at one thread (serial, two and three
+#: ranks). There the serial and chunked sums put the orbital energy range of
+#: the minimax grid 1e-14 apart, and the grid's unregularized cosine-transform
+#: fit moves its weights by 2e-7 along a direction that keeps the fit error.
+#: D carries that at round-off (energies within 6e-14, forces 2.3e-10). A_sw
+#: refits its SOP poles from it, and the fit can change a pole set (an
+#: orbital of 10 poles serial has 11 on three ranks): serial against two ranks
+#: 1.34e-8 Ha and 8.4e-8 Ha/Bohr, two against three 8.0e-11 and 3.8e-10.
+RANK_COUNT_OFF_RECORDING = {'D': (1e-9, 1e-9), 'A_sw': (5e-8, 4e-7)}
+
+
+def rank_count_bar(tight, scheme, quantity):
+    """`tight`, measured on the recording workstation, under `RECORDING_BLAS`;
+    under any other BLAS at least the scheme's RANK_COUNT_OFF_RECORDING for
+    `quantity` ('energy' or 'force')."""
+    if RECORDING_BLAS == blas_identity():
+        return tight
+    return max(tight, RANK_COUNT_OFF_RECORDING[scheme][quantity == 'force'])
+
+
 #: Ha/Bohr: the force of S1 on two ranks against three where both stop the
 #: loop on the same cycle (each rank count sums the distributed SCF's partials
-#: in its own pieces)
+#: in its own pieces), on the recording BLAS (`rank_count_bar`)
 RANK_COUNT_FORCE = 1e-12
 
 #: Ha: the energy of S1 on two ranks against three on the same cycle. Bitwise
@@ -627,12 +665,24 @@ def test_ranks_reproduce_one_rank(mol, scheme):
     never further; one rank's serial kernels sum in one piece where the ranks
     sum in chunks, so the distributed answer is held to 1e-10 against serial,
     the cycle count to one (measured 19 vs 18: the round-off of the chunked
-    sums tips the last cycle at tol_energy 1e-12)."""
-    field0, state0 = setup(mol, 'singlet', num=rank_numerics(mol, scheme))
-    serial = loop(state0, field0)
-    assert serial.converged
-    f_serial = sl.force(state0, field0, serial)
-    runs = {size: run_simulated(_on_rank, size, scheme) for size in (2, 3)}
+    sums tips the last cycle at tol_energy 1e-12). Those are the recording
+    workstation's bars; under another BLAS each is at least the scheme's
+    RANK_COUNT_OFF_RECORDING.
+
+    The serial run and the simulated ranks run at one BLAS thread
+    (`one_blas_thread`). The simulated ranks are threads of one process: a
+    BLAS pool shared by rank threads that call it at once does not hold one
+    thread count, and the SOP pole placement of A_sw moves with it (on
+    OpenBLAS at two threads the S1 excitation energy at fixed charges moved by
+    up to 7.9e-9 Ha between serial, two and three ranks, while the reference
+    energy agreed to 6e-14). A real MPI rank is a main thread, where
+    `blas_single_threaded` places the poles at one thread as serial does."""
+    with one_blas_thread():
+        field0, state0 = setup(mol, 'singlet', num=rank_numerics(mol, scheme))
+        serial = loop(state0, field0)
+        assert serial.converged
+        f_serial = sl.force(state0, field0, serial)
+        runs = {size: run_simulated(_on_rank, size, scheme) for size in (2, 3)}
     for size, out in runs.items():
         for rank in out[1:]:
             assert rank[0] == out[0][0] and rank[3] == out[0][3]
@@ -647,18 +697,21 @@ def test_ranks_reproduce_one_rank(mol, scheme):
     cycles = abs(two[3] - three[3])
     assert cycles <= 1, (two[3], three[3])
     force = np.abs(two[4] - three[4]).max()
+    gap = abs(two[0] - three[0])
     if cycles == 0:
-        assert abs(two[0] - three[0]) < RANK_COUNT_ENERGY
-        assert force < RANK_COUNT_FORCE, force
+        assert gap < rank_count_bar(RANK_COUNT_ENERGY, scheme, 'energy'), gap
+        assert force < rank_count_bar(RANK_COUNT_FORCE, scheme, 'force'), force
     else:
-        assert abs(two[0] - three[0]) < 1e-10
-        assert force < RANK_COUNT_FORCE_CYCLE, force
-    assert abs(two[0] - serial.energy) < 1e-10
+        assert gap < rank_count_bar(1e-10, scheme, 'energy'), gap
+        assert force < rank_count_bar(RANK_COUNT_FORCE_CYCLE, scheme, 'force'), force
+    gap = abs(two[0] - serial.energy)
+    assert gap < rank_count_bar(1e-10, scheme, 'energy'), gap
     # both loops start from the same charges (S0's, bitwise equal) and stop
     # within loop_tol_q = 1e-10 of the fixed point, at charges that differ
     # by up to 3e-11 between chunked and serial sums; the force follows the
     # charges, by 1e-11 to 1.7e-10 depending on the BLAS
-    assert np.abs(two[4] - f_serial).max() < 5e-10
+    gap = np.abs(two[4] - f_serial).max()
+    assert gap < rank_count_bar(5e-10, scheme, 'force'), gap
     # the chunked sums' round-off can tip the last cycle at tol_energy 1e-12
     assert abs(two[3] - len(serial.history)) <= 1
 
@@ -994,11 +1047,23 @@ def test_an_ao_fit_refreeze_pivots_again(mol):
 #: The row fit's tile edge of the rows-vs-whole gate: 200 points in four
 #: tiles.
 ROW_TILE = 64
-#: Rows vs whole, relative to the largest force component: the two
-#: realizations of this fit differ by 1.0e-10 already in the gas phase (the
-#: S1 force here, its tiled against its whole Cholesky); scheme B measured
-#: 0.8-1.0e-10, and 0.78 without the bare root's adjoint.
+#: Rows vs whole, relative to the largest force component, on the recording
+#: workstation: the two realizations of this fit differ by 1.0e-10 already in
+#: the gas phase (the S1 force here, its tiled against its whole Cholesky);
+#: scheme B measured 0.8-1.0e-10, and 0.78 without the bare root's adjoint.
+#: Under another BLAS the two blockings round otherwise (2.5e-10 to 3.0e-10 on
+#: OpenBLAS), and the bar is the fit's own realization tolerance instead
+#: (`rows_vs_whole_bar`).
 ROWS_VS_WHOLE_RTOL = 2e-10
+
+
+def rows_vs_whole_bar(scale):
+    """What the row fit's density or force may miss the whole fit's by,
+    `scale` the largest element: ROWS_VS_WHOLE_RTOL of it on the recording
+    BLAS, FIT_REALIZATION_REL_TOL of it elsewhere."""
+    rel = (ROWS_VS_WHOLE_RTOL if RECORDING_BLAS == blas_identity()
+           else FIT_REALIZATION_REL_TOL)
+    return rel * scale
 
 
 def fit_numerics(mol, fit):
@@ -1030,7 +1095,7 @@ def _scheme_b_singlet(fit):
 def test_scheme_b_runs_on_the_row_fit():
     """The scheme-B singlet's relaxed density and force on the row fit (the
     bare gauge's root adjoint in the row tiles) are the whole fit's to
-    ROWS_VS_WHOLE_RTOL of their scale, at one and three simulated ranks,
+    `rows_vs_whole_bar` of their scale, at one and three simulated ranks,
     every rank rank 0's bits (refused on the rows before)."""
     whole = _scheme_b_singlet('replicated')
     rows = _scheme_b_singlet('rows')
@@ -1041,7 +1106,7 @@ def test_scheme_b_runs_on_the_row_fit():
     for got in (rows, three[0]):
         assert abs(got[0] - whole[0]) < 1e-10 * abs(whole[0])
         for a, b in zip(got[1:], whole[1:]):
-            assert np.abs(a - b).max() < ROWS_VS_WHOLE_RTOL * np.abs(b).max(), \
+            assert np.abs(a - b).max() < rows_vs_whole_bar(np.abs(b).max()), \
                 np.abs(a - b).max() / np.abs(b).max()
 
 

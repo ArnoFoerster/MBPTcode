@@ -28,11 +28,11 @@ import os
 
 import numpy as np
 from pyscf import ao2mo, lib
-from scipy.linalg import eigh, expm
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import numerics_or_default
 from src.SingleReference.CC.ucc.cache import UCCSpec, equations
+from src.SingleReference.CC.ucc.rotation import rotate, semicanonicalize
 from src.SingleReference.CC.ucc.ucc import (IPUCC, RestrictedHamiltonian, SpinOrbitalHamiltonian, active_space,
                                             antisymmetrize)
 
@@ -99,13 +99,7 @@ class IPUCC3(IPUCC):
     def _hamiltonian(self):
         """Semicanonical orbitals of the determinant of U's first nocc orbitals; self.ham in them."""
         o = self.nocc
-        D = self.U[:, :o] @ self.U[:, :o].T
-        f = (self.h1 + 2 * np.einsum('pqrs,rs->pq', self.eri, D, optimize=True)
-             - np.einsum('prsq,rs->pq', self.eri, D, optimize=True))
-        fr = self.U.T @ f @ self.U
-        V = np.zeros_like(fr)
-        V[:o, :o], V[o:, o:] = eigh(fr[:o, :o])[1], eigh(fr[o:, o:])[1]
-        self.U = self.U @ V
+        self.U = semicanonicalize(self.U, self.h1, self.eri, o)[0]
         U = self.U
         eri = np.einsum('pqrs,pi,qj,rk,sl->ijkl', self.eri, U, U, U, U, optimize=True)
         cls = RestrictedHamiltonian if self.restricted else SpinOrbitalHamiltonian
@@ -208,11 +202,7 @@ class IPUCC3(IPUCC):
                      'raise ucc.max_cycle.', UCC3RotationNotConverged, into=self.numerical_flags)
                 break
             eo, ev = self._orbital_energies()
-            n, o = self.h1.shape[0], self.nocc
-            K = np.zeros((n, n))
-            K[o:, :o] = -r1 / (ev[:, None] - eo[None, :])
-            K[:o, o:] = -K[o:, :o].T
-            self.U = self.U @ expm(K)
+            self.U = rotate(self.U, r1, eo, ev)
             if checkpoint is not None:
                 self._save(checkpoint, t, it + 1, history)
         args = self.amp_args(self.all_blocks(t))

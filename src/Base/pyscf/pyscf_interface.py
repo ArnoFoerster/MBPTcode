@@ -286,6 +286,12 @@ def require_zero_temperature(mf, who):
         raise NotImplementedError(f'{who} is T = 0 only; mf is thermally smeared.')
 
 
+def noccs_of(mf):
+    """(nalpha, nbeta) of an unrestricted mean field, from its occupations."""
+    occ = np.asarray(mf.mo_occ)
+    return int(np.count_nonzero(occ[0] > 0.5)), int(np.count_nonzero(occ[1] > 0.5))
+
+
 def require_closed_shell_or_unrestricted(mf, who, mol=None):
     """Refuse a reference that a restricted code path would misread.
 
