@@ -232,7 +232,7 @@ src/properties/                optimize.py (walks, refreeze), vibronic.py,
                                spin_orbit.py,
                                spin_vibronic.py, adc2_spin_vibronic.py
                                (the ADC(2) derivative of a spin-orbit
-                               element), nonadiabatic.py,
+                               element, complete or by paths), nonadiabatic.py,
                                characters.py, band_shape.py,
                                duschinsky.py (bands with Duschinsky
                                rotation and frequency change from two

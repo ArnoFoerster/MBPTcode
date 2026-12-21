@@ -145,8 +145,10 @@ it per normal mode as well.
 The same derivative is available for ADC(2): `adc2_spin_vibronic` takes one
 ADC(2) spectrum, couples the states through analytic ADC(2) derivative
 couplings, and adds the rest of the derivative (the change of the element
-itself at fixed states: its amplitudes, the orbitals and the operator), so
-that the result is the element's derivative up to the paths left out. In a
+itself at fixed states: its amplitudes, the orbitals and the operator). With
+`direct='complete'` no path is left out: one linear solve per state gives the
+response of the whole ADC(2) eigenvector, and `dv_cart` is the element's own
+derivative, the one a finite difference of the element converges to. In a
 solvent the spectrum's reaction field is held fixed, as for GW-BSE.
 
 ```python
@@ -170,8 +172,10 @@ numerics = Numerics(adc={'conv_tol': 1e-10})
 spec = adc2_spectrum(MP2State(HFState(mol, make_scf), frozen=2,
                               auxbasis='cc-pvdz-ri', numerics=numerics), 3)
 S1, S2, T1, T2 = ('singlet', 0), ('singlet', 1), ('triplet', 0), ('triplet', 1)
-out = adc2_spin_vibronic(spec, S1, T1, (S2,), (T2,), numerics=numerics)
+out = adc2_spin_vibronic(spec, S1, T1, (S2,), (T2,), direct='complete',
+                         numerics=numerics)
 print('|<S1|H_SO|T1>| =', out['v0'], 'Hartree')
+print('complete derivative', abs(out['dv_cart']).max(), 'Hartree/Bohr')
 print('paths', {k: abs(v).max() for k, v in out['paths'].items()})
 ```
 

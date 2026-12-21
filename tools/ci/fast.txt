@@ -12,6 +12,7 @@ pytest test_adc2_spectrum.py
 pytest test_adc2_derivative_coupling.py
 pytest test_adc2_ground_coupling.py
 pytest test_ic_reverse_coupling.py
+pytest test_adc2_soc_complete.py
 pytest test_adc2_spin_vibronic.py
 pytest test_ee_ri_transition.py
 pytest test_adc3_restricted.py

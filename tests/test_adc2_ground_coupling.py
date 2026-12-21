@@ -337,6 +337,12 @@ def test_internal_conversion_through_the_rate_table():
     stretch /= np.linalg.norm(stretch)
     at = {'R0': NH3_R0, 'S1': NH3_R0 + 0.06 * umbrella + 0.02 * stretch,
           'T1': NH3_R0 + 0.05 * umbrella + 0.015 * stretch}
+    # one N-H longer than the others: under C3v T2 is one of a degenerate
+    # pair, whose spin-orbit element has no derivative of its own
+    bond = NH3_R0[1] - NH3_R0[0]
+    for where in ('S1', 'T1'):
+        at[where] = at[where].copy()
+        at[where][1] += 0.05 * bond / np.linalg.norm(bond)
     mins = {}
     for where, X in at.items():
         spec = spectrum_of(nh3(X), NH3_SET, frozen=1, n=3)

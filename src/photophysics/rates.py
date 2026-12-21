@@ -837,10 +837,11 @@ HT_MODEL = ('two-path truncated: the derivative of the element through the next 
             'state is near-degenerate (the Condon rate stands beside it)')
 
 #: The same where both minima hold the elements' complete derivatives
-#: (`spin_vibronic.complete_derivatives`): the amplitude response over the
-#: whole pair space, the orbitals' and the operator's terms.
+#: (`spin_vibronic.complete_derivatives`, `adc2_spin_vibronic` with
+#: direct='complete'): the amplitude response over the whole excitation
+#: space, the orbitals' and the operator's terms.
 HT_MODEL_COMPLETE = ('complete: the element\'s own nuclear derivative (the '
-                     'amplitude response over the whole pair space, the '
+                     'amplitude response over the whole excitation space, the '
                      'orbital and the operator terms, the operator\'s a '
                      'Richardson difference at the fixed density; the Condon '
                      'rate stands beside it)')

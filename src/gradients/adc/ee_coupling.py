@@ -81,7 +81,7 @@ def _require_pair(spectrum, m, n):
     return _unit(*spectrum.root(m)), _unit(*spectrum.root(n))
 
 
-def _lr_extra(pp, spectrum, C, nocc, nmo):
+def lr_extra(pp, spectrum, C, nocc, nmo):
     """Y_extra of the singles terms' optical reaction field, None without
     one (ee_gradient.lr_terms with the pair weight in place of t1)."""
     out = None
@@ -109,7 +109,7 @@ def _dense(spectrum, op, pp, flags):
     Gam[v, v] = np.einsum('ka,kbP->abP', pp.y, pp.Xvv.reshape(-1, nv, naux))
     ri = dcf.RIFactors(mol, mf, spectrum.auxbasis, spectrum.numerics)
     F, _, _ = dcf.correlation_force(mol, mf, ri, gamma, Gam, nf,
-                                    _lr_extra(pp, spectrum, C, nocc, nmo),
+                                    lr_extra(pp, spectrum, C, nocc, nmo),
                                     spectrum.numerics, flags)
     return F
 
@@ -124,7 +124,7 @@ def _tiled(spectrum, op, pp, flags):
     Bc = factors.core_factors(mol, mf, nf, spectrum.auxbasis) if nf else None
     auxmol = pyscf_df.addons.make_auxmol(mol, spectrum.auxbasis)
     F, _, _ = tcf.correlation_force(mol, mf, factors, auxmol, d, nf, Bc,
-                                    _lr_extra(pp, spectrum, C, nocc, nmo),
+                                    lr_extra(pp, spectrum, C, nocc, nmo),
                                     numerics=spectrum.numerics, flags=flags)
     return F
 

@@ -21,7 +21,8 @@ cc-pvdz-ri, the two 1s cores frozen, roots to 1e-12 Ha. Checks:
      1e-6), with the production X2C and RI-SOMF to 3e-3 (measured 6.7e-4,
      the X2C decoupling's noise in the element's own difference);
   4. `from_adc2_spectrum` fills soc_dv_cart (natm, 3, 3) and soc_dv_paths
-     {'triplet2', 'singlet2'} (their sum plus D), the rate layer accepts
+     {'triplet2', 'singlet2'}, the derivative the complete one (its states
+     part plus D; tests/test_adc2_soc_complete.py differentiates it), the rate layer accepts
      the Herzberg-Teller term, and derivatives=False leaves both None;
   5. on two simulated ranks the couplings and D are every rank's same bits
      and the serial tiled route's numbers to 1e-10, both on an SCF converged
@@ -64,7 +65,8 @@ from src.Base.pyscf.spin_orbit_mean_field import mean_field_adjoint, mean_field_
 from src.photophysics.minimum import from_adc2_spectrum
 from src.photophysics.rate_models import refused_channels
 from src.properties import spin_orbit as so
-from src.properties.adc2_spin_vibronic import (direct_term, operator_weight,
+from src.properties.adc2_spin_vibronic import (ADC2_COMPLETE_PARTS, direct_term,
+                                                operator_weight,
                                                 shared_operator_derivatives)
 from src.SingleReference.ADC.eeADC import ee_transition_density as etd
 from src.SingleReference.ADC.eeADC.ee_transition_adjoint import amplitude_adjoint
@@ -181,7 +183,8 @@ def test_minimum_carries_the_derivative(case):
     assert m.soc_dv_cart.shape == (spec.mol.natm, 3, 3)
     assert set(m.soc_dv_paths) == {'triplet2', 'singlet2'}
     D, _ = direct_term(spec, S1, T1, numerics=BREIT_PAULI)
-    assert np.abs(m.soc_dv_cart - sum(m.soc_dv_paths.values()) - D).max() < 1e-14
+    assert m.soc_dv_model == 'complete' and set(m.soc_dv_parts) == set(ADC2_COMPLETE_PARTS)
+    assert np.abs(m.soc_dv_cart - m.soc_dv_parts['states'] - D).max() < 1e-14
     assert 'soc_dv_cart' not in refused_channels(m)
     m0 = from_adc2_spectrum(spec, 'R0', 3, derivatives=False, numerics=BREIT_PAULI)
     assert m0.soc_dv_cart is None and m0.soc_dv_paths is None

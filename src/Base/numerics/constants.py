@@ -4124,6 +4124,10 @@ DF_FORCE_PAIR_TILE_ARRAYS = 16
 # tau, ts, the two roots' (Z, W), (ts + tau), the denominator, lambda, another tile's
 # tau and ts and the temporaries of the index products
 EE_TRANSITION_ADJOINT_TILE_ARRAYS = 14
+# ... and in one tile of ee_vector_adjoint.vector_adjoint: tau, ts, the two roots'
+# (Z, W), the denominator, six sides' free doubles (three operator components, two
+# roots) in pairs, another tile's (Z, W) of both roots and the temporaries
+EE_VECTOR_ADJOINT_TILE_ARRAYS = 30
 # (chunk, nao, block) arrays alive per unit of an AO shell block
 DF_FORCE_BLOCK_ARRAYS = 5
 

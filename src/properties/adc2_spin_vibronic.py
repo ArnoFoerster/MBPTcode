@@ -40,6 +40,15 @@ IN A CONTINUUM the spectrum's field is held fixed and its own derivative left
 out (gradients.adc.ee_coupling, the GW-BSE convention at a scheme-B
 minimum); D takes the same convention.
 
+THE COMPLETE DERIVATIVE (direct='complete', as `spin_vibronic
+.spin_vibronic_coupling` takes it). The sum over every state is the response
+of the two roots' eigenvectors over the whole space of the secular matrix,
+singles and doubles, one linear solve per root and component
+(gradients.adc.ee_element_response), in the gauge of D: 'dv_cart' is then
+that response plus D, the element's own derivative with no path left out, its
+parts (ADC2_COMPLETE_PARTS) kept apart, and the paths stay as the record's
+breakdown, not summed.
+
 THE PATHS. The usual truncation keeps the triplet and the singlet above the
 crossing's states (T2 and S2 at an S1-T1 crossing), the leading term near a
 T1-T2 degeneracy (`spin_vibronic`, TRUNCATION); the record's paths are those,
@@ -54,11 +63,18 @@ from src.Base.utils.parallel.mpi_grid import lockstep
 from src.SingleReference.ADC.eeADC.ee_transition_adjoint import amplitude_adjoint
 from src.gradients import df_correlation_force_tiled as tcf
 from src.gradients.adc.ee_coupling import derivative_coupling
+from src.gradients.adc.ee_element_response import element_response
 from src.gradients.adc.ee_spectrum import require_solving_comm
 from src.gradients.df_factors import DFFactors
 from src.properties.spin_orbit import (SOC_PREFACTOR, declared_operator, density_vector,
                                        richardson_operator_derivative, soc_operator)
 from src.properties.spin_vibronic import mode_derivatives, second_order_derivative
+
+
+#: The parts of the complete derivative, in the order they are summed: the
+#: eigenvectors of the two roots, D's amplitudes, orbitals and density, and
+#: D's operator term.
+ADC2_COMPLETE_PARTS = ('states', 'orbital', 'operator')
 
 
 def _label(key):
@@ -159,9 +175,15 @@ def adc2_spin_vibronic(spectrum, singlet, triplet, singlet_paths=(), triplet_pat
     a path state closer to its state than COUPLING_GAP_MIN is refused
     ('refuse') or its coupling is NaN and flagged ('undefined',
     `coupling_gap.gap_rule`), and so are the path and the total built on it;
-    'undefined' {label: True} names those paths. operator: D's operator
+    'undefined' {label: True} names those paths. direct='complete': 'dv_cart'
+    is the complete derivative (module docstring), with 'parts'
+    {ADC2_COMPLETE_PARTS: (natm, 3, 3)}, 'response' the solves' record and
+    'model' 'complete' ('paths + D' and 'paths' otherwise); a root of either
+    spin within COUPLING_GAP_MIN of its state follows below_gap. operator: D's operator
     part for this pair already built with other pairs'
     (`shared_operator_derivatives`), None to build it in D."""
+    if isinstance(direct, str) and direct != 'complete':
+        raise ValueError(f"direct={direct!r}: True, False or 'complete'")
     if spectrum.method != 'adc2':
         raise ValueError(f'spin-vibronic coupling of a {spectrum.method!r} spectrum: only '
                          'plain ADC(2) has spin-orbit couplings')
@@ -200,9 +222,20 @@ def adc2_spin_vibronic(spectrum, singlet, triplet, singlet_paths=(), triplet_pat
     dv = sum(paths.values(), np.zeros((spectrum.mol.natm, 3, 3)))
     if D is not None:
         dv = dv + D
+    extra = {'model': 'paths' if D is None else 'paths + D'}
+    if direct == 'complete':
+        act = slice(spectrum.frozen, None)
+        # the alpha block's weight, as in D
+        states, got = element_response(spectrum, singlet, triplet,
+                                       [2.0 * h_mo[e][act, act] for e in range(3)],
+                                       below_gap=below_gap)
+        flags += got['flags']
+        parts = {'states': states, 'orbital': info['response'], 'operator': info['operator']}
+        dv = sum(parts[k] for k in ADC2_COMPLETE_PARTS)
+        extra = {'model': 'complete', 'parts': parts, 'response': got['response']}
     v0 = v[singlet, triplet]
     out = {'v0': float(np.linalg.norm(v0)), 'v0_vector': v0, 'dv_cart': dv,
-           'paths': paths, 'direct': D,
+           'paths': paths, 'direct': D, **extra,
            'couplings': {_label(k): x for k, x in {**d_s, **d_t}.items()},
            'soc': {_label(k): x for k, x in {**v_s, **v_t}.items()},
            'flags': flags,

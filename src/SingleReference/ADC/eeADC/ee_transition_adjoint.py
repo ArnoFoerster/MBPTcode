@@ -51,23 +51,23 @@ from src.SingleReference.ADC.eeADC.ee_ri_tiles import (Pass, tile_amplitudes, ti
 from src.SingleReference.common.df_amplitudes import doubles_denominator
 
 
-def _x1(M, A):
+def on_slot1(M, A):
     return np.einsum('kj,jcld->kcld', M, A, optimize=True)
 
 
-def _x2(M, A):
+def on_slot2(M, A):
     return np.einsum('ab,kbjc->kajc', M, A, optimize=True)
 
 
-def _x3(M, A):
+def on_slot3(M, A):
     return np.einsum('ij,kbja->kbia', M, A, optimize=True)
 
 
-def _x4(M, A):
+def on_slot4(M, A):
     return np.einsum('ab,kcjb->kcja', M, A, optimize=True)
 
 
-def _outer(rho, x, k0, k1):
+def outer_rows(rho, x, k0, k1):
     return rho[k0:k1, :, None, None] * x[None, None]
 
 
@@ -115,30 +115,30 @@ def _local(w, job, pair, k0, k1, tau, ts, dbl, a, tsig):
         Lt[...] += p * X
     for n in pair:
         root = job.roots[n]
-        T(root.s, _outer(w.rho[n] + tsig[n], root.x, k0, k1)
-          + _outer(w.sigma[n], a[('r', n)], k0, k1))
+        T(root.s, outer_rows(w.rho[n] + tsig[n], root.x, k0, k1)
+          + outer_rows(w.sigma[n], a[('r', n)], k0, k1))
     for Gs, q in w.tsd:
-        T(slr, 2.0 * _outer(Gs, q, k0, k1))
+        T(slr, 2.0 * outer_rows(Gs, q, k0, k1))
     for m in pair:
         Z, W = dbl[m]
         sm = job.roots[m].s
-        Ls += _x2(w.theta_vv[m], W) + _x3(w.theta_oo[m], W)
-        Lt += 2.0 * _x2(w.theta_vv[m], Z) + 2.0 * sm * _x3(w.theta_oo[m], Z)
+        Ls += on_slot2(w.theta_vv[m], W) + on_slot3(w.theta_oo[m], W)
+        Lt += 2.0 * on_slot2(w.theta_vv[m], Z) + 2.0 * sm * on_slot3(w.theta_oo[m], Z)
     # p0_oo, p0_vv
-    Ls += -0.5 * _x3(w.Poo_s, ts) + 0.5 * _x2(w.Pvv_s, ts)
-    Lt += -_x3(w.Poo_s, tau) + _x2(w.Pvv_s, tau)
+    Ls += -0.5 * on_slot3(w.Poo_s, ts) + 0.5 * on_slot2(w.Pvv_s, ts)
+    Lt += -on_slot3(w.Poo_s, tau) + on_slot2(w.Pvv_s, tau)
     Goo, Gvv, p1oo, p1vv = w.Goo, w.Gvv, w.p1oo, w.p1vv
     # oo_tt_v
-    Ls += _x3(Goo, _x2(p1vv, ts)) + _x2(p1vv.T, _x3(Goo.T, ts))
-    Lt += (slr * (_x3(Goo, _x2(p1vv, tau)) + _x2(p1vv.T, _x3(Goo.T, tau)))
-           + _x3(Goo, _x4(p1vv, tau)) + _x4(p1vv.T, _x3(Goo.T, tau)))
+    Ls += on_slot3(Goo, on_slot2(p1vv, ts)) + on_slot2(p1vv.T, on_slot3(Goo.T, ts))
+    Lt += (slr * (on_slot3(Goo, on_slot2(p1vv, tau)) + on_slot2(p1vv.T, on_slot3(Goo.T, tau)))
+           + on_slot3(Goo, on_slot4(p1vv, tau)) + on_slot4(p1vv.T, on_slot3(Goo.T, tau)))
     # vv_tt_v
-    Ls += -0.5 * (_x4(p1vv.T, _x2(Gvv, ts)) + _x2(Gvv.T, _x4(p1vv, ts)))
-    Lt += -slr * (_x4(p1vv.T, _x2(Gvv, tau)) + _x2(Gvv.T, _x4(p1vv, tau)))
+    Ls += -0.5 * (on_slot4(p1vv.T, on_slot2(Gvv, ts)) + on_slot2(Gvv.T, on_slot4(p1vv, ts)))
+    Lt += -slr * (on_slot4(p1vv.T, on_slot2(Gvv, tau)) + on_slot2(Gvv.T, on_slot4(p1vv, tau)))
     # vv_tt_o
-    Ls += _x4(Gvv, _x3(p1oo, ts)) + _x3(p1oo.T, _x4(Gvv.T, ts))
-    Lt += (_x4(Gvv, _x3(p1oo, tau)) + _x3(p1oo.T, _x4(Gvv.T, tau))
-           + slr * (_x2(Gvv, _x3(p1oo, tau)) + _x3(p1oo.T, _x2(Gvv.T, tau))))
+    Ls += on_slot4(Gvv, on_slot3(p1oo, ts)) + on_slot3(p1oo.T, on_slot4(Gvv.T, ts))
+    Lt += (on_slot4(Gvv, on_slot3(p1oo, tau)) + on_slot3(p1oo.T, on_slot4(Gvv.T, tau))
+           + slr * (on_slot2(Gvv, on_slot3(p1oo, tau)) + on_slot3(p1oo.T, on_slot2(Gvv.T, tau))))
     return Lt, Ls
 
 
@@ -242,8 +242,8 @@ def _tile(job, pair, ws, tsigs, gbar, dressed, a, tiles, k0, k1, rows, G1):
         tj, sj = (tau, ts) if (j0, j1) == (k0, k1) else _amplitudes(op, j0, j1)
         for Lt, Ls, w in lams:
             for X, Lx, wgt in ((sj, Ls, 1.0), (tj, Lt, 2.0 * slr)):
-                Lx += -0.5 * wgt * (_x1(w.Goo[k0:k1, j0:j1], _x3(w.p1oo.T, X))
-                                    + _x1(w.Goo.T[k0:k1, j0:j1], _x3(w.p1oo, X)))
+                Lx += -0.5 * wgt * (on_slot1(w.Goo[k0:k1, j0:j1], on_slot3(w.p1oo.T, X))
+                                    + on_slot1(w.Goo.T[k0:k1, j0:j1], on_slot3(w.p1oo, X)))
         del tj, sj
     D = doubles_denominator(f.eo, f.ev, f.eo[k0:k1])
     term = np.zeros((len(ws), no * nv, f.naux))

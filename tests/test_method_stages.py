@@ -62,9 +62,10 @@ Formaldehyde, 6-31G, DF-RHF on cc-pvdz-jkfit, ADC(2) on cc-pvdz-ri, the two
      the store without vert and rate, vert_derivatives=True computes them at
      R0 (soc_dv_cart, d_ground) and the rate table is the default's, bit for
      bit (`record_hash`): no rate reads R0's derivatives.
-  11. A held store whose s1 and t1 took the single step of the whole operator
-     (their minima's provenance without SOC_OPERATOR_KEY, their derivatives
-     off by 1e-3): the rate stage refuses them naming --redo-soc-derivatives;
+  11. A held store whose s1 took the single step of the whole operator (its
+     minimum's provenance without SOC_OPERATOR_KEY) and whose t1 holds the
+     two-path sums (no soc_dv_model), the derivatives of both off by 1e-3:
+     the rate stage refuses the s1 naming --redo-soc-derivatives;
      redo_soc_derivatives with --stages s1 t1 rate recomputes them at the
      held minima without a state model (no walk, no other evaluation), the
      spin-orbit derivative fields the fresh run's bit for bit, every other
@@ -414,7 +415,13 @@ def test_single_step_soc_is_redone(done, tmp_path):
     for stage in ('s1', 't1'):
         record = run.read(stage)
         m = dict(record['minimum'])
-        m['provenance'] = {k: v for k, v in m['provenance'].items() if k != SOC_OPERATOR_KEY}
+        if stage == 's1':
+            m['provenance'] = {k: v for k, v in m['provenance'].items()
+                               if k != SOC_OPERATOR_KEY}
+        else:
+            # a minimum of the two-path sums, which the rate stage reads
+            m.update(soc_dv_model=None, soc_dv_parts=None, soc_dv_up_parts=None)
+            assert ms.truncated_soc(dict(record, minimum=m))
         for f in ('soc_dv_cart', 'soc_dv_up_cart'):
             m[f] = (np.asarray(m[f]) * (1.0 + 1e-3)).tolist()
         run.write(stage, dict(record, minimum=m))
