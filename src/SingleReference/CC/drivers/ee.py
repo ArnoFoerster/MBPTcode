@@ -99,6 +99,11 @@ def excitation_energies(b, eps, no, spins, nstates, methods, relax=0, verbose=Fa
     reading). The dict also holds 'settings', every field of the cc3 section the run read, and 'numerical_flags',
     every named flag the run raised on any rank (an unconverged ground state, root or pairing keeps its last iterate
     and goes on; a shortfall in a stage that later ones start from, a CC2 root under CC3 say, is in that list too).
+    'ground' holds the correlation energy (Hartree) of every ground state the run solved, {'cc2': ..., 'ccsd': ...,
+    'cc3': ...} (mlcc3's coupled ground state is its own and is not among them), the levels beyond CC2 incremented
+    like the frequencies under frozen natural virtuals, E = E_CC2(full) + [E(FNO) - E_CC2(FNO)]: the value each solve
+    returned, or kept with its amplitudes in the checkpoint (a checkpoint without it gives the energy of the stored
+    amplitudes).
     triples_densities: every singlet state's triples
     correction also returns the virtual triples densities of its pass (SingletTriples.correction: the ground-state T3
     and the state's right and left triples, (nv', nv') each in the virtual basis of the correction, the frozen natural
@@ -140,24 +145,36 @@ def refuse_methods(methods):
 def shared_ground(spaces, level, ckpt=None, key=None):
     """Solve the ground state at `level` ('cc2', 'ccsd' with the noniterative T3 marked, or 'cc3') on the first spin's
     space (or read it from the checkpoint stage `key`) and hand it (amplitudes, T3 batches) to the others: the
-    closed-shell ground state does not depend on the spin of the excited states."""
+    closed-shell ground state does not depend on the spin of the excited states. Returns the correlation energy: the
+    solve's, kept in the checkpoint stage `key`_energy."""
     first, *rest = spaces.values()
     triples = level != 'cc2'
+    ckpt = ckpt or Checkpoint(None, None, None)
+    solved = {}
 
     def solve():
         if level == 'cc3':
             # quasi-Newton on the CCSD-form Jacobian (cc3.model): the same ground state in fewer triples passes
-            CC3(first).ground()
+            solved['energy'] = CC3(first).ground()
         elif level == 'ccsd':
-            CCSD(first).ground(triples=triples)
+            solved['energy'] = CCSD(first).ground(triples=triples)
         else:
-            CC2(first).ground(triples=triples)
+            solved['energy'] = CC2(first).ground(triples=triples)
         return first.t1, first.t2ab
-    t1, t2ab = (ckpt or Checkpoint(None, None, None)).stage(key, solve)
+    t1, t2ab = ckpt.stage(key, solve)
     first.set_amplitudes(t1, t2ab, triples, level)
     for d in rest:
         # one T1-dressed Hamiltonian for the spaces of one set of orbitals (the same bits)
         d.share_ground_state(first)
+
+    def energy():
+        if 'energy' in solved:
+            return solved['energy']
+        # the amplitudes came from a checkpoint without the energy: that of the stored amplitudes
+        if level == 'cc2':
+            return first.cc2_kernel().ground()[1] - first.e_ref
+        return first.energy()
+    return float(ckpt.stage(f'{key}_energy', energy))
 
 
 class _Run:
@@ -188,6 +205,8 @@ class _Run:
         self.lean = self.correction == 'cc2' and not (self.eom_ccsd or self.want_cc3 or self.want_mlcc3)
         self.tag = '_lean' if self.lean else ''
         self.density_basis = None
+        # ground-state correlation energies per level, and E_CC2(full) - E_CC2(FNO) (0 in the full space)
+        self.energies, self.shift = {}, 0.0
 
     # ---- steps ----------------------------------------------------------------------------------------------------
     def spaces(self):
@@ -212,7 +231,7 @@ class _Run:
         """The CC2 ground state and roots in the full space; the rows' omega."""
         ckpt, spins, full = self.ckpt, self.spins, self.full
         t = time.time()
-        shared_ground(full, 'cc2', ckpt, 'cc2_ground')
+        self.energies['cc2'] = shared_ground(full, 'cc2', ckpt, 'cc2_ground')
         # with frozen natural virtuals the full space needs its right roots only (omega and r1: no left solve)
         self.roots = {spin: ckpt.stage(f'cc2_roots{"" if self.fno else self.tag}_{spin}', lambda: CC2(full[spin]).roots(
             self.nstates, left=not self.fno, doubles=not self.lean)) for spin in spins}
@@ -244,7 +263,7 @@ class _Run:
         ht = core_hamiltonian(et, bt, no)
         self.space = (ht, bt, et)
         d = self.d = {spin: EESpace(ht, bt, et, no, spin, self.verbose, numerics=self.numerics) for spin in spins}
-        shared_ground(d, 'cc2', ckpt, 'fno_cc2_ground')
+        self.shift = self.energies['cc2'] - shared_ground(d, 'cc2', ckpt, 'fno_cc2_ground')
         # the left CC2 roots feed only the triples corrections (t_cc2, t_ccsd, CCSDR(3), and the T(CC2) triples density
         # of the singlet states that mlcc3 picks its triples space from): a spin without one of those keeps the
         # right roots (the same bits, r2 made again by CC2.doubles) and its stage is named apart
@@ -333,8 +352,9 @@ class _Run:
                                           self.density_basis)
 
     def record(self):
-        """The rows of every spin, the cc3 settings the run read (and the triples densities' basis when they were
+        """The rows of every spin, the ground-state correlation energies, the cc3 settings the run read (and the triples densities' basis when they were
         asked for)."""
+        self.rows['ground'] = self.energies
         self.rows['settings'] = asdict(self.cut)
         if self.triples_densities:
             self.rows['triples_density_basis'] = self.density_basis
@@ -343,7 +363,7 @@ class _Run:
     # ---- pieces of the steps --------------------------------------------------------------------------------------
     def _ground(self, level, key):
         t = time.time()
-        shared_ground(self.d, level, self.ckpt, key)
+        self.energies[level] = shared_ground(self.d, level, self.ckpt, key) + self.shift
         self.rows[self.spins[0]][0][f'time_{key}'] = time.time() - t
 
     def _corrected(self, key, states, stage, feedback=None):

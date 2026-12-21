@@ -1018,6 +1018,9 @@ class CCSDKernel:
         ham, vecs = dict(h=self.bare, d=der), self._vectors(r2, s, r1d)
         one, = self._rows(lambda k0, k1: [self._planned('1', ham, vecs, dict(i=slice(k0, k1))).T], [(nv,)])
 
+        # collective: made here by every rank, one that holds no occupied tile too
+        self._wint()
+
         def compute(k0, k1):
             rows = dict(fixed, i=slice(k0, k1))
             ab = self._planned('ab', ham, vecs, rows)
@@ -1054,6 +1057,9 @@ class CCSDKernel:
         gaa = 0.5 * l2[0] if trip else None
         gbar = {'1': g1, 'ab': gab, 'aa': gaa}
         keys = ['1', 'ab'] + (['aa'] if trip else [])
+
+        # collective: made here by every rank, one that holds no occupied tile too
+        self._wint()
 
         def compute(k0, k1):
             got = {}

@@ -16,11 +16,22 @@ layout (each rank holds the DF factors, the doubles and, for CC3, the Davidson s
 triples passes, CCSD and EOM-CCSD run on a CUDA device through CuPy, one device per rank (srun --gpus-per-task=1) or
 several ranks per device under CUDA MPS.
 
+With --record the run also writes, per method beyond CC2, the vertical-energy record of one point of a CC2 rate
+table (--point R0, S1 or T1; schema RECORD_SCHEMA, read by the rate layer's photophysics.vertical_layer): the
+geometry run (atomic numbers, Bohr, its sha256), the setting, the CC2 and the method's frequencies per state
+('S1', 'T1', ...) and E_0 = E_SCF + E_c per level, all in Hartree. E_0 of a method is that of the ground state its
+frequencies pair with (RECORD_GROUND: none beyond CC2 for t_cc2 and t_ccsd, CCSD for eom_ccsd, CCSD(T) for ccsdr3,
+CC3 for cc3); a level the run has not solved (CCSD(T): none here) is left out, and the rate layer refuses such a
+record. --record takes the methods of RECORD_GROUND (not mlcc3). Without --record the output is unchanged.
+
 Example (from any directory):
     python tools/ee_cc3/run_cc2_triples.py --xyz benzene.xyz --basis cc-pvdz --nroots 2 --method ccsdr3,cc3 \\
         --fno 1e-5 --out b.json
+    python tools/ee_cc3/run_cc2_triples.py --xyz S1.xyz --basis aug-cc-pvdz --nroots 3 --method t_cc2,cc3 \\
+        --out s1.json --record 's1.{method}.record.json' --point S1
 """
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -85,6 +96,46 @@ def ri_factors(mol, mf, ncore, auxbasis):
         raise RuntimeError(f'ri_factors: read {q0} of {b.shape[0]} auxiliary functions from '
                            f'{getattr(aux._cderi, "name", aux._cderi)}')
     return b
+
+
+RECORD_SCHEMA = 'mbptcode.vertical_energy_record/1'
+#: method -> (its frequency key in a row, the ground level its frequencies pair with; None: CC2's, no increment)
+RECORD_GROUND = {'t_cc2': ('corrected_omega', None), 't_ccsd': ('corrected_omega', None),
+                 'eom_ccsd': ('ccsd_omega', 'ccsd'), 'ccsdr3': ('ccsdr3_omega', 'ccsd(t)'),
+                 'cc3': ('cc3_omega', 'cc3')}
+#: decimals of a Bohr the geometry hash rounds to (VERTICAL_LAYER_HASH_DECIMALS of the rate layer)
+RECORD_HASH_DECIMALS = 8
+
+
+def geometry_sha256(atoms, coords_bohr):
+    """sha256 of the atomic numbers (int64) and the coordinates (Bohr, float64, rounded to RECORD_HASH_DECIMALS):
+    the same digest as photophysics.vertical_layer.geometry_sha256."""
+    z = np.asarray(atoms, dtype=np.int64)
+    x = np.round(np.asarray(coords_bohr, dtype=np.float64), RECORD_HASH_DECIMALS) + 0.0
+    return hashlib.sha256(z.tobytes() + x.tobytes()).hexdigest()
+
+
+def vertical_records(result, spins, methods, point, mol, setting):
+    """{method: record} of the vertical layer for every method beyond CC2 in `methods` (module docstring), from
+    excitation_energies' `result`; `setting` holds basis, auxbasis, ncore, charge, nroots, relax, fno, fno_size,
+    numerics, commit, e_scf and the run's host, ranks and time."""
+    letter = {'singlet': 'S', 'triplet': 'T'}
+    atoms, coords = [int(z) for z in mol.atom_charges()], mol.atom_coords()
+    e_scf, ground = setting['e_scf'], result['ground']
+    cc2 = {f'{letter[s]}{n + 1}': float(r['omega']) for s in spins for n, r in enumerate(result[s])}
+    out = {}
+    for method in sorted(set(methods) - {'cc2'}):
+        key, level = RECORD_GROUND[method]
+        e0 = {'cc2': e_scf + ground['cc2']}
+        if level is not None and level in ground:
+            e0['method'] = e_scf + ground[level]
+        out[method] = dict(
+            schema=RECORD_SCHEMA, method=method, point=point, atoms=atoms, coords_bohr=coords.tolist(),
+            geometry_sha256=geometry_sha256(atoms, coords), spins=list(spins), e0=e0, ground_level=level or 'cc2',
+            omega={'cc2': cc2, 'method': {f'{letter[s]}{n + 1}': float(r[key]) for s in spins
+                                          for n, r in enumerate(result[s])}},
+            numerical_flags=result['numerical_flags'], **setting)
+    return out
 
 
 def code_commit():
@@ -160,7 +211,24 @@ def main():
                          '(ground-state T3, right and left triples; for picking a triples space) to '
                          '<out>.triples_densities.npz; the frequencies are the same to the last bit')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--record', default=None,
+                    help='also write the vertical-energy record of each method beyond CC2 to this path (with '
+                         '{method} in it when more than one method is asked)')
+    ap.add_argument('--point', default=None, choices=('R0', 'S1', 'T1'),
+                    help='the CC2 rate-table point this geometry is (required with --record)')
     args = ap.parse_args()
+    if args.record is not None:
+        beyond = sorted(set(args.method) - {'cc2'})
+        if args.point is None:
+            ap.error('--record needs --point R0, S1 or T1')
+        if not beyond:
+            ap.error('--record needs a method beyond cc2')
+        if set(beyond) - set(RECORD_GROUND):
+            ap.error(f'--record takes {sorted(RECORD_GROUND)}, not {sorted(set(beyond) - set(RECORD_GROUND))}')
+        if len(beyond) > 1 and '{method}' not in args.record:
+            ap.error(f'--record must hold {{method}} for the methods {beyond}')
+    elif args.point is not None:
+        ap.error('--point belongs to --record')
 
     comm, rank, size = grid_comm() if args.mpi else (None, 0, 1)
     if args.ranks is not None and size != args.ranks:
@@ -243,6 +311,17 @@ def main():
             rec['triples_densities'] = write_triples_densities(args.out, dens, eps, no, mo_vir)
         with open(args.out, 'w') as fh:
             json.dump(rec, fh, indent=1)
+        if args.record is not None:
+            fno = (None if args.fno is None and args.fno_fraction is None
+                   else {'fno_threshold': args.fno, 'fno_fraction': args.fno_fraction})
+            setting = dict(basis=args.basis, auxbasis=str(auxbasis), ncore=ncore, charge=args.charge,
+                           nroots=args.nroots, relax=args.relax, fno=fno,
+                           fno_size=result[spins[0]][0].get('nv_fno'), numerics=rec['numerics'],
+                           commit=rec['commit'], host=rec['host'], ranks=rec['ranks'], e_scf=rec['e_scf'],
+                           time_total_s=rec['time_total_s'])
+            for method, record in vertical_records(result, spins, args.method, args.point, mol, setting).items():
+                with open(args.record.replace('{method}', method), 'w') as fh:
+                    json.dump(record, fh, indent=1)
 
 
 def _ints_identity(mol, basis, auxbasis, ncore):

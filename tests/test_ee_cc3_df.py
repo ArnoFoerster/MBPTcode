@@ -20,6 +20,9 @@ H2O/6-31G with the weigend fit.
    --ints file round-trips and refuses another setting.
 7. tools/ee_cc3/run_cc2_triples.ri_factors gives the same factors when PySCF keeps the AO factors in a file (its
    max_memory below their size) as in memory.
+8. The ground-state correlation energies the driver returns are its solves' (CC2, CCSD, CC3), FNO-incremented like
+   the frequencies, kept by the checkpoint (or evaluated from a checkpoint's amplitudes that has none); the
+   runner's vertical-energy records carry them with the frequencies per state, and its geometry hash is pinned.
 """
 import importlib.util
 import os
@@ -38,6 +41,7 @@ from tests.cc3_reference_triples import TriplesKernel
 from src.SingleReference.CC.dfbase.hamiltonian import differentiated, dressed
 from src.SingleReference.CC.cc3 import corrections as triples_correction
 from src.SingleReference.CC.cc2.model import CC2
+from src.SingleReference.CC.cc3.model import CC3
 from src.SingleReference.CC.ccsd.model import CCSD
 from src.SingleReference.CC.cc3.space import EESpace
 from src.SingleReference.CC.dfbase.space import EECC3NotConverged, core_hamiltonian
@@ -232,6 +236,9 @@ def test_fno_keeping_every_virtual_is_the_full_space(system):
         assert all(r['nv_fno'] == system['b'].shape[1] - system['no'] for r in fno[spin])
         for key in ('omega', 'corrected_omega', 'ccsdr3_omega', 'cc3_omega'):
             assert _close([r[key] for r in fno[spin]], [r[key] for r in full[spin]])
+    assert set(fno['ground']) == set(full['ground']) == {'cc2', 'ccsd', 'cc3'}
+    for level in full['ground']:
+        assert _close(fno['ground'][level], full['ground'][level]), level
 
 
 def test_singlet_same_spin_triples_from_mixed_spin(system):
@@ -311,6 +318,7 @@ def test_checkpoint_resumes_and_refuses_another_run(system, tmp_path, monkeypatc
     for spin in SPINS:
         for key in ('omega', 'corrected_omega', 'ccsd_omega', 'ccsdr3_omega'):
             assert [r[key] for r in again[spin]] == [r[key] for r in first[spin]]
+    assert again['ground'] == first['ground'] and set(first['ground']) == {'cc2', 'ccsd'}
     with pytest.raises(ValueError, match='another run'):
         excitation_energies(system['b'], system['eps'], system['no'], SPINS, 2, ('cc2',), checkpoint=str(tmp_path))
 
@@ -656,3 +664,59 @@ def test_df_term_whose_three_virtual_label_leaves_a_permutation_copy_unblocked_i
     label = ev._term_label(term[1], spec['out'], d.hd, v, {}, None, term[2])
     assert label is not None and label != first_virtual
     assert np.max(np.abs(ev.evaluate(spec, d.hd, v) - reference)) < 1e-12
+
+
+def test_ground_energies_are_the_solves(system):
+    """excitation_energies' 'ground' holds the correlation energy of each level it solved: CC2, CCSD and CC3
+    (multimodel) as a fresh driver's solve_ground returns them, to the gate (two solves agree to their convergence)."""
+    args = (system['b'], system['eps'], system['no'], SPINS, 1)
+    out = excitation_energies(*args, ('t_cc2', 'cc3'))
+    assert set(out['ground']) == {'cc2', 'ccsd', 'cc3'}
+    d = EESpace(system['h1'], system['b'], system['eps'], system['no'], 'singlet')
+    for level, model in (('cc2', CC2), ('ccsd', CCSD), ('cc3', CC3)):
+        assert abs(out['ground'][level] - model(d).ground()) < EE_CC3_ORACLE_GATE_TOL, level
+    assert set(excitation_energies(*args, ('t_cc2',))['ground']) == {'cc2'}
+
+
+def test_a_checkpoint_without_ground_energies_evaluates_its_amplitudes(system, tmp_path, monkeypatch):
+    """A checkpoint written before the energies were kept (no *_energy stage) resumes without solving: the energy is
+    that of the stored amplitudes, equal to the solve's."""
+    args = (system['b'], system['eps'], system['no'], SPINS, 1)
+    first = excitation_energies(*args, ('t_ccsd',), checkpoint=str(tmp_path))
+    for name in ('cc2_ground_energy.pkl', 'ccsd_ground_energy.pkl'):
+        os.remove(tmp_path / name)
+
+    def forbidden(*a, **k):
+        raise AssertionError('a finished stage was computed again')
+    monkeypatch.setattr(CC2, 'ground', forbidden)
+    monkeypatch.setattr(CCSD, 'ground', forbidden)
+    again = excitation_energies(*args, ('t_ccsd',), checkpoint=str(tmp_path))
+    for level in ('cc2', 'ccsd'):
+        assert abs(again['ground'][level] - first['ground'][level]) < 1e-12, level
+
+
+def test_runner_records_for_the_vertical_layer():
+    """The runner's vertical-energy records: one per method beyond CC2, frequencies per state label in Hartree,
+    E_0 = E_SCF + E_c of CC2 and of the method's ground level (left out where the run has none: CCSD(T) for
+    ccsdr3), the geometry and its hash; the hash of a fixed geometry is pinned (the rate layer pins the same)."""
+    run = _runner()
+    assert run.geometry_sha256([8, 1, 1], [[0, 0, 0.2], [0, 1.4, -0.9], [0, -1.4, -0.9]]) == (
+        'fec8f97e5ff2a5a791b1ab1149278c66b7e71dc3185dc3f5f8be6478b6976452')
+    mol = gto.M(atom=WATER, basis='sto-3g', verbose=0)
+    result = {'singlet': [dict(omega=0.30, corrected_omega=0.31, ccsdr3_omega=0.305, cc3_omega=0.303),
+                          dict(omega=0.40, corrected_omega=0.41, ccsdr3_omega=0.405, cc3_omega=0.403)],
+              'triplet': [dict(omega=0.25, corrected_omega=0.26, ccsdr3_omega=0.255, cc3_omega=0.253)],
+              'ground': {'cc2': -0.20, 'ccsd': -0.21, 'cc3': -0.215}, 'numerical_flags': []}
+    setting = dict(basis='sto-3g', auxbasis='weigend', ncore=1, charge=0, nroots=2, relax=0, fno=None,
+                   fno_size=None, numerics={}, commit='abc', host='h', ranks=1, e_scf=-75.0, time_total_s=1.0)
+    recs = run.vertical_records(result, SPINS, {'cc2', 't_cc2', 'ccsdr3', 'cc3'}, 'S1', mol, setting)
+    assert set(recs) == {'t_cc2', 'ccsdr3', 'cc3'}
+    t, r3, c3 = recs['t_cc2'], recs['ccsdr3'], recs['cc3']
+    assert t['schema'] == run.RECORD_SCHEMA and t['point'] == 'S1' and t['atoms'] == [8, 1, 1]
+    assert t['omega']['cc2'] == {'S1': 0.30, 'S2': 0.40, 'T1': 0.25}
+    assert t['omega']['method'] == {'S1': 0.31, 'S2': 0.41, 'T1': 0.26}
+    assert t['e0'] == {'cc2': -75.20} and t['ground_level'] == 'cc2'
+    assert r3['e0'] == {'cc2': -75.20} and r3['ground_level'] == 'ccsd(t)', 'no CCSD(T) here: left out'
+    assert c3['e0'] == {'cc2': -75.20, 'method': -75.215} and c3['omega']['method']['T1'] == 0.253
+    assert t['geometry_sha256'] == run.geometry_sha256(t['atoms'], t['coords_bohr'])
+    assert np.array_equal(np.asarray(t['coords_bohr']), mol.atom_coords())

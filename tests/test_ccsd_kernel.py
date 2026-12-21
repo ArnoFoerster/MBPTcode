@@ -194,8 +194,8 @@ def test_space_rows_route_to_the_kernel(system, spin):
 
 def test_ranks_give_the_same_bits(orbitals, monkeypatch):
     """One occupied row per tile and one virtual row per ladder tile (CC2_MIN_TILES above both counts): 1, 2 and 3
-    ranks deal the tiles differently and give the same bits for the ground residual and both sides, both spins, with
-    and without an output range."""
+    ranks, and one more than there are occupied orbitals, deal the tiles differently and give the same bits for the
+    ground residual and both sides, both spins, with and without an output range."""
     monkeypatch.setattr(ccsd_kernel, 'CC2_MIN_TILES', 64)
     space = (orbitals['no'] - 1, orbitals['nv'] - 3)
 
@@ -212,7 +212,8 @@ def test_ranks_give_the_same_bits(orbitals, monkeypatch):
                 for y1, y2 in (k.right(r1, r2, space=sp), k.left(l1, l2, space=sp)):
                     out += [y1] + y2
         return out
-    results = {size: run_simulated(rank, size) for size in (1, 2, 3)}
+    # the last: one rank more than occupied orbitals, a rank that holds no occupied tile
+    results = {size: run_simulated(rank, size) for size in (1, 2, 3, orbitals['no'] + 1)}
     serial = results[1][0]
     for per_rank in results.values():
         for got in per_rank:
