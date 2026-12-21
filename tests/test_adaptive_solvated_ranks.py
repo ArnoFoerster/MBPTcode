@@ -24,7 +24,6 @@ import pytest
 from pyscf import gto, lib
 
 from src.Base.numerics.numerics import Numerics
-from src.Base.numerics.constants import RANK_SPLIT_ENERGY_TOL
 from src.Base.declaration import QPStates
 from src.environments.solvent_screening import SolventScreening
 from src.Base.utils.parallel.mpi_grid import distributed
@@ -41,6 +40,13 @@ TARGETS = (('singlet', 0), ('triplet', 0))
 #: eV; a Pade continuation over re-associated sums. Measured 3e-15 eV; the
 #: double count it guards against is 0.13 eV.
 AC_SPLIT_TOL_EV = 1e-8
+#: Ha; S1 of this chain, serial against split over ranks. Its sum-over-poles
+#: chain carries the BLAS's round-off into S1: the thread count alone moves
+#: it by up to 7e-13 Ha on one machine, and a rank split moved it by 7.8e-12
+#: Ha on another, over the shared RANK_SPLIT_ENERGY_TOL. The bar is that
+#: measured move with headroom, six times; the double count it guards
+#: against is 0.13 eV.
+S1_SPLIT_TOL = 5e-11
 
 
 def selected(comm=None):
@@ -94,4 +100,4 @@ def test_sliced_continuation_screens_bare(serial, size):
         assert set(ac) == set(ac0) and d_ac < AC_SPLIT_TOL_EV, rank
         assert set(post) == set(post0) and d_post < AC_SPLIT_TOL_EV, rank
         assert part == part0, rank
-        assert abs(om - om0) < RANK_SPLIT_ENERGY_TOL, rank
+        assert abs(om - om0) < S1_SPLIT_TOL, rank
