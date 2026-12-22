@@ -7,8 +7,6 @@ import sys
 
 import pytest
 
-pytest.importorskip('mpi4py')
-
 PROBE = """
 import sys
 try:
