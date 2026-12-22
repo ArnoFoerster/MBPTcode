@@ -266,11 +266,17 @@ pytest test_space_time_oneshot.py   # water, every grid point: 160 s on 2 thread
 pytest test_space_time_oneshot_restart.py   # benzene and water points files, restarts: 120 s on 2 threads
 pytest test_space_time_oneshot_alkane.py   # octane, minutes
 pytest test_drpa_hessian.py  # finite-difference gate of the dense dRPA Hessian, HF and Kohn-Sham, exact and fitted (minutes)
+pytest test_df_drpa_hessian.py  # the density-fitted dRPA Hessian: fitted skeleton pieces against four-index ones, the target tangent, the Hessian against differences of the force and against the dense route (minutes)
+pytest test_df_bse_hessian.py  # the density-fitted BSE@G0W0 Hessian: adjoints against the force's, target tangent, Hessian against differences of the force over the diagonal, switched-pair and off-diagonal-window schemes, matrix-free solve, dRPA ground state (minutes)
+pytest test_isdf_hessian.py  # the analytic Hessian on ISDF factors: dRPA, BSE@G0W0 and their sum against differences of the force, density-fitted and ISDF-K mean fields, both test sets and both fits (minutes)
 pytest test_bse_hessian.py  # the dense BSE@G0W0 Hessian: tangent vs MO-space difference, Hessian vs finite differences of the force, identities, refusals; Hartree-Fock, fitted and Kohn-Sham references; diagonal, A_sw and full quasiparticle modes with the Kohn-Sham pair rule and its pole gate (~4 min)
-pytest test_xc_grid_jets.py  # moving-grid XC derivatives against finite differences (minutes)
+pytest test_xc_grid_derivatives.py  # moving-grid XC derivatives against finite differences (minutes)
 pytest test_stage_walls_loop.py   # water S1 loop in toluene, twice (clocked and not): minutes
 pytest test_refreeze_curve_resume.py  # formaldehyde production walk through three refreeze passes, twice (minutes)
 pytest test_refreeze_partner_left.py  # formaldehyde chain rebuilt twice with a lost partner (about 20 s)
 pytest test_qb_offdiagonal_formaldehyde.py
 pytest test_qb_ks_block_chain.py
 pytest test_qp_ks_block_near_pole.py  # C3H2 aug-cc-pVDZ chain, about 40 s at 2 threads
+pytest test_space_time_hessian.py
+pytest test_analytic_hessian_route.py  # --hessian analytic and the stages hess_s1, hess_t1 on formaldehyde against differences of each surface's force (minutes)
+pytest test_low_modes.py  # soft modes and hybrid Hessian from Hessian products, a spring model and water's dRPA ground state

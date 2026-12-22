@@ -36,6 +36,64 @@ the other spin's, and each space drops its RI-CCSD kernel when its roots are don
 numbers to rounding. The contractions of these codes go through one entry point (`Base/utils/contract.py`), and
 `Base/utils/device_profile.py` reads the time of each when a profile is on.
 
+### The ladder from CC2 to CC3
+
+Each named method corrects the CC2 root of the same state, and the cheaper
+ones approximate CC3 (`METHODS` in `drivers/ee.py`):
+
+| `methods=` name | what it computes | cost class |
+|---|---|---|
+| `'cc2'` | RI-CC2, the doubles folded onto the singles | N^5 |
+| `'t_cc2'`, `'t_ccsd'` | the triples correction T3 on the CC2 state, at CC2 + T3[CC2] or CCSD + T3[CCSD] ground-state amplitudes (at most one of the two); `relax=` takes Jacobi steps of the CC2 doubles first, a further approximation | N^7 once |
+| `'eom_ccsd'` | EOM-CCSD from the CC2 state at the CCSD ground state | N^6 |
+| `'ccsdr3'` | EOM-CCSD plus the triples correction on its right and left vectors at CCSD + T3[CCSD], with the first-order feedback of T3 into the ground state | N^7 |
+| `'cc3'` | the full CC3 root, started from the best value at hand | N^7 per iteration |
+| `'mlcc3'` | multilevel CC3: CC3 triples in a small space, CCSD doubles in a larger one, CC2 doubles outside, set by the cuts `mlcc3_cut_ccsd` and `mlcc3_cut_t3` of the `cc3` section (both `None` is CC3) | between |
+
+The triples corrections `t_cc2` and `t_ccsd` are the cheapest and the
+loosest: on small molecules the S1 - T1 gap is 0.05 to 0.1 eV from CC3.
+CCSDR(3) with the ground-state feedback sits about 0.01 eV below CC3 on
+H2O/6-31G and CH2O/cc-pVDZ.
+
+With `fno_threshold` or `fno_fraction` set in the `cc3` section (off by
+default, an approximation), everything beyond CC2 is taken in frozen natural
+virtuals of the ground state and of every state, as an increment on the
+full-space CC2:
+
+    w = w_CC2(full) + [w(FNO) - w_CC2(FNO)].
+
+The ground states are solved once and shared by the spins. Every finished
+stage can be kept in a `checkpoint` directory, so a run stopped by the wall
+clock resumes after its last finished stage. The returned dictionary holds
+`{spin: rows}`, `'ground'` (the correlation energy of every ground state
+solved), `'settings'` (every `cc3` field the run read) and
+`'numerical_flags'`; an unconverged ground state or root keeps its last
+iterate, warns and is flagged.
+
+The settings a user changes are the `Numerics(cc3=...)` fields:
+
+| field | default | meaning |
+|---|---|---|
+| `ground_conv_tol` | 1e-8 Ha | residual of the CC2, CCSD and CC3 ground states |
+| `ground_max_cycle`, `diis_space` | 300, 8 | Jacobi iterations and DIIS vectors of the ground states |
+| `root_residual_tol` | 1e-7 | residual norm of an EOM-CCSD or CC3 root |
+| `fno_threshold`, `fno_fraction` | `None` | frozen natural virtuals: keep occupations above the threshold, or that fraction of the virtuals |
+| `mlcc3_cut_ccsd`, `mlcc3_cut_t3` | 1e-3, 1e-2 | the cuts of the multilevel spaces |
+| `device` | `'cpu'` | `'gpu'` for the triples passes, CCSD and EOM-CCSD |
+
+A molecule from an xyz file, frozen-core (1s of Li-Ne) and in the MP2-fit
+auxiliary basis, reaches all of this from the command line. Write
+`water.xyz` (Angstrom), then:
+
+```bash
+python tools/ee_cc3/run_cc2_triples.py --xyz water.xyz --basis cc-pvdz \
+    --nroots 1 --method cc2,ccsdr3,cc3 --out water_cc3.json
+```
+
+`--spins` (default `singlet,triplet`), `--frozen-core none`, `--fno 1e-5`,
+`--device gpu`, `--mpi` (the triples batches over MPI ranks) and
+`--checkpoint DIR` are the other options; `--help` lists all.
+
 ## CCSDT and EOM-CCSDT
 
 CCSDT amplitudes and Lambda equations, restricted and spin-orbital, the CCSDT one-particle density and EOM-CCSDT

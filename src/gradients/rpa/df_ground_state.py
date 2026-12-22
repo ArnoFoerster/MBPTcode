@@ -12,6 +12,9 @@ mean field's span both chains have the same complete-grid limit.
 The gas phase on one rank, as every density-fitted chain: an environment that
 dresses the interaction, the continuum fold and a distributed factor are
 refused.
+
+The Hessian is the separable chain's (`RPAGroundStateChain.hessian`) with the
+target's half on three-index integrals (`DensityFittedChain`).
 """
 from src.SingleReference.LinearResponse.df_space_time import \
     df_rpa_correlation_energy

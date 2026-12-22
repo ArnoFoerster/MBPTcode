@@ -99,14 +99,18 @@ import numpy as np
 
 from src.Base.factorization.distributed_isdf_jk import (
     release_interaction_kernels)
+from src.Base.factorization.factor_storage import whole_shape
 from src.Base import progress
 from src.Base.curve_layout import refreeze_pass_number
 from src.Base.utils.timing import stage as timed_stage
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import CD_NFREQ, CONTINUATION_ROUTE, KAPPA
-from src.Base.numerics.constants import QP_MODE_A_RESUMED
+from src.Base.numerics.constants import (QP_MODE_A_RESUMED,
+                                         QP_SINGLE_LEVEL_BLOCK_TOL)
+from src.gradients.gwbse.qp_factors import is_density_fitted
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting
 from src.gradients.gwbse.diagnostics import chain_diagnostics
+from src.gradients.gwbse.excited_hessian import ExcitedStateHessian
 from src.Base.numerics.numerics import (numerics_identity, require_same_identity,
                                         stamp_of)
 from src.Base.declaration import Excitation, SurfacePhysics
@@ -221,6 +225,21 @@ def refuse_offdiagonal_choices(numerics):
 STAMPED_RECORDS = ('numerics', 'realization')
 
 
+class SingleQPLevelCoupled(ValueError):
+    """A single-quasiparticle force carrying another target's adjoints
+    (`ExcitedStateChain.quasiparticle_gradient`, riding) of an orbital the
+    BSE's one-body operator couples to another at that geometry
+    (`_coupled_level`): that level is an eigenvalue of the coupled block,
+    whose reverse pass takes no riding adjoints."""
+
+
+class CoupledLevelEquilibrium(ValueError):
+    """The equilibrium-solvent shift (`ExcitedStateChain.equilibrium_shift`,
+    its gradient) of a level the BSE's one-body operator couples to other
+    orbitals (`_coupled_level`): Eq. (18) is per orbital, and the level is an
+    eigenvalue of the coupled block."""
+
+
 class HandedOverPoint:
     """The `first_point` attribute of a surface: the `FirstPoint` it was
     handed, stamped on arrival with the hash of the conventions the surface
@@ -268,7 +287,8 @@ def held_part(chain, name, cls):
     return part
 
 
-class ExcitedStateChain(FactorChain, PotentialEnergySurface):
+class ExcitedStateChain(ExcitedStateHessian, FactorChain,
+                        PotentialEnergySurface):
     """Frozen conventions, and the energy and gradient that follow from them.
 
     The physics are the arguments: spin, root (`state`, zero-based), kernel
@@ -314,8 +334,8 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
     INGREDIENTS = frozenset({'conventions', 'diagnostics', 'energy',
-                             'excitation', 'excited_states', 'mean_field',
-                             'phase', 'physics', 'scf_flags', 'shared_forward',
+                             'excitation', 'excited_states', 'hessian',
+                             'mean_field', 'phase', 'physics', 'scf_flags', 'shared_forward',
                              'solver_used', 'spin', 'spin_view',
                              'state_specific_correction', 'to_record'})
 
@@ -1131,6 +1151,53 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
                 "eps_static, which the full object gives: use "
                 "equilibrium_environment(env, 'full')")
 
+    def _coupled_level(self, orb, mol, mf):
+        """(the forward, (members, eigenvalue, eigenvector)) of orbital
+        `orb`'s level at (mol, mf) where the one-body operator the BSE reads
+        there (the forward's diag(eps_qp) + the quasiparticle Hamiltonian's
+        elements: the switched pairs, the off-diagonal window, the groups)
+        couples `orb` to other orbitals so that the eigenvalue of their block
+        (`QPHamiltonian.level`) lies more than QP_SINGLE_LEVEL_BLOCK_TOL from
+        `orb`'s own root; else None, and the single solve stands, which
+        describes the BSE's level there to within that tolerance.
+
+        The forward's quasiparticle tape is let go where the single solve
+        follows, which sweeps its own; a coupled level keeps it for its
+        reverse pass."""
+        shared = self.shared_forward(mol, mf)
+        qp_h = getattr(shared, 'qp_h', None)
+        level = (None if qp_h is None
+                 else qp_h.level(orb, shared.eps_qp, self.nocc))
+        if level is not None and abs(
+                level[1] - float(shared.eps_qp[orb])) > QP_SINGLE_LEVEL_BLOCK_TOL:
+            return shared, level
+        shared.release()
+        return None
+
+    def _coupled_level_gradient(self, shared, level):
+        """(d lambda/dR, diagnostics) of a coupled level (`_coupled_level`):
+        d lambda = sum_p v_p^2 d eps^QP_p + sum_pq v_p v_q dh_pq on the
+        members, carried to the nuclei by the reverse pass every BSE root
+        takes (`ReversePass.fold_to_nuclei`), with no kernel, screening or
+        factor seed of its own."""
+        members, value, v = level
+        x_mo, d = shared.x_mo, shared.d
+        eqp_bar = np.zeros(len(shared.eps))
+        eqp_bar[members] = v * v
+        h_bar = shared.qp_h.level_adjoint(members, v)
+        if is_density_fitted(x_mo):
+            x_bar, d_bar = np.zeros(np.shape(x_mo.B)), None
+        else:
+            # whole zeros: the reverse pass cuts them to its tiles
+            x_bar = np.zeros(whole_shape(x_mo, 'X_mo'))
+            d_bar = np.zeros(whole_shape(d, 'D'))
+        w_bar = np.zeros(np.shape(shared.w_aux))
+        grad, diags = self.reverse.fold_to_nuclei(
+            shared, eqp_bar, x_bar, d_bar, w_bar, h_bar=h_bar)
+        return grad, dict(diags, qp_energy=value, qp_level_members=[
+            int(p) for p in members], qp_level_weights=[
+            float(c * c) for c in v], qp_route='coupled_level')
+
     def _quasiparticle_solve(self, offset, mol, mf, want_grad):
         """(the route's output, its route_out, (X_mo, D, eps, auxmol, coords,
         D_bare, shift, screening)) of the orbital `offset` from the HOMO at
@@ -1173,6 +1240,11 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
     def quasiparticle(self, offset=0, mol=None, mf=None):
         """eps^QP for the orbital `offset` from the HOMO (0 = HOMO, +1 = LUMO)."""
         mol, mf = self.mean_field(mol, mf)
+        self._refuse_split_ion(mol)
+        coupled = self._coupled_level(self.nocc - 1 + offset, mol, mf)
+        if coupled is not None:
+            coupled[0].release()
+            return coupled[1][1]
         return float(self._quasiparticle_solve(offset, mol, mf, False)[0][0])
 
     def quasiparticle_gradient(self, offset=0, mol=None, mf=None,
@@ -1194,6 +1266,20 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
         self.require_scf_quality(mf, 'quasiparticle_gradient')
+        self._refuse_split_ion(mol)
+        coupled = self._coupled_level(self.nocc - 1 + offset, mol, mf)
+        if coupled is not None:
+            if riding is not None:
+                coupled[0].release()
+                members = coupled[1][0]
+                raise SingleQPLevelCoupled(
+                    f'orbital {self.nocc - 1 + offset} is coupled to orbitals '
+                    f'{[int(p) for p in members]} in the one-body operator the '
+                    f'BSE reads at geometry {geometry_hash(mol)[:12]}: its level '
+                    f'is an eigenvalue of their block, whose reverse pass takes '
+                    f'no riding adjoints. Refused; the diagonal scheme D '
+                    f'(--no-qp-hamiltonian) has no such coupling')
+            return self._coupled_level_gradient(*coupled)
         (w_star, z_fac, eps_bar, x_bar, d_bar), qp_out, factors = \
             self._quasiparticle_solve(offset, mol, mf, True)
         x_mo, d, eps, auxmol, crd, d_bare, shift, screening = factors
@@ -1280,6 +1366,27 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         return (x_mo, d, d_static, d_bare, eps, auxmol, crd, partner, optical,
                 relaxed)
 
+    def _refuse_coupled_equilibrium(self, orb, mol, mf):
+        """Refuse (`CoupledLevelEquilibrium`) the equilibrium shift of a
+        coupled level (`_coupled_level`): the level is an eigenvalue of a
+        block of the BSE's one-body operator, and Eq. (18) is solved per
+        orbital, with no element between two orbitals, so no shift of that
+        eigenvalue follows from it."""
+        coupled = self._coupled_level(orb, mol, mf)
+        if coupled is None:
+            return
+        coupled[0].release()
+        members = [int(p) for p in coupled[1][0]]
+        raise CoupledLevelEquilibrium(
+            f'orbital {orb} is coupled to orbitals {members} in the one-body '
+            f'operator the BSE reads at geometry {geometry_hash(mol)[:12]}, so '
+            f'its level is an eigenvalue of their block; the equilibrium '
+            f'shift (Eq. 18 at eps_static minus at eps_inf) is solved per '
+            f'orbital, with no element between two orbitals, and gives no '
+            f'shift of that eigenvalue. Refused; the diagonal scheme D '
+            f'(--no-qp-hamiltonian) has no such coupling, and a '
+            f'nonequilibrium solvent needs no shift')
+
     def equilibrium_shift(self, offset=0, mol=None, mf=None):
         """Delta eps^eq = Eq18_p(eps_s) - Eq18_p(eps_inf) on this chain's factors.
 
@@ -1291,9 +1398,10 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         density-fitted one `calc_qp_energy(equilibrium=True)` adds.
         """
         mol, mf = self.mean_field(mol, mf)
+        orb = self.nocc - 1 + offset
         (x_mo, d, d_static, d_bare, eps, _, _, _, optical,
          relaxed) = self._equilibrium_pieces(mol, mf)
-        orb = self.nocc - 1 + offset
+        self._refuse_coupled_equilibrium(orb, mol, mf)
         return float(
             reaction_field_shift(x_mo, d_static, d_bare, eps, self.nocc,
                                  grid=self.w_grid, screening=relaxed)[orb]
@@ -1314,6 +1422,7 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         self.flag_scf_quality(mf, 'equilibrium_shift_gradient')
         (x_mo, d, d_static, d_bare, eps, auxmol, crd, partner, optical,
          relaxed) = self._equilibrium_pieces(mol, mf)
+        self._refuse_coupled_equilibrium(self.nocc - 1 + offset, mol, mf)
         weights = np.zeros(len(eps))
         weights[self.nocc - 1 + offset] = 1.0
         with self.phase('t_reaction_field_backward'):
@@ -1407,7 +1516,11 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
         (`FrozenConventions.absorb`) join the explicit set and that group
         here, and every later refreeze carries them (`absorb_groups`).
         Orbitals whose followed branch a walk lost (`lose_qp_branches`) leave
-        the set here and stay out.
+        the set here and stay out, and so do the orbitals this surface's
+        reference moved outside the set for want of a quasiparticle
+        (`QuasiparticleSet.demote_low_weight`): they leave the carried window
+        and floor, and the new reference moves them out again whatever holds
+        them (`qp_cut_before`).
         """
         # the tracked index as the starting guess; a followed state is handed
         # over as its eigenvector below
@@ -1421,6 +1534,9 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             floor |= set(carried['explicit'])
         if carried['floor'] is not None:
             floor |= set(carried['floor'])
+        # one way: an orbital this reference cut is held by no floor
+        cut = set(int(p) for p in carried['cut'])
+        floor -= cut
         # an explicit or admitted set travels as the orbitals it names, in
         # the indices at `mol`; 'all' is taken again
         window = carried['window'] if carries_set(self.qp_window) else None
@@ -1433,6 +1549,8 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             if qp_floor is not None and not reselect:
                 kept &= set(int(p) for p in qp_floor)
             window = tuple(p for p in window if int(p) in kept)
+        if window is not None and cut:
+            window = tuple(p for p in window if int(p) not in cut)
         chain = type(self)(
             mol, self.scf_factory, spin=self.spin, state=state,
             bse_tda=self.bse_tda, mf=mf, environment=self.environment,
@@ -1485,6 +1603,10 @@ class ExcitedStateChain(FactorChain, PotentialEnergySurface):
             # one way: an orbital whose branch a walk lost leaves the set at
             # the new reference (`QuasiparticleSet.demote_low_weight`)
             chain.conventions.set_up(qp_lost=carried['lost'])
+        if carried['cut']:
+            # one way: an orbital the reference moved out for want of a
+            # quasiparticle stays out (`QuasiparticleSet.demote_low_weight`)
+            chain.conventions.set_up(qp_cut_before=carried['cut'])
         return chain
 
     def absorb_groups(self, groups, tied=(), links=()):

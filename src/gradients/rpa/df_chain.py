@@ -12,6 +12,9 @@ import numpy as np
 
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.environments.environment import dresses_interaction
+from src.gradients.df_second_derivative import FittedIntegrals
+from src.gradients.rpa.df_correlation import (FactorCorrelation,
+                                              refuse_truncated_metric)
 from src.gradients.rpa.df_factorization import (DFFactorization,
                                                 df_nuclear_gradient,
                                                 orbital_rotation_gradient)
@@ -107,3 +110,17 @@ class DensityFittedChain:
             y_extra=y_extra, g_extra=g_extra,
             multiplier=getattr(self, '_held_multiplier', None),
             free=getattr(self, '_multiplier_free', None))
+
+    # ------------------------------------------------------------ Hessian
+    def refuse_hessian(self, mol, mf, what):
+        """No Hessian on a truncated metric (`refuse_truncated_metric`)."""
+        refuse_truncated_metric(self.df_factors_at(mol, mf), what)
+
+    def hessian_factor(self, mol, mf):
+        return self.df_factors_at(mol, mf).B
+
+    def hessian_correlation(self, mol, mf, target, whole):
+        """The target's half on the density-fitted factor."""
+        factors = self.df_factors_at(mol, mf)
+        return FactorCorrelation(FittedIntegrals(mol, factors.auxmol),
+                                 factors, target)

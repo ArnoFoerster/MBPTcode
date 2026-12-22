@@ -51,7 +51,7 @@ It is not an `ADCSolver` level; it has two entry points:
 
 ## Excitation energies
 
-`solve_ee_adc(mf, level=..., nroots=..., spin=...)` (from
+`solve_ee_adc(mf, level=..., nroots=..., spin=..., numerics=...)` (from
 `src.SingleReference.ADC.eeADC.solve`) gives the lowest neutral excitations
 at ADC(2) or ADC(3), singlets and triplets separately, dense or matrix-free,
 with density fitting (`df=True`):
@@ -59,13 +59,15 @@ with density fitting (`df=True`):
 ```python
 from pyscf import gto, scf
 
+from src.Base.numerics.numerics import Numerics
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
 
 mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
             basis='cc-pvdz', verbose=0)
 mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-ri').run()
 
-result = solve_ee_adc(mf, level='adc2', df=True, nroots=3, spin='singlet')
+result = solve_ee_adc(mf, level='adc2', df=True, nroots=3, spin='singlet',
+                      numerics=Numerics())
 e, Z = result
 print(e * 27.2114, 'eV')            # the three lowest singlets
 print(result.converged)             # one flag per root
@@ -160,3 +162,70 @@ stays on the device. The sums that feed a result are taken in a fixed order,
 so one device gives the same bits at every rank count. An operator whose
 factors and one tile's working set do not fit the free device memory is
 refused. See [Parallel runs](../parallel.md).
+
+## Options of the two solvers
+
+### Ionization potentials and electron affinities
+
+`ADCSolver(mf, mol=None, level='adc3', df=False, matrix_free=True,
+en_dress=None, pdaggerq=False, construction=None)`:
+
+| argument | meaning |
+|---|---|
+| `level` | one of `'adc2'`, `'adc2x'`, `'adc3'`, `'adc4'`, `'faddeev_adc3'`; the table above says which exist for which reference and with which `pdaggerq` setting |
+| `df` | density-fitted integrals (hand-written levels only; the generated spin-orbital branch has none) |
+| `matrix_free` | Davidson on the matrix-vector product; `False` builds the supermatrix and returns every pole |
+| `en_dress` | Epstein-Nesbet dressing of the doubles denominators (`True` is the hole-hole plus particle-particle dressing) |
+| `pdaggerq` | the generated blocks; they need the code-generated modules ([Installation](../installation.md)) |
+| `construction` | required at `'adc4'`: `'twosector'`, `'union'` or `'diagrammatic'` |
+
+`solver.solve(static_correction=None, nroots=1, homo_index=None, ref_vec=None,
+tol=None, method='davidson', omega_range=None, max_cycle=200)` returns
+`(e, Z)`: the Green's-function poles `e` (Hartree, negative for removal
+energies, so the ionization potential is `-e`) and their pole strengths
+`Z`. A matrix-free solve seeds the Davidson on the HOMO (`homo_index`) or on
+`ref_vec`, follows that root, and returns `nroots` of them; a dense solve
+returns every pole. An unconverged root warns and sets
+`solver.last_result['conv']` to `False`. `method='lanczos'` with an
+`omega_range` gives a continued-fraction spectral solve of the poles in that
+window. The static self-energy beyond third order is
+`build_static_correction(mf, kind='mp2_relaxed', numerics=...)`.
+
+```python
+from pyscf import gto, scf
+
+from src.Base.numerics.constants import HARTREE_TO_EV
+from src.SingleReference.ADC import ADCSolver
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+mf = scf.RHF(mol).run()
+e, Z = ADCSolver(mf, level='adc3').solve(nroots=2)
+print(-e * HARTREE_TO_EV, Z)       # the lowest two ionization potentials, eV
+```
+
+### Excitation energies
+
+`solve_ee_adc(mf, mol=None, level='adc3', nroots=5, route='spinfree', df=False,
+spin=None, matrix_free=True, en_dress=None, frozen=0, auxbasis=None,
+fold=False, environment=None, numerics=..., state_specific='off',
+ss_density='relaxed', spin_scaling=None, relaxed_density=False)`:
+
+| argument | meaning |
+|---|---|
+| `level` | `'adc2'` or `'adc3'` (`fold=True`: `'adc2'`) |
+| `spin` | `'singlet'`, `'triplet'`, or `None` for both in one solve (`return_parity=True` labels the roots: +1 singlet, -1 triplet) |
+| `route` | `'spinfree'` (default) or `'spinorbital'`, the arbiter |
+| `numerics` | required: `None` is refused. `numerics.adc.conv_tol` is the eigenvalue tolerance (1e-8 Ha); `numerics.adc.dense_limit` the size below which the matrix is built and diagonalized |
+| `frozen` | frozen core orbitals |
+| `fold` | the folded, tiled, density-fitted solve of ADC(2) for large molecules; `numerics.layout.tile_gb` bounds a tile's memory |
+| `environment` | a continuum (restricted, spin-free routes); the one attached to `mf` if `None` |
+| `state_specific` | `'off'`, `'vertical'` or `'equilibrium'` (`fold=True`, in a continuum) |
+| `ss_density` | `'relaxed'` (default), `'relaxed+pcm'` or `'unrelaxed'` |
+| `spin_scaling` | `None`, `'scs'`, `'sos'` or a pair of factors (c_os, c_ss); `fold=True`, `level='adc2'` only |
+| `relaxed_density` | with `fold=True, return_fold=True`: each root's orbital-relaxed difference density in `FoldResult.delta_density_relaxed` |
+
+A solve of `eigh_distribute_min` configurations or more is distributed over
+MPI ranks through ELPA ([Threads, MPI and GPUs](../parallel.md)). An
+unconverged Davidson or fold root warns and is flagged in
+`result.converged`.

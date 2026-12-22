@@ -27,6 +27,8 @@ from pyscf import gto
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 from src.Base.numerics.numerics import Numerics
 from src.Base.step_failed import StepFailed
+from src.SingleReference.GW.qp_states import CurveCrossesGap
+from src.SingleReference.GW.real_screening import ResidueRefused
 import src.properties.optimize as optimize_module
 from src.properties.optimize import optimize_geometric
 
@@ -124,6 +126,16 @@ def test_a_failed_step_is_reported(monkeypatch, water):
     assert info['converged'] is False
     assert info['status'] == 'StepFailed: the followed state left the roots'
     assert np.allclose(mol_opt.atom_coords(), water.atom_coords(), atol=1e-10)
+
+
+@pytest.mark.parametrize('error', [ResidueRefused('no residue here'),
+                                   CurveCrossesGap('curve crosses')])
+def test_a_numerical_event_ends_the_walk_flagged(monkeypatch, water, error):
+    stub(monkeypatch, [error])
+    with pytest.warns(RuntimeWarning, match='numerical event'):
+        _, info = optimize_geometric(Harmonic(water), water, verbose=False)
+    assert info['converged'] is False
+    assert info['status'].startswith(type(error).__name__)
 
 
 def test_any_other_driver_failure_propagates(monkeypatch, water):

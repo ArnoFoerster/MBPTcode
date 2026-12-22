@@ -723,6 +723,13 @@ def start_nudge(surface, mol, nudge=None, hold=None):
     return molecule_at(mol, mol.atom_coords() + d), record
 
 
+def resumed_nudge(nudge, resume):
+    """The nudge a walk applies: `nudge`, or 0 for a walk taken up from a
+    checkpoint `resume`, which goes on from its stored geometry
+    (`resume['coords']`) and so never moves its start."""
+    return nudge if resume is None else 0.0
+
+
 def symmetric_nudge(hold, coords, d, amplitude):
     """(natm, 3) Bohr: the totally symmetric part of the nudge `d` in `hold`,
     rigid motion projected out, rescaled to `amplitude` on its largest atom;
@@ -847,7 +854,9 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
         `mol`: by default START_NUDGE_BOHR on an excited-state surface, so a
         symmetric start can reach a symmetry-broken minimum; 0 starts
         exactly at `mol`. `info['start_nudge']` records it. The refreeze
-        passes start at the previous minimum and are not nudged.
+        passes start at the previous minimum and are not nudged, and a walk
+        taken up from `resume` goes on from its stored geometry, not nudged
+        (`resumed_nudge`).
 
     hold: a `HeldPointGroup` (`Base.geometry.point_group`) the walk is held in,
         or None: the start is symmetrized onto it, the nudge and every force
@@ -932,7 +941,8 @@ def optimize(surface, mol=None, hess_init=None, conv=None, refreeze=0,
     trust_max, trust_min = walk.trust_max, walk.trust_min
     mol = surface.mol0 if mol is None else mol
     refreeze = refreeze_asked(refreeze)
-    start, nudged = start_nudge(surface, mol, nudge, hold)
+    start, nudged = start_nudge(surface, mol, resumed_nudge(nudge, resume),
+                                hold)
     with holding(hold):
         mol_opt, info = with_final_surface(surface, *_trust_region_walk(
             surface, start, max_cycle, trust, trust_max, trust_min, hess_init,
@@ -1480,6 +1490,9 @@ class CartesianWalk:
             # the trial geometry: the step was too long, and only a radius
             # that collapses is a real failure
             failed, error = f'{type(exc).__name__}: {exc}', exc
+        except WALK_NUMERICAL_EVENTS as exc:
+            # no shorter step helps: the walk ends (`descend`)
+            return Trial(None, exc, None, None, None, None, pred, 0.0)
         ratio = 0.0 if failed else (
             (e_new - self.e) / pred if abs(pred) > 1e-14 else 0.0)
         return Trial(failed, error, g_new, e_new, d_new, m_new, pred, ratio)
@@ -1579,6 +1592,9 @@ class CartesianWalk:
                 self.converged = True
                 break
             trial = self.take_step(step)
+            if isinstance(trial.exc, WALK_NUMERICAL_EVENTS):
+                self.status = numerical_event_status(trial.exc)
+                break
             if isinstance(trial.exc, ReferenceCrossed):
                 self.reference_crossed = trial.exc.record()
                 self.status = f'ReferenceCrossed: {trial.exc}'
@@ -1782,7 +1798,8 @@ def optimize_geometric(surface, mol=None, converge='GAU', coordsys='tric',
     refreeze = refreeze_asked(refreeze)
     walk = walk_numerics(surface, numerics)
     criteria = geometric_criteria(converge, conv)
-    start, nudged = start_nudge(surface, mol, nudge, hold)
+    start, nudged = start_nudge(surface, mol, resumed_nudge(nudge, resume),
+                                hold)
     with holding(hold):
         mol_opt, info = with_final_surface(surface, *_geometric_walk(
             surface, start, walk.max_cycle, criteria, coordsys, refreeze,
@@ -2137,6 +2154,8 @@ class GeometricWalk:
                 # geomeTRIC raises at its iteration cap rather than returning;
                 # the walk up to there is still the output, as `optimize`'s is
                 return False, f'maxiter ({maxiter}) reached without convergence'
+            except WALK_NUMERICAL_EVENTS as exc:
+                return False, numerical_event_status(exc)
             except StepFailed as exc:
                 if isinstance(exc, ReferenceCrossed):
                     # below the ground state: the walk ends, no shorter step
@@ -2279,6 +2298,23 @@ class RefreezeNotConverged(RuntimeWarning):
 #: ValueError such as PointGroupNotHeld, read once at the start) among them.
 REBUILD_FAILURES = (StepFailed, ArithmeticError, np.linalg.LinAlgError,
                     CurveCrossesGap, ResidueRefused)
+
+#: The members of REBUILD_FAILURES that are no `StepFailed`: raised by a step
+#: of an ordinary walk they are numerical events too. A shorter step would not
+#: help (they belong to the geometry), so the walk ends as not converged, with
+#: its record, and the event is flagged (`walk_numerical_event`).
+WALK_NUMERICAL_EVENTS = tuple(c for c in REBUILD_FAILURES
+                              if c is not StepFailed)
+
+
+def numerical_event_status(exc):
+    """The status of a walk that a numerical event ended, flagged."""
+    status = f'{type(exc).__name__}: {exc}'
+    flag('walk_numerical_event',
+         f'a step of the walk raised a numerical event ({status}); the walk '
+         'ends as not converged and its record is kept', RuntimeWarning,
+         stacklevel=3)
+    return status
 
 
 def refreeze_asked(refreeze):

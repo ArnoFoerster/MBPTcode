@@ -133,7 +133,10 @@ def _try_init_mpi():
         return False
     try:
         from mpi4py import MPI as _MPI               # may MPI_Init here
-        MPI, _HAS_MPI = _MPI, True
+        # a launch that set MPI4PY_RC_INITIALIZE=0 imports the module without
+        # starting MPI, and any communicator call before an MPI_Init kills the
+        # process: usable means the library is running, not that it imports
+        MPI, _HAS_MPI = _MPI, bool(_MPI.Is_initialized())
     except (ImportError, RuntimeError):
         _HAS_MPI = False
     if _HAS_MPI:

@@ -361,17 +361,23 @@ def test_r0_derivatives_are_withheld_unless_declared(done, tmp_path):
     import shutil
     from src.Base.utils.record_io import record_hash
     from src.photophysics.minimum import (DERIVATIVE_FIELDS, DerivativesWithheld,
-                                          GroundModes, StateMinimum, WITHHELD_KEY)
-    from src.photophysics.rate_models import rate_minimum
+                                          GroundModes, R0_SOC_WITHHELD,
+                                          StateMinimum, WITHHELD_KEY)
+    from src.photophysics.rate_models import RateRefused, rate_minimum
     d, _, out = done
     vert = StateMinimum(**out['vert']['minimum'])
-    assert vert.socme is not None
+    # no rate reads R0's spin-orbit table: built only under vert_derivatives
+    assert vert.socme is None
+    assert vert.provenance['socme'] == R0_SOC_WITHHELD
+    assert vert.dipole is not None and vert.f_osc is not None
     assert all(getattr(vert, f) is None for f in DERIVATIVE_FIELDS)
     assert WITHHELD_KEY in vert.provenance
     with pytest.raises(DerivativesWithheld, match='vert_derivatives'):
         vert.derivative('soc_dv_cart')
     modes = GroundModes.from_record(out['hess'])
-    with pytest.raises(DerivativesWithheld, match='vert_derivatives'):
+    # R0 is no rate's minimum: without its table it is refused before its
+    # derivatives are asked for
+    with pytest.raises(RateRefused, match='no spin-orbit table'):
         rate_minimum(vert, modes, np.eye(3))
     # the minima keep theirs
     s1 = StateMinimum(**out['s1']['minimum'])

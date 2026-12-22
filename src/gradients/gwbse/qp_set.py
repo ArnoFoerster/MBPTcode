@@ -434,6 +434,57 @@ class QPHamiltonian:
             out[p, q] = out[q, p] = True
         return out
 
+    def level(self, orb, eps_qp, nocc):
+        """(members, eigenvalue, eigenvector) of the one-body level the BSE
+        reads for orbital `orb`, or None where H couples `orb` to nothing.
+
+        The BSE's one-body operator is diag(eps_qp) + h on the occupied and
+        on the virtual orbitals apart (`one_body`). `members` are the orbitals
+        of `orb`'s side that h links to `orb`, directly or through each other,
+        `orb` among them, ascending; the level is the eigenvalue of their
+        block of that operator taken in the place `orb`'s own root holds among
+        their roots (eps_qp, ties by index), so a coupling far below the gap
+        between two roots leaves each on its own root, whatever the order of
+        their mean-field energies; the eigenvector is on `members`, its sign
+        fixed so that its element on `orb` is positive.""" 
+        h = np.asarray(self.h, float)
+        side = (np.arange(len(h)) < nocc) == (orb < nocc)
+        linked = (np.abs(h) > 0.0) & side[:, None] & side[None, :]
+        np.fill_diagonal(linked, False)
+        members, front = {int(orb)}, [int(orb)]
+        while front:
+            p = front.pop()
+            for q in np.flatnonzero(linked[p]):
+                if int(q) not in members:
+                    members.add(int(q))
+                    front.append(int(q))
+        if len(members) < 2:
+            return None
+        members = sorted(members)
+        matrix = (np.diag(np.asarray(eps_qp, float)[members])
+                  + h[np.ix_(members, members)])
+        w, u = np.linalg.eigh(0.5 * (matrix + matrix.T))
+        k = members.index(int(orb))
+        roots = np.asarray(eps_qp, float)[members]
+        rank = int(np.argsort(np.argsort(roots, kind='stable'),
+                              kind='stable')[k])
+        v = u[:, rank]
+        if v[k] < 0.0:
+            v = -v
+        return np.array(members), float(w[rank]), v
+
+    def level_adjoint(self, members, v):
+        """(norb, norb) adjoint of the level (`level`) on H's elements, as
+        `one_body_adjoint` gives a BSE root's: d lambda = sum v_p v_q dM_pq
+        over the members' block, kept on the coupled pairs and a Kohn-Sham
+        pair's diagonal, where the reverse pass reads it."""
+        out = np.zeros_like(self.h, dtype=float)
+        out[np.ix_(members, members)] = np.outer(v, v)
+        mask = self.coupled_pairs()
+        for x in (self.ks_block.members if self.ks_block is not None else ()):
+            mask[x, x] = True
+        return np.where(mask, out, 0.0)
+
     def one_body_adjoint(self, nocc, terms):
         """(norb, norb) adjoint of sum w s^T K t on H's off-diagonal elements,
         symmetric, zero outside the coupled pairs: K's one-body part is
@@ -2781,7 +2832,8 @@ class QuasiparticleSet:
         routes = self._routes_taken(route_out)
         z = lockstep({int(p): float(v) for p, v in weights.items()})
         c = self.chain.conventions
-        held = held_slots(c)
+        # an orbital the surface refrozen from cut is held for no convention
+        held = held_slots(c) - {int(p) for p in (c.qp_cut_before or ())}
         z = {p: v for p, v in z.items() if view.slot(p) not in held}
         low = {p: {'z': v, 'root': float(roots[p]), 'route': routes.get(p),
                    'reason': f'no root of pole strength above '
@@ -2798,6 +2850,17 @@ class QuasiparticleSet:
                 'route': routes.get(p),
                 'reason': 'its followed branch was lost on a walk, with no '
                           'quasiparticle at a trial geometry'})
+        # the orbitals the surface this one was refrozen from moved out at
+        # its reference leave again, one way, held or not
+        for p in sorted(int(p) for p in (c.qp_cut_before or ())
+                        if int(p) in members):
+            low.setdefault(p, {
+                'z': float(z.get(p, np.nan)),
+                'root': float(roots[p]) if p in roots else float('nan'),
+                'route': routes.get(p),
+                'reason': 'the reference of the surface this one was '
+                          'refrozen from moved it outside the set, with no '
+                          'quasiparticle there'})
         # THE RECOVERY REFREEZE RESOLVES THE UNIT THAT WAS REFUSED, and
         # nothing else: in the rebuild that follows a refusal
         # (`conventions.recovering_refusal`), an edge the refusal linked to

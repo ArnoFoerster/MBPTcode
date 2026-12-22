@@ -33,6 +33,8 @@ import pathlib
 from dataclasses import asdict, dataclass, fields
 from typing import Optional
 
+from pyscf.dft import libxc
+
 from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          ISDF_DEFAULT_TEST_SET,
                                          ISDF_DUCHEMIN_BLASE,
@@ -54,10 +56,12 @@ from src.photophysics.recipes import (CLOSED_REALIZATIONS, RECIPES,
 
 #: Where the relaxed states stand in a continuum.
 RELAXED_SOLVATION = ('equilibrium', 'nonequilibrium')
-#: The S0 Hessian's routes: pyscf's analytic Hessian of a density-fitted twin,
-#: central differences of the declared mean field's force, or a Hessian
-#: computed elsewhere at R0 and read from its file (`ExternalHessian`).
-HESSIAN_ROUTES = ('analytic-df', 'numerical', 'external')
+#: The S0 Hessian's routes: the declared ground state's own analytic Hessian,
+#: on the surface R0 was relaxed on; pyscf's analytic Hessian of a
+#: density-fitted twin; central differences of the declared ground state's
+#: force; or a Hessian computed elsewhere at R0 and read from its file
+#: (`ExternalHessian`).
+HESSIAN_ROUTES = ('analytic', 'analytic-df', 'numerical', 'external')
 #: What the vertical stage and the walks' minima compute besides the
 #: energies: 'all' (the oscillator strengths and transition dipoles, the
 #: spin-orbit table, the Condon element and every derivative coupling a rate
@@ -105,6 +109,7 @@ SCF_ROUTES = ('isdf', 'df')
 #: The fields that admit None ('Class.field'); every other is required.
 OPTIONAL = ('Policies.far_start', 'Policies.t1_far_start',
             'Policies.restart_from', 'Policies.point_states',
+            'Policies.span_kept',
             'Policies.external_hessian',
             'Policies.tda_t1_minimum', 'Declaration.hessian_numerics',
             'Declaration.recipe', 'Declaration.singlet_transition')
@@ -256,14 +261,22 @@ class Policies:
         that distorts out of it ends on the symmetric saddle. Refused with
         the saddle check, whose escape leaves the group.
     vert_derivatives: whether the vertical stage at R0 also computes the
-        derivatives (the spin-orbit derivatives and the derivative
-        couplings). No rate reads them: Herzberg-Teller and internal
-        conversion take theirs from the S1 and T1 minima. Off by default
-        (the R0 record holds the spectrum and the spin-orbit table, its
-        derivatives withheld, `minimum.R0_DERIVATIVES_WITHHELD`); on for
-        diagnostics.
+        spin-orbit table and the derivatives (the spin-orbit derivatives and
+        the derivative couplings). No rate reads them: every rate takes its
+        spin-orbit elements, Herzberg-Teller and internal conversion from
+        the S1 and T1 minima. Off by default (the R0 record holds the
+        spectrum, energies, oscillator strengths and dipoles, its table and
+        derivatives withheld, `minimum.R0_SOC_WITHHELD`,
+        `minimum.R0_DERIVATIVES_WITHHELD`); on for diagnostics.
     point_states: the states of POINT_STATES the point stage evaluates
         (energy-only scheme-B equilibrium loops at R0), None for all three.
+    span_kept: the count of overlap eigenvectors every SCF of the run keeps
+        under its cut (declared, or MBPTcode's own), in place of the count at
+        the input geometry (`chain.span_choice`); None counts it there. Two
+        runs whose energies are subtracted (an S0 walk and its excited
+        partner started from different geometries) give the second the
+        count the first recorded (its stamp's 'span' 'n_kept'), so both
+        stand in one span.
     """
     nudge_bohr: float
     far_start: Optional[FarStart]
@@ -285,6 +298,7 @@ class Policies:
     vert_derivatives: bool = False
     restart_from: Optional[RestartRecord] = None
     point_states: Optional[tuple] = None
+    span_kept: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -506,6 +520,9 @@ class Declaration:
         # and the point stage's states left at all of them
         if out['policies'].get('point_states') is None:
             out['policies'].pop('point_states', None)
+        # and the span counted at the input geometry
+        if out['policies'].get('span_kept') is None:
+            out['policies'].pop('span_kept', None)
         out['numerics'] = self.numerics.identity()
         out['hessian_numerics'] = (None if self.hessian_numerics is None
                                    else self.hessian_numerics.identity())
@@ -710,6 +727,12 @@ def refuse_choices(d):
         raise DeclarationRefused(
             f'numerics.span.cut={cut!r}: None (the full basis) or an overlap '
             f'eigenvalue between 0 and 1')
+    if p.span_kept is not None and (
+            isinstance(p.span_kept, bool) or int(p.span_kept) != p.span_kept
+            or p.span_kept < 1):
+        raise DeclarationRefused(
+            f'policies.span_kept={p.span_kept!r}: a count of overlap '
+            f'eigenvectors is a positive integer')
     if p.nudge_bohr < 0:
         raise DeclarationRefused(f'policies.nudge_bohr={p.nudge_bohr}: '
                                  'a displacement is not negative')
@@ -823,17 +846,31 @@ def refuse_hessian_numerics(d):
 
 
 def refuse_ground_hessian(d):
-    """Refuse the analytic Hessian of a ground state that has none: only E_KS
-    ('dft') has one (pyscf's, of a density-fitted twin); E_HF + E_c^dRPA, on
-    the separable and on the density-fitted factor alike, takes the central
-    differences of its force or an external file."""
+    """Refuse an analytic Hessian the declared ground state does not have:
+    the density-fitted twin's is E_KS's alone, and the ground state's own
+    ('analytic') covers the gas phase on an LDA, GGA or hybrid reference
+    (`orbital_tangents.refuse_unsupported_mean_field`, asked here before the
+    first SCF)."""
+    if d.policies.hessian == 'analytic':
+        if d.environment != GAS:
+            raise DeclarationRefused(
+                f'policies.hessian analytic: the gas phase alone; in '
+                f'{d.environment} the reaction field answers every '
+                f'displacement and is not differentiated twice. Take the '
+                f'numerical route or an external file')
+        if (libxc.xc_type(d.reference) not in ('HF', 'LDA', 'GGA')
+                or libxc.is_nlc(d.reference)):
+            raise DeclarationRefused(
+                f'policies.hessian analytic: the reference {d.reference!r} is '
+                f'a meta-GGA or carries a VV10 kernel, which the second '
+                f'derivative does not cover. Take the numerical route or an '
+                f'external file')
     if d.policies.hessian == 'analytic-df' and d.ground != 'dft':
         raise DeclarationRefused(
             f'policies.hessian analytic-df: E_0 is {d.ground}, which has no '
-            f'analytic Hessian on any realization (realization '
-            f'{d.realization!r}); take the numerical route (central '
-            f'differences of its force) or an external file, or declare '
-            f'--ground dft')
+            f'analytic Hessian in pyscf; take its own (--hessian analytic), '
+            f'the numerical route (central differences of its force) or an '
+            f'external file, or declare --ground dft')
 
 
 #: What scheme B does not run, each with the reason (`refuse_scheme`).

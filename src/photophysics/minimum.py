@@ -66,6 +66,12 @@ class DerivativesWithheld(LookupError):
     """A derivative of R0 asked of a vertical stage that withheld it."""
 
 
+#: The provenance of a vertical record's spin-orbit table the policy withheld
+#: (`stages.vertical`, `from_adc2_spectrum` without derivatives).
+R0_SOC_WITHHELD = ('withheld at R0: no rate reads the spin-orbit table there; '
+                   'the vertical stage computes it under vert_derivatives')
+
+
 def withheld_at_r0(withheld):
     """{WITHHELD_KEY: R0_DERIVATIVES_WITHHELD} for a vertical record whose
     derivatives the policy withheld, {} otherwise (none were possible, or
@@ -185,12 +191,14 @@ def from_gw_bse_record(record, where):
     provenance = {'kernel': record.get('kernel')}
     if record.get(WITHHELD_KEY):
         provenance[WITHHELD_KEY] = record[WITHHELD_KEY]
+    if record.get('spin_orbit_withheld'):
+        provenance['socme'] = record['spin_orbit_withheld']
     return StateMinimum(
         method=record.get('method', GW_BSE), where=where,
         coords_bohr=np.asarray(props['coords_bohr'], float),
         e0=float(props['e0']), energy=dict(props['energy']),
         omega=dict(props['omega']), emitter=props['emitter'],
-        reservoir=props['reservoir'], socme=np.asarray(props['socme']),
+        reservoir=props['reservoir'], socme=array('socme'),
         soc_dv_cart=array('soc_dv_cart'),
         soc_dv_paths=(None if props.get('soc_dv_paths') is None
                       else dict(props['soc_dv_paths'])),
@@ -337,13 +345,17 @@ def from_adc2_spectrum(spectrum, where, n_states, solvation='gas', emitter='S1',
     the S0-emitter coupling d_ground of a singlet emitter
     (`gradients.adc.ground_coupling`, the internal-conversion coupling);
     derivatives=False leaves them all None (Condon only, no internal
-    conversion). An SCS-ADC(2)
+    conversion) and builds no spin-orbit table (socme None, R0_SOC_WITHHELD
+    in the provenance): the vertical stage asks for none, and no rate reads
+    R0's table. An SCS-ADC(2)
     spectrum is refused (`SCS_SOC_REFUSAL`); its minimum comes from
     `from_adc2` without a table."""
     if spectrum.method != 'adc2':
         raise ValueError(f'spectrum method {spectrum.method!r}: {SCS_SOC_REFUSAL}')
-    props = spectrum_properties(spectrum, n_states, numerics=numerics)
-    provenance = {'socme': 'ISR transition densities',
+    props = spectrum_properties(spectrum, n_states, numerics=numerics,
+                                soc_table=derivatives)
+    provenance = {'socme': ('ISR transition densities' if derivatives
+                            else R0_SOC_WITHHELD),
                   'soc_term': props['soc_term'],
                   'soc_sublevels': 'Ms = 0 element, Wigner-Eckart (exact)',
                   'dipole': 'ISR ground-state transition density',

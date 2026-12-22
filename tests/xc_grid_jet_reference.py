@@ -1,5 +1,7 @@
 """Exact first and second nuclear derivatives of exchange-correlation grid
-functionals on the moving Becke grid, by second-order jets.
+functionals on the moving Becke grid, by second-order jets carried point by
+point: the reference `gradients.xc_grid_derivatives` is tested against, slow
+and memory bound.
 
 Every exchange-correlation term a Hessian needs is a grid functional
 
@@ -38,9 +40,10 @@ per tile, D = 3 natm, the tile sized to stay inside DENSE_HESSIAN_MAX_GB
 import numpy as np
 from pyscf.dft import numint
 
-from src.Base.numerics.constants import (BYTES_PER_GB, DENSE_HESSIAN_MAX_GB,
-                                         XC_JET_POINT_TILE)
+from src.Base.numerics.constants import BYTES_PER_GB, DENSE_HESSIAN_MAX_GB
 from src.gradients.skeleton_tiles import becke_adjustment
+
+XC_JET_POINT_TILE = 2000
 
 # pyscf's eval_ao component order up to third derivatives
 _ORDER = [()] + [(i,) for i in range(3)]

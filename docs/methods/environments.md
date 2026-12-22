@@ -5,7 +5,7 @@ Jacquemin and Blase, [J. Chem. Phys. 144, 164106 (2016)](https://doi.org/10.1063
 Non-equilibrium solvation is two dielectric constants and needs both: the
 ground state relaxes inside PCM(ε_static), since the solvent nuclei have had
 time to reorient around it, and only the *response* is optical. One
-`SolventScreening` carries both — `env.mean_field(mol, factory)` applies the
+`SolventScreening` carries both — `env.mean_field(mol, factory, numerics)` applies the
 first, `attach_environment(mf, env)` the second, which substitutes v → v + ṽ
 at the integral chokepoints. A continuum without `eps_static` models only the
 optical response around a bare ground state; `env.mean_field` refuses it
@@ -166,3 +166,65 @@ neither channel leaking into the other's: permanent multipoles reach the
 mean field and contribute nothing to the reaction-field kernel, sites screen
 and leave the ground state alone — the split the paper's Sec. II A and II D
 draw.
+
+## Choosing the medium and its settings
+
+**The spec string.** `src.environments.medium.parse(spec, cavity=...)` and
+the `--environment` options of the command-line drivers read one grammar:
+
+| spec | meaning |
+|---|---|
+| `gas` | no medium (`parse` returns `None`) |
+| `toluene` | a solvent of pyscf's SMD table, which supplies the static constant and n² |
+| `eps=5.0,n2=2.89` | both constants, static dielectric constant and refractive index squared (a medium with only one of them is refused) |
+| `eps=5.0,n2=2.89,label=film` | the same, with a name for the records |
+| `N2:EPS` | both constants, n² first, static constant second |
+| `toluene,cavity=uff-1.1` | any of these on a named cavity convention |
+
+The cavity conventions are `bondi-1.2` (the default), `uff-1.1` and
+`cosmo`. A `Medium` gives `screening(mol)` (the environment the run carries)
+and `record()` (what a record and a resume key keep of it).
+
+**Point charges.** `PointCharges(coords, charges, unit='Angstrom')` in
+`src.environments.environment` are fixed classical charges. They enter the
+mean field's core Hamiltonian and the nuclear repulsion, screen nothing, and
+do not move with the quantum atoms. The analytic Hessian refuses a mean field with point charges
+(its second derivative would miss what the first derivative sees).
+
+```python
+from pyscf import gto, scf
+
+from src.Base.numerics.numerics import Numerics
+from src.environments.environment import PointCharges
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+env = PointCharges([[0.0, 0.0, 4.0]], [-0.5])          # one charge, Angstrom
+mf = env.mean_field(mol, lambda m: scf.RHF(m).density_fit().run(), Numerics())
+print(mf.e_tot)
+```
+
+**Solvent settings** (`Numerics(solvent=...)`):
+
+| field | default | meaning |
+|---|---|---|
+| `cavity_scale`, `discretization`, `reaction_field` | `None` | take the environment's own |
+| `fold` | `False` | fold the reaction field into the correlation energy |
+| `loop_tol_q` | 1e-7 e | the loop stops when the largest change of an induced charge is below this |
+| `loop_tol_energy` | 1e-8 Ha | and the change of the free energy G is below this |
+| `loop_max_cycle` | 30 | cycles of a state-specific loop; a loop that runs out warns and is flagged |
+| `loop_force_fraction` | `None` | a walk's loop stops at the first cycle whose estimated force error is below this fraction of the gradient |
+| `loop_multi_start` | `False` | run an equilibrium loop from every start the caller has and keep the lowest converged G |
+| `loop_density` | `'relaxed'` | the density an excited state's charges are built on; `'unrelaxed'` serves energy-only loops and is refused for a loop that feeds a force |
+| `loop_qp_branch` | `'refit'` | the quasiparticle roots after a refreeze: `'refit'` picks each by pole strength, `'carried'` follows the previous root by energy (energy-only loops) |
+
+**Scheme names in Python.** `solvent_scheme(env, scheme, ss_density=...,
+ss_equilibrium=False)` in `src.environments.environment` has no default for
+`scheme`, because the two are different physics: `'duchemin'` is the
+solvated BSE of Duchemin et al. as it stands (the split equilibrium), and
+`'classical-ss'` is scheme B, with the classical state-specific term of the
+`'relaxed'` or `'unrelaxed'` density difference, vertical or at equilibrium.
+The gas phase comes back unchanged; scheme B needs a continuum with a static
+constant and the non-equilibrium continuum as its argument. The staged
+command line names the same choices as `--solvent-scheme`
+([Photophysics](photophysics.md#solvent)).

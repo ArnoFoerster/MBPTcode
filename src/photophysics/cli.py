@@ -92,6 +92,15 @@ benchmark walk, every option as given):
         --solvent-scheme scheme-b-eq --tda --scf-grid G3 --grid-accuracy G3 \\
         ... --out tadf --distribute
 
+--hessian analytic is the second derivative of the declared ground state
+itself, on the surface R0 was relaxed on (gas phase; an LDA, GGA or global
+hybrid reference; one rank). With it the stages hess_s1 and hess_t1, taken only
+where named, add the same for S1 and T1 at their minima, and the TADF table
+carries the rates on their Duschinsky baths beside its own:
+
+    python -m src.photophysics ... --hessian analytic \\
+        --stages hess,hess_s1,hess_t1,rate --out tadf
+
 The S0 Hessian may come from elsewhere (--hessian external): an ORCA .hess
 file at R0, the geometry the s0 stage writes to s0.xyz; another geometry is
 refused.
@@ -296,14 +305,22 @@ def add_policies(ap):
                          'there), nudged, with no S1 walk; not with '
                          '--t1-start')
     ap.add_argument('--vert-derivatives', action='store_true',
-                    help="the vertical stage also computes R0's derivatives "
-                         '(spin-orbit derivatives, derivative couplings), '
-                         'which no rate reads; for diagnostics')
+                    help="the vertical stage also computes R0's spin-orbit "
+                         'table and derivatives (spin-orbit derivatives, '
+                         'derivative couplings), which no rate reads; for '
+                         'diagnostics')
     ap.add_argument('--point-states', default=None, metavar='S0,S1,T1',
                     help='the states the point stage evaluates (--stages '
                          'point: energy-only scheme-B equilibrium loops at '
                          "R0, the input geometry under --r0 input); "
                          'omitted is all three')
+    ap.add_argument('--span-kept', type=int, default=None, metavar='N',
+                    help='keep N overlap eigenvectors under the span cut in '
+                         'every SCF, in place of the count at the input '
+                         "geometry: the count the partner run's stamp "
+                         "records ('span' 'n_kept'), so an S0 walk and its "
+                         'excited partner started from different geometries '
+                         'stand in one span')
     ap.add_argument('--hold-point-group', action='store_true',
                     help='hold every excited walk in the point group of its '
                          'start: symmetric nudge and force, so the state '
@@ -974,7 +991,8 @@ def policies_of(args):
         hold_point_group=args.hold_point_group, t1_far_start=t1_far,
         vert_derivatives=args.vert_derivatives,
         restart_from=restart_record_of(getattr(args, 'restart_from', None)),
-        point_states=point_states_of(getattr(args, 'point_states', None)))
+        point_states=point_states_of(getattr(args, 'point_states', None)),
+        span_kept=getattr(args, 'span_kept', None))
 
 
 def point_states_of(text):

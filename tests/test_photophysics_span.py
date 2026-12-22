@@ -94,6 +94,35 @@ def test_a_declared_cut_is_counted_and_stamped(tmp_path, monkeypatch):
     assert calls == [(kept, 1e-4)], 'every SCF of the run is in its span'
 
 
+def test_a_given_count_is_kept_and_recorded(tmp_path, monkeypatch):
+    """An S0 walk and its excited partner from different geometries stand in
+    one span: the partner is given the count the first run recorded, keeps
+    it in every SCF, and records its own input geometry's count beside it."""
+    run = run_in(tmp_path, augmented('--span', '1e-04', '--span-kept', '178'))
+    assert run.span == {'cut': 1e-4, 'n_kept': 178, 'nao': 192,
+                        'n_kept_given': 178, 'n_kept_here': 179}
+    assert run.stamp('vert')['span'] == run.span
+    calls = []
+    monkeypatch.setattr(chain, 'mean_field_factory',
+                        lambda *a, **k: calls.append(k['span']))
+    run.mean_field_factory(run.declaration.numerics)
+    assert calls == [(178, 1e-4)], 'every SCF of the run keeps the count'
+    # a count of every function is the full basis; one above it is refused
+    full = run_in(tmp_path / 'full', augmented('--span', '1e-04',
+                                               '--span-kept', '192'))
+    assert (full.span['cut'], full.span['n_kept']) == (None, None)
+    with pytest.raises(ValueError, match='192 functions'):
+        run_in(tmp_path / 'above', augmented('--span', '1e-04',
+                                             '--span-kept', '193')).span
+    with pytest.raises(DeclarationRefused, match='policies.span_kept'):
+        augmented('--span', '1e-04', '--span-kept', '0')
+    # a run not given one keeps the identity it had
+    d = augmented('--span', '1e-04')
+    assert d.policies.span_kept is None
+    assert replace(d, policies=replace(d.policies, span_kept=179)
+                   ).identity() != d.identity()
+
+
 def test_a_vertical_arm_records_the_orbital_refusal(monkeypatch):
     """Where the factors miss an orbital density in the full basis the arm
     stops with the refusal in its record, the span it ran in beside it."""

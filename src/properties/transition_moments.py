@@ -39,7 +39,7 @@ def oscillator_strengths(omega, dipoles):
                                                               dipoles)
 
 
-def spectrum_properties(spectrum, n_states, *, numerics):
+def spectrum_properties(spectrum, n_states, *, numerics, soc_table=True):
     """The rate layer's ingredients of one geometry from a spectrum that
     supplies transition densities -- any object with `mol`, `mf`, `omega`
     ({'singlet', 'triplet'}: (n,) Hartree), `flags` (its named numerical
@@ -59,7 +59,19 @@ def spectrum_properties(spectrum, n_states, *, numerics):
 
     A biorthogonal spectrum (`biorthogonal = True`: CC2, `gradients.cc2.cc2_spectrum`) has <m|X|n> != <n|X|m>^*;
     it supplies both elements and every |V|^2 is the symmetrized product V_mn V_nm (`symmetrized_elements`).
+
+    soc_table=False: the dipoles and oscillator strengths alone, from the ground-state transition densities;
+    socme, h_mo and soc_term None (a geometry whose spin-orbit table no rate reads, R0's). A biorthogonal
+    spectrum takes the full pass either way.
     """
+    if not soc_table and not getattr(spectrum, 'biorthogonal', False):
+        ground, singlets = ('ground', 0), [('singlet', i) for i in range(n_states)]
+        gam = spectrum.transition_densities([(ground, s) for s in singlets])
+        dipole = transition_dipoles(spectrum.mol, spectrum.mf.mo_coeff,
+                                    [gam[ground, s][0] for s in singlets])
+        return {'socme': None, 'dipole': dipole,
+                'f_osc': oscillator_strengths(spectrum.omega['singlet'][:n_states], dipole),
+                'h_mo': None, 'soc_term': None, 'flags': list(spectrum.flags)}
     term = spin_orbit.declared_operator(numerics)
     h_mo = spin_orbit.soc_operator_mo(spectrum.mf, spectrum.mol, **term)
     if getattr(spectrum, 'biorthogonal', False):

@@ -16,6 +16,7 @@ integrals; in the diagonal mode and with the quasiparticle Hamiltonian of
 are taken inside their gap switch and, at one geometry, with the pole gate on
 its ramp. And the refusals, each with its reason.
 """
+import tracemalloc
 import types
 
 import numpy as np
@@ -51,8 +52,20 @@ WATER_GATE = ('O 0.000000000000 0.094486306228 0.221097956574; '
               'H 0.000000000000 -1.538798314055 -0.962881600880')
 
 
+def molecule(atom, basis):
+    """The molecule with its two-electron integrals held in memory whatever
+    the process holds: pyscf's RHF keeps them only while the process's
+    current memory and the integrals stay under max_memory, and otherwise
+    builds J and K directly with screening, which moves the energy by ~4e-13
+    and the forces by ~1e-11, past what a finite difference over 2.5e-4 Bohr
+    can carry (the gate-ramp tangent case leaves the process at ~7 GB)."""
+    mol = gto.M(atom=atom, unit='Bohr', basis=basis, verbose=0)
+    mol.incore_anyway = True
+    return mol
+
+
 def water(basis='sto-3g'):
-    return gto.M(atom=WATER, unit='Bohr', basis=basis, verbose=0)
+    return molecule(WATER, basis)
 
 
 def sym8(G):
@@ -190,7 +203,7 @@ COUPLED = [('A_sw', None, 'BSE@GW', 'singlet'),
 
 
 def coupled(mode, functional, variant, spin, atom=WATER, basis='6-31g'):
-    mol = gto.M(atom=atom, unit='Bohr', basis=basis, verbose=0)
+    mol = molecule(atom, basis)
     surface = DenseBSESurface(
         mol, variant=variant, spin=spin, numerics=Numerics(),
         scf=None if functional is None else kohn_sham(functional),
@@ -240,6 +253,9 @@ TANGENT_CASES = {
 }
 
 
+TANGENT_PEAK_BYTES = 1.5e9
+
+
 @pytest.mark.parametrize('case', sorted(TANGENT_CASES))
 def test_the_hamiltonian_tangent_is_the_derivative_of_the_partials(
         case, monkeypatch):
@@ -269,8 +285,17 @@ def test_the_hamiltonian_tangent_is_the_derivative_of_the_partials(
         dO = 0.02 * rng.normal(size=(norb, norb))
         dO = 0.5 * (dO + dO.T)
     delta = np.asarray(b.qp.delta, float)
-    dgF, dG4, dw = OmegaHamiltonianTangent(b, 0, eri).tangent_with_shift(
-        np.diag(deps), deri, dO)
+    tracemalloc.start()
+    try:
+        dgF, dG4, dw = OmegaHamiltonianTangent(b, 0, eri).tangent_with_shift(
+            np.diag(deps), deri, dO)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # The pole sums' second-order divided differences are (n, n, n) tensors
+    # read once each; kept, they held 6.5 GB on 'gate-ramp' (water/cc-pVDZ),
+    # and the process kept that size for every later test.
+    assert peak < TANGENT_PEAK_BYTES, peak
 
     def partials_at(h):
         static = None if ham.static is None else ham.static + h * dO

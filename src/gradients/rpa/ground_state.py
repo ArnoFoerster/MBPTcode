@@ -30,9 +30,11 @@ from typing import Any
 
 import numpy as np
 
-from src.Base.numerical_flags import flag
+from src.Base.numerical_flags import collecting, flag, gathered
 from src.gradients.reference_mean_field import recorded_scf_fit
+from src.gradients.rpa.chain_hessian import ChainHessian, direction_columns
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting, rpa_counts
+from src.gradients.rpa.df_chi0_tangent import DRPATarget
 from src.Base.declaration import SurfacePhysics
 from src.environments.environment import environment_label
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
@@ -83,7 +85,7 @@ class GroundAdjoints:
     multiplier: Any = None
 
 
-class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
+class RPAGroundStateChain(ChainHessian, FactorChain, PotentialEnergySurface):
     """E_HF + E_c^dRPA and its nuclear gradient on a frozen factorization and quadrature.
 
     Under ranks (`with distributed(comm):`) every rank runs the chain whole
@@ -110,8 +112,8 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
     """
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'energy', 'mean_field', 'phase', 'physics',
-                             'scf_flags', 'to_record'})
+    INGREDIENTS = frozenset({'energy', 'hessian', 'mean_field', 'phase',
+                             'physics', 'scf_flags', 'to_record'})
 
     READS_SLICED_FACTORS = True
 
@@ -298,6 +300,48 @@ class RPAGroundStateChain(FactorChain, PotentialEnergySurface):
             return np.asarray(reference_skeleton_force(mf, numerics=self.settings))
         return (self.mean_field_gradient(mf)
                 + exx_double_counting_skeleton(mf, mf.mol))
+
+    def hessian_target(self, mol, mf):
+        """E_c^dRPA as a target of the chain's Hessian (`chain_hessian`)."""
+        return DRPATarget(np.asarray(mf.mo_energy, float),
+                          self.hessian_factor(mol, mf), self.nocc, self.grid,
+                          getattr(self.factorization, 'direct', False))
+
+    def hessian(self, mol=None, mf=None):
+        """(d2E_0/dR dR as (natm, natm, 3, 3), E_0, diagnostics), analytic,
+        on this chain's frozen quadrature and factorization: the second
+        derivative of the energy whose force `total_gradient` returns. The
+        gas phase; the fold and a dressed interaction are refused. The
+        diagnostics carry the ground-state record (`ground_record`) and
+        'numerical_flags', every flag the call and the mean field raised."""
+        return self._hessian(mol, mf, None, f'{type(self).__name__}.hessian')
+
+    def hessian_vectors(self, vectors, mol=None, mf=None):
+        """(H v as (3 natm, k), E_0, diagnostics): `hessian` applied to k
+        nuclear directions, the columns of `vectors` (Cartesian,
+        atom-major); one response solve of the correlated Lagrangian each."""
+        return self._hessian(mol, mf, vectors,
+                             f'{type(self).__name__}.hessian_vectors')
+
+    def _hessian(self, mol, mf, vectors, what):
+        if self.fold:
+            raise NotImplementedError(f'{what}: the continuum fold is not '
+                                      'differentiated twice')
+        mol, mf = self.mean_field(mol, mf)
+        if vectors is not None:
+            vectors = direction_columns(vectors, mol)
+        raised = list(getattr(mf, 'flags', None) or [])
+        with collecting(raised):
+            self.flag_scf_quality(mf, what)
+            tangents = self.hessian_tangents(mol, mf, what)
+            part = self.lagrangian_part(
+                mol, mf, what, tangents, self.hessian_target(mol, mf),
+                exx_double_counting_Y(mf, self.nocc), double_counting=True,
+                vectors=vectors)
+            hess = self.with_mean_field(mf, tangents, part, vectors)
+            e_c = self.ground_state(mol, mf).terms['E_c^dRPA']
+        e_0, record = self.ground_record(mol, mf, e_c)
+        return hess, e_0, dict(record, numerical_flags=gathered(raised))
 
     def correlation_density(self, mol=None, mf=None):
         """(D, E_c): D = d(E_0 - E_ref)/dh in the AO basis (spin-summed, nao^2): the

@@ -28,6 +28,9 @@ pytest test_ao_product_fit_rows.py
 pytest test_isdf_test_sets.py
 pytest test_auxiliary_bosons.py
 pytest test_auxiliary_bosons_move.py
+pytest test_mpi_not_initialized.py
+pytest test_point_charges_exchange_guard.py
+pytest test_scheme_b_single_surface_e0.py
 pytest test_steom_window.py
 pytest test_steom_singles.py
 pytest test_bse_steom_unrestricted.py
@@ -221,6 +224,7 @@ pytest test_photophysics_hessian_scf_tol.py
 pytest test_photophysics_package.py
 pytest test_photophysics_scheme_b.py
 pytest test_qp_set_carried.py
+pytest test_walk_numerical_events.py
 pytest test_walk_recipe.py
 pytest test_walk_recipe_scf_df.py
 pytest test_t1_walk_from_r0.py
@@ -763,3 +767,8 @@ pytest test_outside_curve_span_carry.py
 pytest test_refreeze_holds_isdf_fit.py
 pytest test_hess_imaginary_at_r0.py
 pytest test_qb_label_floor.py
+pytest test_exchange_derivatives.py
+pytest test_isdf_factor_tangents.py
+pytest test_refreeze_keeps_reference_cut.py
+pytest test_r0_spin_orbit_withheld.py
+pytest test_single_qp_level_coupled.py

@@ -224,16 +224,41 @@ def span_choice(declaration, mol):
     'orbital_count_changed'. Where nothing lies below the cut the choice is
     the full basis as it always was ({'cut': None, 'n_kept': None}), so the
     stamps of such runs are unchanged. Records and stamps written when pyscf
-    took the cut itself say {'by': 'pyscf'} (`record_compat.span_by_pyscf`)."""
+    took the cut itself say {'by': 'pyscf'} (`record_compat.span_by_pyscf`).
+
+    A run given its count (`Policies.span_kept`, the count its partner
+    recorded) keeps that count, under a declared cut or MBPTcode's own, and
+    records the one its input geometry would keep beside it
+    ('n_kept_here', None for the full basis); a count of every basis
+    function is the full basis. A count above the basis is refused."""
     cut = declaration.numerics.span.cut
     by = None
     if cut is None:
         cut, by = mbpt_overlap_cut(), 'mbpt'
     kept = canonical_span_size(mol, cut)
+    nao = int(mol.nao_nr())
+    given = getattr(declaration.policies, 'span_kept', None)
+    if given is not None:
+        return given_span(cut, by, int(given), kept, nao)
     if kept is None:
-        return {'cut': None, 'n_kept': None, 'nao': int(mol.nao_nr())}
-    out = {'cut': cut, 'n_kept': kept, 'nao': int(mol.nao_nr())}
+        return {'cut': None, 'n_kept': None, 'nao': nao}
+    out = {'cut': cut, 'n_kept': kept, 'nao': nao}
     if by is not None:
+        out['by'] = by
+    return out
+
+
+def given_span(cut, by, given, here, nao):
+    """`span_choice` of a run given its count `given` (`Policies.span_kept`)
+    under `cut` (taken by `by`, None for a declared one), its input
+    geometry's own count `here` beside it."""
+    if given > nao:
+        raise ValueError(
+            f'policies.span_kept={given}: the basis has {nao} functions')
+    out = ({'cut': None, 'n_kept': None} if given == nao
+           else {'cut': cut, 'n_kept': given})
+    out.update(nao=nao, n_kept_given=given, n_kept_here=here)
+    if by is not None and given < nao:
         out['by'] = by
     return out
 

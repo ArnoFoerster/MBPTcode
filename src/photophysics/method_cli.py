@@ -55,8 +55,9 @@ def parser():
     p.add_argument('--hessian', required=True, choices=HESSIAN_ROUTES)
     p.add_argument('--external-hessian', default=None, help='an ORCA .hess at R0')
     p.add_argument('--vert-derivatives', action='store_true',
-                   help="the vert stage also computes R0's derivatives (spin-orbit "
-                        'derivatives, d_ground), which no rate reads; for diagnostics')
+                   help="the vert stage also computes R0's spin-orbit table and "
+                        'derivatives (spin-orbit derivatives, d_ground), which no rate '
+                        'reads; for diagnostics')
     p.add_argument('--redo-soc-derivatives', action='store_true',
                    help='recompute the spin-orbit derivatives of the held s1/t1 minima '
                         'that took the single step of the whole operator or are ADC(2) '

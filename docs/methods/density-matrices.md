@@ -5,6 +5,48 @@ unrestricted, dense and DF, with Laplace-fused amplitude routes. The MP2 and
 MP3 densities are also orbital-relaxed, on RHF and UHF references alike. GW
 and CCSD/CCSDT density matrices too. Generated with pdaggerq.
 
+## MP2 and MP3 densities
+
+`compute_mpn_density_matrix_ao(mf, order, mol=None, nocc=None, relax=True,
+relax_kernel='self', numerics=None)` in
+`src.SingleReference.DensityMatrix.density_matrix` returns the total AO
+density of MP2 (`order=2`) or MP3 (`order=3`) on a converged RHF or UHF
+reference, as the mean-field density plus the correlation correction
+
+    gamma = gamma_mf + Delta gamma(2) [+ Delta gamma(3)],
+
+built block by block (occupied-occupied, occupied-virtual and
+virtual-virtual) by the generated drivers. A UHF reference returns the pair
+`(dm_alpha, dm_beta)`. `compute_mp2_density_matrix_ao` and
+`compute_mp3_density_matrix_ao` fix the order.
+
+| argument | meaning |
+|---|---|
+| `relax` | `True` (default) solves the orbital-response (Z-vector) equation for the occupied-virtual block; `False` takes the direct second (and third) order singles |
+| `relax_kernel` | `'self'` uses the mean field's own Hessian; `'tdhf'` the bare Hartree plus exact-exchange Hessian (RHF only) |
+| `numerics` | the run's `Numerics`; required with `relax=True` |
+
+The integrals are four-index, so these routines are for small molecules.
+At MP3, `relax=True` relaxes the orbitals by the Schirmer approach but never
+the amplitudes, so it does not satisfy the finite-field dipole sum rule: the
+leftover is 4.3e-3 a.u. on HF/6-31G, against 2.7e-6 for MP2 relaxed through
+the same solve.
+
+```python
+import numpy as np
+from pyscf import gto, scf
+
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.DensityMatrix.density_matrix import (
+    compute_mp2_density_matrix_ao)
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='6-31g', verbose=0)
+mf = scf.RHF(mol).run()
+dm = compute_mp2_density_matrix_ao(mf, numerics=Numerics())
+print(np.trace(dm @ mol.intor('int1e_ovlp')))      # the electron count, 10
+```
+
 ## GW density matrix
 
 `compute_gw_density_matrix(mf, ..., mode=, relaxation=, numerics=)` returns

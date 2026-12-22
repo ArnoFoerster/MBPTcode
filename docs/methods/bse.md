@@ -16,7 +16,7 @@ from src.SingleReference.BSE.solve import solve_bse_isdf
 
 mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
             basis='cc-pvdz')
-mf = dft.RKS(mol, xc='pbe0').density_fit(auxbasis='cc-pvdz-ri')
+mf = dft.RKS(mol, xc='pbe0').density_fit(auxbasis='cc-pvdz-jkfit')
 mf.kernel()
 
 numerics = Numerics(isdf={'level': 'G1'}, bse={'nroots': 5})
@@ -88,3 +88,116 @@ that product cheap. A few points the user may want to know:
   (`chain.davidson_warm_start`, a `DavidsonWarmStart`; set it to None to
   solve every geometry cold). It changes how many iterations a solve takes,
   not the roots it converges to; a step larger than 0.5 Bohr starts cold.
+
+## The equations
+
+For a closed-shell reference the excitation energies omega and amplitudes
+(X, Y) solve the Casida-type problem
+
+    [ A  B ] [X]         [ 1  0 ] [X]
+    [ B  A ] [Y] = omega [ 0 -1 ] [Y],
+
+    A = diag(e_a - e_i) + kappa K_x - W_direct
+    B = kappa K_x - W_cross
+
+where `diag(e_a - e_i)` holds the quasiparticle pair energies, `K_x` is the
+bare electron-hole exchange (ia|jb), `kappa = 2` for singlets and `0` for
+triplets, and the W terms are the statically screened interaction (the RPA
+screening at zero frequency, built once) contracted over the occupied pair
+and the virtual pair in A, and across them in B. Setting B to zero is the
+Tamm-Dancoff BSE. The screened term does not depend on the spin. The
+solution is normalized so that <X|X> - <Y|Y> = 1, and `omega` comes back in
+Hartree, ascending.
+
+## The routes
+
+`solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
+integrals='isdf', qp='G0W0', spin=None, self_consistency='G0W0',
+screen_at='mean-field', **route_kwargs)` is the one front end. Two choices
+select the route:
+
+| `solver=` | what it does |
+|---|---|
+| `'davidson'` | never forms A or B; the lowest `bse.nroots` roots from a matrix-free product on a three-index factor |
+| `'dense'` | builds A and B and diagonalizes, the whole spectrum at O(N^6) time and O(N^4) memory; `nroots=None` asks for all of it |
+| `'auto'` | dense while the (A, B) pair fits the memory bound, Davidson above it; `info['solver']` reports what ran |
+
+| `integrals=` | the interaction |
+|---|---|
+| `'isdf'` | the separable factorization's own three-index factor, the only cubic-scaling screening |
+| `'df'` | pyscf's density-fitted factor in the mean field's auxiliary basis |
+| `'full'` | the four-index (pq|rs) tensor, no fitting error |
+
+Five of the six pairs run; Davidson with `'full'` is refused (a code that
+can hold the four-index tensor can hold A and B). The quasiparticle diagonal
+comes from the matching GW route (space-time GW on the ISDF factors for
+`'isdf'`, the Casida GW for `'df'` and `'full'`), so a route is one level of
+theory throughout. For the two three-index routes the auxiliary basis should
+fit the Coulomb metric (`<basis>-jkfit`): the direct term contracts (ij|ab),
+which the MP2 set `<basis>-ri` was never fitted for. On water in cc-pVDZ the
+fitting error of the lowest excitation is 0.7 meV in `-jkfit` and 24 meV in
+`-ri`.
+
+## Spin, kernel and diagonal
+
+- `spin='singlet'` (default) or `'triplet'` on a closed-shell reference.
+  Triplets carry no oscillator strengths: their entries are `None`.
+- On an unrestricted (UHF/UKS) reference `spin` is `'conserving'` (default,
+  Ms unchanged), `'flip_up'` or `'flip_down'`. `nocc` is not given there,
+  and evGW and `screen_at` are restricted-only.
+- `qp='G0W0'` (default) puts the route's own G0W0 energies on the diagonal;
+  an array of energies is used as given; `qp=False` or `None` solves
+  BSE@mean-field.
+- `tda=True` is the Tamm-Dancoff BSE on every solver.
+- `self_consistency='evGW'` converges the GW spectrum first.
+  `screen_at='mean-field'` (default) or `'qp'` says which spectrum builds W
+  when `qp` is an array.
+
+## What comes back
+
+`(omega, X, Y, info)`. `info` holds on every route: `eps` and `eps_mf` (the
+diagonal used and the mean field's), `W_aux` (the static screened
+interaction in the auxiliary basis), `min_eig_amb` (the lowest eigenvalue
+of A - B, `None` if the stability probe did not run), `evgw`, `timings`,
+`solver`, `integrals`, `davidson_flags`, and, for a singlet,
+`oscillator_strength` and `transition_dipole` per root in the length gauge.
+Keys a route cannot fill are present and `None`.
+
+## Settings (`Numerics(bse=...)`)
+
+| field | default | meaning |
+|---|---|---|
+| `nroots` | 5 | roots wanted; `None` is the whole spectrum, dense only |
+| `conv_tol` | 1e-8 | Davidson residual |
+| `preconditioner` | `'screened'` | `'bare'` divides by the plain pair energies |
+| `guess_factor` | 2 | starting vectors per root |
+| `probe` | `True` | the (A - B) stability probe of the gradient chains: `True`, `'sign'` or `False` |
+| `solver` | `'auto'` | the Casida eigensolver of the chains: `'auto'`, `'dense'`, `'davidson'` |
+| `track` | `None` | follow the state by its index; `'overlap'` or `'anchor'` follow its Casida vector |
+
+A Davidson root that does not converge is returned, warned about and named
+in `info['davidson_flags']`; `refuse_unconverged=True` on `solve_bse_isdf`
+and `solve_bse_df` raises instead.
+
+## A small comparison: dense and Davidson, singlet and triplet
+
+```python
+from pyscf import gto, scf
+
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.BSE.solve import solve_bse
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-jkfit').run()
+numerics = Numerics(bse={'nroots': 3})
+
+for spin in ('singlet', 'triplet'):
+    for solver in ('dense', 'davidson'):
+        omega, X, Y, info = solve_bse(mf, solver=solver, integrals='df',
+                                      spin=spin, numerics=numerics)
+        print(spin, solver, omega * 27.2114)     # the three lowest roots, eV
+```
+
+The two solvers agree within the Davidson residual. `examples/11_bse_davidson_vs_dense.py`
+runs the same comparison on three integral flavours.

@@ -44,13 +44,17 @@ from src.Base.numerics.numerics import (Numerics, require_same_numerics,
                                         required_numerics)
 from src.Base.declaration import ChargedExcitation, SurfacePhysics
 from src.environments.environment import dresses_interaction, environment_label
+from src.gradients.gwbse.dense_surfaces import flags_in_diagnostics
 from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.excited_state import (ExcitedStateChain, HandedOverPoint,
                                                replayed_first_point)
+from src.gradients.rpa.chain_hessian import direction_columns
+from src.gradients.rpa.df_correlation import SummedTarget
 from src.gradients.rpa.df_factorization import DFFactorization
 from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.gradients.rpa.factor_chain import FrozenFactorization
-from src.gradients.rpa.exchange_double_counting import reference_skeleton_refusal
+from src.gradients.rpa.exchange_double_counting import (
+    exx_double_counting_Y, reference_skeleton_refusal)
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.state_identity import orbital_fingerprint, track_orbital
 from src.gradients.surface import (PotentialEnergySurface, composed_force,
@@ -686,8 +690,8 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
     """
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'composed', 'energy', 'excitation', 'mean_field',
-                             'physics', 'spin', 'to_record'})
+    INGREDIENTS = frozenset({'composed', 'energy', 'excitation', 'hessian',
+                             'mean_field', 'physics', 'spin', 'to_record'})
 
     #: The total is E_0 + Omega of the two halves (`surface.composed_force`).
     composed = True
@@ -810,6 +814,47 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
             return replay
         mol, mf = self.ground.mean_field(mol, mf)
         return drpa_state_force(self.ground, self.excited, mol, mf)
+
+    @flags_in_diagnostics
+    def hessian(self, mol=None, mf=None):
+        """(d2E_nu/dR dR as (natm, natm, 3, 3), E_nu, diagnostics), analytic,
+        on either factorization: one Lagrangian of E_c^dRPA + Omega
+        (`df_correlation.SummedTarget`), so one response solve a direction,
+        beside the mean field's own Hessian and the exact-exchange double
+        counting of E_0. The gas phase."""
+        return self._hessian(mol, mf, None, 'RPABSESurface.hessian')
+
+    def hessian_vectors(self, vectors, mol=None, mf=None):
+        """(H v as (3 natm, k), E_nu, diagnostics): `hessian` applied to the
+        columns of `vectors` (Cartesian, atom-major)."""
+        return flags_in_diagnostics(
+            lambda surface, at, held: surface._hessian(
+                at, held, vectors, 'RPABSESurface.hessian_vectors'))(
+            self, mol, mf)
+
+    def _hessian(self, mol, mf, vectors, what):
+        ground, excited = self.ground, self.excited
+        if excited.factorization is not ground.factorization or ground.fold:
+            raise NotImplementedError(
+                f'{what}: the analytic Hessian stands on one factorization of '
+                'both halves, without the continuum fold')
+        mol, mf = ground.mean_field(mol, mf)
+        if vectors is not None:
+            vectors = direction_columns(vectors, mol)
+        ground.flag_scf_quality(mf, what)
+        tangents = ground.hessian_tangents(mol, mf, what)
+        omega, record = excited.hessian_target(mol, mf, what)
+        part = ground.lagrangian_part(
+            mol, mf, what, tangents,
+            SummedTarget(ground.hessian_target(mol, mf), omega),
+            exx_double_counting_Y(mf, ground.nocc)
+            + excited.static_shift_response(mf, omega),
+            shift_weights=omega.partials()[2], double_counting=True,
+            vectors=vectors)
+        e0 = ground.ground_state(mol, mf)
+        return (ground.with_mean_field(mf, tangents, part, vectors),
+                e0.total + record['omega'],
+                dict(record, e0=e0.total, e0_terms=e0.terms))
 
     def carried(self):
         """What the surface's record holds besides its halves (`to_record`):

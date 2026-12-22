@@ -8,8 +8,8 @@ Gates:
     two differ by how Sigma reaches the real axis on the explicit set and by
     the outside curve's anchors; measured below 1 meV);
   * the vertical record of the continuation carries the energies, the
-    oscillator strengths and the spin-orbit table and None for every
-    derivative coupling;
+    oscillator strengths and, under --vert-derivatives, the spin-orbit table,
+    and None for every derivative coupling;
   * every reverse pass of a continuation chain is refused by name, and so is
     a run asking a stage beyond s0, hess and vert, before any SCF: the walks
     (with their saddle checks), the promoting modes and the rates;
@@ -64,7 +64,9 @@ def vert(*extra):
 
 @pytest.fixture(scope='module')
 def records():
-    return {'pade': vert(*SHARED, *PADE), 'sop': vert(*SHARED)}
+    # R0's spin-orbit table only where declared: both build it here
+    return {'pade': vert(*SHARED, *PADE, '--vert-derivatives'),
+            'sop': vert(*SHARED, '--vert-derivatives')}
 
 
 def test_the_continuation_stands_beside_the_pole_model(records):

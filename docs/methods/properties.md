@@ -46,12 +46,14 @@ halved, then the scan stops with the reason), and `excited_conformers` for a twi
 whose emitting conformer is not its absorbing one; `spin_orbit` and `nonadiabatic` the
 two couplings a Marcus-Levich-Jortner or golden-rule rate needs; `characters`
 labels a BSE root by its charge-transfer weight; `hessian` the nuclear Hessian
-by central differences of the analytic gradient, for a route pyscf's own
-analytic Hessian cannot serve (on an interpolated mean field it asks for a fine
+of a surface (`surface_hessian`), analytic where the surface provides one
+(`route='analytic'`) or by central differences of the analytic gradient (on an interpolated mean field it asks for a fine
 enough interpolation grid and refuses a coarse one, whose surface is too rough
 for a finite difference); `mode_hessian` the force constants along a few chosen
 normal modes only, which gives the frequency of one local vibration on an
-excited state for a handful of gradients. See
+excited state for a handful of gradients. `low_modes` takes the softest modes, or
+a whole Hessian exact on them, from products of an analytic Hessian with a few
+directions and a cheap Hessian of the same molecule. See
 `examples/15_excited_state_geometry_optimization.py` for `calc_adiabatic_gap`
 relaxing S1 and T1 each to its own minimum, and
 `examples/17_spin_orbit_coupling.py` for `spin_orbit` read at the two minima
@@ -401,9 +403,16 @@ python -m src.photophysics --system formaldehyde \
     --basis cc-pvdz --environment gas --grid-accuracy G1 --scf-grid GH \
     --temperature 300 --lambda-env 0.05 \
     --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 0 --df-check 0 \
-    --hessian analytic-df --relaxed-solvation equilibrium --span full \
+    --hessian analytic --relaxed-solvation equilibrium --span full \
     --manifold-gaps stacked --out tadf
 ```
+
+`--hessian analytic` takes the analytic Hessian of the declared ground state
+(the dRPA energy by default), in the gas phase. In a solvent, and for a
+basis the analytic Hessian does not cover, use `--hessian numerical`
+(central differences of the force, with `--hessian-grid` naming the grid level of
+the displaced forces); [Photophysics of an
+emitter](photophysics.md#the-s0-hessian) lists the four routes.
 
 The run uses the quasiparticle scheme A_sw unless told otherwise, in the gas
 phase and in every solvent alike (see [the quasiparticle
@@ -442,7 +451,11 @@ and loses only its Herzberg-Teller term, which the table names.
 S1 and T1 can be walked at the same time, each from R0 in a store of its own,
 under one declaration. The rate command then takes the S1 store's command
 line and names the T1 store; it computes the S0 Hessian and the table there,
-and refuses a T1 store of another declaration, R0 or commit:
+and refuses a T1 store of another declaration, R0 or commit. It reads finished
+walks, so the S1 store (stages `s0`, `vert`, `s1`) and the T1 store have to
+exist first, each from the same command line with `--stages` and `--out` of
+its own (the T1 walk with `--t1-start r0`, which starts it at R0 as the S1
+walk does):
 
 ```bash
 python -m src.photophysics rates --system formaldehyde \
@@ -450,9 +463,18 @@ python -m src.photophysics rates --system formaldehyde \
     --basis cc-pvdz --environment gas --grid-accuracy G1 --scf-grid GH \
     --temperature 300 --lambda-env 0.05 \
     --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 0 --df-check 0 \
-    --hessian analytic-df --relaxed-solvation equilibrium --span full \
+    --hessian analytic --relaxed-solvation equilibrium --span full \
     --manifold-gaps stacked --out tadf_s1 --t1-out tadf_t1
 ```
+
+`--hessian analytic` takes the analytic second derivative of the declared
+ground state, dRPA included, on the surface `s0` relaxed. The stages `hess_s1`
+and `hess_t1`, which run only when named in `--stages`, do the same for the
+BSE@GW S1 and T1 surfaces at their minima; the rate table then carries the
+Duschinsky block described next on the run's own three Hessians. This covers
+the gas phase, LDA, GGA and hybrid references (range-separated ones
+included), and one MPI rank; a meta-GGA or a solvent is refused, and takes
+`--hessian numerical` or a Hessian file.
 
 With `--duschinsky-hessians s0.hess s1.hess t1.hess` (ORCA Hessians of S0, S1
 and T1, each at that program's own minimum, in the run's medium) and
@@ -479,14 +501,15 @@ excited minimum its energy with the solvent relaxed around it (adiabatic
 gaps in equilibrium); `scheme-b-noneq` with the solvent left as the ground
 state had it. The S0 Hessian can come from another program (`--hessian
 external --hessian-file s0.hess`, an ORCA .hess file computed at the geometry
-in `s0.xyz`):
+in `s0.xyz`). The example takes the numerical route, because the analytic
+Hessian is a gas-phase one:
 
 ```bash
 python -m src.photophysics --system formaldehyde \
     --atom 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; H 0 -0.9429 -1.1123' \
     --basis cc-pvdz --environment toluene --solvent-scheme scheme-b-eq \
     --temperature 300 --lambda-env 0.05 --nudge 0.02 --no-far-start \
-    --refreeze 1 --saddle-check 0 --df-check 0 --hessian analytic-df \
+    --refreeze 1 --saddle-check 0 --df-check 0 --hessian numerical --hessian-grid G1 \
     --relaxed-solvation equilibrium --span full --manifold-gaps stacked \
     --tda --qp-states admitted --scf df --grid-accuracy G1 --scf-grad-tol 1e-9 \
     --out tadf
@@ -505,7 +528,9 @@ for the GW and BSE factors), and so does its interpolation grid. An accuracy
 level such as G3 is used where every named basis gives it the same grid
 counts, which aug-cc-pVDZ and cc-pVDZ do at G1, G2 and G3. Every record
 carries the whole map, so a run is never continued under another one.
-Formaldehyde in the gas phase:
+Formaldehyde in the gas phase, with the Hessian by central differences of
+the force (the mixed basis is not among the cases the analytic Hessian is
+checked on):
 
 ```bash
 python -m src.photophysics --system formaldehyde \
@@ -513,7 +538,7 @@ python -m src.photophysics --system formaldehyde \
     --basis aug-cc-pvdz --basis-for H=cc-pvdz --environment gas \
     --scf df --grid-accuracy G1 --temperature 300 --lambda-env 0.05 \
     --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 0 --df-check 0 \
-    --hessian analytic-df --relaxed-solvation equilibrium --span full \
+    --hessian numerical --hessian-grid G1 --relaxed-solvation equilibrium --span full \
     --manifold-gaps stacked --out tadf
 ```
 
@@ -532,3 +557,78 @@ python -m src.photophysics solvated --xyz formaldehyde.xyz --basis cc-pvdz \
     --auxbasis cc-pvdz-ri --jk-auxbasis cc-pvdz-jkfit --environment toluene \
     --saddle-check 1 --out formaldehyde_solvated.json
 ```
+
+## Energies of one state: vertical, emission, adiabatic
+
+`SurfaceSpec` (`src.properties.excitations`) is the declaration of the
+surfaces an energy difference stands on: the ground-state functional
+(`GroundState`), the environment, how the polarizability and the residues
+are realized (`chi0`, `residues`, `solver`, `factorization`), the
+quasiparticle set (`qp_states`) and the one `numerics`. An axis left `None`
+takes the entry point's own default. A quantity that differences two
+geometries builds both surfaces from one spec, so the functional under the
+excited state and under the ground state cannot differ. Two specs compare by
+the choices of their `Numerics`.
+
+| function | returns |
+|---|---|
+| `calc_vertical_excitation(spec, excitation, mol, scf_factory, timer=None, gradient=True)` | Omega at the geometry as given, in eV, with both total energies; the force at that geometry says how far it is from the state's own minimum (`gradient=False` is the energy alone) |
+| `calc_vertical_states(spec, excitations, mol, scf_factory)` | one record per state, off one shared evaluation (the excitations may differ in spin and root only) |
+| `calc_adiabatic_excitation(spec, excitation, mol, scf_factory, refreeze=1, engine='auto')` | E_n(R*_n) - E_0(R*_0): both states at their own minima, with the vertical and emission blocks |
+| `calc_adiabatic_gap(spec_a, excitation_a, spec_b, excitation_b, mol, scf_factory, refreeze=1)` | E_a(R*_a) - E_b(R*_b), for example the singlet-triplet gap; refused unless both specs declare the same ground-state functional and environment, and the numerics must agree |
+
+`scf_factory(mol)` returns a converged mean field and is called at every
+geometry. A record holds `omega_eV` and, for the relaxed quantities,
+`emission_eV`, `gap_eV` and the two states' records (`state_a`, `state_b`).
+The mean-field functional matters: an adiabatic energy on E_KS and one on
+E_HF + E_c^dRPA can differ by 0.9 eV for one molecule, which the spec makes
+visible. A minimal call on the dense route:
+
+```python
+from pyscf import gto, scf
+
+from src.Base.declaration import Excitation, GroundState
+from src.properties.excitations import SurfaceSpec, calc_vertical_excitation
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+
+
+def factory(m):
+    mf = scf.RHF(m)
+    mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-12, 1e-11, 200
+    mf.kernel()
+    return mf
+
+
+spec = SurfaceSpec(GroundState('rpa', 'hf'), chi0='dense-qb',
+                   factorization='four-index')
+record = calc_vertical_excitation(spec, Excitation('singlet'), mol, factory)
+print(record['omega_eV'])
+```
+
+## Transition moments and the Franck-Condon density
+
+`transition_moments` turns one-particle transition densities, from any
+method, into electric transition dipoles and oscillator strengths in the
+length gauge,
+
+    mu^n = sum_pq <p|r|q> gamma^0n_pq,    f_n = (2/3) omega_n |mu^n|^2,
+
+with gamma^0n the charge transition density (alpha plus beta) in the
+molecular orbitals. `spectrum_properties(spectrum, n_states, numerics=...)`
+also builds the spin-orbit table. `state_moments.excited_transition_dipoles`
+gives the dipoles between two excited states of one singles solve, which
+Foerster annihilation needs.
+
+`franck_condon.fc_weighted_dos(delta_e, s_k, omega_k, temperature,
+lambda_classical=0.0, broadening=0.0, lorentzian=0.0)` is the thermally
+averaged Franck-Condon weighted density of states of displaced harmonic
+oscillators, with every mode explicit at its own frequency and Bose factor.
+Its time-domain integral is shifted into the complex plane where the
+transition is deeply inverted (intersystem crossing, for one), where the
+density is 1e-20 or smaller and the real-axis integral would return the
+roundoff floor. `lambda_classical` stands for what the mode list leaves out
+(solvent, matrix); `broadening` is an inhomogeneous Gaussian width and
+`lorentzian` a homogeneous half width. An integrand that has not decayed by
+the end of its time grid warns (`FCIntegrandNotDecayed`) and is recorded.
