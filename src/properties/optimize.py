@@ -31,8 +31,8 @@ which probe orbitals make each knot and which are dropped
 that no longer holds is decided afresh at that pass and carried from there. The loop stops after REFREEZE_MAX_PASSES; a drift still above the tolerance is a numerical event
 (the policy: refuse inputs, warn numerics): warned about
 (RefreezeNotConverged), the last pass's geometry kept, the record flagged.
-A pass whose rebuild or walk raises a numerical failure (REBUILD_FAILURES)
-stops the loop the same way, with the minimum of the pass before kept. Each
+A pass whose rebuild or walk raises a numerical failure (REBUILD_FAILURES),
+or whose walk ends without an evaluation, stops the loop the same way, with the minimum of the pass before kept. Each
 minimum is checkpointed before the rebuild that follows it
 (`minimum_state`), so a relaunch takes the loop up at the next pass.
 
@@ -1363,8 +1363,7 @@ class CartesianWalk:
         # a round that carried its Hessian, until its first step is accepted
         # (`reject_step` then takes the walk back to the round's start)
         self.probation = False
-        tr = translation_rotation_basis(mol.atom_coords())
-        self.proj = np.eye(n3) - tr.T @ tr
+        self.hold_frame(mol.atom_coords())
         self.history, self.converged, self.status = [], False, 'ok'
         self.rejected = 0
         self.convention_refreezes = []
@@ -1379,6 +1378,13 @@ class CartesianWalk:
         self.reference_crossed = None
         # the lowest Omega below zero of a triplet walk
         self.below = TripletBelowReference()
+
+    def hold_frame(self, coords):
+        """Project rigid motion out of the walk at the geometry `coords`
+        (natm, 3) Bohr: the walk's start, held over all its steps."""
+        self.frame = np.array(coords, float).reshape(-1, 3)
+        tr = translation_rotation_basis(self.frame)
+        self.proj = np.eye(self.frame.size) - tr.T @ tr
 
     def at(self, xvec, trial=True):
         """(projected gradient, energy, diagnostics, molecule) at `xvec`;
@@ -1399,7 +1405,7 @@ class CartesianWalk:
                 rejected=self.rejected, rounds=self.rounds,
                 convention_refreezes=list(self.convention_refreezes),
                 carry_probation=self.probation, start_hessian=self.hess0,
-                start_trust=self.trust0))
+                start_trust=self.trust0, frame_coords=self.frame))
 
     def start_or_resume(self, resume):
         """Evaluate the start, or take the walk up as it stood after its last
@@ -1413,6 +1419,10 @@ class CartesianWalk:
             self.hess = resume['hessian'].copy()
             self.trust, self.rejected = resume['trust'], resume['rejected']
             self.history = list(resume['history'])
+            # a relaunch is not nudged (`resumed_nudge`), so its start is not
+            # the one the stopped walk projected rigid motion out at
+            if resume.get('frame_coords') is not None:
+                self.hold_frame(resume['frame_coords'])
             # the rounds walked, and the starting radius and Hessian a
             # rejected carry goes back to (states written before they were kept hold none)
             self.rounds = resume.get('rounds', 1)
@@ -2155,6 +2165,10 @@ class GeometricWalk:
                 # the walk up to there is still the output, as `optimize`'s is
                 return False, f'maxiter ({maxiter}) reached without convergence'
             except WALK_NUMERICAL_EVENTS as exc:
+                if self.refrozen and not self.trace:
+                    # a rebuilt surface that does not evaluate at the minimum
+                    # it was rebuilt at: `_refreeze_pass` keeps that minimum
+                    raise
                 return False, numerical_event_status(exc)
             except StepFailed as exc:
                 if isinstance(exc, ReferenceCrossed):
@@ -2285,8 +2299,8 @@ WALK_FLAGS = ('converged', 'status', 'cycles', 'opt_grad_max', 'rejected',
 class RefreezeNotConverged(RuntimeWarning):
     """The conventions rebuilt at a minimum still move its energy by more
     than REFREEZE_TOL_MEV after REFREEZE_MAX_PASSES, a refrozen walk did
-    not converge, or a pass raised (REBUILD_FAILURES): the geometry and
-    record are kept, flagged (`refreeze_pass`)."""
+    not converge, or a pass raised (REBUILD_FAILURES) or gave no evaluation: the geometry
+    and record are kept, flagged (`refreeze_pass`)."""
 
 
 #: The numerical failures that end the refreeze loop as not converged when
@@ -2376,7 +2390,8 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
     `refreeze_converged`, ends the loop, and the drift is the minimum's error
     bar. Above it, a converged walk is refrozen again at its own minimum, the
     next pass; after REFREEZE_MAX_PASSES, or when the pass raised one of
-    REBUILD_FAILURES (then the minimum of the pass before, its record, and
+    REBUILD_FAILURES or its walk ended without an evaluation
+    (`refreeze_pass_lost`: then the minimum of the pass before, its record, and
     `refreeze_failed` = {'pass', 'reason'}), the last pass's geometry and
     this record are returned with a warning (`RefreezeNotConverged`),
     `refreeze` = 'not converged' and the flag 'refreeze_not_converged' in
@@ -2386,8 +2401,8 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
     the failed walk in `refreeze_info`, `refreeze_failed` naming it and the
     flag 'refreeze_pass_failed' (`refreeze_pass_failed`; with
     'refreeze_not_converged' too where its drift is above the tolerance).
-    `refreeze_passes` lists every pass: its drift, shift and whether its
-    walk converged.
+    `refreeze_passes` lists every pass that evaluated its minimum: its drift,
+    shift and whether its walk converged.
 
     `refreeze_shift` is how far the walk on the rebuilt surface moved the
     geometry, the largest atomic move once its minimum is superposed on R*
@@ -2426,18 +2441,15 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
                 rebuilt = surface.refreeze(mol)
         moved, walked = walk(rebuilt, mol, info['hessian'], **kw)
     except REBUILD_FAILURES as exc:
-        # as an SCF that does not converge: the minimum of the pass before
-        # stands, on the surface it is a minimum of
-        reason = f'{type(exc).__name__}: {exc}'
-        info.setdefault('refreeze_drift', None)
-        info.setdefault('refreeze_drift_meV', None)
-        info.setdefault('refreeze_shift', None)
-        info.update(refreeze_converged=False, final_surface=surface,
-                    refreeze_failed={'pass': npass, 'reason': reason})
-        info.setdefault('first_walk_de_meV', first_de)
-        return mol, not_converged(info, (
-            f'pass {npass} of the refreeze loop raised ({reason}): the '
-            f'minimum of pass {npass - 1} is kept and flagged'))
+        return mol, refreeze_pass_lost(info, surface, npass, first_de, 'raised',
+                                       f'{type(exc).__name__}: {exc}')
+    if not walked.get('history'):
+        # the walk ended before its first evaluation counted (the state below
+        # the reference on the rebuilt surface): no drift was measured
+        info['refreeze_info'] = walked
+        return mol, refreeze_pass_lost(info, surface, npass, first_de,
+                                       'gave no evaluation',
+                                       str(walked.get('status')))
     # the surface the refrozen walk ended on, which a convention event of
     # its own may have refrozen again
     rebuilt = walked.pop('final_surface', rebuilt)
@@ -2489,6 +2501,23 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
         f'the conventions rebuilt at the minimum move its energy by '
         f'{drift_mev:+.3f} meV, above REFREEZE_TOL_MEV = {REFREEZE_TOL_MEV} '
         f'meV, {why}: the geometry of the last pass is kept and flagged'))
+
+
+def refreeze_pass_lost(info, surface, npass, first_de, event, reason):
+    """`info` of a refreeze loop whose pass `npass` left no walk to read: the
+    rebuild or the walk raised, or the walk ended with an empty history
+    (`event` says which, `reason` why). As with an SCF that does not converge, the minimum of the pass
+    before stands on `surface`, the surface it is a minimum of, flagged
+    'refreeze_not_converged' (`not_converged`)."""
+    info.setdefault('refreeze_drift', None)
+    info.setdefault('refreeze_drift_meV', None)
+    info.setdefault('refreeze_shift', None)
+    info.update(refreeze_converged=False, final_surface=surface,
+                refreeze_failed={'pass': npass, 'reason': reason})
+    info.setdefault('first_walk_de_meV', first_de)
+    return not_converged(info, (
+        f'pass {npass} of the refreeze loop {event} ({reason}): '
+        f'the minimum of pass {npass - 1} is kept and flagged'))
 
 
 def refreeze_pass_failed(info, walked, surface, npass, passes, first_de,

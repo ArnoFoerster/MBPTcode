@@ -15,7 +15,13 @@ which has no decoupling noise. Checks:
   3. occupied tiles of two rows give the default tiles' numbers to 1e-10;
   4. two simulated ranks return the same bits, the serial numbers to 1e-9;
   5. a root of the same spin inside COUPLING_GAP_MIN is refused, or NaN under
-     below_gap='undefined'; an unknown `direct` is refused.
+     below_gap='undefined'; an unknown `direct` is refused;
+  6. a root the spectrum does not hold, inside COUPLING_GAP_MIN of the root
+     (T3 under n_states=2, or above the highest held root), is seen by the
+     solve: on a model operator the gap estimate finds it at 1e-6 Ha and not
+     at 1e-2 Ha, a spurious Ritz value nearer zero does not hide it, on the
+     molecule the estimate is the held T1-T2 gap in Hartree (t1 applied), and
+     such an estimate refuses, or gives NaN.
 
 Run: python -m pytest tests/test_adc2_soc_complete.py
 """
@@ -24,7 +30,9 @@ import pytest
 from pyscf import gto
 
 from src.Base.utils.parallel.simulated_comm import run_simulated
-from src.gradients.adc.ee_element_response import element_response
+from src.Base.numerics.constants import COUPLING_GAP_MIN
+from src.gradients.adc import ee_element_response as eer
+from src.gradients.adc.ee_element_response import element_response, solve_response
 from src.properties import spin_orbit as so
 from src.properties.adc2_spin_vibronic import adc2_spin_vibronic
 from tests import adc2_transport as tr
@@ -136,4 +144,69 @@ def test_refusals(case):
             out, info = element_response(spec, S1, T1, weights(spec), below_gap='undefined')
     finally:
         spec.omega['triplet'][:] = held
+    assert info['undefined'] and np.isnan(out).all()
+
+
+class _Model:
+    """A fixed symmetric A_eff (no doubles, t1 = 1) for solve_response."""
+    comm = None
+
+    def __init__(self, A):
+        self.A, self.delta = A, np.diag(A).copy()
+
+    def apply(self, U, omegas=None):
+        return self.A @ U, None
+
+    def doubles_dot(self, ur, wr, us, ws):
+        return 0.0
+
+
+@pytest.mark.parametrize('gap, near', [(1e-6, True), (1e-2, False)])
+def test_a_root_not_held_is_seen(gap, near):
+    rng = np.random.default_rng(7)
+    n = 12
+    q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    omega = 0.3
+    e = np.array([omega, omega + gap] + list(0.5 + 0.1 * np.arange(n - 2)))
+    A = (q * e) @ q.T
+    z, info = solve_response(_Model(A), q[:, 0], omega, rng.standard_normal((n, 2)))
+    assert info['converged'].all()
+    if near:
+        assert 0.5 * gap <= info['near_gap'] < COUPLING_GAP_MIN
+    else:
+        assert info['near_gap'] >= COUPLING_GAP_MIN
+
+
+def test_a_spurious_ritz_value_does_not_hide_a_near_root():
+    # A_eff - omega in its eigenbasis; e_5 plays y. V holds the root at 5e-5
+    # and a spurious pair at Ritz value 0 with residual 0.5
+    A = np.diag([5e-5, -0.5, 0.5, 1.0, 2.0, 0.0])
+    e = np.eye(6)
+    V = np.column_stack([e[:, 0], (e[:, 1] + e[:, 2]) / np.sqrt(2.0)])
+    got = eer._near_gap(_Model(A), V, A @ V, 0.3)
+    assert 5e-5 * (1 - 1e-12) <= got < COUPLING_GAP_MIN
+
+
+def test_the_gap_estimate_is_in_hartree(case):
+    """T1's response with T2's singles as the start: t1 times the Ritz value
+    is the T1-T2 gap to first order (an inverted t1 moves it by 1 / t1^2)."""
+    _, spec = case
+    op, y, omega, _ = spec.root(T1)
+    y = np.asarray(y, float).ravel()
+    y = y / np.linalg.norm(y)
+    y2 = np.asarray(spec.root(T2)[1], float).ravel()
+    rhs = np.random.default_rng(3).standard_normal((y.size, 1))
+    _, info = solve_response(op, y, omega, rhs, start=y2[:, None])
+    gap = abs(float(spec.omega['triplet'][1] - spec.omega['triplet'][0]))
+    assert info['converged'].all()
+    assert 0.9 * gap <= info['near_gap'] <= 1.1 * gap, (info['near_gap'], gap)
+
+
+def test_a_near_root_not_held_is_refused(case, monkeypatch):
+    _, spec = case
+    monkeypatch.setattr(eer, '_near_gap', lambda *a: 1e-6)
+    with pytest.raises(RuntimeError, match='COUPLING_GAP_MIN'):
+        element_response(spec, S1, T1, weights(spec))
+    with pytest.warns(RuntimeWarning, match='not defined'):
+        out, info = element_response(spec, S1, T1, weights(spec), below_gap='undefined')
     assert info['undefined'] and np.isnan(out).all()

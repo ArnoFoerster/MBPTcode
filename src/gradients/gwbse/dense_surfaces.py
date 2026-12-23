@@ -49,6 +49,7 @@ from src.Base.utils.parallel.threads import blas_single_threaded
 from src.SingleReference.GW.qp_states import valence_qp_states
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
+from src.Base.pyscf.dispersion import refuse_dispersion_under_rpa
 from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
 from src.gradients.grad_engine import correlation_gradients
 from src.gradients.surface import PotentialEnergySurface
@@ -1447,6 +1448,8 @@ class DenseBSESurface(PotentialEnergySurface):
         mol = mol or self.mol0
         mf = mean_field_at(self, mol, mf)
         refuse_a_solvated_mean_field(mf, what, force=True)
+        if self.ground == 'rpa':
+            refuse_dispersion_under_rpa(mf, what)
         self.force_integrals(mol, mf)
         refuse_unsupported_mean_field(mf, what)
         refuse_oversized(mol, what)

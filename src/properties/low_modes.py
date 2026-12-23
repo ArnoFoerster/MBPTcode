@@ -20,9 +20,13 @@ repeats what a Hessian needs once whatever its number of directions (the mean
 field's own Hessian among it), so directions are handed over in blocks.
 """
 import numpy as np
+from scipy.sparse.csgraph import connected_components
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (HARTREE_TO_CM, LOW_MODE_MAXITER,
+from src.Base.numerics.constants import (HARTREE_TO_CM, LOW_MODE_COUPLING_TOL,
+                                         LOW_MODE_DEGENERACY_REL,
+                                         LOW_MODE_LEAD_TOL_CM,
+                                         LOW_MODE_MAXITER, LOW_MODE_MIXING_REL,
                                          LOW_MODE_TOL_CM)
 from src.properties.optimize import cartesian_hessian
 from src.properties.vibronic import normal_modes
@@ -38,11 +42,74 @@ def signed_root(curvature):
     return np.sign(curvature) * np.sqrt(np.abs(curvature))
 
 
+def pair_field(mol):
+    """(3N, 3N): springs along and across every pair of atoms, their constants
+    a function of the pair's elements and distance: a force field with every
+    symmetry the molecule has."""
+    x = np.asarray(mol.atom_coords())
+    z = np.sqrt(np.asarray(mol.atom_charges(), float))
+    n = len(x)
+    field = np.zeros((n, 3, n, 3))
+    for a in range(n):
+        for b in range(a):
+            d = x[a] - x[b]
+            r = np.linalg.norm(d)
+            k = z[a] * z[b] / r ** 2 * (np.outer(d, d) / r ** 2
+                                        + np.eye(3) / r)
+            field[a, :, a] += k
+            field[b, :, b] += k
+            field[a, :, b] -= k
+            field[b, :, a] -= k
+    return field.reshape(3 * n, 3 * n)
+
+
+def species_leads(mol, basis, masses, curvature):
+    """(modes, k): the softest mode of every symmetry species, and those
+    degenerate with it, as columns over `basis` (mass-weighted modes,
+    ascending in `curvature`).
+
+    Two modes `pair_field` couples, directly or through others, are of one
+    species; modes of different species it leaves uncoupled to
+    LOW_MODE_COUPLING_TOL. A molecule without symmetry is one species, or a
+    few where modes are far apart. Noise in a Hessian mixes modes it has at
+    almost one frequency whatever their species, so modes within
+    LOW_MODE_MIXING_REL of each other are first turned into those the field
+    leaves uncoupled."""
+    size = len(curvature)
+    weighted = basis / np.repeat(masses, 3)[:, None] ** 0.5
+    coupling = weighted.T @ pair_field(mol) @ weighted
+    turn = np.eye(size)
+    steps = np.diff(curvature) > LOW_MODE_MIXING_REL * np.abs(curvature[1:])
+    for block in np.split(np.arange(size), np.flatnonzero(steps) + 1):
+        turn[np.ix_(block, block)] = np.linalg.eigh(
+            coupling[np.ix_(block, block)])[1]
+    coupling = turn.T @ coupling @ turn
+    own = np.sqrt(np.diag(coupling))
+    species = connected_components(
+        np.abs(coupling) > LOW_MODE_COUPLING_TOL * np.outer(own, own),
+        directed=False)[1]
+    leads = []
+    for s in np.unique(species):
+        of = np.flatnonzero(species == s)
+        off = np.abs(curvature[of] - curvature[of[0]])
+        leads += of[off <= LOW_MODE_DEGENERACY_REL
+                    * np.abs(curvature[of[0]])].tolist()
+    return turn[:, sorted(leads)]
+
+
 def low_modes(products, mol, cheap, n, tol_cm=LOW_MODE_TOL_CM,
               maxiter=LOW_MODE_MAXITER, info=None):
     """(omega (n,) in Hartree, modes (3N, n) mass-weighted, masses): the n
     softest vibrational modes of the Hessian behind `products`, rigid motions
     projected out, in the conventions of `vibronic.normal_modes`.
+
+    Both Hessians conserve the molecule's symmetry, so the residuals never
+    lead into a species the starting space lacks: it holds the cheap
+    Hessian's n + 2 softest modes and the softest of every species
+    (`species_leads`). A species' softest mode of the exact Hessian may be
+    one the cheap Hessian ranks higher, reached through the residual of the
+    mode started on: as many modes as were started are converged, those above
+    the n softest to LOW_MODE_LEAD_TOL_CM.
 
     cheap: a Hessian of the same molecule, (natm, natm, 3, 3) or (3N, 3N).
     tol_cm: the bound the residual r of each mode sets on its frequency's
@@ -56,21 +123,25 @@ def low_modes(products, mol, cheap, n, tol_cm=LOW_MODE_TOL_CM,
     # the exact Hessian in the cheap one's vibrational modes, whose own
     # curvatures are then the preconditioner
     cheap_curvature = omega0 * np.abs(omega0)
-    V = np.eye(size)[:, :min(n + 2, size)]
+    V = extended(np.eye(size)[:, :min(n + 2, size)],
+                 species_leads(mol, basis, masses, cheap_curvature))
+    followed = V.shape[1]
+    tol = np.full(followed, max(tol_cm, LOW_MODE_LEAD_TOL_CM))
+    tol[:n] = tol_cm
     AV = np.zeros((size, 0))
     for step in range(1, maxiter + 1):
         fresh = V[:, AV.shape[1]:]
         AV = np.hstack([AV, basis.T @ (w * products(w * (basis @ fresh)))])
         block = V.T @ AV
         curvature, c = np.linalg.eigh(0.5 * (block + block.T))
-        curvature, c = curvature[:n], c[:, :n]
+        curvature, c = curvature[:followed], c[:, :followed]
         vectors = V @ c
         residual = AV @ c - vectors * curvature
         size_r = np.linalg.norm(residual, axis=0)
         omega = signed_root(curvature)
         bound = HARTREE_TO_CM * np.minimum(
             size_r / np.maximum(np.abs(omega), 1e-12), np.sqrt(size_r))
-        open_ = bound > tol_cm
+        open_ = bound > tol
         if not open_.any() or V.shape[1] == size:
             break
         gap = cheap_curvature[:, None] - curvature[None, open_]
@@ -78,14 +149,15 @@ def low_modes(products, mol, cheap, n, tol_cm=LOW_MODE_TOL_CM,
         gap = np.where(np.abs(gap) < floor, np.copysign(floor, gap), gap)
         V = extended(V, residual[:, open_] / gap)
     if info is not None:
-        info.update(bound_cm=bound, directions=AV.shape[1], iterations=step)
+        info.update(bound_cm=bound[:n], directions=AV.shape[1], iterations=step)
     if open_.any() and AV.shape[1] < size:
         flag('low_modes_not_converged',
-             f'{int(open_.sum())} of the {n} softest modes are converged to '
-             f'{bound.max():.2g} cm^-1 only after {step} iterations and '
-             f'{AV.shape[1]} directions (tolerance {tol_cm:g}); kept',
+             f'the {n} softest modes are converged to {bound[:n].max():.2g} '
+             f'cm^-1 only after {step} iterations and {AV.shape[1]} '
+             f'directions (tolerance {tol_cm:g}), {int(open_[n:].sum())} '
+             'of the modes followed beside them are still moving; kept',
              LowModesNotConverged)
-    return omega, basis @ vectors, masses
+    return omega[:n], basis @ vectors[:, :n], masses
 
 
 def extended(V, new):

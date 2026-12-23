@@ -61,7 +61,13 @@ def _pyscf_dispersion():
 
 
 def dispersion_version(mf):
-    """The correction `mf` carries, as in 'd4', or None if it carries none."""
+    """The correction `mf` carries, as in 'd4', or None if it carries none:
+    the one its `disp` attribute asks for (False: none, whatever the
+    functional's name says), as pyscf's energy reads it, else the one in the
+    functional's name."""
+    asked = getattr(mf, 'disp', None)
+    if asked is not None:
+        return asked or None
     xc = getattr(mf, 'xc', None)
     if xc is None:
         return None
@@ -100,6 +106,29 @@ def dispersion_gradient(mf):
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(_MISSING.format(version=version)) from exc
     return np.asarray(grad, float).reshape(natm, 3)
+
+
+def dispersion_hessian(mf):
+    """d2 E_disp / dR dR in Hartree/Bohr^2, (natm, natm, 3, 3), or zeros if
+    none is carried: pyscf's central difference of the gradient
+    `dispersion_gradient` returns.
+
+    pyscf adds this in its own `Hessian().kernel()` alone, not in the parts
+    (`hess_elec`, `hess_nuc`) a caller may assemble itself.
+    """
+    version = dispersion_version(mf)
+    natm = mf.mol.natm
+    if version is None:
+        return np.zeros((natm, natm, 3, 3))
+    try:
+        from pyscf.hessian import dispersion as hessian_dispersion
+        from pyscf.hessian.rhf import Hessian
+        # the correction reads the molecule, the functional and `disp` alone,
+        # so one Hessian object serves every realization of the exchange
+        hess = hessian_dispersion.get_dispersion(Hessian(mf), disp=version)
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(_MISSING.format(version=version)) from exc
+    return np.asarray(hess, float).reshape(natm, natm, 3, 3)
 
 
 def refuse_dispersion_under_rpa(mf, what):

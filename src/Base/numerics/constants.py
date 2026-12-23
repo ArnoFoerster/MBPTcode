@@ -1257,7 +1257,22 @@ ISDF_FIT_DERIVATIVE_TOL = 5e-3
 # The bound on the frequency error (cm^-1) a soft mode's residual may leave, and
 # the iterations of the Davidson solve on Hessian products (`properties.low_modes`).
 LOW_MODE_TOL_CM = 0.1
+# The modes followed beside those asked for, one a symmetry species at least, are
+# converged to LOW_MODE_LEAD_TOL_CM: far enough to show a softer mode behind them.
 LOW_MODE_MAXITER = 20
+LOW_MODE_LEAD_TOL_CM = 10.0
+
+# Two modes whose coupling in a symmetric force field is below this fraction of
+# the geometric mean of their own elements are taken as different symmetry species
+# (`properties.low_modes`), and two of one species whose curvatures differ by less
+# than the second fraction as degenerate. A geometry symmetric to 1e-4 leaves
+# couplings of about that size; a species split in two costs one more direction.
+# Modes whose curvatures follow each other within the third fraction may be mixed
+# across species by a relative noise of 1e-6 in the Hessian, by less than the first
+# fraction beyond it.
+LOW_MODE_COUPLING_TOL = 1e-2
+LOW_MODE_DEGENERACY_REL = 2e-2
+LOW_MODE_MIXING_REL = 1e-3
 
 # Two canonical orbitals of one side closer than this (Ha) have no canonical
 # rotation between them along a coordinate (its denominator is their gap): a

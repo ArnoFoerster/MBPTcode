@@ -34,7 +34,11 @@ element. The two-path sum of that module is the part of this response along
 the next root of each spin.
 
 A root of the same spin closer than COUPLING_GAP_MIN leaves the response
-undefined: refused, or NaN and flagged (coupling_gap.gap_rule). A solve that
+undefined: refused, or NaN and flagged (coupling_gap.gap_rule). The roots the
+spectrum holds are checked before the solve; a root it does not hold (above
+the highest held one, T3 under n_states=2) is seen by the solve itself, as a
+Ritz value of A_eff(omega) - omega on the complement of y near zero
+(`solve_response`, 'near_gap'). A solve that
 stops above ELEMENT_RESPONSE_TOL is kept and flagged
 'element_response_not_converged'. In a continuum the field is held fixed, as
 for the couplings.
@@ -84,12 +88,20 @@ def solve_response(op, y, omega, rhs, start=None):
     the unit root y, z orthogonal to y; rhs (n, k). start (n, m): vectors
     that open the subspace beside the preconditioned right-hand sides (the
     other roots' singles). info: 'iterations', 'residual' (k,) relative to
-    |rhs|, 'converged' (k,)."""
+    |rhs|, 'converged' (k,), 'near_gap': an estimate, from above, of the gap
+    to the root nearest omega other than y's own, from the Ritz value of the
+    final subspace nearest zero (inf where the subspace is empty)."""
+    z, scalars, res = _galerkin(op, np.asarray(op.delta, float), y, omega, rhs, start)
+    return z, {'iterations': int(scalars[0]), 'residual': res,
+               'converged': res <= ELEMENT_RESPONSE_TOL, 'near_gap': float(scalars[1])}
+
+
+def _galerkin(op, delta, y, omega, rhs, start):
+    """[z, [iterations, near_gap], residual] of solve_response (arrays only)."""
     b = -(rhs - np.outer(y, y @ rhs))
     norm_b = np.linalg.norm(b, axis=0)
     scale = np.where(norm_b > 0.0, norm_b, 1.0)
-    prec = 1.0 / np.maximum(np.abs(np.asarray(op.delta, float) - omega),
-                            ELEMENT_RESPONSE_PRECONDITIONER_FLOOR)
+    prec = 1.0 / np.maximum(np.abs(delta - omega), ELEMENT_RESPONSE_PRECONDITIONER_FLOOR)
     V, AV = np.zeros((y.size, 0)), np.zeros((y.size, 0))
     new = prec[:, None] * b
     if start is not None and np.size(start):
@@ -112,7 +124,27 @@ def solve_response(op, y, omega, rhs, start=None):
         if not open_.any():
             break
         new = prec[:, None] * r[:, open_]
-    return z, {'iterations': it, 'residual': res, 'converged': res <= ELEMENT_RESPONSE_TOL}
+    return [z, np.array([it, _near_gap(op, V, AV, omega)]), res]
+
+
+def _near_gap(op, V, AV, omega):
+    """From above, the gap to the root of A_eff - omega nearest omega on the
+    subspace V (orthonormal, orthogonal to y; AV its images): every Ritz pair
+    (lam, v) bounds an eigenvalue of the symmetric operator within
+    |lam| + |A v - lam v| of zero (Krylov-Weinstein), the tightest of them
+    taken (a spurious Ritz value near zero carries a large residual and does
+    not hide a converged one), and the eigenvalue of a root omega_k near
+    omega is (omega_k - omega) / t1 to first order (d A_eff / d omega =
+    -Y Y^T), t1 <= 1 that of the pair taken. inf on an empty V."""
+    if not V.shape[1]:
+        return np.inf
+    small = V.T @ AV
+    lam, s = np.linalg.eigh(0.5 * (small + small.T))
+    bound = np.abs(lam) + np.linalg.norm(AV @ s - (V @ s) * lam, axis=0)
+    j = int(np.argmin(bound))
+    v = V @ s[:, j]
+    t1 = 1.0 / (1.0 + op.doubles_dot(v, omega, v, omega))
+    return t1 * float(bound[j])
 
 
 def _nearest(spectrum, key):
@@ -183,6 +215,11 @@ def element_response(spectrum, left, right, weights, *, below_gap='refuse'):
         pieces[key], solves[key] = _root_pieces(
             spectrum, key, [adj[key, e] for e in range(len(weights))],
             spectrum.numerics, flags)
+        # a root the spectrum does not hold, seen by the solve (module docstring)
+        if gap_rule(below_gap, solves[key]['near_gap'], key,
+                    (key[0], 'a root not held, near'), mol) is not None:
+            return (np.full((mol.natm, 3, len(weights)), np.nan),
+                    {'flags': flags, 'response': solves, 'value': None, 'undefined': True})
     op = roots[left][0]
     C = np.asarray(mf.mo_coeff)
     nmo, nocc = C.shape[1], mol.nelectron // 2

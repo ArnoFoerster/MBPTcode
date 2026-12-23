@@ -28,6 +28,7 @@ pytest test_derivative_coupling_quick.py
 pytest test_coupling_degenerate_pairs_fd.py
 pytest test_dispersion.py
 pytest test_dispersion_quick.py
+pytest test_dispersion_hessian.py  # the D3/D4 second derivative in the analytic mean-field and excited-state Hessians, density-fitted and ISDF-K (minutes)
 pytest test_distributed_df.py
 pytest test_distributed_scf_grid.py
 pytest test_distributed_trial_space.py
@@ -279,4 +280,4 @@ pytest test_qb_ks_block_chain.py
 pytest test_qp_ks_block_near_pole.py  # C3H2 aug-cc-pVDZ chain, about 40 s at 2 threads
 pytest test_space_time_hessian.py
 pytest test_analytic_hessian_route.py  # --hessian analytic and the stages hess_s1, hess_t1 on formaldehyde against differences of each surface's force (minutes)
-pytest test_low_modes.py  # soft modes and hybrid Hessian from Hessian products, a spring model and water's dRPA ground state
+pytest test_low_modes.py  # soft modes and hybrid Hessian from Hessian products, spring models, ethylene's symmetry species and formaldehyde's dRPA ground state

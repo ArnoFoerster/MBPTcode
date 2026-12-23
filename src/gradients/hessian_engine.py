@@ -36,6 +36,7 @@ Hartree-Fock ones here.
 """
 import numpy as np
 
+from src.Base.pyscf.dispersion import dispersion_hessian
 from src.Base.pyscf.pyscf_interface import exchange_channels, xc_hybrid_coeff
 from src.gradients.exchange_derivatives import (
     long_range_exchange, pyscf_reference, separate_exchange_derivatives)
@@ -135,7 +136,10 @@ def mean_field_hessian(mf, tangents):
     (`xc_grid_derivatives.energy`). The exchange pyscf does not
     differentiate, an ISDF-K mean field's and the long-range channel of a
     density-fitted one, adds -Tr[D K^xy[D]] / 4 (`exchange_derivatives`); its
-    orbital response is in `tangents` either way."""
+    orbital response is in `tangents` either way. A functional that names a
+    D3 or D4 correction carries it in its energy and force, and its second
+    derivative is added here (`dispersion_hessian`): pyscf's own is in
+    `kernel`, which this assembly does not call."""
     C = mf.mo_coeff
     nocc = mf.mol.nelectron // 2
     mo1, e1 = [], []
@@ -157,7 +161,7 @@ def mean_field_hessian(mf, tangents):
         args = (mf.mol, mf.grids, mf._numint, mf.xc, mf.make_rdm1())
         hess = (hess + xc_grid_derivatives.energy(*args, moving=True)[1]
                 - xc_grid_derivatives.energy(*args, moving=False)[1])
-    return hess
+    return hess + dispersion_hessian(mf)
 
 
 def correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent, eri_mo, *,
