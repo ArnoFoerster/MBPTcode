@@ -11,6 +11,7 @@ from pyscf import gto, scf
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.Base.numerics.constants import HARTREE_TO_EV
+from src.Base.numerics.numerics import Numerics
 from src.Base.pyscf.pyscf_interface import DFIntegrals, get_orbital_energies
 from src.SingleReference.ADC.eeADC import ee_fold, ee_r_sigma_df
 from src.SingleReference.ADC.eeADC.solve import solve_ee_adc
@@ -40,7 +41,7 @@ for name, P in pieces.items():
             for w, t1 in zip(res.omega, res.t1)))
 
 # the folded ADC(2) roots equal the full solve
-e_full, _ = solve_ee_adc(mf, level='adc2', df=True, nroots=3, spin='singlet')
+e_full, _ = solve_ee_adc(mf, level='adc2', df=True, nroots=3, spin='singlet', numerics=Numerics())
 print('adc2, singlet, full solve: ' + '   '.join(
     f'{w * HARTREE_TO_EV:.3f} eV' for w in e_full))
 
@@ -48,7 +49,7 @@ print('adc2, singlet, full solve: ' + '   '.join(
 # time from the DF factors (ee_ri_fold), the route for molecules of a thousand
 # basis functions; here with the 1s core frozen and the correlation fit
 e_tiled, _ = solve_ee_adc(mf, level='adc2', fold=True, nroots=3, spin='singlet',
-                          frozen=1, auxbasis='cc-pvdz-ri')
+                          frozen=1, auxbasis='cc-pvdz-ri', numerics=Numerics())
 print('adc2, singlet, tiled fold, frozen 1s: ' + '   '.join(
     f'{w * HARTREE_TO_EV:.3f} eV' for w in e_tiled))
 
@@ -58,9 +59,10 @@ print('adc2, singlet, tiled fold, frozen 1s: ' + '   '.join(
 from src.environments.solvent_screening import SolventScreening      # noqa: E402
 
 env = SolventScreening(mol, solvent='toluene')
-mf_tol = env.mean_field(mol, lambda m: scf.RHF(m).density_fit().run())
+mf_tol = env.mean_field(mol, lambda m: scf.RHF(m).density_fit().run(),
+                         Numerics())
 e_tol, _ = solve_ee_adc(mf_tol, level='adc2', fold=True, nroots=3,
                         spin='singlet', frozen=1, auxbasis='cc-pvdz-ri',
-                        environment=env)
+                        environment=env, numerics=Numerics())
 print('adc2, singlet, toluene: ' + '   '.join(
     f'{w * HARTREE_TO_EV:.3f} eV' for w in e_tol))

@@ -330,7 +330,8 @@ _NO_FUNCTIONAL = '0*LDA'
 
 
 class _NoExactExchange(dft.numint.NumInt):
-    """A numint reporting no exact exchange, with the functional untouched.
+    """A numint reporting no exact exchange, or `fraction` of the bare one and
+    no long-range channel, with the functional untouched.
 
     pyscf's Kohn-Sham `get_veff` and its gradient both read the exchange
     fractions from `rsh_and_hybrid_coeff` and never by re-parsing the string,
@@ -343,14 +344,18 @@ class _NoExactExchange(dft.numint.NumInt):
     (`b3lyp-d3bj - 0.2*HF` is not a name pyscf can split).
     """
 
+    def __init__(self, fraction=0.0):
+        super().__init__()
+        self.fraction = fraction
+
     def rsh_and_hybrid_coeff(self, xc_code, spin=0):
-        return 0.0, 0.0, 0.0
+        return 0.0, self.fraction, self.fraction
 
     def hybrid_coeff(self, xc_code, spin=0):
-        return 0.0
+        return self.fraction
 
     def rsh_coeff(self, xc_code):
-        return 0.0, 0.0, 0.0
+        return 0.0, self.fraction, 0.0
 
 
 def base_functional(xc):
@@ -405,6 +410,15 @@ def exchange_free_reference(mf):
         ref.grids, ref.nlcgrids = mf.grids, mf.nlcgrids
     ref.mo_coeff, ref.mo_energy = mf.mo_coeff, mf.mo_energy
     ref.mo_occ, ref.converged = mf.mo_occ, True
+    return ref
+
+
+def full_range_reference(mf):
+    """`exchange_free_reference` of a density-fitted range-separated hybrid
+    with the bare exchange channel kept at its weight: `mf` at its own
+    orbitals without its long-range exchange."""
+    ref = exchange_free_reference(mf)
+    ref._numint = _NoExactExchange(exchange_channels(mf)[0][1])
     return ref
 
 

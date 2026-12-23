@@ -23,6 +23,7 @@ from pyscf import qmmm
 from pyscf.qmmm import itrf as qmmm_itrf
 
 from src.Base.environment_seam import NoEnvironment
+from src.Base.factorization.isdf_exchange_guard import guard_exchange
 from src.Base.factorization.distributed_df import (distributed_mean_field,
                                                    scf_prelude)
 from src.Base.numerics.numerics import required_numerics
@@ -90,6 +91,11 @@ class PointCharges:
         `numerics`, the run's, is then required. In one process the wrapped
         mean field's own `kernel` converges it, as before. An ISDF mean
         field's force is rebound to the wrapped object (`force_hook`).
+
+        An ISDF-K mean field that the charged SCF converged is checked
+        against density-fitted exchange at its own density, as the gas-phase
+        SCF is (`isdf_exchange_guard.guard_exchange`): the gas-phase SCF is
+        only the start, and the state every later stage uses is this one.
         """
         comm = current_comm()
         many = comm is not None and comm.Get_size() > 1
@@ -112,6 +118,11 @@ class PointCharges:
                                        numerics=numerics)
             else:
                 wrapped.kernel(dm0=mf.make_rdm1())
+        # run on an unconverged SCF too, where a collapse is likeliest
+        record = guard_exchange(wrapped, first_dm=mf.make_rdm1())
+        history = getattr(wrapped, 'callback', None)
+        if record and hasattr(history, 'isdf_exchange'):
+            history.isdf_exchange = record
         if not wrapped.converged:
             raise RuntimeError('the SCF did not re-converge with the point '
                                'charges attached')

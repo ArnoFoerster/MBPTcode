@@ -37,6 +37,8 @@
 - [Potential-energy surfaces and properties](methods/properties.md) — geometry
   optimization, vibronic analysis, couplings, band shapes, rates and the
   photophysics command lines
+- [Photophysics of an emitter](methods/photophysics.md) — the stages of a
+  run, geometry walks, solvation schemes and the rate table
 - [Density matrices](methods/density-matrices.md) — MPn, GW and CC correlated
   1-RDMs
 - [Coupled cluster](methods/coupled-cluster.md) — density-fitted CC2, EOM-CCSD,
@@ -47,6 +49,6 @@
   methods on the casida, imaginary-frequency and space-time routes, optionally
   with the static environment self-energy Sigma^E, with the constant E_0;
   restricted and unrestricted (UHF/UKS) references
-- [Finite temperature](methods/finite-temperature.md) — Matsubara-axis grids
+- [Finite temperature](methods/finite-temperature.md) — Matsubara-axis grids, the thermal cutoff and the intermediate representation
 - [Periodic systems](methods/periodic.md) — k-point RPA, BSE and GW for
   crystals, metals and slabs

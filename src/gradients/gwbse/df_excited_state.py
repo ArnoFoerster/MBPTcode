@@ -18,6 +18,9 @@ alone.
 The density-fitted surface is the gas phase on one rank: an environment that
 dresses the interaction, a split continuum and a sliced or distributed
 factor are refused, and so is a charged state.
+
+The Hessian is the separable chain's (`excited_hessian`) with the target's
+half on three-index integrals (`DensityFittedChain`).
 """
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.qp_factors import (DensityFittedFactors,

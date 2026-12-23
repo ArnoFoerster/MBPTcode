@@ -189,3 +189,145 @@ print(out['space_time_subspace']['dlin'])   # nodes, error, cancellation
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see
 [Density matrices](density-matrices.md#gw-density-matrix).
+
+## The quasiparticle equation and the self-energies
+
+Every route solves the diagonal quasiparticle equation of orbital p,
+
+    w = e_p + <p| Sigma_x - v_xc |p> + Re Sigma_c(w),
+
+with e_p the mean-field orbital energy, Sigma_x the exact exchange and v_xc
+the mean field's exchange-correlation potential (nothing is subtracted for a
+Hartree-Fock start). The quasiparticle weight at the root is
+Z = 1 / (1 - dSigma_c/dw). The self-energy is a sum over the excitations of a
+Casida problem, Sigma_c(w) = sum_k |amp_k|^2 / (w - e_k - ...), and the
+`selfenergy=` argument of `calc_qp_energy` chooses the amplitudes:
+
+| `selfenergy=` | what it is | screening (`polarizability=`) | routes |
+|---|---|---|---|
+| `'GW'` (`'GW@RPA'`) | the GW self-energy, W from the RPA | always RPA | all |
+| `'GW@BSE'` | GW with W from the BSE excitations (RPA-screened exchange) | BSE | Casida, and the grid subspace on `'space-time'` |
+| `'GW@TDHF'` | GW with W from TDHF excitations (bare exchange) | TDHF | Casida |
+| `'GWGammaInf'` | GW with a vertex correction (the Gamma-infinity vertex) | RPA, BSE or TDHF | Casida, and the grid subspace on `'space-time'` |
+| `'PSD1'`, `'PSD2'`, `'PSD4'` ... `'PSD9'` | the PSD family of vertex-corrected self-energies, sums over singlet excitons (PSD2, 4, 7 and 9 add a triplet-exciton sum); `'PSD3'` is not implemented and is refused | as GWGammaInf | Casida |
+
+A list of names computes several in one call. The `polarizability=` values
+`'CCSD'` and `'CCSDT'` replace the Casida polarizability by an EOM-CC one
+(G0W@CC of Lewis and Berkelbach) on a separate spin-orbital path.
+Plain `'GW'` keeps RPA screening whatever `polarizability` says. A
+combination the route does not implement is refused with the name of the
+route that does; no route substitutes a neighbouring one.
+
+## Routes and continuations
+
+`mode=` picks how the response is built and `continuation=` how the
+self-energy reaches the real axis. `MODE_CONTINUATIONS` in
+`src/SingleReference/GW/qp_energy.py` is the table of valid pairs; the first
+entry is the default.
+
+| `mode=` | `continuation=` | note |
+|---|---|---|
+| `'casida'` | `'spectral'` | Lehmann sum at w + i eta, `eta` 1e-3 Ha unless given |
+| `'imagfrequency'` | `'pade'`, `'cd'` | `eta` is refused: nothing is broadened |
+| `'space-time'` | `'pade'`, `'cd'`, `'laplace'`, `'sop'` | `'laplace'` is defined below the particle-hole gap only; `'sop'` for valence states |
+
+`'pade'` returns no pole strength Z and has no analytic gradient. Contour
+deformation (`'cd'`) and its Laplace and pole-model variants carry both. An
+evGW loop runs only its mode's default continuation, so `'cd'`, `'laplace'`
+and `'sop'` are refused there. `spin_channel='alpha'` or `'beta'` names the
+channel of an unrestricted reference. `state=` takes `'homo'`, `'lumo'`, an
+orbital index or a list of indices.
+
+## Numerical settings of the GW routes
+
+All sit in `Numerics` ([BSE](bse.md#running-it) shows the pattern). Defaults
+are those of the code on this page's version.
+
+| section | field | default | meaning |
+|---|---|---|---|
+| `quadrature` | `ntau_gw` | 24 | imaginary-time points of the contour-deformation self-energy |
+| | `npade` | 16 | Pade points of the continuation |
+| | `ntau_st`, `nfreq_st` | `'auto'` | space-time tau and chi0 frequency points, sized from the spectrum |
+| | `tau_target` | 1e-10 | accuracy the automatic time grids are sized for |
+| `imagfreq` | `nfreq` | 20 | frequencies of the imaginary-frequency route |
+| `qp` | `n_poles` | 12 | poles of the sum-over-poles model |
+| | `residue_route` | `'sop'` | how the residues of the production surfaces are taken |
+| | `switch` | (0.03, 0.1) Ha | switch of the coupled quasiparticle pairs |
+| | `f_ov`, `static_update` | `'none'` | the window problem described above |
+| `evgw` | `tol` | 1e-5 Ha | largest eigenvalue change at convergence |
+| | `max_cycle` | 30 | |
+| | `diis_size`, `diis_start`, `damping` | 8, 2, 0.0 | acceleration |
+| `qsgw` | `tol`, `dm_tol` | 1e-5 Ha, 1e-6 | frontier-eigenvalue and density change |
+| | `max_cycle` | 30 | |
+| | `diis_size`, `mixing_lambda` | 10, 0.3 | |
+| | `flow` | 100 Ha^-2 | SRG flow of the regularized self-energy; `None` is Kotani's mode A |
+| | `eta` | 1e-3 Ha | broadening of the static self-energy's denominators |
+
+A change goes in with `Numerics(evgw={'tol': 1e-6})`. The code refuses
+unknown field names.
+
+## Quasiparticle windows, A_sw and mode B
+
+The surfaces and the staged runs ([Analytic nuclear
+gradients](gradients.md#the-quasiparticle-scheme)) solve a window of orbitals
+explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
+
+- `window='admitted'` (default), `'all'`, or orbital indices: the explicitly
+  solved set. Admitted means the orbitals for which the pole model's
+  condition holds on the reference spectrum.
+- `hamiltonian=True` (default): orbitals within `degeneracy_tol` (1e-4 Ha)
+  of each other form a group, solved as one quasiparticle Hamiltonian
+  instead of one root per orbital. This is the group part of the scheme
+  A_sw.
+- `switch=(0.03, 0.1)`: two units whose quasiparticle gap is below the first
+  number are coupled by the off-diagonal elements of Sigma_c, the coupling
+  falls to zero at the second; the pair is followed as one unit along a walk.
+- `offdiagonal_at='mu'` (default) is mode B of Kotani, van Schilfgaarde and
+  Faleev (Phys. Rev. B 76, 165106 (2007)): the off-diagonal elements take
+  Sigma_c at the mean field's mid-gap, where the pole model converges, and
+  the diagonal at the orbital's own root. `ks_block` merges two Kohn-Sham
+  orbitals that are nearly degenerate into one problem at the mean of their
+  roots. Mode A (the elements at each unit's own roots) is retired.
+- `outside_scissor='tiers'` or `'curve'`, `beyond_reach='explicit'` or
+  `'outside'`: orbitals outside the window take a frozen shift, by
+  tier or by a curve through the explicitly solved ones; a member the pole
+  model stops admitting either stays in on the explicit residues or leaves
+  for the curve. The production runs use `'curve'` and `'outside'`.
+- `QP_SCHEME_D` (`src.Base.numerics.numerics`) is the older diagonal scheme: every orbital
+  its own root, nothing coupled.
+
+## Fully self-consistent GW on finite-temperature grids
+
+`src/SingleReference/GW/scgw.py` holds scGW: G and Sigma iterated on
+intermediate-representation (IR) grids until Sigma and F = h + 2J - K of
+the density agree. One cycle is
+
+    G(i w) -> G(tau) -> chi(tau) -> chi(i w) -> W(i w) -> W(tau)
+           -> Sigma(tau) = G(tau) W(tau) -> Sigma(i w)
+    G(i w) = [(i w + mu) - F - Sigma(i w)]^-1,
+
+with mu adjusted so that the density integrates to the electron count. A
+fermionic grid holds G and Sigma and a bosonic one chi and W, both at the
+same inverse temperature and cutoff (`beta`, `omega_max`, derived from the
+orbital energies unless given). The Coulomb interaction is the ISDF fit
+(`method='ISDF'`) or a plain three-index RI tensor (`method='RI'`, needs
+`auxbasis`). DIIS on (Sigma, F) accelerates it. After convergence Sigma is
+continued to the real axis by Pade, and the quasiparticle energies are the
+peaks of the spectral function A(w) = -Tr Im G(w) / pi. The total energy is
+the Galitskii-Migdal energy of the converged G and Sigma.
+
+```python
+from pyscf import gto, scf
+from src.SingleReference.GW.scgw import solve_qp_energy_scgw
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-ri').run()
+qpes, A, w_real, e_gm, mu = solve_qp_energy_scgw(
+    mf, mol, mol.nelectron // 2, method='RI', auxbasis='cc-pvdz-ri')
+print(e_gm, mu)            # Galitskii-Migdal energy and chemical potential, Ha
+```
+
+`save_file=` writes the converged quantities for a restart (`ref_file=`
+redoes the real-axis step from them with another broadening `eta`).
+See [Finite temperature](finite-temperature.md) for the grids.

@@ -83,11 +83,15 @@ def undefined_derivative(minimum, up=False):
         return None
     undefined = sorted(path for path, part in (paths or {}).items()
                        if not np.isfinite(np.asarray(part, float)).all())
+    # the complete derivative is undefined through any near root of either
+    # state's spin, also one that is no recorded path
+    where = (f'paths {undefined}' if undefined else
+             'the response of a state with a root of its own spin beside it')
     which = ('the T2 channel\'s element' if up else
              'the crossing\'s element')
     return (f'{minimum.method} at {minimum.where}: the derivative of '
             f'{which} rests on an undefined derivative coupling '
-            f'(paths {undefined}, flagged coupling_gap_undefined: the roots '
+            f'({where}, flagged coupling_gap_undefined: the roots '
             f'are closer than COUPLING_GAP_MIN there), so its '
             f'Herzberg-Teller term has no value')
 

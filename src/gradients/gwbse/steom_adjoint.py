@@ -366,3 +366,11 @@ class STEOMSurface(DenseBSESurface):
         static = static_exchange_mean_field_matrix(mf, mol)
         b = STEOMForce(mf, eri, nocc, self.window, self.spin, static, self.root)
         return b, eri, nocc, orbital_count(mf), 0.0
+
+    def hessian(self, mol=None, mf=None):
+        """Refused: the inherited one is a BSE root's."""
+        raise NotImplementedError('a STEOM root has no analytic Hessian')
+
+    def hessian_vectors(self, vectors, mol=None, mf=None):
+        """Refused, as `hessian`."""
+        return self.hessian(mol, mf)

@@ -113,3 +113,53 @@ aug-cc-pVDZ (LRC-wPBEh, 900 points) its orbital energies stay within 0.8 meV
 of the density-fitted mean field, the dipole within 4e-4 D and the force
 within 1e-4 Ha/Bohr; its total energy carries a bias of up to a few mHa on
 large molecules, which excitation energies do not see.
+
+## What the fit does
+
+ISDF writes the product of two orbitals on a set of interpolation points r_P:
+
+    phi_p(r) phi_q(r) ~ sum_P phi_p(r_P) phi_q(r_P) zeta_P(r)
+
+so a four-index integral becomes (pq|rs) ~ sum_PQ X_P^pq M_PQ X_Q^rs, with
+X_P^pq = phi_p(r_P) phi_q(r_P) and M the Coulomb matrix of the fitting
+functions. The orbital products separate, which is what lets the GW
+self-energy be a pointwise product in imaginary time (cubic cost) and the BSE
+action a pair of small contractions. The same factors serve the SCF (ISDF-J/K),
+GW, BSE and the gradient, and a calculation reuses one fit throughout: a second
+fit comes back in another gauge, and mixing gauges gives a wrong answer that
+still converges.
+
+## Settings (`Numerics(isdf=...)`)
+
+| field | default | meaning |
+|---|---|---|
+| `level` | none (required) | accuracy level of the interpolation grid: `'G1'`, `'G2'`, `'G3'` or `'GH'` |
+| `test_set` | `'ao_products'` wherever a grid is named | what the fit is trained on: `'ao_products'` (every AO product in the Coulomb metric) or `'duchemin_blase'` (the separable RI on its tabulated grid) |
+| `pivot_points`, `pivot_points_per_atom`, `pivot_threshold` | 400 points per atom, floors per level | the number of points of the `'ao_products'` fit; give one of the three |
+| `fit` | `None` (replicated) | `'rows'` divides the fit over MPI ranks in fixed blocks |
+| `l_max_second` | 2 | highest angular momentum of the second AO in the training co-densities (`duchemin_blase`) |
+| `pair_tol` | 1e-6 | pair screening of the fit |
+| `regularization` | 4e-7 | Tikhonov epsilon of the fit |
+| `basis`, `auxbasis` | the mean field's, its `-ri` partner | the basis the grid is fitted in and its auxiliary set |
+| `runtime_radii` | `False` | `True` lets a grid with no tabulated row be optimized at run time; otherwise it is refused |
+| `subspace` | see [GW](gw.md) | the grid subspace of the space-time BSE |
+
+The levels are tabulated per basis: `'G1'`, `'G2'` and `'G3'` for cc-pVDZ,
+cc-pVTZ, cc-pVQZ, aug-cc-pVDZ, aug-cc-pVTZ and def2-TZVPP, and `'GH'` for
+cc-pVDZ, cc-pVTZ and aug-cc-pVTZ. Against `solve_bse_df`, the three lowest BSE roots
+agree within 8 meV at `'G1'`, 4 meV at `'G2'` and 2 meV at `'G3'`. Each
+element of the molecule needs a row in the shipped radii table at that basis
+and level: a grid the table lacks is refused (`UntabulatedISDFGrid`) unless
+`runtime_radii=True` declares that it is optimized at run time, because that
+is another grid, which no validation describes.
+
+The mean field has its own settings in `Numerics(scf=...)`: `route`
+(`'df'`, `'isdf'` or `'exact'`), `auxbasis`, `grid_level`, and for the ISDF-K
+fit `test_set` and `pivot_points`. `xc_grid` is the pyscf grid level of a
+Kohn-Sham functional, 4 by default.
+
+## A runnable example
+
+`examples/09_isdf_gw_space_time.py` runs an ISDF mean field, then the space-time
+GW and the BSE on the same factors for water. `examples/24_gw_bse_many_nodes.py`
+runs a larger molecule the way a cluster job does.

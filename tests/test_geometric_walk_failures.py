@@ -13,7 +13,9 @@ real optimization runs:
     raises `StepFailed` is reported the same way, with its message, and
     every other exception of the driver or an evaluation propagates;
   - the refreeze stops cleanly on such a walk, the converged minimum before
-    it standing;
+    it standing; so it does where the rebuilt surface fails at its first
+    evaluation, by a refused step, a numerical event or a state below the
+    reference, in the Cartesian walk as well;
   - the refrozen walk starts from the Hessian the walk before it ENDED with
     (not the first walk's starting guess) and writes under its own prefix.
 """
@@ -27,8 +29,11 @@ from pyscf import gto
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 from src.Base.numerics.numerics import Numerics
 from src.Base.step_failed import StepFailed
+from src.SingleReference.GW.qp_states import CurveCrossesGap
+from src.SingleReference.GW.real_screening import ResidueRefused
 import src.properties.optimize as optimize_module
-from src.properties.optimize import optimize_geometric
+from src.properties.optimize import (ReferenceCrossed, optimize,
+                                     optimize_geometric)
 
 geometric_optimize = pytest.importorskip('geometric.optimize')
 from geometric.errors import GeomOptNotConvergedError  # noqa: E402
@@ -126,6 +131,16 @@ def test_a_failed_step_is_reported(monkeypatch, water):
     assert np.allclose(mol_opt.atom_coords(), water.atom_coords(), atol=1e-10)
 
 
+@pytest.mark.parametrize('error', [ResidueRefused('no residue here'),
+                                   CurveCrossesGap('curve crosses')])
+def test_a_numerical_event_ends_the_walk_flagged(monkeypatch, water, error):
+    stub(monkeypatch, [error])
+    with pytest.warns(RuntimeWarning, match='numerical event'):
+        _, info = optimize_geometric(Harmonic(water), water, verbose=False)
+    assert info['converged'] is False
+    assert info['status'].startswith(type(error).__name__)
+
+
 def test_any_other_driver_failure_propagates(monkeypatch, water):
     stub(monkeypatch, [RuntimeError('Gradient contains nan')])
     with pytest.raises(RuntimeError, match='Gradient contains nan'):
@@ -176,3 +191,66 @@ def test_the_refrozen_walk_starts_from_the_last_hessian_under_its_own_prefix(
     hessians = [call['write_cart_hess'] for call in calls]
     assert len(set(prefixes)) == 2 and len(set(hessians)) == 2
     assert len({os.path.dirname(p) for p in prefixes}) == 1
+
+
+class FailsOnceRebuilt(Harmonic):
+    """Harmonic, but the surface rebuilt at the minimum does not evaluate."""
+
+    def __init__(self, mol, error, broken=False):
+        super().__init__(mol)
+        self.error, self.broken = error, broken
+
+    def total_gradient(self, mol=None, mf=None):
+        if self.broken:
+            raise self.error
+        return super().total_gradient(mol, mf)
+
+    def refreeze(self, mol):
+        out = FailsOnceRebuilt(mol, self.error, broken=True)
+        out.minimum = self.minimum
+        return out
+
+
+@pytest.mark.parametrize('error', [
+    StepFailed('no root'), CurveCrossesGap('curve crosses'),
+    ResidueRefused('no residue here'), np.linalg.LinAlgError('singular'),
+    ArithmeticError('diverged')], ids=lambda e: type(e).__name__)
+def test_the_first_minimum_survives_a_rebuilt_surface_that_fails(
+        monkeypatch, water, error):
+    stub(monkeypatch, ['converge', 'converge'])
+    with pytest.warns(RuntimeWarning):
+        mol_opt, info = optimize_geometric(
+            FailsOnceRebuilt(water, error), water, refreeze=1, verbose=False)
+    assert np.allclose(mol_opt.atom_coords(), water.atom_coords() + MOVE,
+                       atol=1e-10)
+    assert info['converged'] is True
+    assert info['refreeze_failed']['pass'] == 1
+    assert type(error).__name__ in info['refreeze_failed']['reason']
+    assert 'refreeze_not_converged' in [f['flag'] for f in info['walk_flags']]
+
+
+@pytest.mark.parametrize('walker', [optimize, optimize_geometric])
+def test_the_first_minimum_survives_a_rebuilt_state_below_the_reference(
+        monkeypatch, water, walker):
+    """`ReferenceCrossed` ends a walk with a record in place of an exception,
+    here an empty one: no drift can be read from it."""
+    stub(monkeypatch, ['converge', 'converge'])
+    surface = FailsOnceRebuilt(water, ReferenceCrossed(water, -0.01))
+    # not a rigid motion, which the Cartesian walk projects out
+    surface.minimum = water.atom_coords() + MOVE
+    kw = ({} if walker is optimize_geometric else
+          {'hess_init': np.eye(3 * water.natm)})
+    with pytest.warns(RuntimeWarning):
+        mol_opt, info = walker(surface, water, refreeze=1, verbose=False, **kw)
+    assert info['converged'] is True
+    assert len(info['history']) > 0
+    # the first walk moved, and its minimum is what is returned
+    assert np.abs(mol_opt.atom_coords() - water.atom_coords()).max() > 1e-3
+    assert np.isclose(info['energy'], surface.total_energy(mol_opt))
+    assert info['refreeze_failed']['pass'] == 1
+    assert 'ReferenceCrossed' in info['refreeze_failed']['reason']
+    assert info['refreeze_info']['reference_crossed']['omega'] == -0.01
+    assert info['refreeze_drift'] is None
+    assert info['refreeze_converged'] is False
+    assert info['final_surface'] is surface
+    assert 'refreeze_not_converged' in [f['flag'] for f in info['walk_flags']]

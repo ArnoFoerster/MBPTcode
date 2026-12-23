@@ -287,7 +287,33 @@ def jet_components(pairs):
 # the exact pole sums in the plasmon frame
 # ---------------------------------------------------------------------------
 
-class PlasmonPoleSums:
+class PoleSums:
+    """The pole sums a `HamiltonianJet` reads, P_ab(w, k) = sum_x A_x / (w -
+    d_x)^k on whatever poles a realization holds: `value`, its tangent at a
+    fixed energy, and from the two the sum as a jet."""
+
+    def value(self, a, b, w, k):
+        raise NotImplementedError
+
+    def fixed_energy_tangent(self, a, b, w, k):
+        raise NotImplementedError
+
+    def jet(self, slot, a, b, k, energy):
+        """P_ab(w, k) at the jet energy w: its own slot (the weight at fixed
+        energy) plus w's dependence."""
+        w = energy.v
+        p0 = self.value(a, b, w, k)
+        p1 = -k * self.value(a, b, w, k + 1)
+        p2 = k * (k + 1) * self.value(a, b, w, k + 2)
+        t0 = self.fixed_energy_tangent(a, b, w, k)
+        t1 = -k * self.fixed_energy_tangent(a, b, w, k + 1)
+        g = _axpy({slot: 1.0}, p1, energy.g)
+        gt = _axpy(_axpy(_scale(energy.gt, p1), p2 * energy.t, energy.g),
+                   t1, energy.g)
+        return Jet(p0, t0 + p1 * energy.t, g, gt)
+
+
+class PlasmonPoleSums(PoleSums):
     """P_ab(w, k) of one `OmegaTangent` frame: values, their tangents at a
     fixed energy, and the adjoints of weighted sums at fixed energy into
     (couplings, S, L, eps_s) with those adjoints' tangents.
@@ -315,12 +341,18 @@ class PlasmonPoleSums:
         self._phi = {}
 
     def phi(self, w, k, s, order=1):
-        """The divided differences of phi_s at (w, k)."""
+        """The divided differences of phi_s at (w, k). First order is kept
+        for the sums to read again; second order carries an (n, n, n)
+        tensor over the Sf grid, read once per (w, k, s) by `flush`, and is
+        built afresh each time: kept, it held some 6 GB on water/cc-pVDZ."""
         key = (w, k, s, order)
-        if key not in self._phi:
-            self._phi[key] = self.o.Sf.dd(
-                pole_atoms(w - self.o.eps[s], self.side[s], k), order=order)
-        return self._phi[key]
+        if key in self._phi:
+            return self._phi[key]
+        out = self.o.Sf.dd(pole_atoms(w - self.o.eps[s], self.side[s], k),
+                           order=order)
+        if order < 2:
+            self._phi[key] = out
+        return out
 
     def value(self, a, b, w, k):
         ut = self.ut
@@ -342,20 +374,6 @@ class PlasmonPoleSums:
                           + ut[a, s] @ ((f1 * Dt) @ ut[b, s])
                           - ut[a, s] @ (fc * ut[b, s]) * deps[s])
         return out
-
-    def jet(self, slot, a, b, k, energy):
-        """P_ab(w, k) at the jet energy w: its own slot (the weight at fixed
-        energy) plus w's dependence."""
-        w = energy.v
-        p0 = self.value(a, b, w, k)
-        p1 = -k * self.value(a, b, w, k + 1)
-        p2 = k * (k + 1) * self.value(a, b, w, k + 2)
-        t0 = self.fixed_energy_tangent(a, b, w, k)
-        t1 = -k * self.fixed_energy_tangent(a, b, w, k + 1)
-        g = _axpy({slot: 1.0}, p1, energy.g)
-        gt = _axpy(_axpy(_scale(energy.gt, p1), p2 * energy.t, energy.g),
-                   t1, energy.g)
-        return Jet(p0, t0 + p1 * energy.t, g, gt)
 
     def add(self, a, b, k, energy, coef, dcoef):
         """Queue the adjoint of coef P_ab(w, k) at fixed w (and its tangent,

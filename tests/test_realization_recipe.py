@@ -157,11 +157,11 @@ def test_a_density_fitted_run_declares_on_the_drpa_ground_state(recipe):
     assert (spec.chi0, spec.factorization) == ('space-time', 'df')
     assert find_row(spec.ground_state, Excitation('singlet'), spec.chi0,
                     spec.factorization).cls.__name__ == 'RPABSESurface'
-    # the tests' command line takes the analytic Hessian, which E_c^dRPA
-    # has on no realization
+    # the tests' command line takes the Hessian of pyscf's density-fitted
+    # mean field, which has no E_c^dRPA
     with pytest.raises(DeclarationRefused,
-                       match="no analytic Hessian on any realization "
-                             "\\(realization 'df_tau'\\)"):
+                       match='analytic-df: E_0 is rpa, which has no analytic '
+                             'Hessian in pyscf'):
         declared(*recipe, '--realization', 'df_tau', '--ground', 'rpa')
     d = declared(*recipe, '--realization', 'df_tau', '--ground', 'dft')
     assert (d.ground, d.realization) == ('dft', 'df_tau')

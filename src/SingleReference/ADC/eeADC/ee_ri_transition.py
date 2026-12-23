@@ -107,7 +107,7 @@ def _scaled_amplitudes(op, k0, k1, w):
     return w[0] * tau, w[1] * ts
 
 
-def _tt_terms(tau, ts, p1_oo, p1_vv, slr):
+def tt_terms(tau, ts, p1_oo, p1_vv, slr):
     """oo_tt_v, vv_tt_v, vv_tt_o of one occupied tile and one pair: the terms
     whose p1 is a beta block carry slr = s_l s_r."""
     Rs = np.einsum('db,kbjc->kdjc', p1_vv, ts, optimize=True)
@@ -198,7 +198,7 @@ def pass_amplitudes(job):
         blocks['p0_vv'] = 0.5 * (vv_contract(ts, ts) + 2.0 * vv_contract(tau, tau))
         for p in job.pairs:
             slr = job.roots[p[0]].s * job.roots[p[1]].s
-            oo_v, vv_v, vv_o = _tt_terms(tau, ts, *p1s[p], slr)
+            oo_v, vv_v, vv_o = tt_terms(tau, ts, *p1s[p], slr)
             blocks.update({('oo_tt_v', p): oo_v, ('vv_tt_v', p): vv_v,
                            ('vv_tt_o', p): vv_o})
         del tau, ts
@@ -277,13 +277,17 @@ def pass_t_products(job, vectors):
     return acc.total()
 
 
-def _pass_virtual_tiles(job):
-    """Pass 4: oo_tt_o of every pair, summed over tiles of one virtual index."""
+def pass_virtual_tiles(job, densities=None):
+    """Pass 4: oo_tt_o of every pair, summed over tiles of one virtual index;
+    densities {name: (p1_oo, s_l s_r)} takes those in the place of the pairs'
+    singles densities (the adjoint, ee_vector_adjoint)."""
     f, no, nv, w = job.f, job.no, job.nv, job.w
     vtiles = tile_ranges(nv, 8.0 * no * nv * no * EE_RI_TRANSITION_VIRT_TILE_ARRAYS,
                          job.tile_gb, job.ranks)
-    acc = Pass(job.op, {p: (no, no) for p in job.pairs})
-    p1s = {p: singles_density(job.roots[p[0]], job.roots[p[1]])[0] for p in job.pairs}
+    p1s = densities if densities is not None else {
+        p: (singles_density(job.roots[p[0]], job.roots[p[1]])[0],
+            job.roots[p[0]].s * job.roots[p[1]].s) for p in job.pairs}
+    acc = Pass(job.op, {p: (no, no) for p in p1s})
     L3 = f.L.reshape(no, nv, -1)
     for t, (d0, d1) in enumerate(vtiles):
         if t % job.ranks != job.rank:
@@ -298,8 +302,7 @@ def _pass_virtual_tiles(job):
         ts = w[1] * (tau - tau.transpose(2, 1, 0, 3))            # - tau_idkc
         tau *= w[0]
         blocks = {}
-        for p, p1 in p1s.items():
-            slr = job.roots[p[0]].s * job.roots[p[1]].s
+        for p, (p1, slr) in p1s.items():
             S = np.zeros((no, no))
             for X, wgt in ((ts, 1.0), (tau, 2.0 * slr)):
                 R = np.einsum('lk,jcld->jckd', p1, X, optimize=True)
@@ -416,7 +419,7 @@ def _pass_second_order(job):
     return acc.total()
 
 
-def _pair_terms(job, p, a, b, c, tt_o):
+def pair_terms(job, p, a, b, c, tt_o):
     """{term: alpha block} of the pair p = (l, r)."""
     l, r = p
     L, R = job.roots[l], job.roots[r]
@@ -481,12 +484,12 @@ def transition_densities(roots, pairs=(), grounds=(), terms=False, tile_gb=EE_RI
         vectors[('tq', l, r)] = (b[('q', l, r)], slr)
         vectors[('tq', r, l)] = (b[('q', r, l)], slr)
     c = pass_t_products(job, vectors)
-    tt_o = _pass_virtual_tiles(job) if job.pairs else {}
+    tt_o = pass_virtual_tiles(job) if job.pairs else {}
     g = _pass_second_order(job) if job.grounds else {}
     no, nv = job.no, job.nv
     out = {}
     for key, alpha, sl, sr in (
-            [(p, _pair_terms(job, p, a, b, c, tt_o), job.roots[p[0]].s, job.roots[p[1]].s)
+            [(p, pair_terms(job, p, a, b, c, tt_o), job.roots[p[0]].s, job.roots[p[1]].s)
              for p in job.pairs]
             + [((GROUND, k), _ground_terms(job, k, a, b, c, g), 1.0, job.roots[k].s)
                for k in job.grounds]):

@@ -827,6 +827,37 @@ imagfrequency and space-time all four:
 Use spherical basis functions (`cart=False`, the PySCF default) when comparing
 with the paper: Cartesian ones are far further from its numbers.
 
+## Active-space constructors and solver backends
+
+`ActiveSpace` (`src.EffectiveHamiltonian.active_space`) is a set of canonical
+orbitals of the reference. Four constructors build one:
+
+| constructor | selects |
+|---|---|
+| `ActiveSpace.from_counts(eps, nocc, n_occ_active, n_virt_active)` | the highest occupied and lowest virtual orbitals: the window around the Fermi level |
+| `ActiveSpace.from_indices(norb, nocc, occ_active, virt_active)` | the orbitals you list, as indices into the canonical list |
+| `ActiveSpace.from_irreps(mol, mf, occ_irreps, vir_irreps)` | a count per irrep, `{label: n}`; needs `mol` built with `symmetry=True`; occupied takes the highest orbitals of an irrep, virtual the lowest; refuses when an irrep has too few |
+| `ActiveSpace.from_population(mf, atoms=None, ao_type='p', threshold=0.7, n_occ=None, n_virt=None)` | orbitals whose Loewdin population on one AO shell of a set of atoms exceeds the threshold (the pi selector); `n_occ`, `n_virt` keep the frontier ones |
+
+An unrestricted reference with different alpha and beta windows uses
+`unrestricted_from_counts(eps, nocc, n_act, nelec_active)`.
+
+`h.solve(solver, nroots=1, ...)` passes the effective Hamiltonian to one of
+these backends; any other name is refused:
+
+| `solver` | what it is |
+|---|---|
+| `'openfermion'` (default of `solve`) | the explicit determinant-basis matrix, exactly diagonalized |
+| `'pyscf_fci'` | pyscf's FCI at fixed Sz; also solves the spin-resolved blocks of an unrestricted reference; `spin=` penalizes and checks the total spin |
+| `'dmrg'` | block2 DMRG, SU(2) spin-adapted, for active spaces the two exact engines cannot reach (`dmrg_bond_dim`, `dmrg_n_sweeps`); block2 must be imported before numpy, see [Installation](../installation.md) |
+| `'ccsdt'`, `'ccsdtq'` | high-order coupled cluster on the Hartree-Fock reference of the active space; energy only and one state |
+
+Every backend returns the lowest `nroots` energies in ascending order with
+the constant E_0 included. The determinant backends take a Hermitian part
+unless `symmetrize=False`; the pyscf, DMRG and coupled-cluster backends refuse
+a non-Hermitian Hamiltonian, and all backends but `'openfermion'` take a one-
+and two-body Hamiltonian only (a three-body vertex is an error, never dropped).
+
 ## Choosing the active space and what to expect
 
 The code checks that H_eff is built as defined; it cannot check that the

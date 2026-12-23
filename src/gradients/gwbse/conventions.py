@@ -155,7 +155,7 @@ UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'qp_lost', 'absorbed_links', 'outside_curve_layout',
                         'outside_identity', 'qp_recovered_links',
                         'sop_pattern', 'sop_active', 'qp_offdiagonal_active',
-                        'qp_carried')
+                        'qp_carried', 'qp_cut_before')
 
 
 @dataclass(eq=False)
@@ -211,6 +211,12 @@ class FrozenConventions:
     # later one carries it; None while none was lost, and then left out of
     # the record
     qp_lost: tuple = None
+    # the slots the surface this one was refrozen from had moved outside the
+    # set at its reference (its `qp_low_weight`, carried by `rebuild`): this
+    # reference moves each outside again, one way, a slot the set holds for a
+    # convention included (`QuasiparticleSet.demote_low_weight`); None on a
+    # surface not refrozen from one that cut, and then left out of the record
+    qp_cut_before: tuple = None
     sop_poles: dict = field(default_factory=dict)
     # {slot: `sum_over_poles.pole_pattern`}: the discrete shape of each
     # frozen pole set -- how many poles the fit kept, how many merged, how
@@ -1167,9 +1173,10 @@ class FrozenConventions:
     def rebuild(self, mol, mf):
         """What a surface rebuilt at (mol, mf) with the same settings starts
         from, in that geometry's indices: the window, the explicit set and
-        the grow-only floor it carries, the groups it carries, and the
-        outside scissor of this surface for the record of how far it
-        moved."""
+        the grow-only floor it carries, the groups it carries, the outside
+        scissor of this surface for the record of how far it moved, the
+        slots whose branch a walk lost (`lost`) and the slots this surface's
+        reference moved outside the set (`cut`, its `qp_low_weight`)."""
         view = self.set_at(mol, mf)
         return {'window': tuple(sorted(view.index(p) for p in self.window)),
                 'explicit': tuple(int(p) for p in view.qp_set),
@@ -1187,7 +1194,9 @@ class FrozenConventions:
                                 tuple(sorted(view.index(p) for p in q)))
                                for e, q in (self.absorbed_links or ())),
                 'lost': tuple(sorted(view.index(p)
-                                     for p in (self.qp_lost or ())))}
+                                     for p in (self.qp_lost or ()))),
+                'cut': tuple(sorted(view.index(p)
+                                    for p in (self.qp_low_weight or {})))}
 
     def outside_record(self):
         """What the orbitals outside the quasiparticle set carry, in eV, per

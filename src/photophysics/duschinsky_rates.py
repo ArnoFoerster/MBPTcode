@@ -134,9 +134,9 @@ class ExcitedHessians:
 
 @dataclass(frozen=True)
 class ComputedHessians:
-    """S0, S1 and T1 Hessians a run computed itself (the method stage
-    driver's hess, hess_s1 and hess_t1: central differences of the method's
-    own forces), the `ExcitedHessians` protocol without files: hessians
+    """S0, S1 and T1 Hessians a run computed itself (the stages hess, hess_s1
+    and hess_t1: central differences of a method's own forces, or the analytic
+    Hessians of the BSE@GW surfaces), the `ExcitedHessians` protocol without files: hessians
     {state: (3N, 3N) or (N, N, 3, 3), Ha/Bohr^2}, coords {state: (N, 3)
     Bohr} the geometry each was taken at, source what made them, ids
     {state: an identity of its record} (the record's names them in place of

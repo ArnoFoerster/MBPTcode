@@ -87,6 +87,7 @@ CASES = {
     'hf-fitted': dict(scf_factory=df_rhf, auxbasis=AUX),
     'lda-exact': dict(scf_factory=kohn_sham('lda,vwn')),
     'pbe0-exact': dict(scf_factory=kohn_sham('pbe0')),
+    'camb3lyp-exact': dict(scf_factory=kohn_sham('camb3lyp')),
     'pbe0-fitted': dict(scf_factory=kohn_sham('pbe0', fitted=True),
                         auxbasis=AUX),
 }
@@ -149,8 +150,8 @@ def test_point_charges_and_open_shells_are_refused():
         DenseRPASurface(cation, tight_rhf, numerics=Numerics()).hessian()
 
 
-def test_a_range_separated_reference_is_refused():
+def test_a_meta_gga_reference_is_refused():
     mol = water()
-    surface = DenseRPASurface(mol, kohn_sham('wb97x'), numerics=Numerics())
-    with pytest.raises(NotImplementedError, match='range-separated'):
+    surface = DenseRPASurface(mol, kohn_sham('tpss'), numerics=Numerics())
+    with pytest.raises(NotImplementedError, match='not LDA or GGA'):
         surface.hessian()

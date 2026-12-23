@@ -109,6 +109,26 @@ def test_a_symmetric_start_reaches_the_broken_minimum(planar_start, walk,
     assert info0['start_nudge']['amplitude_bohr'] == 0.0
 
 
+@pytest.mark.parametrize('walk', [
+    lambda s, m, **kw: optimize(s, m,
+                                numerics=derived_walk(s, 'a capped test walk', max_cycle=200),
+                                verbose=False, **kw),
+    lambda s, m, **kw: optimize_geometric(s, m, verbose=False, **kw)],
+    ids=['cartesian', 'geometric'])
+def test_a_resumed_walk_records_no_nudge(planar_start, walk):
+    """A walk taken up from its checkpoint goes on from the stored geometry:
+    its start is not moved, and its record says so."""
+    states = []
+    _, first = walk(DoubleWell(planar_start), planar_start,
+                    checkpoint=states.append)
+    assert first['start_nudge']['amplitude_bohr'] == START_NUDGE_BOHR
+    held = next(st for st in states if st['pass'] == 0)
+    _, resumed = walk(DoubleWell(planar_start), planar_start, resume=held)
+    assert resumed['converged']
+    assert resumed['start_nudge']['amplitude_bohr'] == 0.0
+    assert resumed['start_nudge']['displacement_bohr'] is None
+
+
 def test_a_planted_negative_mode_is_found():
     x = PLANAR + np.array([[0.0, 0.0, 0.3], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
     lam, modes = internal_modes(np.eye(12), x)

@@ -231,6 +231,49 @@ class OutsideCurve:
             d = np.where(past, s * (1.0 - t * t), d)
         return delta, d
 
+    def curvature(self, e):
+        """d2Delta/de2 at the eigenvalues e, Hartree: the second derivative of
+        `__call__`'s pieces, continuous over all of them."""
+        e = np.asarray(e, float)
+        out = np.zeros(e.shape)
+        if len(self.knots) == 1:
+            return out
+        x = np.array([k[0] for k in self.knots])
+        y = np.array([k[1] for k in self.knots])
+        length = OUTSIDE_CURVE_TAIL_EV / HARTREE_TO_EV
+        ends = []                   # per cluster: (x, y, slope) at both ends
+        for i0, i1 in self.clusters():
+            if i1 - i0 == 1:
+                ends.append(((x[i0], y[i0], 0.0),) * 2)
+                continue
+            fit = CubicSpline(x[i0:i1], y[i0:i1], bc_type='natural',
+                              extrapolate=False)
+            slope = fit.derivative()
+            a, b = x[i0], x[i1 - 1]
+            ends.append(((a, y[i0], float(slope(a))),
+                         (b, y[i1 - 1], float(slope(b)))))
+            out = np.where((e >= a) & (e <= b),
+                           fit.derivative(2)(np.clip(e, a, b)), out)
+
+        def tail(end):
+            x0, y0, s0 = end
+            t = np.tanh((e - x0) / length)
+            d = 1.0 - t * t
+            return y0 + s0 * length * t, s0 * d, -2.0 * s0 * t * d / length
+        for end, past in ((ends[0][0], e < x[0]), (ends[-1][1], e > x[-1])):
+            out = np.where(past, tail(end)[2], out)
+        for left, right in zip(ends[:-1], ends[1:]):
+            lo, hi = left[1][0], right[0][0]
+            t = np.clip((e - lo) / (hi - lo), 0.0, 1.0)
+            w, dw = quintic_step(t)
+            dw = dw / (hi - lo)
+            d2w = 60.0 * t * (1.0 - t) * (1.0 - 2.0 * t) / (hi - lo) ** 2
+            (vl, dl, cl), (vr, dr, cr) = tail(left[1]), tail(right[0])
+            out = np.where((e > lo) & (e < hi),
+                           (1.0 - w) * cl + w * cr + 2.0 * dw * (dr - dl)
+                           + d2w * (vr - vl), out)
+        return out
+
     def _across_gaps(self, e):
         """`__call__` of a curve with gaps (class docstring): each cluster's
         natural spline inside it, the bounded tail of each cluster end

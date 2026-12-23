@@ -128,3 +128,58 @@ It is not `LinearResponse.linear_response.static_second_order_kernel_df`:
 that is the Monino–Loos Θ^GW with W on both lines and Zhang static
 denominators. That routine carries only the six ring terms of each block, and
 none of the exchange-type W-slot terms.
+
+## The static and dynamical equations
+
+The static roots solve the BSE with A = A(1) + sym A(2)(0) and
+B = B(1) + sym B(2), where sym M = (M + M^T)/2 and A(1), B(1) are the TDHF
+blocks with the bare interaction at the energies `eps`. Each static root
+(Omega, X, Y), normalized as X^T X - Y^T Y = 1, then takes one renormalized
+Newton step:
+
+    dOmega    = X^T [A(2)(+Omega) - A(2)(0)] X + Y^T [A(2)(-Omega) - A(2)(0)] Y
+    slope     = X^T A(2)'(+Omega) X - Y^T A(2)'(-Omega) Y
+    zeta      = 1 / (1 - slope)
+    Omega_dyn = Omega + zeta dOmega
+
+with Y = 0 under the Tamm-Dancoff approximation. B(2) does not depend on the
+frequency and adds nothing to the step. `dynamical_roots` (30 by default)
+sets how many of the lowest roots get the step.
+
+## Arguments of `second_order_bse`
+
+`second_order_bse(mf, eps=None, kernel='2sosex', spin='singlet', tda=False,
+channels=CHANNELS, first_order='bare', W_aux=None, dynamical_roots=30,
+qp_tda=None, rings=True)` takes a converged, density-fitted RHF:
+
+| argument | values | meaning |
+|---|---|---|
+| `eps` | `None`, an array, or a sequence name | the mean field's energies when `None`; an array of energies for all orbitals; or `'Sigma_TDHF@L_TDHF'`, `'Sigma_BSE@L_BSE'`, `'G0F2'`, `'G0W0'`, which run that sequence first |
+| `kernel` | `'v'`, `'2sosex'`, `'average'` | the rule for the six exchange-type W slots |
+| `spin` | `'singlet'`, `'triplet'` | |
+| `tda`, `qp_tda` | bool, `None` | the Tamm-Dancoff switch of the final BSE(2) and of the sequence |
+| `first_order` | `'bare'`, `'screened'` | W0 in the direct term of A(1) and B(1) |
+| `rings` | `True`, `False` | the two ring terms of the kernel |
+| `channels` | tuple, default all | `('ph',)` drops the pp and hh ladders |
+| `W_aux` | array or `None` | a static screened interaction to use in place of the computed W0 |
+| `dynamical_roots` | 30 | roots that get the dBSE(2) step |
+
+The result is a dictionary that holds, among others, `'omega'` (static roots, Hartree),
+`'dynamical'` (`'omega'` and `'zeta'`), `'qp'` (the sequence's cycles, when
+`eps` names one) and `'numerical_flags'`.
+
+A complete small run, BSE(2)@HF on water:
+
+```python
+from pyscf import gto, scf
+
+from src.SingleReference.BSE.second_order_bse import second_order_bse
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='6-31g', verbose=0)
+mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-jkfit').run()
+res = second_order_bse(mf, eps='Sigma_TDHF@L_TDHF', kernel='v',
+                       dynamical_roots=3)
+print(res['omega'][:3] * 27.2114)               # static roots, eV
+print(res['dynamical']['omega'] * 27.2114)      # after the dBSE(2) step
+```

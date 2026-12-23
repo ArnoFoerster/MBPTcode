@@ -266,7 +266,8 @@ class MethodRun:
     their fields then None and refused by name (`StateMinimum.derivative`);
     redo_soc_derivatives: before the stages run, each held s1 and t1 among
     them whose spin-orbit derivatives took the single step of the whole
-    operator (no SOC_OPERATOR_KEY in the minimum's provenance) has them
+    operator (no SOC_OPERATOR_KEY in the minimum's provenance), or are
+    ADC(2)'s two-path sums (`truncated_soc`), has them
     recomputed in full at its minimum, every other field kept
     (`redo_soc_derivatives`). Not part of any stamp: it changes no
     declaration, only brings a held record to the current derivative."""
@@ -884,9 +885,19 @@ def single_step_soc(record):
             and SOC_OPERATOR_KEY not in (m.get('provenance') or {}))
 
 
+def truncated_soc(record):
+    """Whether a held ADC(2) s1/t1 record's spin-orbit derivatives are the
+    two-path sums plus D (`minimum.StateMinimum.soc_dv_model` not
+    'complete'): the rate stage reads them, labelled two-path."""
+    m = record['minimum']
+    return (m.get('method') == 'adc2' and m.get('soc_dv_cart') is not None
+            and m.get('soc_dv_model') != 'complete')
+
+
 def redo_soc_derivatives(run, stages):
     """The held s1 and t1 among `stages` whose spin-orbit derivatives took
-    the single step (`single_step_soc`): the spectrum rebuilt at the
+    the single step (`single_step_soc`) or are the two-path sums
+    (`truncated_soc`): the spectrum rebuilt at the
     record's minimum, its roots checked against the record's to
     SOC_REDO_ROOT_TOL, `minimum.SOC_DERIVATIVE_FIELDS` and their provenance
     replaced, every other field kept, the redo and its commit in the
@@ -899,8 +910,8 @@ def redo_soc_derivatives(run, stages):
         if stage not in stages or not run.reusable(stage):
             continue
         record = run.read(stage)
-        if not single_step_soc(record):
-            log(f'{stage}: spin-orbit derivatives already Richardson, nothing to redo')
+        if not (single_step_soc(record) or truncated_soc(record)):
+            log(f'{stage}: spin-orbit derivatives already complete, nothing to redo')
             continue
         held = record['minimum']
         m = StateMinimum(**held)
@@ -920,7 +931,7 @@ def redo_soc_derivatives(run, stages):
                                  'max_root_change_Ha': off[worst]}
         record = dict(record, minimum=replace(m, provenance=prov, **fields).to_record())
         run.write(stage, record)
-        log(f'{stage}: spin-orbit derivatives redone (Richardson), the old record in {under}')
+        log(f'{stage}: spin-orbit derivatives redone, the old record in {under}')
         redone.append(stage)
     return redone
 

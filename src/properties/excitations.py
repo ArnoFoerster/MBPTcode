@@ -475,7 +475,7 @@ def relaxation_flags(stage, info):
         flags['refreeze_not_converged'] = (f'pass {failed["pass"]} raised: '
                                            f'{failed["reason"]}')
         flag('refreeze_not_converged',
-             f'{name}: pass {failed["pass"]} of the refreeze loop raised '
+             f'{name}: pass {failed["pass"]} of the refreeze loop failed '
              f'({failed["reason"]}); the stage carries on at the minimum of '
              f'the pass before and its record is flagged', WalkNotRelaxed,
              stacklevel=2)

@@ -4,7 +4,7 @@ Non-equilibrium solvation is 2 dielectric constants:
 
   * the GROUND STATE relaxes inside PCM(eps_static), because the solvent nuclei
     have had time to reorient around a state that is already there. That is
-    `env.mean_field(mol, factory)`.
+    `env.mean_field(mol, factory, numerics)`.
   * the RESPONSE to an added charge or an excitation is fast, so only the
     solvent's electrons follow it: eps_infinity = n^2, 1.78 for water against
     78.4. That is the vtilde `attach_environment` puts into the interaction.
@@ -57,8 +57,8 @@ print(f'water: eps_inf = {env.eps:.4f} (the response), '
       f'eps_static = {env.eps_static:.3f} (the ground state)\n')
 
 gas = factory(mol)
-frozen = env.mean_field(mol, factory)        # ground state only
-solvated = env.mean_field(mol, factory)      # and the response on top
+frozen = env.mean_field(mol, factory, Numerics())  # ground state only
+solvated = env.mean_field(mol, factory, Numerics())  # and the response on top
 attach_environment(solvated, env)
 
 print(f'{"":28s}{"gas":>12s}{"+ground":>12s}{"+response":>12s}')

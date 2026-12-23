@@ -43,8 +43,10 @@ from src.Base.numerics.constants import (BYTES_PER_GB, DENSE_HESSIAN_MAX_GB,
                                          HESSIAN_DEGENERATE_ORBITAL_TOL)
 from src.Base.numerics.numerics import required_numerics
 from src.Base.pyscf import cphf
+from src.gradients.exchange_derivatives import (
+    pyscf_reference, separate_exchange_derivatives)
 from src.gradients.one_electron import one_electron_gradient
-from src.gradients.xc_grid_jets import potential_matrix_derivative
+from src.gradients.xc_grid_derivatives import potential_matrix_derivative
 
 
 def overlap_derivative(mol, iatm):
@@ -127,17 +129,23 @@ def refuse_unsupported_mean_field(mf, what):
     """Refuse a mean field the Hessian would differentiate only in part.
 
     Covered: a restricted closed-shell Hartree-Fock or Kohn-Sham reference
-    (LDA, GGA, global hybrids, the original Becke grid), exact or density
-    fitted, every AO kept as an orbital. Refused, each by name:
+    (LDA, GGA, global and range-separated hybrids, the original Becke grid),
+    exact, density fitted or ISDF-K, every AO kept as an orbital. Refused,
+    each by name:
       * point charges or any other core Hamiltonian of the mean field's own:
         pyscf's Hessian knows only the bare one, so its second derivative
         would miss what the first derivative sees;
       * an open shell, fractional occupations, or fewer orbitals than AOs
         (a linear-dependence cut): the orbital rotations would not span the
         coefficients' change;
-      * a range-separated hybrid, a meta-GGA or a VV10 kernel.
+      * a mean field in a continuum, whose reaction field moves with the
+        cavity;
+      * a meta-GGA or a VV10 kernel.
     """
     mol = mf.mol
+    if getattr(mf, 'with_solvent', None) is not None:
+        raise NotImplementedError(f'{what}: a mean field in a continuum is '
+                                  'not differentiated twice')
     if isinstance(mf, qmmm_itrf.QMMM):
         raise NotImplementedError(f'{what}: point charges (QM/MM) are not '
                                   'differentiated twice')
@@ -158,9 +166,6 @@ def refuse_unsupported_mean_field(mf, what):
         raise NotImplementedError(f'{what}: closed-shell occupations only')
     if not hasattr(mf, 'xc'):
         return
-    omega, alpha, beta = mf._numint.rsh_and_hybrid_coeff(mf.xc)
-    if omega != 0.0:
-        raise NotImplementedError(f'{what}: range-separated {mf.xc!r}')
     if is_kohn_sham(mf) and mf._numint._xc_type(mf.xc) not in ('LDA', 'GGA'):
         raise NotImplementedError(f'{what}: {mf.xc!r} is not LDA or GGA')
     if mf.do_nlc():
@@ -185,9 +190,15 @@ def skeleton_fock_derivatives(mf):
     pyscf's `make_h1` (its own exchange, fit and full auxiliary response),
     with its exchange-correlation term taken on a grid held in place; on a
     Kohn-Sham mean field that term is replaced by the moving grid's
-    (`xc_grid_jets.potential_matrix_derivative`), the grid the energy and its
-    force (`mean_field_skeleton_force`) are evaluated on."""
-    f1 = full_response_hessian(mf).make_h1(mf.mo_coeff, mf.mo_occ)
+    (`xc_grid_derivatives.potential_matrix_derivative`), the grid the energy and its
+    force (`mean_field_skeleton_force`) are evaluated on. The exchange pyscf
+    does not differentiate, an ISDF-K mean field's and the long-range channel
+    of a density-fitted one, is added from `exchange_derivatives`."""
+    f1 = full_response_hessian(pyscf_reference(mf)).make_h1(mf.mo_coeff,
+                                                            mf.mo_occ)
+    separate = separate_exchange_derivatives(mf)
+    if separate is not None:
+        f1 = [np.asarray(f) - 0.5 * k for f, k in zip(f1, separate[0])]
     if not is_kohn_sham(mf):
         return f1
     D = mf.make_rdm1()

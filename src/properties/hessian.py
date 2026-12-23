@@ -1,9 +1,10 @@
-"""Nuclear Hessian by central differences of the analytic gradient.
+"""Nuclear Hessian of a surface: its own analytic one where it provides one
+(`surface_hessian(route='analytic')`), or central differences of its force.
 
-Two reasons this exists next to pyscf's analytic Hessian rather than instead
-of it.
+Two reasons the central differences exist next to pyscf's analytic
+Hessian.
 
-THE INTERPOLATED ROUTE HAS NO ANALYTIC HESSIAN. pyscf differentiates the
+PYSCF HAS NO HESSIAN OF THE INTERPOLATED ROUTE. It differentiates the
 fitted interaction twice and knows nothing of the interpolation points, so on
 an ISDF mean field its force constants belong to a different functional -- the
 same defect `refuse_isdf_jk_gradient` exists for, one derivative further, and
@@ -116,7 +117,7 @@ from src.properties.optimize import (cartesian_hessian, restored_surface,
                                      surface_record)
 from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.gradients.mean_field_surface import mean_field_force
-from src.gradients.surface import evaluate, followed_entry, provides
+from src.gradients.surface import evaluate, followed_entry, provides, require
 
 #: What a kept force's `root` holds for a surface that follows no root.
 NO_ROOT = -1
@@ -124,6 +125,11 @@ NO_ROOT = -1
 #: The record of the surface a cached Hessian's forces are forces of, in its
 #: cache directory, written once the surface froze its reference at R0.
 REFERENCE_SURFACE = 'reference_surface.json'
+
+#: `surface_hessian`'s routes: central differences of the surface's force,
+#: or the surface's own analytic Hessian (`surface.INGREDIENT_DOCS`).
+NUMERICAL, ANALYTIC = 'numerical', 'analytic'
+SURFACE_ROUTES = (NUMERICAL, ANALYTIC)
 
 #: `numerical_hessian`'s default `pair_layout`: the layout of the factory's
 #: mean field at the reference geometry (`reference_pair_layout`).
@@ -417,6 +423,13 @@ def hessian_from_gradients(gradients, natm, step, info=None):
             h[:, ja, :, y] = central_difference(
                 np.asarray(gradients[(ja, y, +1)]),
                 np.asarray(gradients[(ja, y, -1)]), step)
+    return symmetrized(h, natm, info)
+
+
+def symmetrized(h, natm, info=None):
+    """The raw (natm, natm, 3, 3) Hessian `h` symmetrized; `info` takes what
+    only the raw one shows: `asymmetry`, `asymmetry_worst` and
+    `translation`, the largest violation of the sum rule."""
     flat = cartesian_hessian(h, natm)
     if info is not None:
         info['asymmetry'] = float(np.abs(flat - flat.T).max())
@@ -685,9 +698,15 @@ def reference_surface(surface, mol, frames, cache_dir=None):
 
 def surface_hessian(surface, mol, step=None, verbose=False,
                     info=None, asymmetry_tol=HESSIAN_FD_ASYMMETRY_TOL,
-                    cache_dir=None, frames=REFERENCE_FRAMES):
-    """(natm, natm, 3, 3) Hessian of a surface's total energy at `mol` by
-    central differences of its force, on the conventions the surface froze.
+                    cache_dir=None, frames=REFERENCE_FRAMES,
+                    route=NUMERICAL):
+    """(natm, natm, 3, 3) Hessian of a surface's total energy at `mol`, on
+    the conventions the surface froze, by central differences of its force.
+
+    route: 'analytic' takes the surface's own analytic Hessian instead
+        (`analytic_surface_hessian`), which has no step and no displaced
+        forces to keep: `step` and `cache_dir` are refused with it, and the
+        rest of this text is the numerical route's.
 
     step: Bohr; None takes the `walk.fd_step` of the `Numerics` the surface
         stands on (`fd_step`), the default `Numerics`'s for a surface that
@@ -726,6 +745,14 @@ def surface_hessian(surface, mol, step=None, verbose=False,
         the cache's header; the surface's own factors keep the frames they
         froze.
     """
+    if route not in SURFACE_ROUTES:
+        raise ValueError(f'route={route!r}: one of {SURFACE_ROUTES}')
+    if route == ANALYTIC:
+        if step is not None or cache_dir is not None:
+            raise ValueError('step and cache_dir belong to the central '
+                             'differences: the analytic Hessian displaces '
+                             'nothing')
+        return analytic_surface_hessian(surface, mol, info, asymmetry_tol)
     step = fd_step(step, holder=surface)
     jobs = displacement_list(mol.natm)
     frames = stencil_frames(mol, frames)
@@ -755,6 +782,7 @@ def surface_hessian(surface, mol, step=None, verbose=False,
                   f'{np.abs(g).max():.3e}', flush=True)
     seen = {} if info is None else info
     h = hessian_from_gradients(gradients, mol.natm, step, info=seen)
+    seen['route'] = NUMERICAL
     seen['step'] = step
     seen['gradients'] = len(gradients)
     seen['forces_reused'] = reused
@@ -764,6 +792,28 @@ def surface_hessian(surface, mol, step=None, verbose=False,
     seen['fd_hessian'] = dict(fd_hessian_stamp(),
                               numerics=numerics_identity(surface))
     check_hessian_noise(h, seen, tol=asymmetry_tol, dump_dir=cache_dir)
+    return h
+
+
+def analytic_surface_hessian(surface, mol, info=None,
+                             asymmetry_tol=HESSIAN_FD_ASYMMETRY_TOL):
+    """(natm, natm, 3, 3): the surface's own analytic Hessian at `mol`,
+    symmetrized. A surface that provides none (a solvated surface: its
+    reaction field answers every displacement) is refused
+    (`surface.require`), and one that does refuses by itself what its second
+    derivative does not cover.
+
+    `info` takes 'route', the energy, the raw matrix's asymmetry and sum
+    rule, flagged as the central differences' are (`check_hessian_noise`),
+    the pole counts, and the surface's own diagnostics."""
+    hessian = require(surface, 'hessian', 'the analytic Hessian route')
+    raw, energy, diagnostics = hessian(mol)
+    seen = {} if info is None else info
+    h = symmetrized(np.asarray(raw), mol.natm, seen)
+    seen.update(route=ANALYTIC, energy=float(energy),
+                diagnostics=dict(diagnostics),
+                pole_counts=sop_pole_counts(surface, mol))
+    check_hessian_noise(h, seen, tol=asymmetry_tol)
     return h
 
 
@@ -860,9 +910,14 @@ def check_hessian_noise(h, info, tol=HESSIAN_FD_ASYMMETRY_TOL, dump_dir=None):
             'tolerance': tol, 'step': info.get('step'),
             'largest_force_constant': scale,
             'worst': info.get('asymmetry_worst')}, indent=1))
-    text = (f'the finite-difference Hessian is asymmetric by {info["asymmetry"]:.2e} '
-            f'Ha/Bohr^2 ({rel:.2e} of the largest force constant), above '
-            f'{tol:.1e}, at a step of {info["step"]:.1e} Bohr. Either the forces '
+    size = (f'is asymmetric by {info["asymmetry"]:.2e} Ha/Bohr^2 ({rel:.2e} of '
+            f'the largest force constant), above {tol:.1e}')
+    text = (f'the analytic Hessian {size}: a response solve, the SCF under it or '
+            f'the difference of an interpolated fit is not converged to that '
+            f'level; it is kept, symmetrized, and flagged'
+            if info.get('route') == ANALYTIC else
+            f'the finite-difference Hessian {size}, '
+            f'at a step of {info["step"]:.1e} Bohr. Either the forces '
             f'are not reproducible at this geometry -- build the same mean field '
             f'twice and difference the forces -- or the surface is not smooth on '
             f'the scale of the step, which on an ISDF-K mean field means its grid '

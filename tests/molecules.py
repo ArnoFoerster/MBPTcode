@@ -24,3 +24,9 @@ WATER_CS = 'O 0 0 0; H 0 0 0.96; H 0.93 0 -0.24'
 WATER_C1 = 'O 0 0.05 0.117; H 0.1 0.757 -0.468; H 0 -0.757 -0.468'
 #: No symmetry: pyscf's water with both hydrogens displaced.
 WATER_DISTORTED = 'O 0.0 0.0 0.1173; H 0.03 0.7572 -0.4692; H -0.02 -0.7472 -0.4492'
+
+#: HCN bent by 27 degrees, C1: between a linear and a bent molecule, where the
+#: body frame is a blend (`BodyFrame.mode`).
+BENT_HCN = '''H  0.4836  0.0100 -0.9494
+C  0.0      0.0      0.0
+N  0.0      0.0      1.1560'''

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 import numpy as np
 import pytest
-from pyscf import dft, gto, scf
+from pyscf import dft, gto, lib, scf
 
 from tests.pins import assert_same
 from src.Base.numerics.constants import (HARTREE_TO_EV, HARTREE_TO_MEV,
@@ -863,3 +863,38 @@ def test_a_mean_field_handed_in_is_held_to_the_span():
     handed = rhf_in_span(far)
     assert not handed.span['frozen']
     assert abs(surface.total_energy(far, handed) - surface.total_energy(far)) < 1e-9
+
+
+def test_the_reference_mean_field_does_not_depend_on_the_process_size(
+        monkeypatch):
+    """`tight_rhf` holds the integrals in memory by the molecule's size
+    against max_memory alone: a process that already holds more than
+    max_memory gets the same bits (on one thread)."""
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
+    alone = dense_surfaces.tight_rhf(mol)
+    monkeypatch.setattr(lib, 'current_memory', lambda: (1e7, 1e7))
+    large = dense_surfaces.tight_rhf(mol)
+    assert large._eri is not None
+    if lib.num_threads() > 1:
+        # Threaded J/K sums move the last bits between any two runs (2e-13).
+        assert abs(large.e_tot - alone.e_tot) < 1e-12
+        return
+    assert large.e_tot == alone.e_tot
+    assert np.array_equal(large.mo_coeff, alone.mo_coeff)
+
+
+def test_a_direct_reference_mean_field_has_the_in_memory_forces(
+        monkeypatch):
+    """Too large for memory, `tight_rhf` rebuilds J and K in full every
+    cycle; its energy and forces sit on the in-memory ones."""
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
+    held = dense_surfaces.tight_rhf(mol)
+    forces = held.nuc_grad_method().kernel()
+    monkeypatch.setattr(dense_surfaces, 'SCF_INCORE_MEMORY_FRACTION', 0.0)
+    monkeypatch.setattr(lib, 'current_memory', lambda: (1e7, 1e7))
+    direct = dense_surfaces.tight_rhf(mol)
+    assert direct._eri is None and not direct.direct_scf
+    assert direct.converged
+    assert abs(direct.e_tot - held.e_tot) < 1e-12
+    moved = np.abs(direct.nuc_grad_method().kernel() - forces).max()
+    assert moved < 1e-12, moved

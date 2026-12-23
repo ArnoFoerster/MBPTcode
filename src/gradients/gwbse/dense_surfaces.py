@@ -32,6 +32,7 @@ from src.Base.numerics.constants import (QP_KS_BLOCK_SWITCH, QP_OFFDIAGONAL_AT,
                                          QP_WINDOW_Z_MIN, SPAN_HELD_TOL)
 from src.Base.numerics.constants import (HARTREE_TO_EV, QP_ORDER_SEARCH,
                                          SCF_DIFFERENTIABLE_GRAD_TOL, SCF_MAX_CYCLE,
+                                         SCF_INCORE_MEMORY_FRACTION,
                                          SCF_TIGHT_CONV_TOL)
 from src.Base.declaration import (ChargedExcitation, Excitation,
                                   SurfacePhysics)
@@ -48,6 +49,7 @@ from src.Base.utils.parallel.threads import blas_single_threaded
 from src.SingleReference.GW.qp_states import valence_qp_states
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
+from src.Base.pyscf.dispersion import refuse_dispersion_under_rpa
 from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
 from src.gradients.grad_engine import correlation_gradients
 from src.gradients.surface import PotentialEnergySurface
@@ -111,11 +113,20 @@ def tight_rhf(mol):
     kept where it stopped, with the named flag 'scf_not_converged'
     (`numerical_flags.flag`), which it also carries in `mf.flags`: a
     gradient read off it later names it (`flags_in_diagnostics`).
+
+    Whether the integrals are held in memory is decided from the molecule
+    and max_memory alone, never from what the process already holds, so the
+    same molecule gives the same reference bits in any process
+    (`SCF_INCORE_MEMORY_FRACTION`).
     """
     mf = scf.RHF(mol)
     mf.conv_tol = SCF_TIGHT_CONV_TOL
     mf.conv_tol_grad = SCF_DIFFERENTIABLE_GRAD_TOL
     mf.max_cycle = SCF_MAX_CYCLE
+    if mol.nao_nr() ** 4 / 1e6 < SCF_INCORE_MEMORY_FRACTION * mf.max_memory:
+        mf._eri = mol.intor('int2e', aosym='s8')
+    else:
+        mf.direct_scf = False
     with blas_single_threaded():
         mf.kernel()
     if not mf.converged:
@@ -434,7 +445,8 @@ class DenseRPASurface(PotentialEnergySurface):
     """
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'mean_field', 'physics', 'force_integrals'})
+    INGREDIENTS = frozenset({'mean_field', 'physics', 'force_integrals',
+                             'hessian'})
 
     def __init__(self, mol, scf_factory=None, numerics=None, auxbasis=None):
         self.mol0 = mol
@@ -528,9 +540,9 @@ class DenseRPASurface(PotentialEnergySurface):
 
         Exact integrals or integrals fitted in this surface's auxiliary
         basis (`df_second_derivative`). A Kohn-Sham reference (LDA, GGA,
-        global hybrids) takes `kohn_sham_correlation_hessian`, which carries
+        hybrids) takes `kohn_sham_correlation_hessian`, which carries
         the exact-exchange double counting E_HF[rho] - E_KS[rho] and the
-        moving grid; a range-separated or meta-GGA one is refused."""
+        moving grid; a meta-GGA one is refused."""
         numerics = required_numerics(self.response_numerics,
                                      'DenseRPASurface.hessian')
         mol = self.mol0 if mol is None else mol
@@ -916,8 +928,8 @@ class DenseBSESurface(PotentialEnergySurface):
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
     INGREDIENTS = frozenset({'diagnostics', 'excitation', 'excited_states',
-                             'force_integrals', 'mean_field', 'physics',
-                             'qp_set', 'spin'})
+                             'force_integrals', 'hessian', 'mean_field',
+                             'physics', 'qp_set', 'spin'})
 
     #: The root index (`surface.root_attribute`).
     ROOT_ATTR = 'state'
@@ -1363,7 +1375,7 @@ class DenseBSESurface(PotentialEnergySurface):
         orbital tangents are the canonical ones (`MOTangents.canonical`),
         and the mean field's Hessian keeps its own.
 
-        A Hartree-Fock or Kohn-Sham reference (LDA, GGA, global hybrids),
+        A Hartree-Fock or Kohn-Sham reference (LDA, GGA, hybrids),
         exact or fitted integrals, every qp_mode: the diagonal one, and the
         quasiparticle Hamiltonian of 'A_sw' and 'full' (mode B with the
         Kohn-Sham pair rule and its pole gate) through
@@ -1436,6 +1448,8 @@ class DenseBSESurface(PotentialEnergySurface):
         mol = mol or self.mol0
         mf = mean_field_at(self, mol, mf)
         refuse_a_solvated_mean_field(mf, what, force=True)
+        if self.ground == 'rpa':
+            refuse_dispersion_under_rpa(mf, what)
         self.force_integrals(mol, mf)
         refuse_unsupported_mean_field(mf, what)
         refuse_oversized(mol, what)

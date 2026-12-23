@@ -266,6 +266,8 @@ INGREDIENT_DOCS = {
                  'scf_force_tol, warned about and carried on',
     'coupling': 'coupling(m, n) -> (d_mn (natm, 3) in 1/Bohr, diagnostics), '
                 'the derivative coupling between two states of one evaluation',
+    'hessian': 'hessian(mol=None, mf=None) -> (d2E/dR dR as (natm, natm, 3, '
+               '3), E, diagnostics), the analytic nuclear Hessian',
     'force_integrals': 'force_integrals(mol=None, mf=None), refuses a mean '
                        'field whose integrals its force cannot differentiate, '
                        'before any post-SCF step',

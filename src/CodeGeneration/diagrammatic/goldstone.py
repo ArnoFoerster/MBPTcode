@@ -9,7 +9,7 @@ Pipeline per external (bra, ket) o/v block:
   1. pdaggerq fixed-end stream <ext| (0.25 g)^n |ext'> with the operator
      placement that is nonzero for that block (see BLOCKS; the forward
      product vanishes identically for occupied externals -- verified
-     empirically, probe P2a/P2c).  Bare 'g' is used and every diagram
+     empirically).  Bare 'g' is used and every diagram
      containing a within-vertex loop (a repeated index inside one integral
      factor) is dropped: for a canonical-HF reference those self-loop
      diagrams are exactly the mean-field (W) insertions that cancel against

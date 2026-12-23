@@ -932,6 +932,16 @@ SOP_FIT_STRIDE = 1
 # scissor.
 QP_WINDOW_Z_MIN = 0.5
 
+# Ha: how far the eigenvalue of an orbital's block of the one-body operator the
+# BSE reads (diag(eps_qp) + the quasiparticle Hamiltonian's off-diagonal
+# elements) may lie from the orbital's own root before a quasiparticle surface
+# of that orbital (`ExcitedStateChain.quasiparticle`) takes the block
+# eigenvalue in place of the single solve (`_coupled_level`). 1e-6 Ha
+# (0.03 meV) keeps the single solve under the couplings of a few 1e-4 meV a
+# symmetric molecule's rows carry; the surface steps by at most this where a
+# coupling sets in.
+QP_SINGLE_LEVEL_BLOCK_TOL = 1e-6
+
 # Root tolerance (Ha) of `GW.quasi_boson.QPqb.quasiparticle_root`, the dense
 # route's largest-weight root of w = eps_p + Sigma_pp(w): the bracket width it
 # is refined to, and the budget of couplings it may drop before bracketing. By
@@ -1202,11 +1212,12 @@ SKELETON_EXCHANGE_OCC_BLOCK = 4
 # order, 10 * nao * XC_SKELETON_TILE doubles.
 XC_SKELETON_TILE = 1008
 
-# Points per tile of the moving-grid exchange-correlation jets
-# (`gradients.xc_grid_jets`): each tile holds (points, nao, D, D) doubles,
-# D = 3 natm, so the tile shrinks below this to stay inside
-# DENSE_HESSIAN_MAX_GB.
-XC_JET_POINT_TILE = 2000
+# Points per tile of the moving grid's nuclear derivatives in an analytic
+# Hessian (`gradients.xc_grid_derivatives`), and the memory (GB) above which a
+# tile shrinks: it holds the AOs' derivatives to third order, 20 nao doubles a
+# point, and the cell functions' gradients, 9 natm^2.
+XC_DERIVATIVE_TILE = 4000
+XC_DERIVATIVE_TILE_GB = 2.0
 
 # Memory a dense analytic Hessian (`DenseRPASurface.hessian`) may take before
 # it is refused: it holds the four-index first-derivative integrals of every
@@ -1222,6 +1233,46 @@ BSE_HESSIAN_DEGENERATE_ROOT_TOL = 1e-5
 # ('hessian_near_degenerate_state'): its Hessian is exact but carries the
 # inverse of the gap through the root's vector tangent.
 BSE_HESSIAN_NEAR_DEGENERATE_ROOT_TOL = 1e-3
+
+# The conjugate-gradient solve of a followed BSE root's vector tangent outside
+# the roots a matrix-free solve holds (`gwbse.df_omega_tangent`): the relative
+# residual it stops at and its iteration ceiling.
+BSE_HESSIAN_CG_TOL = 1e-10
+BSE_HESSIAN_CG_MAXITER = 500
+
+# The displacement (Bohr, on the atom that moves most) of the central difference
+# an analytic Hessian takes of an interpolated factorization and of its fit
+# adjoint at fixed orbitals (`gradients.isdf_second_derivative`), extrapolated
+# over it and its half: the truncation falls as the fourth power, the fit's
+# rounding grows as the inverse (1e-5 Ha/Bohr^2 at 2e-4). The force of an
+# interpolation with more points than orbital products is stiff: on
+# formaldehyde / cc-pVDZ with the 1600 points of the GH grid an element of 0.689
+# reads 0.681 from 5e-3, and is converged to 3e-5 from 1e-3.
+ISDF_FIT_DERIVATIVE_STEP = 1e-3
+# The extrapolation's correction (Ha/Bohr^2) above which that difference of a
+# force is flagged; what is left after it was 50 times smaller where it was
+# 1.7e-3.
+ISDF_FIT_DERIVATIVE_TOL = 5e-3
+
+# The bound on the frequency error (cm^-1) a soft mode's residual may leave, and
+# the iterations of the Davidson solve on Hessian products (`properties.low_modes`).
+LOW_MODE_TOL_CM = 0.1
+# The modes followed beside those asked for, one a symmetry species at least, are
+# converged to LOW_MODE_LEAD_TOL_CM: far enough to show a softer mode behind them.
+LOW_MODE_MAXITER = 20
+LOW_MODE_LEAD_TOL_CM = 10.0
+
+# Two modes whose coupling in a symmetric force field is below this fraction of
+# the geometric mean of their own elements are taken as different symmetry species
+# (`properties.low_modes`), and two of one species whose curvatures differ by less
+# than the second fraction as degenerate. A geometry symmetric to 1e-4 leaves
+# couplings of about that size; a species split in two costs one more direction.
+# Modes whose curvatures follow each other within the third fraction may be mixed
+# across species by a relative noise of 1e-6 in the Hessian, by less than the first
+# fraction beyond it.
+LOW_MODE_COUPLING_TOL = 1e-2
+LOW_MODE_DEGENERACY_REL = 2e-2
+LOW_MODE_MIXING_REL = 1e-3
 
 # Two canonical orbitals of one side closer than this (Ha) have no canonical
 # rotation between them along a coordinate (its denominator is their gap): a
@@ -1317,6 +1368,16 @@ SCF_DIFFERENTIABLE_GRAD_TOL = 1e-11
 # the gates that compare against them converge, with SCF_DIFFERENTIABLE_GRAD_TOL
 # on the orbital gradient.
 SCF_TIGHT_CONV_TOL = 1e-14
+# A reference mean field holds its eight-fold ERIs in memory when they fit
+# under this fraction of its max_memory, judged from the molecule alone. The
+# library's own test also adds what the process already holds, so the same
+# molecule moved to screened direct J/K once an earlier calculation left the
+# process large, and its energy by ~4e-13. Direct, the reference rebuilds J
+# and K in full every cycle: the incremental build moved the forces of water
+# cc-pVDZ by 4e-11 Ha/Bohr at the default screening and left some SCFs short
+# of 1e-13 in the orbital gradient; the full rebuild sits within 2e-13 of the
+# in-memory forces at every screening threshold from 1e-13 to 0.
+SCF_INCORE_MEMORY_FRACTION = 0.95
 
 # Overlap-based root following, <Psi(prev)|Psi(now)> from `properties.
 # nonadiabatic.follow_state`. Below ROOT_FOLLOW_WEIGHT_MIN the state being
@@ -4124,6 +4185,10 @@ DF_FORCE_PAIR_TILE_ARRAYS = 16
 # tau, ts, the two roots' (Z, W), (ts + tau), the denominator, lambda, another tile's
 # tau and ts and the temporaries of the index products
 EE_TRANSITION_ADJOINT_TILE_ARRAYS = 14
+# ... and in one tile of ee_vector_adjoint.vector_adjoint: tau, ts, the two roots'
+# (Z, W), the denominator, six sides' free doubles (three operator components, two
+# roots) in pairs, another tile's (Z, W) of both roots and the temporaries
+EE_VECTOR_ADJOINT_TILE_ARRAYS = 30
 # (chunk, nao, block) arrays alive per unit of an AO shell block
 DF_FORCE_BLOCK_ARRAYS = 5
 

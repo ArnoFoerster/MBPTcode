@@ -108,10 +108,11 @@ The energy is written as a Lagrangian that is stationary in every quantity
 the calculation solves for, so its derivative needs only the explicit
 dependence on the nuclei plus one orbital-response (Z-vector) equation. That
 one solve serves every energy a calculation reports. Each way of evaluating
-the GW self-energy ([GW](gw.md): Pade, contour deformation, sum over poles)
-and each environment ([Environments](environments.md)) has its own
-derivative, so the force always belongs to the energy that was actually
-computed.
+the GW self-energy that has an adjoint ([GW](gw.md): contour deformation,
+sum over poles, Laplace and explicit residues) and each environment
+([Environments](environments.md)) has its own derivative, so the force
+always belongs to the energy that was actually computed. The Pade
+continuation has no adjoint and gives no force.
 
 On the cubic route the Coulomb interaction is represented by an ISDF fit, and
 the gradient differentiates that same fit, the one the SCF, GW and BSE steps
@@ -198,3 +199,142 @@ src.photophysics solvated`.
 `examples/16_numerical_hessian_from_gradient.py` builds a vibrational analysis
 from the gradient by central differences, and
 `examples/15_excited_state_geometry_optimization.py` relaxes an excited state.
+
+## What has an analytic force
+
+Each row is an exact derivative of the energy the same calculation reports.
+The declarations are in `src.Base.declaration`.
+
+| state | how it is declared | routes |
+|---|---|---|
+| mean-field ground state (Hartree-Fock or Kohn-Sham) | `GroundState('dft', xc)` (`'hf'` for Hartree-Fock) | the force of the declared mean field |
+| dRPA ground state, E_ref + (E_x^HF - E_xc) + E_c^dRPA | `GroundState('rpa', xc)` | `chi0='space-time'` with ISDF, or `'dense-qb'` with four-index integrals |
+| singlet or triplet BSE@GW state | `Excitation(spin, root=1, kernel='bse')` | full BSE or Tamm-Dancoff (`kernel='bse-tda'`); the root is counted from 1 |
+| ionized or attached state, E_0 -/+ the quasiparticle energy | `ChargedExcitation(orbital, charge_change)` with `charge_change` -1 or +1, `equilibrium=True` for the solvent relaxed around the charge | the GW routes of the excited states |
+| ADC(2) excited state | the ADC(2) state models | folded, density-fitted, dense or tiled |
+| RI-CC2 ground and excited state | `cc2_force(mol, mf, frozen, auxbasis, spin=..., root=...)` in `src.gradients.cc2.cc2_gradient`; `cc2_force_tiled` for large molecules | singlet and triplet (Ms = 0), RHF reference |
+| CC3 ground and excited state | `cc3_force` in `src.gradients.cc3.cc3_gradient` | dense, on small molecules only (whole triples arrays) |
+
+Three facts decide what a BSE@GW force needs.
+
+- `Excitation(qp='evgw')` has no analytic force (the eigenvalue-self-consistent
+  loop has no adjoint) and is refused at the declaration of a surface;
+  `qp='g0w0'` is the default and is the declared kind.
+- Every continuation has its own adjoint: contour deformation, the pole model
+  (`'sop'`), the Laplace residues and the explicit residues, with a quasiparticle
+  Hamiltonian of grouped orbitals where the scheme A_sw asks for one. The Pade
+  continuation has no adjoint, and the staged runs take it for vertical
+  energies only. The
+  [quasiparticle scheme](#the-quasiparticle-scheme) section says what the
+  default carries.
+- A surface that cannot provide an ingredient a property asks for is refused
+  with `MissingIngredient`, so a property never runs on a surface that
+  cannot supply it.
+
+## The CC2 force
+
+CC2 forces use the Lagrangian of Haettig (J. Chem. Phys. 118, 7751 (2003))
+for the ground state and of Koehn and Haettig (J. Chem. Phys. 119, 5021
+(2003)) for an excited state,
+
+    ground    L_0 = E_c(t) + tbar . Omega(t)
+    excited   L_X = E_c(t) + <L| A(t) |R> + tbar_X . Omega(t)
+
+stationary in the amplitudes t, the multipliers, and the left and right
+eigenvectors L and R of the CC2 Jacobian A, with the doubles of RI-CC2
+unfolded onto the singles. The force is the sum of the mean-field skeleton
+force and a density-fitted correlation force from the relaxed densities,
+with one orbital Z-vector solve. The energy it differentiates is
+E_CC2 for the ground state and E_CC2 + omega for an excited one.
+
+```python
+from pyscf import gto, scf
+
+from src.Base.numerics.numerics import Numerics
+from src.gradients.cc2.cc2_gradient import cc2_force
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+mf = scf.RHF(mol).density_fit(auxbasis='cc-pvdz-jkfit')
+mf.conv_tol, mf.conv_tol_grad = 1e-12, 1e-10
+mf.kernel()
+force, info = cc2_force(mol, mf, 1, 'cc-pvdz-ri', spin='singlet', root=0,
+                        numerics=Numerics(cc3={'cc2_nroots': 1}))
+print(force)               # dE/dR of the lowest CC2 singlet, Hartree/Bohr
+print(info['omega'])       # its excitation energy, Hartree
+```
+
+The third argument is the number of frozen core orbitals. `spin=None` gives
+the ground-state force. The mean field is the reference of the energy, so it
+has to be converged tightly, as for every other force on this page.
+
+## The STEOM force
+
+STEOM-type G0W0 is a Tamm-Dancoff singles method that keeps its boson basis
+small: the quasi-boson G0W0 problem (orbitals coupled to orbital-plus-boson
+satellites) is decoupled line by line, holes against hole satellites and
+particles against particle satellites, by a Bloch (Riccati) equation on a
+window of orbitals around the frontier. The window has a smooth weight
+(`steom_window.SmoothWindow`, twice continuously differentiable in the
+orbital energies, so the surface is smooth); an index window gives a step
+instead and serves as a check. The decoupling gives a static line Hamiltonian
+and kernel amplitudes, and the singles matrix on them is
+
+    A_ia,jb = delta_ij Fbar_ab - delta_ab Fbar_ij + kappa (ia|jb) - (ij|ab)
+              + (screened terms through the bosons),
+
+with kappa = 2 for singlets and 0 for triplets. A is not symmetric. Its
+lowest roots come from a non-symmetric Davidson solver, each trial vector
+at N⁴ cost. Unrestricted (UHF/UKS) references, spin-conserving and
+spin-flip, are in `src.SingleReference.GW.steom_unrestricted`.
+
+Two surfaces give the root and its nuclear force; both are in
+`src.gradients.gwbse`, and both take a spin (`'singlet'` or `'triplet'`),
+a root by index (lowest first) and a window:
+
+| surface | bosons and integrals | module |
+|---|---|---|
+| `STEOMSurface` | every RPA mode, full four-index integrals | `steom_adjoint` |
+| `STEOMProjectedSurface` | grid-subspace bosons from the ISDF numerics, factored couplings, never an (n, n, n_S) array | `steom_projected_adjoint` |
+
+`STEOMSurface` is the validation reference. `STEOMProjectedSurface` is the
+route that scales; `numerics` is required. Its total energy is the mean
+field's own E_0 plus the STEOM root, with the mean field's force added to
+the root's, so it reads as a surface of a ground state `'dft'` (the mean
+field is an ISDF-K one, held on the reference's frames so that E_KS is one
+smooth function of the nuclei). `steom_numerics(**sections)` builds the
+`Numerics` with the pivoted-Cholesky cut of the grid subspace that the force
+needs; the sections you pass (`isdf=`, `bse=`, ...) are kept.
+
+The grid subspace's discrete choices are decided once at the reference
+geometry and held (frozen selection). `points_file` names an `.npz` that
+keeps them: it is read where it exists and written otherwise, so a resumed
+walk runs on the same surface. `refreeze` decides them again at a new
+reference.
+
+```python
+from pyscf import gto, scf
+
+from src.gradients.gwbse.steom_projected_adjoint import (STEOMProjectedSurface,
+                                                         steom_numerics)
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+
+
+def tight(m):
+    mf = scf.RHF(m)
+    mf.conv_tol, mf.conv_tol_grad = 1e-12, 1e-9
+    return mf.run()
+
+
+numerics = steom_numerics(isdf={'level': 'G2'}, bse={'nroots': 4})
+surface = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=numerics,
+                                points_file='steom_points.npz')
+gradient, omega, diagnostics = surface.excitation_gradient()
+print(omega, abs(gradient).max())
+```
+
+Not offered: an analytic Hessian of a STEOM root (`hessian` raises
+`NotImplementedError`). The surface is a Python-level surface; the staged
+photophysics command line does not declare it.

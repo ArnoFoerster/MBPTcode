@@ -10,17 +10,18 @@ of a `Run` that returns its record, and `run_tadf`, which runs them in order.
                            without being asked for
     ground_modes     hess  the S0 Hessian at R0 and its normal modes:
                            pyscf's analytic Hessian of a density-fitted twin,
-                           or central differences of the declared ground
-                           state's force (the mean field's or
-                           E_HF + E_c^dRPA's, on `hessian_numerics`)
+                           the declared ground state's own analytic one, or
+                           central differences of its force (the mean
+                           field's or E_HF + E_c^dRPA's, on
+                           `hessian_numerics`)
     vertical         vert  ONE shared evaluation at R0
                            (`StateManifold.evaluate`): both spectra, the
-                           oscillator strengths, the spin-orbit table, and
-                           with a zero nudge the S1 force, the S1 walk's
-                           first point; d(S0,S1), d(S1,S2), d(T1,T2) and the
-                           spin-vibronic derivatives at R0 only under
-                           policies.vert_derivatives (no rate reads them),
-                           withheld and marked otherwise
+                           oscillator strengths, and with a zero nudge the
+                           S1 force, the S1 walk's first point; the
+                           spin-orbit table, d(S0,S1), d(S1,S2), d(T1,T2)
+                           and the spin-vibronic derivatives at R0 only
+                           under policies.vert_derivatives (no rate reads
+                           them), withheld and marked otherwise
     point_energies   point scheme B only, named with --stages alone: the
                            settled equilibrium loops at R0 of the states of
                            policies.point_states (S0's, then each excited
@@ -31,6 +32,11 @@ of a `Run` that returns its record, and `run_tadf`, which runs them in order.
     t1_minimum       t1    the T1 walk from the S1 minimum, started on the S1
                            walk's final Hessian (or from R0, or from the T1
                            far start), then one evaluation there
+    excited_modes    hess_s1, hess_t1
+                           named with --stages alone: the analytic Hessians
+                           of S1 and T1 at their minima, each on the surface
+                           its walk ended on; the TADF table then carries
+                           the Duschinsky block (`duschinsky_rates`) on them
     uisc.vib         vib   the UISC model's promoting-mode derivatives at
                            the S1 and T1 minima (`uisc`)
     rates            rate  the rate table off the records: the declared
@@ -106,12 +112,12 @@ the stage raised (`numerical_flags.flag`), with its messages. The rate table gat
 `numerical_flags` by stage, beside its own ('fc_integrand_not_decayed'), so
 every rate, adiabatic energy and dE_ST built on a flagged step says so.
 
-THE S0 HESSIAN (hess) is the analytic Hessian of a density-fitted twin, the
-central differences of the declared ground state's force (E_KS: the mean
+THE S0 HESSIAN (hess) is the declared ground state's own analytic Hessian on
+the s0 walk's surface (gas phase), the analytic Hessian of a density-fitted
+twin, the central differences of the declared ground state's force (E_KS: the mean
 field's, on `hessian_numerics`; E_HF + E_c^dRPA: the s0 walk's surface,
-`Run.ground_surface`, its mean fields on `hessian_numerics`, whose analytic
-Hessian does not exist, so the
-analytic-df route is refused for it), or an external file
+`Run.ground_surface`, its mean fields on `hessian_numerics`; pyscf has no
+Hessian of it, so the analytic-df route is refused for it), or an external file
 (`Policies.external_hessian`, an ORCA .hess, read as data by
 `duschinsky.read_orca_hessian`): its content must be the declared one and
 its geometry R0's, each atom within EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR, else
@@ -178,9 +184,12 @@ their absorption and every other root at the followed state of its spin plus
 its splitting from it in S0's charges. At a minimum of X:
 
     scheme-b-eq     the solvent relaxed around X: energy[X] = G_eq(X) (the
-                    loop at the minimum on the walk's last surface), e0 =
-                    G_eq(X) - emission (G_neq(S0 | X)), so omega[X] is the
-                    emission; the properties in X's equilibrium charges
+                    loop at the minimum on the walk's last surface); e0 and
+                    the emission stand on the vertical chain built there
+                    (e0 = its G_eq(X) - emission, G_neq(S0 | X)), omega =
+                    energy less the walk-vs-vertical gap, so omega[X] is the
+                    emission and e0 carries no gap; the properties in X's
+                    equilibrium charges
     scheme-b-noneq  the solvent left in S0's equilibrium: energy[X] =
                     G_neq(X | S0) at the minimum of that surface (the loop
                     there on the walk's last surface, record 'G_neq') and
@@ -265,6 +274,7 @@ from src.Base.pyscf.scf_convergence import (WarmStart, restore_warm_start,
 from src.Base.factorization.separable_ri import (frame_turning_record, resolve_isdf_grid,
                                                  shell_tuple)
 from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
+from src.Base.utils.record_io import record_hash
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed,
                                               is_root, mpi_map, n_ranks)
 from src.SingleReference.GW.qp_selection import AdaptivePartition
@@ -280,7 +290,7 @@ from src.photophysics.declaration import (CONTINUATION_STAGES, ENERGY_STAGES,
 from src.photophysics.rank_memory import (excited_step_estimate,
                                           require_excited_step_fits)
 from src.photophysics.recipes import resolved_declaration
-from src.photophysics.minimum import (GW_BSE, GroundModes,
+from src.photophysics.minimum import (GW_BSE, R0_SOC_WITHHELD, GroundModes,
                                       from_gw_bse_record, withheld_at_r0)
 from src.Base.utils.timing import CLOCKED_STAGES, announce_stages
 from src.photophysics.records import (StageRefused, following, label, log, stamped,
@@ -300,7 +310,7 @@ from src.properties.hessian import (REFERENCE_FRAMES, numerical_hessian,
                                     require_hessian_counts, surface_hessian,
                                     translation_residual)
 from src.Base.geometry.point_group import held_point_group
-from src.properties.optimize import (relax, resolved_conv,
+from src.properties.optimize import (relax, resolved_conv, saddle_test,
                                      surface_from_record, surface_record)
 from src.gradients.mean_field_surface import MeanFieldSurface
 from src.environments import solvation_loop as sl
@@ -323,10 +333,15 @@ from src.properties.vibronic import (flag_ground_modes, ground_mode_check,
                                      normal_modes)
 
 #: The stages in the order they run ('vib' is the UISC model's alone).
-STAGE_ORDER = ('s0', 'hess', 'vert', 'point', 's1', 't1', 'vib', 'rate')
+STAGE_ORDER = ('s0', 'hess', 'vert', 'point', 's1', 't1', 'hess_s1', 'hess_t1',
+               'vib', 'rate')
+#: The analytic Hessian stages of the excited states, each with the walk whose
+#: minimum it stands on (`excited_modes`).
+EXCITED_HESSIANS = {'hess_s1': 's1', 'hess_t1': 't1'}
 #: The stages a run takes only where named (--stages): 'point', the
-#: energy-only equilibrium loops at R0 (`point_energies`).
-OPT_IN_STAGES = ('point',)
+#: energy-only equilibrium loops at R0 (`point_energies`), and the
+#: excited-state Hessians.
+OPT_IN_STAGES = ('point',) + tuple(EXCITED_HESSIANS)
 #: The parts of an excited-state evaluation the log announces as they start
 #: and end (`timing.announce_stages`): every clocked stage
 #: (`timing.CLOCKED_STAGES`), so each wall in a record has its start and done
@@ -336,7 +351,7 @@ PROGRESS_STAGES = CLOCKED_STAGES
 CHECKED_STAGES = ('vert', 's1', 't1')
 #: The stages that read no triplet state: a run of these alone is not refused
 #: for an unstable triplet Casida block at a geometry (`walked_spins`).
-SINGLET_STAGES = ('s0', 'hess', 'vert', 'point', 's1')
+SINGLET_STAGES = ('s0', 'hess', 'vert', 'point', 's1', 'hess_s1')
 
 
 def walked_spins(stages):
@@ -493,7 +508,12 @@ class Stamps:
         # saddle check, which only reads its minimum: a store walked without
         # the check is checked from its walk (`rechecked`)
         s1_walk = {k: v for k, v in walk.items() if k != 'saddle_check'}
+        # the excited states' Hessians stand on the walked surfaces; nothing
+        # but the walk and the route enters them
+        route = {'hessian': p.hessian}
         self.stamps = {'s0': ground, 'hess': hess, 'vert': vert,
+                       'hess_s1': dict(walk, **route),
+                       'hess_t1': dict(t1, **route),
                        'point': vert, 'force': vert, 's1': walk,
                        's1_walk': s1_walk,
                        't1': t1, 'vib': vib, 'rate': rate}
@@ -505,6 +525,8 @@ class Stamps:
         (S1_WALK_RECORDS) carry the S1 stamp without the saddle check."""
         if name in S1_WALK_RECORDS:
             return self.stamps['s1_walk']
+        if name in EXCITED_HESSIANS:
+            return self.stamps[name]
         stage = name.replace('isdf_df_check_', '').split('_')[0]
         return self.stamps[stage]
 
@@ -817,19 +839,27 @@ class Run:
         basis, a factor grid no table validates (`grid_record`), and, where
         the run takes the hess stage (`stages`, None: every stage), a
         finite-difference Hessian grid no table validates or that sits below
-        ISDF_HESSIAN_MIN_GRID: a run without it builds no Hessian (a walk
-        from an input R0 on E_HF + E_c^dRPA, which has no analytic one).
+        ISDF_HESSIAN_MIN_GRID: a run without it builds no Hessian. The
+        analytic Hessian stands on the run's own mean field, whose grid
+        takes the same floor.
         Returns the factors' grid record."""
         d, mol = self.declaration, self.mol_in
         if d.numerics.scf.route == 'isdf':
             resolve_isdf_grid(d.numerics.scf.grid_level, mol.basis,
                               elements_of(mol),
                               auxbasis=chain.factor_auxbasis(mol))
-        if (stages is None or 'hess' in stages) and \
-                d.policies.hessian == 'numerical' and \
-                d.hessian_numerics.scf.route == 'isdf':
+        hessians = stages is None or {'hess', *EXCITED_HESSIANS} & set(stages)
+        if hessians and d.policies.hessian == 'analytic' and n_ranks() > 1:
+            raise StageRefused(
+                f'the analytic Hessian runs on one rank, this run has '
+                f'{n_ranks()}: take the walks over the ranks and the Hessian '
+                f'stages (--stages) in a launch of one rank on the same store')
+        differentiated = {'numerical': d.hessian_numerics,
+                          'analytic': d.numerics}.get(d.policies.hessian)
+        if hessians and differentiated is not None and \
+                differentiated.scf.route == 'isdf':
             counts, _ = resolve_isdf_grid(
-                d.hessian_numerics.scf.grid_level, mol.basis,
+                differentiated.scf.grid_level, mol.basis,
                 elements_of(mol), auxbasis=chain.factor_auxbasis(mol))
             shells = shell_tuple(counts)
             require_hessian_counts(mol.basis,
@@ -1341,6 +1371,9 @@ class Run:
             f' meV below it')
         # the policy: refuse inputs, warn numerics
         again['numerical_flags'] = flags
+        # the surface of the new minimum, which its Hessian stage stands on
+        self.write_walked(f'{stage}_escape', moved, again, walked_['root'],
+                          walked_['final'])
         return moved, again, walked_['root'], walked_['final'], record
 
     def analytic_df_hessian(self):
@@ -1525,7 +1558,8 @@ def geometry_properties(ev, s_key, t_key, n_states, derivatives=True,
     derivatives=False (an evaluation with no adjoint, the continuation's):
     the energies, oscillator strengths, spin-orbit table and |V(S, T)|, and
     None for every derivative (d_ground, nac, soc_dv_cart, soc_dv_paths).
-    spin_orbit=False (policies.properties 'energies'): the energies,
+    spin_orbit=False (policies.properties 'energies', and R0 without
+    policies.vert_derivatives, whose table no rate reads): the energies,
     oscillator strengths and dipoles, and None for the spin-orbit table, the
     Condon element and every derivative; derivatives must be False then.
     numerics: the run's `Numerics`, whose properties section names the
@@ -1825,6 +1859,10 @@ def ground_modes(run):
                                run.mol0, verbose=run.store.root_rank,
                                info=info,
                                cache_dir=run.store.path('hess_forces'))
+    elif route == 'analytic':
+        log(f'hess: the analytic Hessian of E_0 ({d.ground}) at R0')
+        hess = surface_hessian(run.ground_surface(run.mol0), run.mol0,
+                               info=info, route='analytic')
     elif route == 'numerical' and not on_mean_field:
         # the force of the E_0 R0 minimizes, on the surface the walk took;
         # each displaced force kept as it is computed, read back on restart
@@ -1874,6 +1912,43 @@ def ground_modes(run):
     return run.read('hess')
 
 
+def excited_modes(run, stage):
+    """hess_s1 or hess_t1: the analytic Hessian of S1 or T1 at its walked
+    minimum, on the surface the walk ended on, and its normal modes. An
+    imaginary mode is recorded: the Duschinsky block takes one soft mode at
+    its modulus and refuses more."""
+    if run.reusable(stage):
+        log(f'{stage} stored')
+        return run.read(stage)
+    walk = EXCITED_HESSIANS[stage]
+    if not run.reusable(walk):
+        raise StageRefused(f'{stage}: needs the {walk} stage')
+    t0 = time.time()
+    mol = run.molecule_at(run.read(walk)['props']['coords_bohr'])
+    # the walk that ended at the stage's minimum: its first one, or the one
+    # that left a saddle
+    names = [n for n in (f'{walk}_escape', walk)
+             if run.store.has(f'{n}_walked') and np.array_equal(
+                 run.read(f'{n}_walked')['coords_bohr'], mol.atom_coords())]
+    held = run.walked(names[0]) if names else None
+    if held is None:
+        raise StageRefused(f'{stage}: the store keeps no surface of the walk '
+                           f'that ended at the {walk} minimum')
+    surface = held[3]
+    info = {}
+    log(f'{stage}: the analytic Hessian of {walk.upper()} at its minimum')
+    hess = surface_hessian(surface, mol, info=info, route='analytic')
+    omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
+    run.write(stage, {
+        'hess': hess, 'omega': omega, 'modes': modes, 'masses': masses,
+        'coords_bohr': np.asarray(mol.atom_coords(), float),
+        'route': 'analytic', 'translation': info['translation'],
+        'info': info, 'saddle': saddle_test(hess, mol.atom_coords())})
+    log(f'{stage}: lowest '
+        f'{(np.sort(omega) * HARTREE_TO_CM)[:3].round(1).tolist()} cm^-1', t0)
+    return run.read(stage)
+
+
 def vertical(run, walks_next=False):
     """vert: ONE shared evaluation at R0, the vertical spectrum and every
     coupling. With `walks_next` (the S1 walk follows in this launch from R0
@@ -1892,6 +1967,9 @@ def vertical(run, walks_next=False):
              and d.policies.far_start is None and not run.reusable('s1'))
     # R0's own derivatives, which no rate reads, only where declared
     at_r0 = derivatives and d.policies.vert_derivatives
+    # and R0's spin-orbit table, which no rate reads either: under the same
+    # declaration
+    soc_at_r0 = spin_orbit and d.policies.vert_derivatives
     want_force = walks and d.handover
     if run.reusable('vert') and not want_force:
         run.accept('vert')
@@ -1911,9 +1989,11 @@ def vertical(run, walks_next=False):
         return run.read('vert')
     props = geometry_properties(ev, run.s_key, run.t_key, d.n_states,
                                 derivatives=at_r0,
-                                spin_orbit=spin_orbit, numerics=d.numerics)
+                                spin_orbit=soc_at_r0, numerics=d.numerics)
     record = {'props': props, 'seconds': time.time() - t0,
               **withheld_at_r0(derivatives and not at_r0),
+              **({'spin_orbit_withheld': R0_SOC_WITHHELD}
+                 if spin_orbit and not soc_at_r0 else {}),
               'residues': d.numerics.qp.residue_route,
               'qp_states': man.chain.realization.qp_states,
               'qp_bookkeeping': qp_bookkeeping(man.chain, run.mol0),
@@ -1994,8 +2074,7 @@ def scheme_b_vertical(run):
     e0 = r['singlet']['G']['eq_ground']
     props = None if ev is None else free_energies(
         geometry_properties(ev, run.s_key, run.t_key, d.n_states,
-                            derivatives=at_r0,
-                            spin_orbit=d.policies.properties == 'all',
+                            derivatives=at_r0, spin_orbit=at_r0,
                             numerics=d.numerics),
         {label(run.s_key): e0 + r['singlet']['absorption'],
          label(run.t_key): e0 + r['triplet']['absorption']}, e0)
@@ -2008,6 +2087,10 @@ def scheme_b_vertical(run):
                   'vert_properties_not_evaluated'}.get(props_chain)
     record = {'props': props, 'seconds': time.time() - t0,
               **withheld_at_r0(d.policies.properties == 'all' and not at_r0),
+              # R0's spin-orbit table, which no rate reads, under the same
+              # declaration as its derivatives
+              **({'spin_orbit_withheld': R0_SOC_WITHHELD}
+                 if d.policies.properties == 'all' and not at_r0 else {}),
               'solvent_scheme': d.solvent_scheme, 'solvation': d.solvation,
               'absorption_eV': {label(k): r[k[0]]['absorption'] * HARTREE_TO_EV
                                 for k in (run.s_key, run.t_key)},
@@ -2213,6 +2296,21 @@ def evaluated_minimum(run, stage, walked, t0, extra):
     return run.read(stage)
 
 
+def equilibrium_minimum_props(props, name, g_walk, vertical_g, emission):
+    """`free_energies` of the equilibrium scheme-B minimum with E_0 and the
+    excitation energies on the vertical chain's surface, the one that holds
+    the ground state there: e0 = G_eq(X) of that chain minus its emission,
+    and each omega the energy on the walk's surface less the shift
+    `g_walk - vertical_g` between the two surfaces, so omega of the walked
+    state is the emission itself. The energies stay on the walk's surface
+    (the adiabatic energies and gaps read them); the shift is the minimum's
+    walk-against-vertical gap, which the record flags."""
+    out = free_energies(props, {name: g_walk}, vertical_g - emission)
+    shift = float(g_walk - vertical_g)
+    out['omega'] = {k: v - shift for k, v in out['omega'].items()}
+    return out
+
+
 def scheme_b_minimum(run, stage, walked, t0, extra):
     """`finish_minimum` under scheme B (module docstring): the saddle check
     on the walk's surface, the loop again at the minimum on the surface the
@@ -2243,12 +2341,17 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
         # of the loop the surface ran at the minimum
         e0, vertical_g = final.last_ground['result'].energy, r['G']['neq_state']
     else:
-        e0, vertical_g = g_walk - r['emission'], r['G']['eq_state']
-    props = free_energies(geometry_properties(ev, s_key, t_key, d.n_states,
-                                              derivatives=full,
-                                              spin_orbit=full,
-                                              numerics=d.numerics),
-                          {label(key): g_walk}, e0)
+        e0, vertical_g = None, r['G']['eq_state']
+    props = geometry_properties(ev, s_key, t_key, d.n_states,
+                                derivatives=full, spin_orbit=full,
+                                numerics=d.numerics)
+    # E_0 and the emission stand on one surface: the walk's own where the
+    # ground state was its (non-equilibrium), the vertical chain's otherwise,
+    # the other surface's difference being the flagged walk-vs-vertical gap
+    props = (free_energies(props, {label(key): g_walk}, e0)
+             if d.scheme_b_noneq else
+             equilibrium_minimum_props(props, label(key), g_walk, vertical_g,
+                                       r['emission']))
     refrozen = relaxation_fields(info).get('refreeze') in ('measured',
                                                            'not converged')
     gap, gap_flagged = state_specific.walk_vs_vertical(
@@ -2415,6 +2518,7 @@ def s1_minimum(run):
         log(f's1: relaxing {label(run.s_key)} from {where} on '
             f'{surface.label()}'
             + ('' if (d.handover and not d.scheme_b) or restart is not None
+               or resume is not None
                else f', start nudged by {d.policies.nudge_bohr} Bohr'))
         # a restart only where one is set: the call stays as it was without
         walked = walked_minimum(run, 's1', surface, start, resume,
@@ -2484,7 +2588,7 @@ def t1_minimum(run):
         hess_init = s1.get('hessian')
         log(f't1: relaxing {label(run.t_key)} from the S1 minimum'
             + ('' if hess_init is None else ' on the S1 walk\'s Hessian')
-            + ('' if d.handover and not d.scheme_b
+            + ('' if (d.handover and not d.scheme_b) or resume is not None
                else f', start nudged by {d.policies.nudge_bohr} Bohr'))
         try:
             walked = walked_minimum(run, 't1', surface, mol_s1, resume,
@@ -2570,6 +2674,7 @@ def t1_from_start(run):
         log(f't1: relaxing {label(run.t_key)} from {where} on '
             f'{surface.label()}'
             + ('' if (d.handover and not d.scheme_b) or restart is not None
+               or resume is not None
                else f', start nudged by {d.policies.nudge_bohr} Bohr'))
         try:
             walked = walked_minimum(run, 't1', surface, start, resume,
@@ -2785,6 +2890,24 @@ RATE_RULES = {'tadf': RateRules((), tadf_table, print_tadf_table),
 MODEL_STAGES = tuple(s for r in RATE_RULES.values() for s in r.own_stages)
 
 
+def own_hessians(run, records):
+    """The run's analytic S0, S1 and T1 Hessians, each at its own minimum
+    (`duschinsky_rates.ComputedHessians`), or None where the run holds no
+    S1 or no T1 one or its S0 Hessian took another route."""
+    if (run.declaration.policies.hessian != 'analytic'
+            or not all(run.reusable(s) for s in EXCITED_HESSIANS)):
+        return None
+    held = {'S0': records['hess'], 'S1': run.read('hess_s1'),
+            'T1': run.read('hess_t1')}
+    return duschinsky_rates.ComputedHessians(
+        {k: r['hess'] for k, r in held.items()},
+        {'S0': run.mol0.atom_coords(), 'S1': held['S1']['coords_bohr'],
+         'T1': held['T1']['coords_bohr']},
+        'analytic Hessians of the BSE@GW surfaces the run walked',
+        {k: record_hash(run.store.resolved(run.stamp(n)))
+         for k, n in (('S0', 'hess'), ('S1', 'hess_s1'), ('T1', 'hess_t1'))})
+
+
 def rates(run, t1_store=None, hessians=None):
     """rate: the declared rate model's table off the stored records
     (`RATE_RULES`). Refused where a record it reads is missing. A DF
@@ -2801,7 +2924,9 @@ def rates(run, t1_store=None, hessians=None):
     (`duschinsky_rates.ExcitedHessians`): the table carries, under
     'duschinsky', ISC, RISC and k_IC on their Duschinsky baths beside its own
     (`duschinsky_rates.duschinsky_alongside`), whose flags join the table's
-    under 'duschinsky'. The TADF table alone takes them."""
+    under 'duschinsky'. The TADF table alone takes them. None takes the
+    run's own analytic S1 and T1 Hessians where both are stored
+    (`own_hessians`)."""
     d = run.declaration
     rules = RATE_RULES[d.rate_model.name]
     need = ('hess', 'vert', 's1', 't1') + rules.own_stages
@@ -2847,6 +2972,8 @@ def rates(run, t1_store=None, hessians=None):
     table['solvent_scheme'] = d.solvent_scheme
     if t1_store is not None:
         table['t1_store'] = str(t1_store.dir)
+    if hessians is None and t1_store is None and not rules.own_stages:
+        hessians = own_hessians(run, records)
     if hessians is not None:
         try:
             table['duschinsky'] = duschinsky_rates.duschinsky_alongside(
@@ -2948,7 +3075,10 @@ def vib(run):
 #: Each stage's function.
 STAGES = {'s0': ground_minimum, 'hess': ground_modes, 'vert': vertical,
           'point': point_energies,
-          's1': s1_minimum, 't1': t1_minimum, 'vib': vib, 'rate': rates}
+          's1': s1_minimum, 't1': t1_minimum,
+          **{s: functools.partial(excited_modes, stage=s)
+             for s in EXCITED_HESSIANS},
+          'vib': vib, 'rate': rates}
 
 
 def stages_of(model):
@@ -3037,8 +3167,9 @@ def flag_scfs(run, name, stage):
 
 #: The stages built on the minimum of each walked stage: what a relaunch
 #: walks again with it (`walk_again`).
-BUILT_ON = {'s0': STAGE_ORDER, 's1': ('s1', 't1', 'vib', 'rate'),
-            't1': ('t1', 'vib', 'rate')}
+BUILT_ON = {'s0': STAGE_ORDER,
+            's1': ('s1', 't1', 'hess_s1', 'hess_t1', 'vib', 'rate'),
+            't1': ('t1', 'hess_t1', 'vib', 'rate')}
 
 
 def _walk_flags(run, stage):
@@ -3189,6 +3320,23 @@ def refuse_energy_stages(declaration, stages):
             f'{",".join(ENERGY_STAGES)}, or --properties all)')
 
 
+def refuse_hessian_stages(declaration, stages):
+    """Refuse, before any SCF, an excited-state Hessian stage the declared
+    chain has no second derivative for: they are analytic alone, of the pole
+    model, and the declaration names that route for S0 too."""
+    asked = [s for s in stages if s in EXCITED_HESSIANS]
+    if not asked:
+        return
+    if declaration.policies.hessian != 'analytic':
+        raise StageRefused(f'stages {asked}: the S1 and T1 Hessians are '
+                           f'analytic; declare --hessian analytic, so all '
+                           f'three stand on one route')
+    if declaration.numerics.qp.residue_route != 'sop':
+        raise StageRefused(f'stages {asked}: the second derivative of the '
+                           f'self-energy is that of its pole model '
+                           f"(residues 'sop')")
+
+
 def progress_sink():
     """Where the run's progress lines go (`Base.progress`): its log on rank 0
     of the distribution, decided here on the main thread; nowhere on every
@@ -3218,6 +3366,7 @@ def run_tadf(declaration, store, *, max_memory, stages=None, dry_run=False,
     declaration = resolved_declaration(declaration, stages)
     refuse_continuation_stages(declaration, stages)
     refuse_energy_stages(declaration, stages)
+    refuse_hessian_stages(declaration, stages)
     run = Run(declaration, store, max_memory,
               fresh_conventions=fresh_conventions)
     run.required_spins = walked_spins(stages)

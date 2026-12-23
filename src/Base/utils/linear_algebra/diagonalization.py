@@ -49,7 +49,10 @@ def _try_init_mpi():
         # MPI_Init happens inside that import.
         from src.Base.utils.linear_algebra.elpa import ElpaEigensolver as _Elpa
         from mpi4py import MPI as _MPI
-        MPI, ElpaEigensolver, HAS_MPI = _MPI, _Elpa, True
+        # MPI4PY_RC_INITIALIZE=0 imports without MPI_Init; ELPA then has no
+        # running MPI to work in
+        if _MPI.Is_initialized():
+            MPI, ElpaEigensolver, HAS_MPI = _MPI, _Elpa, True
     except (ImportError, RuntimeError):
         HAS_MPI = False
     return HAS_MPI
