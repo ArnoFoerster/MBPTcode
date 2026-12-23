@@ -24,6 +24,7 @@ from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.gradients.mean_field_surface import MeanFieldSurface
+from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.rpa.separable_correlation import SeparableFactor
 from tests.isdf_test_grid import g1
@@ -87,6 +88,11 @@ CASES = {
     'bse-isdfk-ao-products': lambda: excited(
         ExcitedStateChain, isdf_k('hf', **AO), DIAGONAL, AO, spin='triplet',
         bse_tda=True),
+    'ks-isdfk-rsh-ao-products': lambda: MeanFieldSurface(
+        molecule(), isdf_k('lrc-wpbeh', **AO),
+        numerics=Numerics(isdf=isdf_section(**AO))),
+    'drpa-isdfk-ao-products-rows': lambda: drpa(
+        isdf_k('pbe0', **AO), sliced=True, fit='rows', **AO),
     'bse-isdfk-asw': lambda: excited(ExcitedStateChain, isdf_k('pbe0'), A_SW),
     'drpa-bse-isdfk-rsh': lambda: excited(
         RPABSESurface, isdf_k('lrc-wpbeh'), DIAGONAL),
@@ -173,6 +179,22 @@ def test_pull_back_is_the_adjoint_of_the_factor():
             for s in (h, -h)]
     for got, plus, minus in zip(f.pull_back_tangent(dX, dD, b, db), *ends):
         assert np.abs(got - (plus - minus) / (2 * h)).max() < 1e-6
+
+
+def test_on_interpolated_exchange():
+    """An ISDF-K mean field under the density-fitted correlation: the
+    exchange's own second derivative, not a density-fitted one's."""
+    mol = molecule()
+    c = DFRPAGroundStateChain(mol, isdf_k('hf'),
+                              numerics=Numerics(isdf={'auxbasis': RI}))
+    hess, worst = c.hessian()[0], 0.0
+    for iatm, x in ((0, 2), (1, 1)):
+        fd = (4.0 * central(c, mol, iatm, x, STEP / 2)
+              - central(c, mol, iatm, x, STEP)) / 3.0
+        worst = max(worst, np.abs(hess[iatm, :, x, :] - fd).max())
+    print(f'\nISDF-K under a density-fitted dRPA: max |H - FD| {worst:.2e}'
+          ' Ha/Bohr^2')
+    assert worst < 1e-5
 
 
 def test_refusals():

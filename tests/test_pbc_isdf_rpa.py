@@ -19,19 +19,26 @@ import os
 import sys
 import threading
 import time
+import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from pyscf.pbc import gto, scf
+from pyscf.pbc import dft, gto, scf
+from pyscf.pbc.scf import addons
+from scipy.special import expit
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.Base.utils.parallel.simulated_comm import run_simulated
+from src.Base.utils.grids.matsubara import IRBasis, beta_from_mf
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
+from src.SingleReference.Periodic import pbc_isdf_gw as thcgw
 from src.SingleReference.Periodic import pbc_isdf_rpa as thcrpa
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
-from src.SingleReference.Periodic.pbc_occupations import transition_window
+from src.SingleReference.Periodic.pbc_occupations import (fermi_level_from_mf,
+                                                          transition_window)
 
 KMESH = [2, 2, 1]
 
@@ -202,6 +209,12 @@ def test_cubic_time_route_matches_quartic_frequency_route():
     # they agree far better than either agrees with RI-V: measured 2.4e-11.
     assert abs(e_freq - e_time) < 1e-8, (e_freq, e_time)
     assert abs(e_time - RI_V_ECORR) < 1e-4, f"E_c(time) {e_time:.8f}"
+
+    # at a temperature far below the gap the Matsubara sum is that integral
+    e_beta, diag = thcrpa.rpa_ecorr_thc(cell, mf, npts, route='time', beta=100.0)
+    print(f'E_c at beta = 100 minus T = 0: {e_beta - e_freq:.2e}')
+    assert abs(e_beta - e_freq) < 1e-7, (e_freq, e_beta)
+    assert diag['fit_residual'] < 1e-7
 
 
 def test_time_route_refuses_a_mismatched_kmesh():
@@ -440,9 +453,7 @@ def test_weighted_response_is_the_occupied_virtual_one_on_a_gap(thc):
 def test_weighted_tau_route_matches_weighted_frequency(thc):
     """The cubic weighted route against the quartic weighted one, on a bosonic
     IR grid. beta = 100 is the physically relevant scale (a metal at Fermi
-    sigma = 0.01 Ha IS beta = 100); accuracy degrades at larger beta as the
-    T -> 0 limit stresses the IR representation, which is the right trade.
-    """
+    sigma = 0.01 Ha IS beta = 100)."""
     cell, kpts, mo, mo_energy, mo_occ, nocc, kplus, X, V = thc
     _, e_max = transition_window(mo_energy, mo_occ)
     grid = TimeFrequencyGrid.ir(100.0, 1.5 * e_max, statistics='boson')
@@ -453,27 +464,7 @@ def test_weighted_tau_route_matches_weighted_frequency(thc):
         Pi_f = thcrpa.polarizability_q_frequency(X, mo_energy, mo_occ,
                                                      kplus, q, grid.omega_points)
         worst = max(worst, abs(Pi_t[q] - Pi_f).max() / abs(Pi_f).max())
-    assert worst < 1e-5, f"weighted tau vs weighted frequency: {worst:.3e}"
-
-
-def test_symmetrizing_tau_is_the_same_object(thc):
-    """cosft_wt projects onto the component even about tau = beta/2, and the
-    even part of S is half of S(tau) + S(beta - tau). Feeding the explicitly
-    symmetrized S with half the prefactor must therefore give the same answer.
-
-    This is the check that the factor of 2 in the prefactor is a projection
-    and not a fudge -- the analytic route gives -1/(2 Nk) and the measured
-    deviation from the frequency route was exactly 0.500 at every beta.
-    """
-    cell, kpts, mo, mo_energy, mo_occ, nocc, kplus, X, V = thc
-    _, e_max = transition_window(mo_energy, mo_occ)
-    grid = TimeFrequencyGrid.ir(100.0, 1.5 * e_max, statistics='boson')
-    A = thcrpa.polarizability_all_q_imaginary_time(X, mo_energy, mo_occ,
-                                                       grid, KMESH)
-    S = thcrpa.polarizability_all_q_imaginary_time(X, mo_energy, mo_occ,
-                                                       grid, KMESH,
-                                                       symmetrize=True)
-    assert abs(S - A).max() / abs(A).max() < 1e-5
+    assert worst < 1e-7, f"weighted tau vs weighted frequency: {worst:.3e}"
 
 
 def test_weighted_tau_refuses_a_t0_grid_for_fractional_occupations(thc):
@@ -501,6 +492,348 @@ def test_green_functions_do_not_overflow_at_large_beta(thc):
         Go, Gv = thcrpa.green_functions_tau(X, mo_energy, mo_occ, tau, mu)
         assert np.isfinite(Go).all(), f"Go not finite at tau={tau}"
         assert np.isfinite(Gv).all(), f"Gv not finite at tau={tau}"
+
+
+# --- finite temperature ------------------------------------------------------
+
+def _pi_all_pairs(X, mo_energy, mo_occ, kplus, q, freqs, beta):
+    """Pi^q(i.nu) from the Lindhard sum over ALL ordered pairs of orbitals,
+    -(1/Nk) sum (f_m - f_n) D / (nu^2 + D^2) with D = e_n - e_m, where a pair
+    of equal energy has the limit beta f (2 - f) / 2 of (f_m - f_n) / D at nu = 0."""
+    Pi = np.zeros((len(freqs),) + (X[0].shape[0],) * 2, dtype=complex)
+    for k in range(len(X)):
+        kq = kplus[q, k]
+        fm = np.asarray(mo_occ[k])[:, None]
+        w = fm - np.asarray(mo_occ[kq])[None, :]
+        D = np.asarray(mo_energy[kq])[None, :] - np.asarray(mo_energy[k])[:, None]
+        same = abs(D) < 1e-7
+        static = np.where(same, 0.5 * beta * fm * (2.0 - fm),
+                          w / np.where(same, 1.0, D)).ravel()
+        B = np.einsum('pm,pn->pmn', X[k].conj(), X[kq]).reshape(len(X[k]), -1)
+        for i, nu in enumerate(freqs):
+            chi = static if nu == 0 else (w * D / (nu ** 2 + D ** 2)).ravel()
+            Pi[i] -= (B.conj() * chi) @ B.T / len(X)
+    return Pi
+
+
+def _matsubara_sum(pi_of_q, V, beta, nmax):
+    """(1/Nq) sum_q (1/beta) [F(0)/2 + sum_{n>0} F(nu_n)] term by term up to
+    nmax, the rest from the nu^-4 decay of F."""
+    nu = 2.0 * np.pi * np.arange(nmax + 1) / beta
+    total = 0.0
+    for q, Vq in enumerate(V):
+        VP = Vq @ pi_of_q(q, nu)
+        F = (np.linalg.slogdet(np.eye(len(Vq)) - VP)[1]
+             + np.trace(VP, axis1=1, axis2=2).real)
+        total += (0.5 * F[0] + F[1:].sum()) / beta + F[-1] * nu[-1] / (6.0 * np.pi)
+    return total / len(V)
+
+
+def _small_gap(coupling=1.0):
+    """Two k-points, three levels each, the smallest transition 0.01 Ha at
+    beta = 100, with the Fermi occupations of that temperature. No SCF: real
+    random orbital values and a random positive interaction."""
+    rng = np.random.default_rng(0)
+    e = np.array([[-0.50, -0.01, 0.40], [-0.45, 0.00, 0.50]])
+    X = [rng.normal(size=(4, 3)) for _ in range(2)]
+    A = rng.normal(size=(2, 4, 4))
+    beta, mu = 100.0, -0.005
+    return SimpleNamespace(
+        X=X, e=e, beta=beta, mu=mu, occ=2.0 * expit(-beta * (e - mu)),
+        V=[coupling * a @ a.T for a in A], kmesh=[2, 1, 1],
+        kplus=np.array([[0, 1], [1, 0]]))
+
+
+def test_a_gap_of_the_size_of_the_temperature():
+    """Pi at every sampled frequency for a transition of 0.01 Ha at beta = 100,
+    against the sum over all pairs. A product of a hole and a particle sum with
+    doubled weight counts such a pair and its mirror twice."""
+    s = _small_gap()
+    grid = TimeFrequencyGrid.ir(s.beta, 1.5, statistics='boson')
+    Pi = thcrpa.polarizability_all_q_imaginary_time(s.X, s.e, s.occ, grid,
+                                                    s.kmesh, mu=s.mu)
+    direct = thcrpa.polarizability_all_q_imaginary_time(
+        s.X, s.e, s.occ, grid, s.kmesh, mu=s.mu, kplus=s.kplus, use_fft=False)
+    assert abs(Pi - direct).max() < 1e-12 * abs(Pi).max()
+    for q in range(2):
+        ref = _pi_all_pairs(s.X, s.e, s.occ, s.kplus, q, grid.omega_points, s.beta)
+        dev = abs(Pi[q] - ref).max() / abs(ref).max()
+        assert dev < 1e-7, (q, dev)
+
+
+def test_integer_occupations_of_a_small_gap_are_refused():
+    """The same levels unsmeared: their occupations are not those of beta = 100,
+    whether the count is the same at both k-points or not."""
+    s = _small_gap()
+    grid = TimeFrequencyGrid.ir(s.beta, 1.5, statistics='boson')
+    for occ in ([[2., 2., 0.], [2., 0., 0.]], [[2., 2., 0.], [2., 2., 0.]]):
+        with pytest.raises(ValueError, match='not the Fermi function'):
+            thcrpa.polarizability_all_q_imaginary_time(s.X, s.e, np.array(occ),
+                                                       grid, s.kmesh, mu=s.mu)
+
+
+@pytest.mark.parametrize('coupling', [0.1, 10.0])
+def test_grand_potential_against_the_sum_term_by_term(coupling):
+    """The fit at tau = 0 against the Matsubara sum written out. At the strong
+    coupling the RPA excitations lie above 1.5 times the largest transition, and
+    the range of the grid follows them: with the unextended range the energy is
+    wrong."""
+    s = _small_gap(coupling)
+    ref = _matsubara_sum(
+        lambda q, nu: _pi_all_pairs(s.X, s.e, s.occ, s.kplus, q, nu, s.beta),
+        s.V, s.beta, 20000)
+    grid, Pi = thcrpa.polarizability_matsubara(s.X, s.V, s.e, s.occ, s.beta, s.mu,
+                                               s.kmesh)
+    e_c, per_q, residual = thcrpa.rpa_grand_potential_matsubara(Pi, s.V, grid)
+    print(f'coupling {coupling}: range {grid.meta["omega_max"]:.2f} Ha, '
+          f'relative deviation {e_c / ref - 1.0:.1e}, residual {residual:.1e}')
+    assert abs(e_c / ref - 1.0) < 1e-5, (e_c, ref)
+    assert abs(per_q.sum() / 2 - e_c) < 1e-14 * abs(e_c)
+
+    short = 1.5 * np.ptp(s.e)
+    if coupling > 1.0:
+        assert grid.meta['omega_max'] > 2.0 * short
+        grid = TimeFrequencyGrid.ir(s.beta, short, statistics='boson')
+        Pi = thcrpa.polarizability_all_q_imaginary_time(s.X, s.e, s.occ, grid,
+                                                        s.kmesh, mu=s.mu)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', thcrpa.MatsubaraFitInaccurate)
+            e_short = thcrpa.rpa_grand_potential_matsubara(Pi, s.V, grid)[0]
+        assert abs(e_short / ref - 1.0) > 1e-4, (e_short, ref)
+
+
+def test_spectral_bound_encloses_the_rpa_excitations():
+    """The bound from one high frequency against the RPA excitation energies of
+    the listed pairs."""
+    s = _small_gap(3.0)
+    e_max = np.ptp(s.e)
+    nu = 20.0 * e_max
+    largest, Pi = 0.0, []
+    for q in range(2):
+        pairs = [thcrpa.pair_factor_q(s.X, s.e, s.occ, s.kplus, q, k, 1e-12)
+                 for k in range(2)]
+        B = np.concatenate([b for b, _ in pairs], axis=1)
+        D = np.concatenate([d for _, d in pairs])
+        r = np.sqrt(D)
+        K = 2.0 * r[:, None] * (B.T @ s.V[q] @ B.conj()) * r / 2      # 2 / Nk
+        largest = max(largest, np.linalg.eigvalsh(np.diag(D ** 2) + K).max() ** 0.5)
+        Pi.append(_pi_all_pairs(s.X, s.e, s.occ, s.kplus, q, [nu], s.beta)[0])
+    bound = thcrpa.rpa_spectral_bound(Pi, s.V, nu, e_max)
+    assert largest <= bound <= 1.01 * np.hypot(largest, e_max), (largest, bound)
+
+
+def test_a_poor_matsubara_fit_is_warned_and_flagged():
+    """A basis cut at 1e-3 does not carry the integrand: the energy is still
+    returned, with the warning and the residual under its flag."""
+    s = _small_gap()
+    grid, Pi = thcrpa.polarizability_matsubara(s.X, s.V, s.e, s.occ, s.beta, s.mu,
+                                               s.kmesh)
+    coarse = SimpleNamespace(meta=dict(grid.meta, basis=IRBasis(
+        grid.meta['lambda'], eps=1e-3, statistics='boson')))
+    flags = {}
+    with pytest.warns(thcrpa.MatsubaraFitInaccurate, match='dRPA integrand'):
+        e_c, _, residual = thcrpa.rpa_grand_potential_matsubara(Pi, s.V, coarse,
+                                                                flags=flags)
+    assert np.isfinite(e_c) and flags == {'matsubara_fit_inaccurate': residual}
+
+
+def test_grand_potential_of_a_gap_is_the_t0_energy(thc):
+    """beta -> infinity on a gapped system: the finite-temperature value is the
+    T = 0 energy of the frequency route without any correction, with integer and
+    with Fermi occupations."""
+    cell, kpts, mo, mo_energy, mo_occ, nocc, kplus, X, V = thc
+    from src.SingleReference.Periodic.pbc_rpa import build_freq_grid
+    freqs, wts = build_freq_grid(mo_energy, nocc, 32)
+    ref, _ = thcrpa.rpa_ecorr_from_pi(
+        [thcrpa.polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, freqs)
+         for q in range(len(kpts))], V, wts)
+    mu = thcrpa.chemical_potential(mo_energy, mo_occ)
+    for beta in (100.0, 400.0):
+        fermi = 2.0 * expit(-beta * (mo_energy - mu))
+        for occ in (mo_occ, fermi):
+            grid, Pi = thcrpa.polarizability_matsubara(X, V, mo_energy, occ, beta,
+                                                       mu, KMESH)
+            e_c = thcrpa.rpa_grand_potential_matsubara(Pi, V, grid)[0]
+            print(f'beta {beta:.0f}: finite T - T = 0 = {e_c - ref:.2e} Ha')
+            assert abs(e_c - ref) < 1e-7, (beta, e_c, ref)
+
+
+@pytest.fixture(scope='module')
+def metal():
+    """fcc Al on 5x1x1 at sigma = 0.02 Ha. pyscf fills eight orbitals on the mesh;
+    with one of them at Gamma and the levels at k and -k equal, a pair at the Fermi
+    level is partly filled."""
+    cell = gto.Cell()
+    cell.atom, cell.a = 'Al 0 0 0', 2.025 * (np.ones((3, 3)) - np.eye(3))
+    cell.basis, cell.pseudo, cell.verbose = 'gth-szv', 'gth-pbe', 0
+    cell.build()
+    kpts = cell.make_kpts([5, 1, 1])
+    mf = addons.smearing_(dft.KRKS(cell, kpts, xc='pbe').density_fit(), sigma=0.02,
+                          method='fermi')
+    mf.conv_tol = 1e-10
+    mf.kernel()
+    assert mf.converged
+    occ = np.asarray(mf.mo_occ)
+    print(f'{occ.sum():.8f} electrons, occupations\n'
+          f'{np.array2string(occ, precision=6, suppress_small=True)}')
+    assert ((occ > 0.01) & (occ < 1.99)).any(), 'no partly filled state'
+    X, V, _ = build_isdf_kpts(cell, [np.asarray(c) for c in mf.mo_coeff], kpts,
+                              alpha=12)
+    return SimpleNamespace(cell=cell, mf=mf, X=X, V=V, occ=occ,
+                           e=np.asarray(mf.mo_energy), beta=beta_from_mf(mf),
+                           mu=fermi_level_from_mf(mf), kmesh=[5, 1, 1],
+                           kplus=get_momentum_transfer_map(cell, kpts))
+
+
+#: occupation difference below which the frequency route is made to drop a pair in
+#: the comparison of the routes: far below its default, so that only pairs of
+#: equal energy are missing there
+EQUAL_OCCUPATION = 1e-9
+
+
+def _static_term(s, q):
+    """What the frequency route lacks at nu = 0, from its definition:
+    -(1/Nk) sum (-df/de) conj(B) B^T over the ordered pairs of equal energy that
+    it does not list, with -df/de = beta f (2 - f) / 2."""
+    term = 0.0
+    for k in range(len(s.X)):
+        kq = s.kplus[q, k]
+        m, n = np.nonzero(
+            (abs(s.e[k][:, None] - s.e[kq][None, :]) < 1e-7)
+            & (abs(s.occ[k][:, None] - s.occ[kq][None, :]) <= EQUAL_OCCUPATION))
+        B = s.X[k][:, m].conj() * s.X[kq][:, n]
+        f = s.occ[k][m]
+        term = term - (B.conj() * (0.5 * s.beta * f * (2.0 - f))) @ B.T / len(s.X)
+    return term
+
+
+def test_time_and_frequency_route_of_a_metal_differ_by_the_static_term(metal):
+    """With fractional occupations Pi of the two routes agrees at every bosonic
+    frequency but zero, and at zero it differs by -df/de summed over the pairs of
+    equal energy, no more and no less."""
+    s = metal
+    grid, Pi = thcrpa.polarizability_matsubara(s.X, s.V, s.e, s.occ, s.beta, s.mu,
+                                               s.kmesh)
+    nu = grid.omega_points
+    assert nu[0] == 0.0 and (nu[1:] > 0.0).all()
+    size = 0.0
+    for q in range(len(Pi)):
+        top = abs(Pi[q]).max()
+        listed = thcrpa.polarizability_q_frequency(
+            s.X, s.e, s.occ, s.kplus, q, nu, threshold=EQUAL_OCCUPATION)
+        for i in range(1, len(nu)):
+            assert abs(Pi[q][i] - listed[i]).max() < 1e-5 * top, (q, nu[i])
+        term = _static_term(s, q)
+        assert abs(Pi[q][0] - listed[0] - term).max() < 1e-5 * top, q
+        size = max(size, abs(term).max() / top)
+        # as the frequency route runs by default
+        listed = thcrpa.polarizability_q_frequency(s.X, s.e, s.occ, s.kplus, q, nu)
+        assert abs(Pi[q][1:] - listed[1:]).max() < 1e-4 * top
+    print(f'static term: {size:.2f} of the largest element of Pi')
+    assert size > 0.01
+
+
+def test_grand_potential_of_a_metal(metal):
+    """The driver on a smeared metal, beta and mu from the mean field, against
+    the Matsubara sum over Pi of the FREQUENCY route with the static term added at
+    nu = 0. The reference is that sum, not the energy the frequency route returns:
+    that one is the T = 0 integral, in which the term has no weight, so adding it
+    there would change nothing. Without the term the sum is another number."""
+    s = metal
+
+    def listed(q, nu):
+        return thcrpa.polarizability_q_frequency(s.X, s.e, s.occ, s.kplus, q, nu,
+                                                 threshold=EQUAL_OCCUPATION)
+
+    def completed(q, nu):
+        Pi = listed(q, nu)
+        Pi[0] += _static_term(s, q)
+        return Pi
+
+    ref = _matsubara_sum(completed, s.V, s.beta, 3000)
+    without = _matsubara_sum(listed, s.V, s.beta, 3000)
+    e_c, diag = thcrpa.rpa_ecorr_thc(s.cell, s.mf, alpha=12, route='time')
+    e_freq, _ = thcrpa.rpa_ecorr_thc(s.cell, s.mf, alpha=12, route='frequency')
+    print(f'time route {e_c:.8f}, sum with the term {ref:.8f}, without '
+          f'{without:.8f}, frequency integral {e_freq:.8f} Ha')
+    assert diag['beta'] == s.beta and abs(diag['mu'] - s.mu) < 1e-12
+    assert abs(e_c - ref) < 1e-6, (e_c, ref)
+    assert abs(e_c - without) > 1e-5, (e_c, without)
+
+
+def test_grand_potential_of_a_metal_does_not_depend_on_the_grid(metal):
+    """Fractional occupations at two ranges of the IR basis."""
+    s = metal
+    e_max = np.ptp(s.e)
+    grid, Pi = thcrpa.polarizability_matsubara(s.X, s.V, s.e, s.occ, s.beta, s.mu,
+                                               s.kmesh)
+    first = thcrpa.rpa_grand_potential_matsubara(Pi, s.V, grid)[0]
+    wide = TimeFrequencyGrid.ir(s.beta, 3.0 * grid.meta['omega_max'],
+                                statistics='boson')
+    assert wide.nfreq > grid.nfreq and grid.meta['omega_max'] >= 1.5 * e_max
+    Pi = thcrpa.polarizability_all_q_imaginary_time(s.X, s.e, s.occ, wide, s.kmesh,
+                                                    mu=s.mu)
+    second = thcrpa.rpa_grand_potential_matsubara(Pi, s.V, wide)[0]
+    assert abs(first - second) < 1e-6, (first, second)
+
+
+@pytest.mark.parametrize('method, beta', [
+    ('Fermi', None),          # pyscf compares the name without case
+    ('gaussian', 100.0),      # a gap: the occupations are 0 and 2 all the same
+])
+def test_time_route_takes_the_smearing_of_a_gapped_mean_field(method, beta):
+    cell = _diamond()
+    mf = addons.smearing_(scf.KRHF(cell, cell.make_kpts([2, 1, 1])).density_fit(),
+                          sigma=0.01, method=method)
+    mf.kernel()
+    assert mf.converged
+    e_c, diag = thcrpa.rpa_ecorr_thc(cell, mf, alpha=12, route='time', beta=beta)
+    e_freq, _ = thcrpa.rpa_ecorr_thc(cell, mf, alpha=12, route='frequency', beta=0)
+    assert abs(diag['beta'] - 100.0) < 1e-10
+    assert abs(e_c - e_freq) < 1e-6, (e_c, e_freq)
+
+
+def _filled(method, sigma=0.02):
+    """Occupations of a metal as pyscf fills them, no SCF: a cell with two k-points
+    and given orbital energies, mu near the middle of the partly filled levels."""
+    cell = gto.Cell()
+    cell.atom, cell.a = 'Al 0 0 0', 2.025 * (np.ones((3, 3)) - np.eye(3))
+    cell.basis, cell.pseudo, cell.verbose = 'gth-szv', 'gth-pbe', 0
+    cell.build()
+    mf = addons.smearing_(scf.KRHF(cell, cell.make_kpts([2, 1, 1])), sigma=sigma,
+                          method=method)
+    mf.mo_energy = np.array([[-0.3, 0.00, 0.03, 0.5], [-0.2, 0.01, 0.05, 0.6]])
+    mf.mo_coeff = [np.eye(4)] * 2
+    mf.mo_occ = np.asarray(mf.get_occ(mf.mo_energy))
+    assert ((mf.mo_occ > 0.1) & (mf.mo_occ < 1.9)).any()
+    return cell, mf
+
+
+@pytest.mark.parametrize('module, run', [
+    (thcrpa, lambda cell, mf, beta: thcrpa.rpa_ecorr_thc(
+        cell, mf, alpha=12, route='time', beta=beta)),
+    (thcgw, lambda cell, mf, beta: thcgw.qp_energy_thc(
+        cell, mf, alpha=12, states=[1], beta=beta, exchange_minus_vxc=[0.0])),
+], ids=['rpa', 'gw'])
+def test_occupations_of_another_smearing_are_refused_before_the_factorization(
+        module, run, monkeypatch):
+    """A metal filled by a Gaussian, or by the Fermi function of another
+    temperature, stops before the interpolation points are built; the Fermi
+    occupations of this temperature reach them, whatever the case of the name."""
+    class Reached(Exception):
+        pass
+
+    def build(*args, **kw):
+        raise Reached
+
+    monkeypatch.setattr(module, 'build_isdf_kpts', build)
+    with pytest.raises(ValueError, match="method='fermi'"):
+        run(*_filled('gaussian'), 50.0)
+    with pytest.raises(ValueError, match='not the Fermi function'):
+        run(*_filled('fermi'), 100.0)
+    with pytest.raises(Reached):
+        run(*_filled('FERMI'), 50.0)
+
 
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q', '-s']))

@@ -26,7 +26,7 @@ split equilibrium (its static gauge a third factor on the one fit):
       total force within FIT_REALIZATION_FORCE_TOL. The two realizations
       hand the pole fit wc 1e-12 apart (relative), which the vector fit's
       relocation turns into poles up to 1e-2 apart (SOP_POLE_MERGE_TOL), so
-      the row chain takes the whole chain's frozen poles (`shared_poles`)
+      the row chain takes the whole chain's frozen poles (`frozen_poles`)
       and only the fit's realization is measured: the roots agree to ~1e-12
       and the energy to ~1e-12 Ha;
   (c) 2 AND 3 SIMULATED RANKS, every rank's own SCF: the ranks agree to a
@@ -78,6 +78,7 @@ from tests.test_chain_row_fit import (TILE, adjoint_ledger_faults,
                                       relative, traced, whole_fit_arrays)
 from tests.test_chain_sliced_factors import H2O
 from tests.test_solvated_scf_ranks import built, water
+from tests.frozen_poles import frozen_poles, hold_poles, same_poles
 from tests.isdf_test_grid import DUCHEMIN_BLASE_FIT, g1
 from tests.pins import assert_same
 
@@ -122,15 +123,6 @@ def production(mol, equilibrium, layout, mf=None):
         numerics=numerics_of(dict(grid_accuracy='G1', bse_adjoint='grid', test_set=DUCHEMIN_BLASE_FIT,
                                   nroots=5,
                                   **(ROWS if layout == 'rows' else {}))))
-
-
-def shared_poles(chain, source):
-    """`chain` with the pole positions `source` froze (the explicit set's
-    and the groups'), so its first forward reads them instead of fitting its
-    own; both on one mean field."""
-    chain.conventions.sop_poles.update(source.conventions.sop_poles)
-    chain.conventions.group_poles.update(source.conventions.group_poles)
-    return chain
 
 
 def observed(chain):
@@ -243,9 +235,11 @@ def test_row_fit_is_the_replicated_chain_at_one_rank(mode):
     with distributed(None):
         whole_chain = production(water(), MODES[mode], 'whole')
         whole = observed(whole_chain)
-        rows = observed(shared_poles(production(water(), MODES[mode], 'rows',
-                                                mf=whole_chain.mf0),
-                                     whole_chain))
+        poles = frozen_poles(whole_chain)
+        row_chain = hold_poles(production(water(), MODES[mode], 'rows',
+                                          mf=whole_chain.mf0), poles)
+        rows = observed(row_chain)
+    assert same_poles(frozen_poles(row_chain), poles), 'the row chain fitted its own'
     roots = relative(rows[0], whole[0])
     force = float(np.abs(rows[1] - whole[1]).max())
     energy = abs(rows[2] - whole[2])

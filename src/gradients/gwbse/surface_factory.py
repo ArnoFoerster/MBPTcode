@@ -32,6 +32,7 @@ import numpy as np
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.numerics.constants import (BSE_SOLVERS, CONTINUATION_ROUTE,
                                          RESIDUE_ROUTES_ALL,
+                                         ZERO_FREQUENCY_ROUTES,
                                          ISDF_AO_PRODUCTS,
                                          ISDF_DEFAULT_TEST_SET,
                                          OUTSIDE_TREATMENTS,
@@ -972,6 +973,12 @@ def resolve_residues(residues, row):
             f'{row.cls.__name__} does not read residues={residues!r}: the '
             'analytic continuation solves the quasiparticle set of a neutral '
             "excitation's chain; a charged state's root is the contour's "
+            "(residues 'sop', 'explicit' or 'laplace').")
+    if residues in ZERO_FREQUENCY_ROUTES and row.excitation != 'Excitation':
+        raise TypeError(
+            f'{row.cls.__name__} does not read residues={residues!r}: the '
+            'Hamiltonian at zero imaginary frequency is built by the chain of '
+            "a neutral excitation; a charged state's root is the contour's "
             "(residues 'sop', 'explicit' or 'laplace').")
     if row.reads_residues:
         return residues

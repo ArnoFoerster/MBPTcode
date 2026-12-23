@@ -40,6 +40,8 @@ import numpy as np
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.gradients.gwbse.steom_adjoint import bloch_multipliers, soft_mu_weight
 from src.gradients.surface import PotentialEnergySurface
+from src.SingleReference.ADC.eeADC.ee_follow import (FollowedRoot, pick_followed,
+                                                     transition_amplitudes)
 from src.SingleReference.GW import steom_singles as ss
 from src.SingleReference.GW import steom_window as sw
 
@@ -225,16 +227,20 @@ def steom_backward_projected(line, l, r, spin='singlet', k_block=sw.FBAR_K_BLOCK
 
 # --------------------------------------------------------------------- the surface
 #: The pivoted-Cholesky cut of the subspace metric a STEOM force is taken on
-#: (`steom_numerics`; the library default ST_SUBSPACE_PRUNE_TOL is 1e-12). At
-#: 1e-12 the kept metric reaches condition numbers 1e11..1e13 and the surface
-#: on the frozen subspace curves on the 1e-4 bohr scale, so no finite
-#: difference checks its force; at 1e-8 the condition number is 1e9..5e9 and
-#: the force equals the central difference to the 1e-8 Ha/bohr class. What
-#: the cut costs (HF, S1, ratio 20, cc-pVDZ): omega +0.05 meV on water, +0.6
-#: meV on formaldehyde. The metric's eigenvalue cut (metric_tol) stays a
+#: (`steom_numerics`). It sets the energy: S1 against the exact RPA bosons on
+#: PBE0/def2-TZVPP, 40 vectors per orbital, for formaldehyde, acrolein, SiCl2,
+#: thiophosgene and 2-cyclopentenone:
+#:   1e-8   omega +29 to +56 meV
+#:   1e-9         +12 to +24
+#:   1e-10         +4 to +7
+#:   1e-12        +0.1 to +0.7
+#: The force is the energy's derivative at each of them (`subspace_rpa_adjoint`,
+#: BASIS). A walk takes 1e-10; the energy at its end is taken once more at the
+#: library default ST_SUBSPACE_PRUNE_TOL (1e-12). More vectors per orbital do
+#: not replace a tighter cut. The metric's eigenvalue cut (metric_tol) stays a
 #: guard: a cut there can fall between two nearly equal eigenvalues, where the
 #: frozen dimension makes the surface nearly non-smooth.
-STEOM_SUBSPACE_PRUNE_TOL = 1e-8
+STEOM_SUBSPACE_PRUNE_TOL = 1e-10
 
 
 def window_identity(window):
@@ -260,11 +266,30 @@ def steom_numerics(**sections):
 
 def frozen_subspace(path, mol, mf, nocc, isdf):
     """The `subspace_rpa_adjoint.FrozenSubspace` held in `path` (.npz), or
-    decided at `mol` and written there (path None: decided, not kept)."""
+    decided at `mol` and written there (path None: decided, not kept). A file
+    of another basis, geometry or grid setting (the cut and the ratio among
+    them) is refused: its choices would stand under numerics that name others."""
     import os
     from src.Base.factorization.isdf_jk import FrozenFrames
+    from src.Base.factorization.subspace_points import file_geometry, vector_settings
+    from src.Base.numerics.constants import SUBSPACE_FILE_GEOMETRY_TOL_BOHR
     from src.gradients.gwbse.subspace_rpa_adjoint import FrozenSubspace, freeze_subspace
+    basis, charges, coords = file_geometry(mol)
+    settings = vector_settings(isdf)
     if path is not None and os.path.exists(path):
+        with np.load(path) as z:
+            held = {k: z[k] for k in ('basis', 'charges', 'coords', 'isdf') if k in z.files}
+        where = f'the subspace file {path}'
+        if len(held) < 4:
+            raise ValueError(f'{where} does not say which geometry and settings it was decided '
+                             'for: remove it, and it is written again')
+        if str(held['basis']) != basis or not np.array_equal(held['charges'], charges):
+            raise ValueError(f'{where} was written for another molecule or basis')
+        if np.abs(held['coords'] - coords).max() > SUBSPACE_FILE_GEOMETRY_TOL_BOHR:
+            raise ValueError(f'{where} was decided at another geometry')
+        if str(held['isdf']) != settings:
+            raise ValueError(f'{where} was written with other grid settings ({held["isdf"]}); '
+                             f'this run has {settings}')
         # the choices were decided at the reference `mol`, on the frames
         # frozen there, which are derived again from it
         with np.load(path) as z:
@@ -275,7 +300,8 @@ def frozen_subspace(path, mol, mf, nocc, isdf):
     if path is not None:
         keys = sorted(fr.record)
         np.savez(path, sel=np.array([], int) if fr.sel is None else fr.sel, keep=fr.keep,
-                 dim=fr.dim, keys=np.array(keys), counts=np.array([fr.record[k] for k in keys]))
+                 dim=fr.dim, keys=np.array(keys), counts=np.array([fr.record[k] for k in keys]),
+                 basis=basis, charges=charges, coords=coords, isdf=settings)
     return fr
 
 
@@ -289,7 +315,10 @@ class STEOMProjectedForce:
 
     The factors are `df_factors`' (B = V^-1/2 J); the bosons and the root read
     them only through B^T B, so another gauge of the same fit gives the same
-    numbers."""
+    numbers.
+
+    root: an index, lowest first, or a function of the right vectors
+    (n_roots, o, v) that returns one; `root` then holds the index taken."""
 
     def __init__(self, mol, mf, window, spin, root, frozen, numerics):
         from src.gradients.gwbse.subspace_rpa_adjoint import SubspaceRPA
@@ -301,12 +330,13 @@ class STEOMProjectedForce:
         self.factors = df_factors(mol, mf, df_auxbasis(mol, numerics))
         B = self.factors.B
         self.static = static_exchange_mean_field_matrix(mf, mol)
-        self.sub = SubspaceRPA(mol, mf.mo_coeff, eps, nocc, B, numerics.isdf, frozen, numerics)
+        self.sub = SubspaceRPA(mol, mf.mo_coeff, eps, nocc, B, numerics.isdf, frozen)
         bos = sw.ProjectedBosons(eps, nocc, np.diag(eps) + self.static, self.sub.omega,
                                  rho=self.sub.rho, coeff_df=B,
                                  record=dict(source='subspace', **frozen.record))
         self.line = sw.line_hamiltonian(bos, window)
         right, left = ss.left_right(ss.SinglesKernel(self.line, spin), numerics)
+        self.root = root = int(root(right.vectors) if callable(root) else root)
         if root >= right.energies.size:
             raise ValueError(f'root {root}: only {right.energies.size} roots were solved '
                              f'(numerics.bse.nroots)')
@@ -339,7 +369,8 @@ class STEOMProjectedSurface(PotentialEnergySurface):
     grid-subspace bosons numerics.isdf names, with E_0 the mean field's own
     energy, and its force (`STEOMProjectedForce` plus the mean field's).
     spin: 'singlet' or 'triplet'; root: by index, lowest first
-    (numerics.bse.nroots roots are solved); window: a
+    (numerics.bse.nroots roots are solved), at every geometry or up to the
+    first accepted one (follow); window: a
     `steom_window.SmoothWindow` (default: the method's) or an index window (a
     check of the reverse). The numerics are used as given; `steom_numerics`
     builds them with the subspace cut a STEOM force needs
@@ -357,20 +388,44 @@ class STEOMProjectedSurface(PotentialEnergySurface):
     derivative. On each geometry's own covariant frames the clouds turn at
     the inverse gap of an atom's neighbour tensor, and E_KS jitters along a
     walk (trifluoronitrosomethane PBE0/def2-TZVPP: 5e-6 Ha over 4e-3 Bohr).
-    `refreeze` takes them again at the new reference."""
+    `refreeze` takes them again at the new reference.
+
+    follow: 'index' (default) takes root number `root` at every geometry, the
+    adiabatic state. 'overlap' takes the root whose singles, as AO transition
+    amplitudes C_o r C_v^T, overlap most those of the last geometry a walk
+    accepted (`commit`; `ee_follow.FollowedRoot`, `pick_followed`, flagged
+    'root_following_lost' / 'root_following_mixed' in the force's
+    diagnostics), so a walk keeps one character through a crossing. Before
+    the first accepted geometry it takes root number `root`; a trial step or
+    any other evaluation never moves the reference. On a symmetry-degenerate
+    pair the two members are an arbitrary mixture and no overlap chooses
+    between them: start a walk where they are split. `follow_log` and
+    `follow_coords` hold the index, overlap and geometry of each evaluation;
+    a walk's checkpoint keeps the reference (`to_record`, `restore`) and the
+    geometry the discrete choices were decided at. Setting `root` asks for
+    that number again and drops the followed state, so the states of a
+    `StateManifold` are their own roots."""
 
     ROOT_ATTR = 'root'
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'mean_field', 'excitation', 'spin'})
+    #: `to_record` is there with follow='overlap' only.
+    INGREDIENTS = frozenset({'mean_field', 'excitation', 'spin', 'to_record'})
     #: E_0 is the mean field's own energy
     ground = 'dft'
 
     def __init__(self, mol, spin='singlet', root=0, scf=None, numerics=None,
-                 points_file=None, window=None):
+                 points_file=None, window=None, follow='index'):
         from src.gradients.gwbse.dense_surfaces import tight_rhf
         from src.Base.numerics.numerics import required_numerics
         self.numerics = required_numerics(numerics, 'STEOMProjectedSurface')
-        self.mol0, self.spin, self.root = mol, spin, int(root)
+        self.mol0, self.spin = mol, spin
+        if follow not in ('index', 'overlap'):
+            raise ValueError(f"follow must be 'index' or 'overlap', not {follow!r}")
+        self.follow = follow
+        # the root of the last accepted geometry, and the one taken at each
+        # evaluation since (FollowedRoot each), both reset by `root`
+        self.root = root
+        self.follow_log, self.follow_coords = [], []
         self.window = sw.SmoothWindow() if window is None else window
         from src.gradients.mean_field_surface import MeanFieldSurface
         self._scf = scf or tight_rhf
@@ -388,6 +443,15 @@ class STEOMProjectedSurface(PotentialEnergySurface):
         self.frozen = frozen_subspace(points_file, mol, mf, mol.nelectron // 2,
                                       self.numerics.isdf)
 
+    @property
+    def root(self):
+        return self._root
+
+    @root.setter
+    def root(self, n):
+        self._root = int(n)
+        self.followed, self._matched = None, []
+
     def mean_field(self, mol=None, mf=None):
         return self.ground_surface.mean_field(mol, mf)
 
@@ -396,8 +460,88 @@ class STEOMProjectedSurface(PotentialEnergySurface):
 
     def force(self, mol=None, mf=None):
         mol, mf = self.mean_field(mol, mf)
-        return STEOMProjectedForce(mol, mf, self.window, self.spin, self.root, self.frozen,
-                                   self.numerics)
+        if self.follow == 'index':
+            return STEOMProjectedForce(mol, mf, self.window, self.spin, self.root, self.frozen,
+                                       self.numerics)
+        flags = []
+        f = STEOMProjectedForce(mol, mf, self.window, self.spin,
+                                lambda vectors: self._overlapping_root(mol, mf, vectors, flags),
+                                self.frozen, self.numerics)
+        f.follow_flags = flags
+        return f
+
+    def _overlapping_root(self, mol, mf, vectors, flags):
+        """The index of the followed root among the right vectors at `mol`
+        (the class docstring, follow), kept for a `commit` of `mol`."""
+        T = transition_amplitudes(mf, 0, vectors.reshape(len(vectors), -1).T)
+        k, entry = self.root, {}
+        if self.followed is not None:
+            w = self.followed.weights(mol, T)
+            k = pick_followed(w, f'{self.label()} (overlap following)', flags)
+            entry = {'weight': float(w[k]), 'overlaps': [float(x) for x in w]}
+        if k < len(T):
+            # new lists: a shallow copy of the surface keeps its own
+            self._matched = self._matched + [FollowedRoot(mol, T[k])]
+            self.follow_log = self.follow_log + [dict(entry, index=int(k))]
+            self.follow_coords = self.follow_coords + [np.array(mol.atom_coords(), float)]
+        return k
+
+    def commit(self, mol):
+        """A walk accepted `mol`: the root taken there is the one later
+        geometries are compared with. Refused where `mol` was not evaluated
+        since the last accepted geometry and is not that geometry."""
+        if self.follow == 'index':
+            return
+        here = np.asarray(mol.atom_coords(), float)
+        for matched in reversed(self._matched):
+            if np.array_equal(np.asarray(matched.mol.atom_coords(), float), here):
+                self.followed, self._matched = matched, []
+                return
+        if self.followed is None or not np.array_equal(
+                np.asarray(self.followed.mol.atom_coords(), float), here):
+            raise RuntimeError(f'{self.label()}: no root was taken at this geometry since the last '
+                               'accepted one; evaluate it before it is committed')
+
+    @property
+    def to_record(self):
+        """The writer of the surface's record; absent with follow='index'."""
+        if self.follow == 'index':
+            raise AttributeError("a surface with follow='index' writes no record")
+        return self._follow_record
+
+    def _follow_record(self):
+        """What a walk's checkpoint keeps to go on on the same state and the
+        same frozen choices: the nuclei (Bohr) the choices were decided at,
+        and the followed root's amplitude with the nuclei it stands on."""
+        y = self.followed
+        return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
+                'reference': np.array(self.mol0.atom_coords(), float),
+                'followed': None if y is None else {
+                    'coords': np.array(y.mol.atom_coords(), float), 'T': np.array(y.T, float)}}
+
+    def restore(self, record):
+        """The surface `record` (`to_record`) was written by: this one, or
+        where a refreeze had decided the choices at another geometry, the
+        surface refrozen there; with the record's followed root."""
+        def at(coords):
+            return self.mol0.set_geom_(np.array(coords, float), unit='Bohr', inplace=False)
+
+        reference = np.asarray(record['reference'], float)
+        out = self
+        if not np.array_equal(reference, self.mol0.atom_coords()):
+            out = self.refreeze(at(reference))
+        y = record['followed']
+        out.followed, out._matched = None, []
+        if y is not None:
+            out.followed = FollowedRoot.kept(at(y['coords']), y['T'])
+        return out
+
+    def _with_following(self, diags, f):
+        """The force's diagnostics with the root taken and its flags."""
+        if self.follow == 'index':
+            return diags
+        return dict(diags, followed_root=f.root,
+                    flags=list(diags.get('flags') or []) + f.follow_flags)
 
     def excitation(self, mol=None, mf=None):
         return lockstep(self.force(mol, mf).omega)
@@ -405,7 +549,7 @@ class STEOMProjectedSurface(PotentialEnergySurface):
     def excitation_gradient(self, mol=None, mf=None):
         f = self.force(mol, mf)
         g, diags = f.gradient()
-        return lockstep((g, f.omega, diags))
+        return lockstep((g, f.omega, self._with_following(diags, f)))
 
     def total_energy(self, mol=None, mf=None):
         mol, mf = self.mean_field(mol, mf)
@@ -417,17 +561,21 @@ class STEOMProjectedSurface(PotentialEnergySurface):
         f = self.force(mol, mf)
         g, diags = f.gradient()
         return lockstep((mean_field_skeleton_force(mf) + g, float(mf.e_tot) + f.omega,
-                         dict(diags, e0=float(mf.e_tot))))
+                         dict(self._with_following(diags, f), e0=float(mf.e_tot))))
 
     def refreeze(self, mol, mf=None):
-        return STEOMProjectedSurface(mol, self.spin, self.root, scf=self._scf,
-                                     numerics=self.numerics, window=self.window)
+        new = STEOMProjectedSurface(mol, self.spin, self.root, scf=self._scf,
+                                    numerics=self.numerics, window=self.window,
+                                    follow=self.follow)
+        new.followed = self.followed
+        return new
 
     def identity(self):
-        return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
-                'window': window_identity(self.window), 'spin': self.spin, 'root': self.root,
-                'numerics': self.numerics.identity(),
-                'subspace': {k: int(v) for k, v in self.frozen.record.items()}}
+        out = {'class': f'{type(self).__module__}:{type(self).__qualname__}',
+               'window': window_identity(self.window), 'spin': self.spin, 'root': self.root,
+               'numerics': self.numerics.identity(),
+               'subspace': {k: int(v) for k, v in self.frozen.record.items()}}
+        return out if self.follow == 'index' else dict(out, follow=self.follow)
 
     def label(self):
         return f'STEOM-GW[{self.spin[0].upper()}{self.root + 1}]'

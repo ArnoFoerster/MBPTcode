@@ -197,15 +197,16 @@ def separate_exchange_derivatives(mf):
     channels = exchange_channels(mf)
     if realization == 'isdf' and any(w for _, w in channels):
         exchange = InterpolatedExchange(mf, channels)
-        first = np.empty((natm, 3, nao, nao))
-        second = np.empty((natm, natm, 3, 3))
-        for a in range(natm):
-            for x in range(3):
-                v = np.zeros((natm, 3))
-                v[a, x] = 1.0
-                first[a, x] = exchange.matrix(v, D)
-                second[a, :, x, :] = exchange.second(v, D, D)
-        held = (first, second)
+        directions = np.eye(3 * natm).reshape(-1, natm, 3)
+        exchange.expect(directions)
+        fixed = exchange.fixed_second(D, D)
+        first, columns = zip(*((exchange.matrix(v, D),
+                                exchange.columns(v, (D, D), []))
+                               for v in directions))
+        columns = np.array(columns) + exchange.rest()
+        held = (np.array(first).reshape(natm, 3, nao, nao),
+                fixed + columns.reshape(natm, 3, natm, 3).transpose(
+                    0, 2, 1, 3))
     elif realization == 'df' and len(channels) > 1:
         weight, exchange = long_range_exchange(mf)
         held = (weight * exchange.matrices(D),

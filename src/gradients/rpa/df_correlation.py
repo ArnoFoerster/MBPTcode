@@ -30,6 +30,7 @@ removed space.
 """
 import numpy as np
 
+from src.gradients.hessian_engine import WholeColumns
 from src.gradients.rpa.df_factorization import symmetric_part
 
 
@@ -88,7 +89,7 @@ class SummedTarget:
         return self._sum([t.tangent(deps, dB, dO) for t in self.targets])
 
 
-class FactorCorrelation:
+class FactorCorrelation(WholeColumns):
     """The target's two-electron half (module docstring).
 
     fit: the `FittedIntegrals` of the factor's own auxiliary basis; factors:

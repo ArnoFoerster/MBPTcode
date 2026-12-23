@@ -10,8 +10,9 @@ occupied-virtual Fock element stays zero,
 
 with F^y the skeleton Fock derivative (pyscf's `make_h1` on the mean field's
 own Hessian object: its exchange, exchange-correlation and fit) and G the
-mean field's own response (`gen_response`). The solve is the code's one
-orbital-response solve (`Base.pyscf.cphf.solve`) at the run's tolerances:
+mean field's own response (`gen_response`). Every coordinate is solved
+together (`Base.pyscf.cphf.solve_many`) at the run's tolerances, G taken on
+all their densities in one build:
 pyscf's `solve_mo1` stops at a residual of order 1e-7 whatever its tolerance,
 which a second derivative cannot carry.
 
@@ -100,14 +101,18 @@ def density_tangent(C, U, nocc):
     return 2.0 * (P @ Co.T + Co @ P.T)
 
 
-def fock_tangent(mf, U, f1_ao, response):
-    """dF in the MO basis (module docstring): the skeleton Fock derivative
-    f1_ao, the rotation of the canonical Fock and the density's response."""
-    C, eps = mf.mo_coeff, mf.mo_energy
-    nocc = mf.mol.nelectron // 2
-    F = np.diag(eps)
-    dD = density_tangent(C, U, nocc)
-    return C.T @ f1_ao @ C + U.T @ F + F @ U + C.T @ response(dD) @ C
+def rotated_fock(eps, U):
+    """U^T F + F U of the canonical F = diag(eps)."""
+    t = eps[:, None] * U
+    return t + t.T
+
+
+def density_responses(mf, U, response):
+    """(k, norb, norb): C^T G(dD) C for the rotations U (k, norb, norb), the
+    densities' responses taken in one build."""
+    C, nocc = mf.mo_coeff, mf.mol.nelectron // 2
+    dD = np.array([density_tangent(C, u, nocc) for u in U])
+    return C.T @ np.asarray(response(dD)).reshape(dD.shape) @ C
 
 
 def full_response_hessian(mf):
@@ -184,64 +189,88 @@ def refuse_oversized(mol, what, budget_gb=DENSE_HESSIAN_MAX_GB):
             'route allows (DENSE_HESSIAN_MAX_GB)')
 
 
-def skeleton_fock_derivatives(mf):
-    """[F^A (3, nao, nao) per atom]: dF/dR_A at fixed orbital coefficients.
+class _NoSemilocal:
+    """A pyscf `NumInt` whose functional has no semilocal part and keeps its
+    exact-exchange fractions: pyscf's Hessian code then forms every term but
+    the grid's."""
 
-    pyscf's `make_h1` (its own exchange, fit and full auxiliary response),
-    with its exchange-correlation term taken on a grid held in place; on a
-    Kohn-Sham mean field that term is replaced by the moving grid's
-    (`xc_grid_derivatives.potential_matrix_derivative`), the grid the energy and its
-    force (`mean_field_skeleton_force`) are evaluated on. The exchange pyscf
+    def __init__(self, ni):
+        self._ni = ni
+
+    def __getattr__(self, name):
+        return getattr(self._ni, name)
+
+    def _xc_type(self, xc_code):
+        return 'HF'
+
+
+def grid_free_hessian(mf):
+    """`full_response_hessian` of `pyscf_reference(mf)`, without the
+    exchange-correlation grid terms: pyscf holds the grid in place, and the
+    energy's moves with the atoms (`xc_grid_derivatives`)."""
+    ref = pyscf_reference(mf)
+    if is_kohn_sham(mf):
+        ref = copy.copy(ref)
+        ref._numint = _NoSemilocal(ref._numint)
+    return full_response_hessian(ref)
+
+
+def skeleton_fock_derivatives(mf):
+    """([F^A (3, nao, nao) per atom], v^A (natm, 3, nao, nao) or None): dF/dR_A
+    at fixed orbital coefficients and its exchange-correlation part, None on
+    Hartree-Fock.
+
+    pyscf's `make_h1` (its own exchange, fit and full auxiliary response)
+    without its grid term, plus the moving grid's
+    (`xc_grid_derivatives.potential_matrix_derivative`), the grid the energy
+    and its force (`mean_field_skeleton_force`) stand on. The exchange pyscf
     does not differentiate, an ISDF-K mean field's and the long-range channel
     of a density-fitted one, is added from `exchange_derivatives`."""
-    f1 = full_response_hessian(pyscf_reference(mf)).make_h1(mf.mo_coeff,
-                                                            mf.mo_occ)
+    f1 = grid_free_hessian(mf).make_h1(mf.mo_coeff, mf.mo_occ)
     separate = separate_exchange_derivatives(mf)
     if separate is not None:
         f1 = [np.asarray(f) - 0.5 * k for f, k in zip(f1, separate[0])]
     if not is_kohn_sham(mf):
-        return f1
-    D = mf.make_rdm1()
-    args = (mf.mol, mf.grids, mf._numint, mf.xc, D)
-    shift = (potential_matrix_derivative(*args, moving=True)
-             - potential_matrix_derivative(*args, moving=False))
-    return [f + d for f, d in zip(f1, shift)]
+        return f1, None
+    v1 = potential_matrix_derivative(mf.mol, mf.grids, mf._numint, mf.xc,
+                                     mf.make_rdm1())
+    return [f + v for f, v in zip(f1, v1)], v1
 
 
-def orbital_rotations(mf, numerics):
-    """([U (3, norb, norb) per atom], [F^y_ao (3, nao, nao) per atom]):
-    dC/dR_A = C U, gauge and equation in the module docstring; numerics the
-    run's `Numerics`, whose multiplier tolerances set the solves."""
+def orbital_rotations(mf, f1, numerics):
+    """(U, R): the orbital rotations dC/dR_A = C U (natm, 3, norb, norb) and
+    the densities' responses R = C^T G(dD) C, shaped alike; gauge and
+    equation in the module docstring. f1: the skeleton Fock derivatives
+    [(3, nao, nao) per atom]; numerics: the run's `Numerics`, whose
+    multiplier tolerances set the solve."""
     required_numerics(numerics, 'orbital_rotations')
     mol = mf.mol
     C, eps = mf.mo_coeff, mf.mo_energy
     nocc = mol.nelectron // 2
     Co, Cv = C[:, :nocc], C[:, nocc:]
-    refuse_unsupported_mean_field(mf, 'orbital_rotations')
     response = mf.gen_response(hermi=1)
-    f1 = skeleton_fock_derivatives(mf)
     diag = eps[nocc:, None] - eps[None, :nocc]
 
     def coupling(u_vo):
         P = Cv @ u_vo
-        dD = 2.0 * (P @ Co.T + Co @ P.T)
-        return Cv.T @ response(dD) @ Co
+        half = P @ Co.T
+        dD = 2.0 * (half + half.transpose(0, 2, 1))
+        return Cv.T @ np.asarray(response(dD)).reshape(dD.shape) @ Co
 
-    rotations = []
-    for iatm in range(mol.natm):
-        s1 = np.einsum('up,xuv,vq->xpq', C, overlap_derivative(mol, iatm), C)
-        U = -0.5 * s1
-        for x in range(3):
-            # the right-hand side: everything in dF_ai but U_ai's own terms
-            u0 = U[x].copy()
-            u0[nocc:, :nocc] = 0.0
-            u0[:nocc, nocc:] = -s1[x, :nocc, nocc:]
-            rhs = -fock_tangent(mf, u0, f1[iatm][x], response)[nocc:, :nocc]
-            u_vo = cphf.solve(coupling, diag, rhs, numerics)
-            U[x, nocc:, :nocc] = u_vo
-            U[x, :nocc, nocc:] = -s1[x, :nocc, nocc:] - u_vo.T
-        rotations.append(U)
-    return rotations, f1
+    s1 = np.array([C.T @ overlap_derivative(mol, a) @ C
+                   for a in range(mol.natm)]).reshape(-1, len(eps), len(eps))
+    # the right-hand side: everything in dF_ai but U_ai's own terms
+    U = -0.5 * s1
+    U[:, nocc:, :nocc] = 0.0
+    U[:, :nocc, nocc:] = -s1[:, :nocc, nocc:]
+    rhs = -(C.T @ np.concatenate(f1) @ C + density_responses(mf, U, response)
+            + np.array([rotated_fock(eps, u) for u in U]))[:, nocc:, :nocc]
+    u_vo = cphf.solve_many(coupling, diag, rhs, numerics)
+    U[:, nocc:, :nocc] = u_vo
+    U[:, :nocc, nocc:] -= u_vo.transpose(0, 2, 1)
+    R = density_responses(mf, U, response)
+    shape = (mol.natm, 3) + U.shape[1:]
+    return U.reshape(shape), R.reshape(shape)
 
 
 class MOTangents:
@@ -250,7 +279,15 @@ class MOTangents:
 
     eri_mo: the (pq|rs) the correlated energy reads; fit: None for exact
     integrals (tangent `eri_derivative`), or the `FittedIntegrals` they were
-    fitted with (tangent `FittedIntegrals.eri_derivative`)."""
+    fitted with (tangent `FittedIntegrals.eri_derivative`).
+
+    rotations, fock, density_response: (natm, 3, norb, norb), U, dF and
+    C^T G(dD) C along every coordinate; each is linear in the direction, so
+    along any other one they are combinations. f1, v1:
+    `skeleton_fock_derivatives`. is_canonical: whether the
+    gauge is `canonical`'s, dF diagonal."""
+
+    is_canonical = False
 
     def __init__(self, mf, eri_mo, numerics, fit=None):
         self.fit = fit
@@ -259,16 +296,27 @@ class MOTangents:
         self.nocc = self.mol.nelectron // 2
         self.eri_mo = eri_mo
         self.h_mo = self.C.T @ mf.get_hcore() @ self.C
-        self.rotations, self.f1 = orbital_rotations(mf, numerics)
+        refuse_unsupported_mean_field(mf, 'MOTangents')
+        self.f1, self.v1 = skeleton_fock_derivatives(mf)
+        self.rotations, self.density_response = orbital_rotations(
+            mf, self.f1, numerics)
+        self.fock = self._fock()
         self.response = mf.gen_response(hermi=1)
         self._hgen = one_electron_gradient(mf).hcore_generator(self.mol)
+
+    def _fock(self):
+        """dF (module docstring) in this gauge."""
+        eps = self.mf.mo_energy
+        return self.density_response + np.array([
+            [self.C.T @ f @ self.C + rotated_fock(eps, U)
+             for f, U in zip(f1, Us)]
+            for f1, Us in zip(self.f1, self.rotations)])
 
     def along_fock(self, iatm):
         """[(U, None, None, dF_mo) for x, y, z]: the Fock tangent alone, no
         four-index work (the mean field's Hessian reads only this)."""
-        return [(U, None, None,
-                 fock_tangent(self.mf, U, self.f1[iatm][x], self.response))
-                for x, U in enumerate(self.rotations[iatm])]
+        return [(U, None, None, dF) for U, dF in zip(self.rotations[iatm],
+                                                     self.fock[iatm])]
 
     def along(self, iatm):
         """[(U, dh_mo, deri_mo, dF_mo) for x, y, z] of atom iatm."""
@@ -281,8 +329,7 @@ class MOTangents:
             U = self.rotations[iatm][x]
             dh = C.T @ dh_ao[x] @ C + U.T @ self.h_mo + self.h_mo @ U
             de = mo_transform(deri_ao[x], C) + rotate_four(self.eri_mo, U)
-            dF = fock_tangent(self.mf, U, self.f1[iatm][x], self.response)
-            out.append((U, dh, de, dF))
+            out.append((U, dh, de, self.fock[iatm][x]))
         return out
 
     def along_vector(self, v):
@@ -293,11 +340,9 @@ class MOTangents:
         if not np.any(v):
             raise ValueError('along_vector: a zero direction')
         C = self.C
-        nmo = C.shape[1]
-        U = np.zeros((nmo, nmo))
+        U = np.tensordot(v, self.rotations, axes=2)
         dh_ao = 0.0
         deri_ao = 0.0
-        f1 = 0.0
         for iatm in range(self.mol.natm):
             if not np.any(v[iatm]):
                 continue
@@ -307,14 +352,11 @@ class MOTangents:
             for x in range(3):
                 if v[iatm, x] == 0.0:
                     continue
-                U = U + v[iatm, x] * self.rotations[iatm][x]
                 dh_ao = dh_ao + v[iatm, x] * h[x]
                 deri_ao = deri_ao + v[iatm, x] * d[x]
-                f1 = f1 + v[iatm, x] * self.f1[iatm][x]
         dh = C.T @ dh_ao @ C + U.T @ self.h_mo + self.h_mo @ U
         de = mo_transform(deri_ao, C) + rotate_four(self.eri_mo, U)
-        dF = fock_tangent(self.mf, U, f1, self.response)
-        return U, dh, de, dF
+        return U, dh, de, np.tensordot(v, self.fock, axes=2)
 
     def canonical(self, what):
         """The same tangents in the canonical gauge: the occupied-occupied
@@ -347,14 +389,11 @@ class MOTangents:
                 f'without a rule invariant under that rotation')
         den = np.where(same, gap, 1.0)
         out = copy.copy(self)
-        out.rotations = []
-        for iatm, Us in enumerate(self.rotations):
-            new = Us.copy()
-            for x, U in enumerate(Us):
-                s1 = -(U + U.T)
-                dF = fock_tangent(self.mf, U, self.f1[iatm][x], self.response)
-                f = dF + 0.5 * (eps[:, None] + eps[None, :]) * s1
-                Uc = (eps[None, :] * s1 - f) / den
-                new[x] = np.where(same, Uc, U)
-            out.rotations.append(new)
+        U = self.rotations
+        s1 = -(U + U.transpose(0, 1, 3, 2))
+        f = self.fock + 0.5 * (eps[:, None] + eps[None, :]) * s1
+        out.rotations = np.where(same, (eps[None, :] * s1 - f) / den, U)
+        # the rotation inside a side leaves the density, so its response
+        out.fock = out._fock()
+        out.is_canonical = True
         return out

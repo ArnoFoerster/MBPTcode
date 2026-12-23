@@ -4,6 +4,9 @@ From start vectors near the wanted eigenvectors (as the UCC satellite irreps are
 nearest below the shift of the projected block, through restarts, and every vector stays in the projected space, at
 any BLAS thread count. harmonic_gap_probe flags a converged set that skips a root nearer the shift and flags nothing
 when the set is the nearest one.
+
+Fewer roots below the shift than asked for come back as fewer roots, never filled up from the top of the spectrum, each
+converged by its own residual whether or not the search for more finished; fewer independent start vectors than roots are completed by unit vectors.
 """
 import numpy as np
 import pytest
@@ -84,3 +87,109 @@ def test_gap_probe_sees_a_skipped_root_and_nothing_else():
     # the nearest set: nothing inside its window
     assert not probe(below[:k])['missed']
     assert probe(below[:k], UCCNumerics(harmonic_gap_probe_cycles=0))['products'] == 0
+
+
+def _short_solve(noise=0.05, **numerics):
+    """Three roots below the shift, five asked for, on a block larger than the Davidson space."""
+    A, mask, rng = _block_matrix(80, 3)
+    w, U, in_block = _eigh(A, mask)
+    inside = np.flatnonzero(in_block)
+    shift = 0.5 * (w[inside[2]] + w[inside[3]])
+    x0 = [U[:, j] + noise * mask * rng.standard_normal(len(w)) for j in inside[:3]]
+    x0 += [mask * rng.standard_normal(len(w)) for _ in range(2)]
+    ucc = UCCNumerics(satellite_max_subspace=12, **numerics)
+    return solve_harmonic(lambda x: A @ x, np.diag(A), x0, shift, 5, ucc, project=lambda x: x * mask), w[inside], shift
+
+
+def test_fewer_roots_below_the_shift_come_back_as_fewer():
+    (conv, e, X, res), w, shift = _short_solve()
+    assert len(conv) == len(e) == len(X) == len(res) == 3
+    assert conv.all() and np.all(e < shift)
+    assert np.allclose(np.sort(e), w[:3], atol=1e-9)
+
+
+def test_the_roots_of_a_short_set_converge_on_their_own_residuals():
+    # three iterations: enough for exact start vectors, not for the noisy ones nor for the top of the spectrum
+    (conv, e, _, _), w, _ = _short_solve(noise=0.0, satellite_max_cycle=3)
+    assert len(e) == 3 and conv.all()
+    assert np.allclose(np.sort(e), w[:3], atol=1e-9)
+    (conv, e, X, _), _, shift = _short_solve(satellite_max_cycle=2)
+    assert len(conv) == len(e) == len(X) <= 3
+    assert not conv.any() and np.all(e < shift)
+
+
+def test_every_root_below_the_shift_of_a_space_with_an_oblique_projection():
+    """The projection onto the solved space is not orthogonal and the operator is symmetric in that space only, as for
+    the doublets of a spin-orbital matrix. With every root below the shift asked for, the subspace grows to the whole
+    solved space and stays inside it."""
+    n, dim, k = 60, 44, 15
+    rng = np.random.default_rng(1)
+    Q = np.linalg.qr(rng.standard_normal((n, dim)))[0]
+    C = np.linalg.qr(np.column_stack([Q, rng.standard_normal((n, n - dim))]))[0][:, dim:]
+    P = Q @ (Q.T + rng.standard_normal((dim, n - dim)) @ C.T)
+    np.testing.assert_allclose(P @ P, P, atol=1e-12)
+    w = np.concatenate([np.linspace(-3.0, -0.3, k), np.linspace(0.3, 4.0, dim - k)])
+    U = np.linalg.qr(rng.standard_normal((dim, dim)))[0]
+    A = Q @ (U * w) @ U.T @ Q.T @ P
+    seen = []
+
+    def matvec(x):
+        seen.append(x.copy())
+        return A @ x
+
+    starts = list((Q @ (U[:, :k] + 1e-2 * rng.standard_normal((dim, k)))).T)
+    # directions almost in the space: at unit length the rounding in what is left of them is 1e-11 to 1e-9
+    starts += [starts[j] + eps * Q @ U[:, k + j] for j, eps in enumerate((1e-5, 1e-6, 1e-7, 1e-7))]
+    conv, e, X, _ = solve_harmonic(matvec, np.diag(A), starts, 0.0, k, UCCNumerics(), project=lambda x: P @ x)
+    seen, X = np.array(seen).T, np.array(X).T
+    assert seen.shape[1] <= dim
+    assert np.abs(seen - Q @ (Q.T @ seen)).max() < 1e-12
+    assert np.abs(seen.T @ seen - np.eye(seen.shape[1])).max() < 1e-12
+    assert conv.all() and len(e) == k
+    # a residual of 1e-5 over gaps of 0.19: 1e-9 in an eigenvalue, 1e-4 in a vector
+    np.testing.assert_allclose(np.sort(e), w[:k], atol=1e-8)
+    assert np.abs(X.T @ X - np.eye(k)).max() < 1e-3
+
+
+@pytest.mark.parametrize('d, wanted, found', [([-1.0, 5.0, 10.0], 2, [-1.0]), ([-1.0, -2.0, 10.0], 5, [-2.0, -1.0]),
+                                              ([5.0, 10.0], 1, [])])
+def test_a_space_smaller_than_the_request(d, wanted, found):
+    d = np.array(d)
+    conv, e, X, _ = solve_harmonic(lambda x: d * x, d, list(np.eye(len(d))), 0.0, wanted, UCCNumerics())
+    assert conv.all() and len(X) == len(e)
+    np.testing.assert_allclose(np.sort(e), found, atol=1e-12)
+
+
+@pytest.mark.parametrize('starts', [[29, 28], [29, 29, 28, 28], []])
+def test_fewer_independent_starts_than_roots(starts):
+    n, k = 60, 4
+    off = np.random.default_rng(0).standard_normal((n, n))
+    A = np.diag(np.arange(n) - 29.5) + 0.05 * (off + off.T)
+    w = np.linalg.eigvalsh(A)
+    conv, e, X, _ = solve_harmonic(lambda x: A @ x, np.diag(A), [np.eye(n)[j] for j in starts], 0.0, k, UCCNumerics())
+    assert conv.all() and len(e) == k
+    np.testing.assert_allclose(np.sort(e), w[w < 0.0][-k:], atol=1e-9)
+    for theta, x in zip(e, X):
+        assert np.linalg.norm(A @ x - theta * x) < 1e-4
+
+
+def test_gap_probe_of_a_whole_set_sees_a_root_below_it():
+    A, mask, _ = _block_matrix(80, 3)
+    w, U, in_block = _eigh(A, mask)
+    inside = np.flatnonzero(in_block)
+    shift = 0.5 * (w[inside[2]] + w[inside[3]])
+
+    def probe(idx, whole):
+        idx = np.asarray(idx, dtype=int)
+        X = [U[:, j] * mask for j in idx]
+        res = np.array([np.linalg.norm(A @ x - w[j] * x) for j, x in zip(idx, X)])
+        return harmonic_gap_probe(lambda x: A @ x, np.diag(A), shift, w[idx], X, res, UCCNumerics(),
+                                  project=lambda x: x * mask, whole=whole)
+
+    # the lowest root is left out: outside the window of a set of the nearest, inside that of a set of all
+    assert not probe(inside[1:3], False)['missed']
+    found = probe(inside[1:3], True)
+    assert found['missed'] and abs(found['value'] - w[inside[0]]) <= found['residual'] + 1e-9
+    assert not probe(inside[:3], True)['missed']
+    # an empty set that claims to be all of them
+    assert probe([], True)['missed'] and not probe([], False)['missed']

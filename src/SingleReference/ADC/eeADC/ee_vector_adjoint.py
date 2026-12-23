@@ -68,7 +68,12 @@ unit singles:
              .PairPieces)
 
 The occupied Fock block of a tile's first slot meets Y_n of every other row,
-rebuilt from the factors tile by tile. A collective over the operators'
+rebuilt from the factors tile by tile. The tiles are passed once per weight,
+its two sides together: the (no nv, naux) arrays that do not shrink with the
+tile (the rows' own R_u L, the two running sums of each side, a tile's two
+terms of each side and the chain's copy in flight: seven per side) are held
+for two sides at a time, not for every weight's; the per-weight results kept
+(GL, Xvv, Goo of each side) grow with the weights. A collective over the operators'
 ranks, every rank returning the same bits (ee_ri_tiles.Pass,
 ordered_chain_sum). ADC(2) only, no spin-component scaling.
 """
@@ -226,9 +231,22 @@ def vector_adjoint(roots, pair, weights, *, numerics):
 
     unit = {n: job.roots[n].y.reshape(no, nv) / np.linalg.norm(job.roots[n].y) for n in pair}
     dressed = {n: job.roots[n].op.dressed(job.roots[n].y) for n in pair}
-    keys = list(sides)
     tiles = tile_ranges(no, 8.0 * nv * no * nv * EE_VECTOR_ADJOINT_TILE_ARRAYS, tile_gb,
                         job.ranks)
+    out = {}
+    for e in range(len(weights)):
+        # one weight's two sides per pass over the tiles (module docstring)
+        group = {k: sides[k] for k in ((l, e), (r, e))}
+        out.update(_weight_pass(job, group, singles, outer, against, values, unit, dressed,
+                                tiles))
+    return out
+
+
+def _weight_pass(job, sides, singles, outer, against, values, unit, dressed, tiles):
+    """{key: VectorAdjoint} of the sides of one weight: the pass over the
+    occupied tiles and the folds after it."""
+    op, f, no, nv = job.op, job.f, job.no, job.nv
+    keys = list(sides)
     small = Pass(op, {(k, name): shape for k in keys for name, shape in
                       (('oo', (no, no)), ('vv', (nv, nv)), ('d', (no, nv)), ('ovl', (1,)))})
     Gu = {k: np.zeros((no * nv, f.naux)) for k in keys}

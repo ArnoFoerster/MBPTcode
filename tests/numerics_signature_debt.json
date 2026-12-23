@@ -705,7 +705,7 @@
  "src/SingleReference/GW/space_time.py::_static_screening": [
   "tile_memory_gb"
  ],
- "src/SingleReference/GW/space_time.py::_space_time_grids": [
+ "src/SingleReference/GW/space_time.py::space_time_grids": [
   "w0"
  ],
  "src/SingleReference/GW/sum_over_poles.py::merge_poles": [

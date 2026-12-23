@@ -49,9 +49,12 @@ from src.Base.factorization.separable_ri import (ao_values, molecular_points_cov
 from src.Base.orbital_spaces import gauge_rotation
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root
 from src.Base.numerics.constants import (SUBSPACE_FILE_GEOMETRY_TOL_BOHR,
+                                         ST_SUBSPACE_SKETCH_GRAM_TOL,
                                          ST_SUBSPACE_SKETCH_NODES,
                                          ST_SUBSPACE_SKETCH_OVERSAMPLE,
-                                         ST_SUBSPACE_SKETCH_SEED)
+                                         ST_SUBSPACE_SKETCH_RANK_TOL,
+                                         ST_SUBSPACE_SKETCH_SEED,
+                                         ST_SUBSPACE_SKETCH_TIE_SPREAD)
 from src.Base.utils.grids.grids import minimax_time_grid
 from src.Base.utils.linear_algebra.diagonalization import lapack_safe_eigh
 
@@ -88,19 +91,51 @@ def sketch_pivots(xo, xv, eo, ev, count):
     (w_k tau_k)^1/2 and drawn on random orbital vectors; its Gram is about
     sum_ia u_P(ia) u_Q(ia) sum_k w_k tau_k e^{-2 Delta_ia tau_k}, roughly
     1/(4 Delta_ia^2) per pair. At least `count` columns, about
-    ST_SUBSPACE_SKETCH_OVERSAMPLE count."""
+    ST_SUBSPACE_SKETCH_OVERSAMPLE count. Fewer than `count` where the sketch
+    has fewer independent columns: the pivots stop where the QR's diagonal
+    falls below ST_SUBSPACE_SKETCH_RANK_TOL of its first entry (beyond, every
+    point lies in the span of those before it, and which one the QR names is
+    decided by rounding).
+
+    The random orbital vectors are drawn on the grid and carried into each
+    orbital space (`orbital_draw`), so the points depend on the occupied and
+    virtual spaces and their energies only: an orbital's sign, or a rotation
+    among orbitals of one energy, picks the same points. (Vectors drawn on
+    the orbital index would follow the phases the mean field happened to
+    return, which differ between machines and thread counts.)
+
+    Each grid point's row is weighted by 1 + ST_SUBSPACE_SKETCH_TIE_SPREAD u,
+    u uniform on [0, 1) from the same generator: points a symmetry maps onto
+    each other have rows of equal norm, and the QR would name one of them by
+    rounding, so by the BLAS and its threads; the weights decide."""
     rng = np.random.default_rng(ST_SUBSPACE_SKETCH_SEED)
+    tie = 1.0 + ST_SUBSPACE_SKETCH_TIE_SPREAD * rng.random(xo.shape[0])
     tau, w = minimax_time_grid(ST_SUBSPACE_SKETCH_NODES, ev[0] - eo[-1], ev[-1] - eo[0])
     per = max(1, int(np.ceil(ST_SUBSPACE_SKETCH_OVERSAMPLE * count / len(tau))))
+    carry_o, carry_v = orbital_draw(xo), orbital_draw(xv)
     cols = []
     for tk, wk in zip(tau, w * tau):
-        go = rng.standard_normal((xo.shape[1], per))
-        gv = rng.standard_normal((xv.shape[1], per))
+        go = carry_o @ rng.standard_normal((xo.shape[0], per))
+        gv = carry_v @ rng.standard_normal((xv.shape[0], per))
         cols.append(np.sqrt(wk / per) * ((xo * np.exp(eo * tk)) @ go)
                     * ((xv * np.exp(-ev * tk)) @ gv))
-    sketch = np.concatenate(cols, axis=1)
-    _, piv = qr(sketch.T, mode='r', pivoting=True, overwrite_a=True)
-    return np.sort(piv[:count])
+    sketch = tie[:, None] * np.concatenate(cols, axis=1)
+    R, piv = qr(sketch.T, mode='r', pivoting=True, overwrite_a=True)
+    d = np.abs(np.diag(R))
+    rank = int(np.count_nonzero(d > ST_SUBSPACE_SKETCH_RANK_TOL * d[0]))
+    return np.sort(piv[:min(count, rank)])
+
+
+def orbital_draw(x):
+    """(n, M): the map G^-1/2 x^T, G = x^T x, that carries a standard normal
+    vector r on the M grid points to g = G^-1/2 x^T r, standard normal on the
+    n orbitals (covariance G^-1/2 G G^-1/2 = 1). Under x -> x U (U orthogonal)
+    g -> U^T g, so x g is the same vector on the grid. Eigenvalues of G below
+    ST_SUBSPACE_SKETCH_GRAM_TOL of the largest (orbitals the grid does not
+    resolve) are left out of the inverse."""
+    s, Q = lapack_safe_eigh(x.T @ x)
+    good = s > ST_SUBSPACE_SKETCH_GRAM_TOL * s.max()
+    return (Q[:, good] / np.sqrt(s[good])) @ (Q[:, good].T @ x.T)
 
 
 def space_time_orbitals(xo, xv, eo, ev, taus):
@@ -155,9 +190,10 @@ def draw_vectors(mol, mo_coeff, mo_energy, nocc, isdf):
     if count < len(coords):
         sel = sketch_pivots(xo, xv, eo, ev, count)
         xo, xv = xo[sel], xv[sel]
+    points = xo.shape[0]
     xo, xv = space_time_orbitals(xo, xv, eo, ev, taus)
     keep, basis = independent_vectors(xo, xv, settings)
-    record = {'grid_points': len(coords), 'points': min(count, len(coords)),
+    record = {'grid_points': len(coords), 'points': points,
               'vectors': xo.shape[0], 'kept': len(keep), 'dim': basis.shape[1]}
     return SubspaceVectors(np.ascontiguousarray(xo[keep]), np.ascontiguousarray(xv[keep]),
                            np.ascontiguousarray(basis), record)
@@ -167,13 +203,13 @@ def draw_vectors(mol, mo_coeff, mo_energy, nocc, isdf):
 _RECORD_KEYS = ('grid_points', 'points', 'vectors', 'kept', 'dim')
 
 
-def _geometry(mol):
+def file_geometry(mol):
     """What a points file must share with the reading run: the basis (as
     pyscf states it), the atomic numbers and coordinates (Bohr)."""
     return str(mol.basis), np.asarray(mol.atom_charges()), np.asarray(mol.atom_coords())
 
 
-def _vector_settings(isdf):
+def vector_settings(isdf):
     """The grid and subspace settings the vectors depend on, as text: the
     precision of the build and the node count of the density are not."""
     fields = type(isdf.subspace).__dataclass_fields__
@@ -185,12 +221,12 @@ def _vector_settings(isdf):
 def write_points(path, vectors, mol, mo_coeff, isdf):
     """Write `vectors` (kept rows, basis, record) with the orbitals they are in,
     the geometry and the grid settings to `path` (.npz)."""
-    basis, charges, coords = _geometry(mol)
+    basis, charges, coords = file_geometry(mol)
     tmp = path + '.tmp.npz'
     np.savez(tmp, xo=vectors.xo, xv=vectors.xv, basis_vectors=vectors.basis,
              record=np.array([vectors.record[k] for k in _RECORD_KEYS]),
              mo_coeff=np.asarray(mo_coeff), basis=basis, charges=charges,
-             coords=coords, isdf=_vector_settings(isdf))
+             coords=coords, isdf=vector_settings(isdf))
     os.replace(tmp, path)
 
 
@@ -202,7 +238,7 @@ def read_points(path, mol, mo_coeff, mo_energy, nocc, isdf):
     or a U that mixes orbitals of different energy (`gauge_rotation`)."""
     with np.load(path) as f:
         data = {k: f[k] for k in f.files}
-    basis, charges, coords = _geometry(mol)
+    basis, charges, coords = file_geometry(mol)
     where = f'the points file {path}'
     if str(data['basis']) != basis or not np.array_equal(data['charges'], charges):
         raise ValueError(f'{where} was written for basis {str(data["basis"])!r} and atoms '
@@ -210,9 +246,9 @@ def read_points(path, mol, mo_coeff, mo_energy, nocc, isdf):
                          f'{charges.tolist()}')
     if data['coords'].shape != coords.shape or np.abs(data['coords'] - coords).max() > SUBSPACE_FILE_GEOMETRY_TOL_BOHR:
         raise ValueError(f'{where} was written at another geometry')
-    if str(data['isdf']) != _vector_settings(isdf):
+    if str(data['isdf']) != vector_settings(isdf):
         raise ValueError(f'{where} was written with other grid settings '
-                         f'({str(data["isdf"])}); this run has {_vector_settings(isdf)}')
+                         f'({str(data["isdf"])}); this run has {vector_settings(isdf)}')
     o, v = data['xo'].shape[1], data['xv'].shape[1]
     if (o, v) != (nocc, mo_coeff.shape[1] - nocc):
         raise ValueError(f'{where} holds vectors of {o} occupied and {v} virtual '

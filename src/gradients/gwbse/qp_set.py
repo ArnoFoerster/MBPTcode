@@ -2906,6 +2906,28 @@ class QuasiparticleSet:
              RuntimeWarning, stacklevel=3)
         return True
 
+    def zero_frequency_solve(self, mf, x_mo, d, d_bare, eps):
+        """(eps^QP, quasiparticle Hamiltonian, tape) from the self-energy
+        at zero imaginary frequency (residue_route in ZERO_FREQUENCY_ROUTES,
+        `qp_zero_frequency`), on the grids frozen with the conventions.
+
+        A continuum that dresses the interaction is refused: its Eq. (18)
+        term is not built as a whole matrix here."""
+        from src.gradients.gwbse.qp_zero_frequency import (
+            zero_frequency_hamiltonian)
+        if d_bare is not None:
+            raise NotImplementedError(
+                f'residues={self.chain.residue_route!r} in a continuum that '
+                "dresses the interaction: the reaction field's static term "
+                'is not part of the Hamiltonian at zero imaginary frequency; '
+                "take the gas phase, point charges, or residues='sop'")
+        static = (qp_xc_correction_matrix(mf, range(len(eps)))
+                  if self.chain.is_ks else np.zeros((len(eps),) * 2))
+        return zero_frequency_hamiltonian(
+            x_mo, d, eps, self.chain.nocc, static, self.chain.residue_route,
+            self.chain.conventions.zero_frequency,
+            rule=self.chain.qp_ks_block, numerics=self.chain.settings)
+
     def continued_set_solve(self, mol, mf, x_mo, d_sigma, eps, xc_correction,
                             env):
         """((eps^QP values, None), route_out) of the set by the analytic

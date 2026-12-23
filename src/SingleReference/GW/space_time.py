@@ -668,7 +668,7 @@ def _root_quasiparticles(out, comm, extras=None):
 
 
 
-def _space_time_grids(spectra, noccs, anchors, sizes, w0, timings):
+def space_time_grids(spectra, noccs, anchors, sizes, w0, timings):
     """The time and frequency axes of one space-time solve, on the spin
     channels `spectra`/`noccs` (one channel: restricted, two: unrestricted):
     {'ntau', 'grid', 'freq_points', 'freq_weights', 'pade_freq',
@@ -883,7 +883,7 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
             numerics)
     eps = get_orbital_energies(mf, representation='spatial')
     mu = particle_hole_window(eps, nocc)[2]
-    axes = _space_time_grids(
+    axes = space_time_grids(
         [eps], [nocc], [eps if eps_anchor is None
                         else np.asarray(eps_anchor, float)],
         dict(ntau=ntau, nfreq=nfreq, pade_freq=pade_freq, tau_target=tau_target), w0,
@@ -1041,7 +1041,7 @@ def self_energy_matrix_space_time(mf, mol, nocc, query_freqs, numerics,
 
     The space-time QP route's Sigma (`solve_qp_energy_space_time`, serial,
     restricted, gas phase) with both indices kept: the same time and
-    frequency axes (`_space_time_grids` on `numerics.quadrature`), the same
+    frequency axes (`space_time_grids` on `numerics.quadrature`), the same
     factors (`separable_factors`, whose grid is `numerics.isdf`'s alone), chi0
     and the Dyson inversion in the bare gauge, then
     `self_energy_matrix_imaginary_time` with `query_freqs` as its output axis
@@ -1054,7 +1054,7 @@ def self_energy_matrix_space_time(mf, mol, nocc, query_freqs, numerics,
                else numerics.layout.tile_gb)
     eps = get_orbital_energies(mf, representation='spatial')
     mu = particle_hole_window(eps, nocc)[2]
-    axes = _space_time_grids(
+    axes = space_time_grids(
         [eps], [nocc], [eps],
         dict(ntau=q.ntau_st, nfreq=q.nfreq_st, pade_freq=pade_nodes(q),
              tau_target=q.tau_target), q.w0_gl, None)
@@ -1127,7 +1127,7 @@ def _space_time_unrestricted(mf, mol, nocc, p_state, spin, ntau, nfreq, pade_fre
     else:
         channel_anchor(eps_anchor, eps.size, spin)          # refused if malformed
         anchors = np.asarray(eps_anchor, float)
-    axes = _space_time_grids(
+    axes = space_time_grids(
         spectra, noccs, anchors,
         dict(ntau=ntau, nfreq=nfreq, pade_freq=pade_freq, tau_target=tau_target), w0,
         timings)

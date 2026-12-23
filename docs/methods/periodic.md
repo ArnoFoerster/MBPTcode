@@ -13,6 +13,10 @@ Two factorizations:
 - **ISDF / THC** (`pbc_isdf`, `pbc_isdf_rpa`, `pbc_isdf_gw`, after Yeh and
   Morales, JCTC 2024, 20, 3184) — separable in the k-index, O(N_k). The
   production route: `rpa_ecorr_thc` and `qp_energy_thc` are its entry points.
+  At a temperature, `rpa_ecorr_thc(route='time')` returns the correlation part
+  of the grand potential as a Matsubara sum, for gaps and smeared metals alike;
+  `route='frequency'` is the T = 0 integral and is incomplete on a smeared metal
+  (it lacks the static Fermi-surface term).
 
 **Integrals** (`pbc_integrals`)
 - `PBCDFIntegrals.from_scf` reads the k-point GDF 3-center integrals the same

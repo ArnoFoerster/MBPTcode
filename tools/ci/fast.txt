@@ -35,6 +35,7 @@ pytest test_steom_window.py
 pytest test_steom_singles.py
 pytest test_bse_steom_unrestricted.py
 pytest test_steom_gradient.py
+pytest test_steom_root_following.py
 pytest test_subspace_rpa_adjoint.py
 script test_base.py
 pytest test_blas_single_threaded.py
@@ -210,6 +211,7 @@ script test_pbc_casida.py
 script test_pbc_df_integrals.py
 pytest test_pbc_isdf_kindex.py
 pytest test_pbc_kpath.py
+pytest test_kpoint_localization.py
 script test_pbc_rpa_damping.py
 script test_pbc_sigma_folding.py
 pytest test_pbc_smallq.py
@@ -298,6 +300,7 @@ pytest test_run_tadf_resume.py
 pytest test_runtime_radii.py
 pytest test_scgw_hf_dft.py
 pytest test_scgw_peak_analysis.py
+pytest test_scgw_vertex_cycle.py
 pytest test_scissor_tier.py
 script test_screened_adc2x.py
 pytest test_screening_frequency_grid.py
@@ -772,3 +775,4 @@ pytest test_isdf_factor_tangents.py
 pytest test_refreeze_keeps_reference_cut.py
 pytest test_r0_spin_orbit_withheld.py
 pytest test_single_qp_level_coupled.py
+pytest test_subspace_sketch_invariance.py

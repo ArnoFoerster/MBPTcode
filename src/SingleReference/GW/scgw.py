@@ -23,6 +23,7 @@ the .h5); the pieces it calls live in
     scgw_sigma.py      G -> Sigma (ISDF and RI)
     dyson.py           Dyson equation, density matrix, IR grid parameters
     scgw_dyson.py      F, mu search, GM energy
+    scgw_vertex.py     the vertex correction held in the cycle and its outer loop
     scgw_real_axis.py  G(omega) from the Pade fit of Sigma, A(omega)
     spectral_peaks.py  quasiparticle peaks of A(omega)
 """
@@ -34,6 +35,7 @@ from src.Solvers.diis import DIIS
 from src.Base.numerics.constants import SURFACE_GRID_ACCURACY
 from src.Base.pyscf.pyscf_interface import get_orbital_energies
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid)
+from src.Base.utils.parallel.mpi_grid import is_root
 from src.SingleReference.GW.space_time import separable_factors
 from src.Base.utils.grids.analytic_continuation import (pade_fit_elementwise,
                                                         pade_eval_elementwise)
@@ -47,6 +49,7 @@ from src.SingleReference.GW.scgw_sigma import build_B_ri, calc_new_sigma
 from src.SingleReference.GW.scgw_real_axis import (finish_qp_from_pade, pack_pade, unpack_pade,
                                                    trace_Greal_from_pade, diag_Greal_from_pade)
 from src.SingleReference.GW.spectral_peaks import analyze_peaks, analyze_orbital_peaks
+from src.SingleReference.GW.scgw_vertex import solve_vertex_scgw
 
 # --- Convergence parameters ---
 # Outer scGW cycle
@@ -97,7 +100,8 @@ def unpack_G(x, G_shape):
     return x.view(np.complex128).reshape(G_shape)
 
 def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kind='IR', save_file=None,
-                          save_sigma=False, save_W0=False, **kwargs):
+                          save_sigma=False, save_W0=False, held_sigma=None, start=None, grids=None,
+                          **kwargs):
     """Self-consistent GW on IR grids, up to (not including) the real axis.
 
     Starts from the mean-field G0 and iterates Sigma and F to
@@ -127,7 +131,13 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
         Ignored without save_file.
     method: 'ISDF' (separable factors) or 'RI' (plain RI three-index
         tensor, needs `auxbasis`); see `calc_new_sigma`.
-    kwargs: `factors` (precomputed output of `separable_factors`) or
+    held_sigma: a constant added to every Sigma[G] of the cycle, (nfreq, nmo,
+        nmo) complex on the fermion points of `grids`: the vertex correction of
+        `scgw_vertex.solve_vertex_scgw`.
+    start: (sigma, F, mu) the cycle starts from in place of Sigma[G0].
+    grids: (grid_f, grid_b), IR grids already built; None builds them.
+    kwargs: `B`, the RI tensor of `build_B_ri` where the caller holds it;
+        `factors` (precomputed output of `separable_factors`) or
         `auxbasis` and `grid_accuracy` (ISDF grid level, default
         SURFACE_GRID_ACCURACY; used to build them); `auxbasis` is also the
         RI auxiliary basis; `beta` and `omega_max` override
@@ -157,11 +167,11 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     # --- IR grids: fermion for G/Sigma, boson for chi/W (`ir_grid_rule`) ---
     beta, omega_max, n_matsubara_factor = ir_grid_rule(
         eps, nocc, beta=kwargs.get('beta'), omega_max=kwargs.get('omega_max'))
-    grid_f = TimeFrequencyGrid.ir(beta, omega_max, statistics='fermion',
-                                    n_matsubara_factor=n_matsubara_factor)
-    
-    grid_b = TimeFrequencyGrid.ir(beta, omega_max, statistics='boson',
-                                    n_matsubara_factor=n_matsubara_factor)
+    if grids is None:
+        grids = [TimeFrequencyGrid.ir(beta, omega_max, statistics=statistics,
+                                      n_matsubara_factor=n_matsubara_factor)
+                 for statistics in ('fermion', 'boson')]
+    grid_f, grid_b = grids
 
     print(f'IR grids: Lambda={beta * omega_max:.4g}, '
             f'fermion size={grid_f.meta["basis"].size}, '
@@ -187,7 +197,8 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     elif method == 'RI':
         if kwargs.get('auxbasis') is None:
             raise ValueError("If method == 'RI' auxbasis must be specified")
-        B = build_B_ri(mol, mf.mo_coeff, kwargs.get('auxbasis'))
+        B = (kwargs['B'] if kwargs.get('B') is not None
+             else build_B_ri(mol, mf.mo_coeff, kwargs.get('auxbasis')))
 
         X_mo = None
         D = X_ao = None
@@ -217,6 +228,9 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     if skip_scf:
         return G, F, G0, mu, h_mo, grid_f, grid_b, X_mo, D
     del G0
+
+    if start is not None:
+        sigma_new, F, mu = start
 
     # --- Self-consistency cycle ---
     # mix='sigma_F': the iterate is the Dyson input x_in = (Sigma_in, F_in).
@@ -273,9 +287,12 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
 
     def sigma_and_W0(G):
         if want_W0:
-            return calc_new_sigma(G, grid_f, grid_b, X_mo=X_mo, D=D, B=B,
-                                  method=method, return_W0=True)
-        return calc_new_sigma(G, grid_f, grid_b, X_mo=X_mo, D=D, B=B, method=method), None
+            sigma, W0 = calc_new_sigma(G, grid_f, grid_b, X_mo=X_mo, D=D, B=B,
+                                       method=method, return_W0=True)
+        else:
+            sigma, W0 = calc_new_sigma(G, grid_f, grid_b, X_mo=X_mo, D=D, B=B,
+                                       method=method), None
+        return (sigma if held_sigma is None else sigma + held_sigma), W0
 
     residual = np.inf
     for it in range(MAX_SCF_ITER):
@@ -415,7 +432,8 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     return sigma_new, F, mu, grid_f.omega_points, E_gm
 
 def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind='IR', skip_scf=False, save_file=None,
-                         save_pade=False, **kwargs):
+                         save_pade=False, vertex=None, numerics=None, checkpoint=None, out=None,
+                         **kwargs):
     """Self-consistent GW quasiparticle energies on IR grids.
 
     Runs the scGW cycle (`_solve_qp_energy_scgw`), then continues the
@@ -434,6 +452,13 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
         'scgw/pade' (see `pack_pade`), enough to redo A(omega), e.g. at a
         smaller eta, without Sigma. Smaller than sigma_mo, but fixes the
         fit (max_order, node choice). Ignored without save_file.
+    vertex: a `ScGWVertex`: self-consistent GW with that vertex correction,
+        static or dynamical (`scgw_vertex.solve_vertex_scgw`), closed shell.
+        None is plain scGW. sigma, E_gm and the peaks are then those of the
+        vertex-corrected Sigma; W0_aux in the h5 stays the RPA one.
+    numerics, checkpoint, out: with a vertex only: the `Numerics` whose
+        scgw_vertex section holds the solver, tolerances and truncations; the
+        file the run resumes from; a dict that receives its history.
     kwargs: `eta` the real-axis broadening; `A_window` and `A_range` the
         margin around and the range of the real frequency axis;
         `min_qp_weight`, `return_peak_info`, `analysis` ('sum' or
@@ -449,12 +474,23 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
     With skip_scf=True (and no ref_file), returns
     (G, F, G0, mu, h_mo, grid_f, grid_b, X_mo, D) instead.
     """
-    if ref_file is None:
-        out = _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=skip_scf, method=method,
-                                    grid_kind=grid_kind, save_file=save_file, **kwargs)
+    if vertex is None and not (numerics is None and checkpoint is None and out is None):
+        raise ValueError('numerics, checkpoint and out belong to the vertex cycle: pass vertex')
+    if vertex is not None:
+        if ref_file is not None or skip_scf:
+            raise ValueError('vertex takes neither ref_file nor skip_scf')
+        sigma, F, mu, omega_points, E_gm = solve_vertex_scgw(
+            _solve_qp_energy_scgw, mf, mol, nocc, vertex, numerics=numerics,
+            checkpoint=checkpoint, out=out, method=method, save_file=save_file,
+            grid_kind=grid_kind, **kwargs)
+        if not is_root():
+            save_file = None        # one rank writes the real-axis files
+    elif ref_file is None:
+        result = _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=skip_scf, method=method,
+                                       grid_kind=grid_kind, save_file=save_file, **kwargs)
         if skip_scf:
-            return out
-        sigma, F, mu, omega_points, E_gm = out
+            return result
+        sigma, F, mu, omega_points, E_gm = result
 
     else:
         if not ref_file.endswith('.h5'):

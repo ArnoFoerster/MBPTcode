@@ -162,8 +162,9 @@ src/SingleReference/
                                qsGW loops, the window problem (f_ov and the
                                static update), the grid-subspace route's
                                self-energy in row form and its linearized
-                               density (space_time_vertex.py), contour
-                               deformation and
+                               density (space_time_vertex.py), self-consistent
+                               GW (scgw*.py) and its static and dynamical
+                               vertex (scgw_vertex*.py), contour deformation and
                                sum-over-poles, the reaction field's shift,
                                the dense quasi-boson route
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA
@@ -198,7 +199,9 @@ src/fragments/                 fragment-localized orbitals and the fragment
                                transfer.py (site-site couplings, triplet
                                transfer) and tta_coupling.py (the
                                charge-transfer-mediated triplet-pair
-                               coupling of triplet-triplet annihilation)
+                               coupling of triplet-triplet annihilation);
+                               kpoint_localization.py splits the orbitals of a
+                               molecule on a surface at every k-point
 src/gradients/                 the method-neutral core: surface.py (the
                                PotentialEnergySurface base class and the
                                ingredients a property may ask of a surface),

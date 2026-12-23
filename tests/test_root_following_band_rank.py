@@ -30,6 +30,7 @@ from pyscf import gto, scf, symm
 from src.Base.geometry.point_group import (held_point_group, holding,
                                            transition_characters)
 from src.Base.numerical_flags import collecting
+from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.state_following import (CasidaSolution,
                                                  IrrepChanged, StateFollower)
 from tests.molecules import WATER_AT_ORIGIN
@@ -190,6 +191,26 @@ def test_a_held_root_keeps_its_irrep(mean_field):
         # the evaluation that refused is in the log
         assert len(chain.follow_log) == 2 == len(chain.follow_coords)
         assert chain.follow_log[-1]['irrep_purity'] < 0.9
+
+
+@pytest.mark.parametrize('track', ['overlap', 'anchor'])
+def test_a_spin_view_labels_its_own_irrep(mean_field, monkeypatch, track):
+    """The other spin's view of a surface whose held walk set an irrep and a
+    band starts with neither: its first evaluation sets its own."""
+    mol, mf = mean_field
+    b1, a1, b2 = (pair(mol, mf, irrep, 'A1')[0] for irrep in ('B1', 'A1', 'B2'))
+    # the planted chain froze no conventions, which a view asks for
+    monkeypatch.setattr(ExcitedStateChain, 'conventions_frozen', True)
+    singlet = follower(mol, track)
+    singlet.spin = 'singlet'
+    with holding(held_point_group(mol)):
+        step(singlet, mol, mf, np.hstack([b1, a1, b2]))
+        triplet = singlet.spin_view('triplet')
+        assert triplet.anchor_follow is None
+        step(triplet, mol, mf, np.hstack([a1, b1, b2]))
+        step(singlet, mol, mf, np.hstack([b1, a1, b2]))
+    assert triplet.follow_log[-1]['irrep'] == 'A1'
+    assert [e['irrep'] for e in singlet.follow_log] == ['B1', 'B1']
 
 
 def test_outside_a_held_walk_no_irrep_is_logged(mean_field, basis):

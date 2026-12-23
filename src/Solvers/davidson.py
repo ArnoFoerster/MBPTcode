@@ -44,7 +44,7 @@ from src.Base.numerics.constants import (DAVIDSON_COMPLETION_SEED,
                                          DAVIDSON_MAX_CYCLE,
                                          DAVIDSON_NULL_DIRECTION,
                                          DAVIDSON_TOL_RESIDUAL,
-                                         HARMONIC_DAVIDSON_DROP)
+                                         HARMONIC_DAVIDSON_DROP, HARMONIC_DAVIDSON_KEPT)
 
 
 # a progress line of solve_harmonic every this many iterations
@@ -479,8 +479,13 @@ def solve_harmonic(matvec, diag, x0, shift, n_wanted, ucc, project=None, log=Non
     converged at residual norm satellite_residual_tol and eigenvalue change satellite_eig_tol within
     satellite_max_cycle iterations; the space holds max(satellite_max_subspace, harmonic_space_per_root * n_wanted)
     vectors and a restart keeps harmonic_keep_per_root harmonic Ritz vectors per root). project maps a vector into
-    the solved space (an irrep, a spin sector); log gets the largest residual norm now and then.
-    Returns (converged, eigenvalues, vectors, residual norms)."""
+    the solved space (an irrep, a spin sector); log gets the largest residual norm now and then. Where x0 holds fewer
+    than n_wanted independent vectors, unit vectors complete it, the diagonal elements nearest below shift first.
+    Returns (converged, eigenvalues, vectors, residual norms) of at most n_wanted roots, every eigenvalue below shift:
+    fewer than n_wanted where fewer were found there. The harmonic Ritz vectors that fill the missing places come from
+    the top of the spectrum and are never returned; the search for more roots goes on until they converge too or
+    satellite_max_cycle is reached. Each root returned is judged by its own residual, and that none is missing is for
+    harmonic_gap_probe(whole=True) or a dense check to say."""
     project = (lambda v: v) if project is None else project
     diag = np.asarray(diag, dtype=float)
     max_space = max(ucc.satellite_max_subspace, ucc.harmonic_space_per_root * n_wanted)
@@ -495,20 +500,39 @@ def solve_harmonic(matvec, diag, x0, shift, n_wanted, ucc, project=None, log=Non
         nonlocal m
         for v in vs:
             v = project(np.asarray(v, dtype=float))
-            n0 = np.linalg.norm(v)
-            for _ in range(2):
-                v -= V[:m].T @ (V[:m] @ v)
-            if n0 == 0.0 or np.linalg.norm(v) < HARMONIC_DAVIDSON_DROP * n0 or m == max_space:
+            left, norm = 1.0, np.linalg.norm(v)
+            if norm == 0.0 or m == max_space:
                 continue
-            V[m] = v / np.linalg.norm(v)
+            # What is left of a direction that lies almost in the space is partly rounding, which is not in the solved
+            # space, where alone the operator is symmetric: project and orthogonalize it again at unit length, until a
+            # pass takes little away. Once the space is the whole solved space nothing is left of any direction.
+            while True:
+                v = project(v / norm)
+                v = v - V[:m].T @ (V[:m] @ v)
+                norm = np.linalg.norm(v)
+                left *= norm
+                if left < HARMONIC_DAVIDSON_DROP or norm > HARMONIC_DAVIDSON_KEPT:
+                    break
+            if left < HARMONIC_DAVIDSON_DROP:
+                continue
+            V[m] = v / norm
             W[m] = matvec(V[m])
             H[m, :m + 1] = H[:m + 1, m] = V[:m + 1] @ W[m]
             WW[m, :m + 1] = WW[:m + 1, m] = W[:m + 1] @ W[m]
             m += 1
 
     add(x0)
-    rho_old = np.full(n_wanted, np.inf)
-    conv = np.zeros(n_wanted, dtype=bool)
+    if m < n_wanted:
+        # after this the space is smaller than n_wanted only where the solved space is
+        for j in np.lexsort((np.abs(diag - shift), diag >= shift)):
+            v = project(np.eye(1, dim, j)[0])
+            if np.linalg.norm(v) > HARMONIC_DAVIDSON_DROP:
+                add([v])
+            if m == n_wanted:
+                break
+    if m == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0), [], np.zeros(0)
+    rho_old = np.full(min(m, n_wanted), np.inf)
     for it in range(ucc.satellite_max_cycle):
         Hs = 0.5 * (H[:m, :m] + H[:m, :m].T)
         # (A V - s V)^T (A V - s V) y = nu (V^T (A - s) V) y, nu = theta - s: the most negative 1 / nu first
@@ -520,7 +544,7 @@ def solve_harmonic(matvec, diag, x0, shift, n_wanted, ucc, project=None, log=Non
         X = Y.T @ V[:m]
         R = Y.T @ W[:m] - rho[:, None] * X
         rnorm = np.linalg.norm(R, axis=1)
-        conv = (rnorm < ucc.satellite_residual_tol) & (np.abs(rho - rho_old[:k]) < ucc.satellite_eig_tol)
+        conv = (rnorm < ucc.satellite_residual_tol) & (np.abs(rho - rho_old) < ucc.satellite_eig_tol)
         rho_old = rho
         if log is not None and it % HARMONIC_LOG_EVERY == 0:
             log(f'  iteration {it}: subspace {m}, {int(conv.sum())}/{k} converged, largest residual {rnorm.max():.2e}, '
@@ -542,25 +566,33 @@ def solve_harmonic(matvec, diag, x0, shift, n_wanted, ucc, project=None, log=Non
             WW[:Q.shape[1], :Q.shape[1]] = Q.T @ WW[:m, :m] @ Q
             m = Q.shape[1]
         add(new)
-    return conv, rho, list(X), rnorm
+    # a harmonic Ritz value 1 / nu has the sign of rho - shift, and the space never has more negative ones than the
+    # operator has eigenvalues below shift
+    below = rho < shift
+    if log is not None and not below.all():
+        log(f'  {int(below.sum())} of {n_wanted} roots found below the shift; the search for more '
+            + ('converged' if conv[~below].all() else 'stopped unconverged'))
+    return conv[below], rho[below], list(X[below]), rnorm[below]
 
 
-def harmonic_gap_probe(matvec, diag, shift, rho, X, rnorm, ucc, project=None):
+def harmonic_gap_probe(matvec, diag, shift, rho, X, rnorm, ucc, project=None, whole=False):
     """Look for an exact eigenvalue that a converged solve_harmonic set (eigenvalues rho, vectors X, residual norms
     rnorm) left out of the window it covers, [min(rho), shift): one more harmonic root just below shift of the
     operator deflated by X, started from the ucc.harmonic_gap_probe_seeds diagonal elements nearest below shift, for
     at most ucc.harmonic_gap_probe_cycles iterations. The deflated operator is symmetric, so it has an eigenvalue
     within the probe's residual norm of the probe's Rayleigh quotient; when that interval, widened by the largest
     converged residual norm (the deflation is by approximate eigenvectors), lies inside the window, the converged set
-    missed an eigenvalue there. A probe that finds nothing proves nothing; a dense check of a small block is the
-    certificate. Costs at most harmonic_gap_probe_cycles x seeds products; changes nothing in rho or X.
+    missed an eigenvalue there. whole: the set claims every eigenvalue below shift (solve_harmonic returned fewer roots
+    than it was asked for), so the window has no lower end. A probe that finds nothing proves nothing; a dense check of
+    a small block is the certificate. Costs at most harmonic_gap_probe_cycles x seeds products; changes nothing in rho
+    or X.
     Returns dict(missed, value, residual, converged, products)."""
     project = (lambda v: v) if project is None else project
     diag = np.asarray(diag, dtype=float)
     none = dict(missed=False, value=None, residual=None, converged=False, products=0)
-    if ucc.harmonic_gap_probe_cycles == 0 or len(rho) == 0:
+    if ucc.harmonic_gap_probe_cycles == 0 or (len(rho) == 0 and not whole):
         return none
-    Q, _ = np.linalg.qr(np.asarray(X, dtype=float).T)
+    Q, _ = np.linalg.qr(np.asarray(X, dtype=float).reshape(len(rho), len(diag)).T)
     products = [0]
 
     def deflate(v):
@@ -585,7 +617,10 @@ def harmonic_gap_probe(matvec, diag, shift, rho, X, rnorm, ucc, project=None):
         return none
     probe = dataclasses.replace(ucc, satellite_max_cycle=ucc.harmonic_gap_probe_cycles)
     conv, value, _, res = solve_harmonic(deflated, diag, seeds, shift, 1, probe, project=deflate)
+    if len(value) == 0:
+        # nothing below the shift was found on the complement
+        return dict(none, products=products[0])
     value, res = float(value[0]), float(res[0])
-    margin = float(np.max(rnorm))
-    missed = bool(value + res + margin < shift and value - res - margin > float(np.min(rho)))
+    margin = float(np.max(rnorm, initial=0.0))
+    missed = bool(value + res + margin < shift and (whole or value - res - margin > float(np.min(rho))))
     return dict(missed=missed, value=value, residual=res, converged=bool(conv[0]), products=products[0])

@@ -10,7 +10,9 @@ diag the orbital-energy differences and coupling the response of the Fock
 matrix to the rotation (pyscf's fvind). A relaxed density and the force of
 the same state therefore solve the same equation the same way: `solve` takes
 that form, `solve_operator` the whole operator of a caller that applies it
-in one piece (`src.gradients.multipliers`, over the antisymmetric pairs).
+in one piece (`src.gradients.multipliers`, over the antisymmetric pairs),
+`solve_many` many right-hand sides of one operator in one search space (the
+orbital rotations along every nuclear coordinate).
 
 The solver is scipy's lgmres on the operator, preconditioned by the energy
 denominators (diag, or `precond` where given), to an absolute residual of
@@ -46,7 +48,8 @@ import contextlib
 import numpy as np
 from pyscf import lib, scf
 
-from src.Base.numerics.constants import (ORBITAL_MULTIPLIER_STALL_RATIO,
+from src.Base.numerics.constants import (BLOCK_SOLVE_DEPENDENCE_TOL,
+                                         ORBITAL_MULTIPLIER_STALL_RATIO,
                                          SCF_KERNEL_AUX_BLOCK,
                                          SCF_KERNEL_DEVICE_GB)
 from src.Base.numerics.numerics import required_numerics
@@ -96,6 +99,76 @@ def solve(coupling, diag, rhs, numerics, precond=None, flags=None):
         return d * x + np.asarray(coupling(x.reshape(shape)), float).ravel()
     x, _, _ = solve_operator(apply, rhs.ravel(), m, numerics, flags)
     return np.asarray(x).reshape(shape)
+
+
+def solve_many(coupling, diag, rhs, numerics, flags=None):
+    """x of diag * x_j + coupling(x)_j = rhs_j for every j, shaped like rhs
+    (k, *diag.shape): the solutions of k right-hand sides in one search space.
+
+    coupling maps (m, *diag.shape) to its responses, m <= k, so that a
+    response build is shared by the whole batch. Each step adds the
+    preconditioned residuals of the open right-hand sides to the space and
+    minimizes every residual over all of it (block GCR), so a direction is
+    also solved by its neighbours' vectors. The tolerances, the stall rule
+    and the failure policy are `solve_operator`'s, each right-hand side
+    against its own max(1, |rhs_j|), on true residuals recomputed from x. A
+    recomputed residual has a part inside the space again, which no new
+    direction removes: it is minimized over the whole space first."""
+    s = required_numerics(numerics, 'cphf.solve_many').scf
+    rhs = np.asarray(rhs, float)
+    shape, k = rhs.shape, len(rhs)
+    b = rhs.reshape(k, -1)
+    d = np.asarray(diag, float).ravel()
+
+    def apply(x):
+        return d * x + np.asarray(
+            coupling(x.reshape((-1,) + shape[1:])), float).reshape(x.shape)
+
+    scale = np.maximum(1.0, np.linalg.norm(b, axis=1))
+    x, r = np.zeros_like(b), b.copy()
+    Z, W = np.zeros((0, b.shape[1])), np.zeros((0, b.shape[1]))
+    true, previous = True, np.full(k, np.inf)
+    for _ in range(s.multiplier_max_iter):
+        res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
+        open_ = res > s.multiplier_tol
+        if true:
+            open_ &= ~((res <= s.multiplier_residual_tol)
+                       & (res > ORBITAL_MULTIPLIER_STALL_RATIO * previous))
+            if not open_.any():
+                break
+            previous = res
+            if len(W):
+                c = r @ W.T
+                x, r, true = x + c @ Z, r - c @ W, False
+                res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
+                open_ &= res > s.multiplier_tol
+                if not open_.any():
+                    continue
+        elif not open_.any():
+            r, true = b - apply(x), True
+            continue
+        z = r[open_] / np.linalg.norm(r[open_], axis=1)[:, None] / d
+        w = apply(z)
+        for _ in range(2):
+            c = w @ W.T
+            w, z = w - c @ W, z - c @ Z
+        u, sv, vt = np.linalg.svd(w, full_matrices=False)
+        kept = sv > BLOCK_SOLVE_DEPENDENCE_TOL * sv[0]
+        w = vt[kept]
+        z = (u[:, kept] / sv[kept]).T @ z
+        Z, W = np.vstack([Z, z]), np.vstack([W, w])
+        c = r @ w.T
+        x, r, true = x + c @ z, r - c @ w, False
+    else:
+        r = b - apply(x)
+        res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
+    if res.max() > s.multiplier_residual_tol:
+        not_converged(f'orbital-response block solve not converged: '
+                      f'{int((res > s.multiplier_residual_tol).sum())} of {k} '
+                      f'right-hand sides, largest true residual '
+                      f'{res.max():.3e} (tol {s.multiplier_residual_tol:.0e} '
+                      f'relative); their last iterates are returned', flags)
+    return x.reshape(shape)
 
 
 def not_converged(text, flags=None):

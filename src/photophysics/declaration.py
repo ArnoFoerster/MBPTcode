@@ -42,7 +42,8 @@ from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON,
                                          ISDF_HEAVY_PIVOT_WEIGHT,
                                          RESIDUE_ROUTES_ALL,
-                                         STATE_MODEL_SCF_GRAD_TOL)
+                                         STATE_MODEL_SCF_GRAD_TOL,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.basis.basis_map import atom_elements, basis_keys
 from src.Base.declaration import KERNELS, QPStates
 from src.Base.numerics.numerics import Numerics
@@ -88,12 +89,14 @@ GROUNDS = ('dft', 'rpa')
 #: E_0 a command line that names none stands on (`cli`, `solvated`); both
 #: stay selectable, the other by name.
 GROUND_DEFAULT = 'rpa'
-#: How the self-energy reaches the real axis on the chain: the three of the
+#: How the self-energy reaches the real axis on the chain: the choices of the
 #: one vocabulary (`RESIDUE_ROUTES_ALL`) a production run declares, the pole
-#: model first (the default), then the explicit residues and the analytic
+#: model first (the default), then the explicit residues, the analytic
 #: continuation (CONTINUATION_ROUTE), which has no adjoint and so serves the
-#: energy stages alone (`CONTINUATION_STAGES`).
-RESIDUES = ('sop', 'explicit', CONTINUATION_ROUTE)
+#: energy stages alone (`CONTINUATION_STAGES`), and the two schemes that take
+#: the self-energy at zero imaginary frequency and never reach the real axis
+#: (ZERO_FREQUENCY_ROUTES), with their adjoint.
+RESIDUES = ('sop', 'explicit', CONTINUATION_ROUTE) + ZERO_FREQUENCY_ROUTES
 if not set(RESIDUES) <= set(RESIDUE_ROUTES_ALL):
     raise ImportError(f'declaration residues {RESIDUES} leave the one '
                       f'vocabulary {RESIDUE_ROUTES_ALL}')

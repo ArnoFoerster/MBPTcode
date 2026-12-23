@@ -155,7 +155,7 @@ UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'qp_lost', 'absorbed_links', 'outside_curve_layout',
                         'outside_identity', 'qp_recovered_links',
                         'sop_pattern', 'sop_active', 'qp_offdiagonal_active',
-                        'qp_carried', 'qp_cut_before')
+                        'qp_carried', 'qp_cut_before', 'zero_frequency')
 
 
 @dataclass(eq=False)
@@ -328,6 +328,10 @@ class FrozenConventions:
     # (`QuasiparticleSet.demote_low_weight`); None in every other rebuild,
     # and then left out of the record
     qp_recovered_links: tuple = None
+    # the grids of the self-energy at zero imaginary frequency
+    # (`qp_zero_frequency.ZeroFrequencyGrid`), of no slot; None on every
+    # other route, and then left out of the record
+    zero_frequency: object = None
 
     def __post_init__(self):
         # {geometry_hash: {slot: (w, labels)}}: the branch each solve kept at

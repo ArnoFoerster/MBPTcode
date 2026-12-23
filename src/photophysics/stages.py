@@ -250,6 +250,7 @@ again.
 import functools
 import hashlib
 import pathlib
+import shutil
 import time
 from dataclasses import asdict, replace
 from typing import Callable, NamedTuple
@@ -313,6 +314,7 @@ from src.Base.geometry.point_group import held_point_group
 from src.properties.optimize import (relax, resolved_conv, saddle_test,
                                      surface_from_record, surface_record)
 from src.gradients.mean_field_surface import MeanFieldSurface
+from src.gradients.df_hessian_checkpoint import checkpointed_hessian
 from src.environments import solvation_loop as sl
 from src.gradients.solvated_surface import SolvatedSurface
 from src.photophysics.store import StoreRefused
@@ -349,6 +351,9 @@ OPT_IN_STAGES = ('point',) + tuple(EXCITED_HESSIANS)
 PROGRESS_STAGES = CLOCKED_STAGES
 #: The stages whose geometry the ISDF-vs-DF acceptance check reads.
 CHECKED_STAGES = ('vert', 's1', 't1')
+#: The directory of a run where the analytic Hessian's parts are kept until
+#: the hess record is written.
+ANALYTIC_HESSIAN_PARTS = 'hess_parts'
 #: The stages that read no triplet state: a run of these alone is not refused
 #: for an unstable triplet Casida block at a geometry (`walked_spins`).
 SINGLET_STAGES = ('s0', 'hess', 'vert', 'point', 's1', 'hess_s1')
@@ -734,6 +739,10 @@ class Run:
         return chain.mean_field_factory(
             d.reference, numerics, self.max_memory, self.histories,
             finish=d.policies.scf_finish, warm_start=warm_start, span=span)
+
+    def stamp_hash(self, name):
+        """One string naming what record `name` of this run is computed on."""
+        return record_hash(self.store.resolved(self.stamp(name)))
 
     def write(self, name, record):
         """`record` under `name`, with the run's solvent scheme in it (every
@@ -1378,7 +1387,9 @@ class Run:
 
     def analytic_df_hessian(self):
         """pyscf's analytic Hessian of the density-fitted twin at R0, on rank
-        0, broadcast. The twin's numerics are the run's, derived: J and K
+        0, broadcast. Its parts are kept in the run's `ANALYTIC_HESSIAN_PARTS`
+        as they finish, and a relaunch computes only the missing ones
+        (`df_hessian_checkpoint`). The twin's numerics are the run's, derived: J and K
         fitted, its orbital gradient converged to the run's threshold or
         HESSIAN_SCF_GRAD_TOL, whichever is tighter; the run's own where they
         already are that (a density-fitted run at or above the ceiling)."""
@@ -1399,7 +1410,9 @@ class Run:
             mf = chain.solvated(self.env, factory, twin)(self.mol0)
             from src.environments.pcm_derivatives import require_pyscf_pcm_hessian_fits
             require_pyscf_pcm_hessian_fits(mf)
-            return np.asarray(mf.Hessian().kernel())
+            return checkpointed_hessian(
+                mf, self.store.workdir(ANALYTIC_HESSIAN_PARTS),
+                self.stamp_hash('hess'))
         comm, root = current_comm(), is_root()
         with distributed(None):
             hess = build() if root else None
@@ -1873,7 +1886,9 @@ def ground_modes(run):
                                verbose=run.store.root_rank, info=info,
                                cache_dir=run.store.path('hess_forces'))
     elif route == 'numerical':
-        fd = run.mean_field_factory(d.hessian_numerics, warm_start=WarmStart())
+        # no warm start: a force must not depend on which forces ran before
+        # it, or a resumed Hessian would differ from the uninterrupted one
+        fd = run.mean_field_factory(d.hessian_numerics)
         # mpi_map is the builtin map outside a distribution
         map_fn = functools.partial(mpi_map, comm=current_comm())
         log(f'hess: {6 * run.mol0.natm} displaced forces on '
@@ -1881,7 +1896,9 @@ def ground_modes(run):
         hess = numerical_hessian(run.mol0, chain.solvated(run.env, fd,
                                                           d.hessian_numerics),
                                  map_fn=map_fn, verbose=run.store.root_rank,
-                                 info=info)
+                                 info=info,
+                                 cache_dir=run.store.path('hess_forces'),
+                                 identity={'stamp': run.stamp_hash('hess')})
     elif route == 'external':
         log(f'hess: the external Hessian {d.policies.external_hessian.path}')
         hess, info = run.external_hessian()
@@ -1905,6 +1922,9 @@ def ground_modes(run):
               'saddle': saddle}
     flag_ground_modes(saddle)
     run.write('hess', record)
+    # the record holds the Hessian: the parts of an analytic one are spent
+    run.store.on_root(lambda: shutil.rmtree(
+        run.store.dir / ANALYTIC_HESSIAN_PARTS, ignore_errors=True))
     cm = np.sort(omega) * HARTREE_TO_CM
     log(f'hess: {route}, {len(omega)} modes, lowest '
         f'{cm[:3].round(1).tolist()} cm^-1, {ground_mode_words(saddle)}, '

@@ -9,7 +9,8 @@ from dataclasses import dataclass
 import time
 import numpy as np
 
-from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
+from src.Base.numerics.constants import (FIT_CHOLESKY_BLOCK,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.Base.utils.timing import stage
 from src.environments.environment import dresses_interaction
@@ -131,6 +132,9 @@ class ReversePass:
                           release_tape=True, h_bar=None):
         """The `ReverseState` of `fold_to_nuclei` at its integrals: the
         quasiparticle, screening and reaction-field stages folded."""
+        if self.chain.residue_route in ZERO_FREQUENCY_ROUTES:
+            return self._fold_zero_frequency(shared, eqp_bar, x_bar, d_bar,
+                                             w_bar, release_tape, h_bar)
         switched = None if shared.qp_h is None else shared.qp_h.switch
         block = None if shared.qp_h is None else shared.qp_h.ks_block
         ks_adj, w_seed = None, None
@@ -167,6 +171,39 @@ class ReversePass:
         self._fold_quasiparticle(shared, st, eqp_bar, release_tape)
         self._fold_screening(shared, st, w_bar)
         self._fold_reaction_field(shared, st, eqp_bar)
+        return st
+
+    def _fold_zero_frequency(self, shared, eqp_bar, x_bar, d_bar, w_bar,
+                             release_tape, h_bar):
+        """The `ReverseState` at the integrals of a chain whose
+        quasiparticle Hamiltonian is taken at zero imaginary frequency
+        (`qp_zero_frequency`): the adjoint on the whole H through its tape,
+        and the static screening's. The adjoint on F is the weight matrix of
+        the static correction and, on its diagonal, part of eps_bar."""
+        x_mo, eps = shared.x_mo, shared.eps
+        if shared.resolved is not None:
+            self.chain.resolved_view = shared.resolved
+        block = self.adjoint_rows(x_mo)
+        if block is not None:
+            x_bar = self.as_rows(x_bar, block)
+            d_bar = self.as_rows(d_bar, block)
+        seed = np.diag(np.asarray(eqp_bar, float))
+        if h_bar is not None:
+            seed = seed + h_bar
+        with self.chain.phase('t_qp_backward'):
+            (eps_bar, x_qp, d_qp), f_bar = shared.qp_tape.backward(seed, block)
+        if release_tape:
+            shared.qp_tape.release()
+        x_bar += x_qp
+        if d_qp is not None:
+            d_bar += d_qp
+        del x_qp, d_qp
+        st = ReverseState(
+            xc=None, block=block, x_bar=x_bar, d_bar=d_bar, d_sigma=shared.d,
+            d_bar_bare=None, eps_bar=eps_bar, mask=np.zeros(len(eps), bool),
+            lam=f_bar, qp_h=shared.qp_h, seed_set=np.zeros(0), pairs=(),
+            h_bar=h_bar, w_corr=np.diag(f_bar).copy())
+        self._fold_screening(shared, st, w_bar)
         return st
 
     @staticmethod

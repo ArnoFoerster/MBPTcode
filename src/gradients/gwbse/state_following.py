@@ -22,7 +22,8 @@ from src.Base.numerics.constants import (QP_KS_BLOCK_SWITCH, ROOT_FOLLOW_MARGIN_
                                          HOLD_IRREP_PURITY_MIN,
                                          ROOT_FOLLOW_RESOLVE_FACTOR,
                                          ROOT_FOLLOW_WEIGHT_MIN, BSE_FORCE_RESIDUAL_TOL,
-                                         CASIDA_PHASE_TIE_TOL, CONTINUATION_ROUTE)
+                                         CASIDA_PHASE_TIE_TOL, CONTINUATION_ROUTE,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.numerical_flags import collecting, gathered
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.GW.qp_solve import add_reaction_field
@@ -448,6 +449,15 @@ class StateFollower:
         shift, screening = self.chain.reaction_field(x_mo, d_w, d_bare, eps,
                                                 screening=pair)
         d_sigma = d if d_bare is None else d_bare
+        if self.chain.residue_route in ZERO_FREQUENCY_ROUTES:
+            with self.chain.phase('t_qp'):
+                eps_qp, qp_h, tape = (
+                    self.chain.quasiparticles.zero_frequency_solve(
+                        mf, x_mo, d, d_bare, eps))
+            self.chain.conventions.anchor(mol)
+            return SharedForward(mol, mf, auxmol, crd, x_mo, d, eps, eps_qp,
+                                 w_aux, mu, None, None, None, tape, None,
+                                 None, qp_h, resolved)
         qp_h = None
         self.chain.qp_ks_block_pairs = None
         self.chain.qp_ks_diagonal_pairs = None
@@ -1045,9 +1055,28 @@ class StateFollower:
         """The `CasidaSolution` of the same forward's Casida step solved for
         ROOT_FOLLOW_RESOLVE_FACTOR times the roots of `solution`, at most
         all (cold, as before)."""
-        solved = solution.x.shape[1]
-        nroots, self.chain.nroots = self.chain.nroots, min(
-            ROOT_FOLLOW_RESOLVE_FACTOR * solved, solution.x.shape[0])
+        return self._solve_roots(shared, min(
+            ROOT_FOLLOW_RESOLVE_FACTOR * solution.x.shape[1],
+            solution.x.shape[0]))
+
+    def with_the_next_root(self, shared, solution, root):
+        """(root, `CasidaSolution`) holding the root above `root` as well,
+        whose distance a second derivative divides by: `solution` itself
+        where it already does, or where `root` is the last there is; else
+        the same forward's Casida step solved (cold) for one root more, in
+        which the root is found again by its overlap."""
+        if root + 1 < solution.x.shape[1] or (
+                solution.x.shape[1] == solution.x.shape[0]):
+            return root, solution
+        wider = self._solve_roots(shared, solution.x.shape[1] + 1)
+        overlap = solution.x[:, root] @ wider.x
+        if not self.chain.bse_tda:
+            overlap = overlap - solution.y[:, root] @ wider.y
+        return int(np.argmax(np.abs(overlap))), wider
+
+    def _solve_roots(self, shared, count):
+        """The `CasidaSolution` on `shared` solved cold for `count` roots."""
+        nroots, self.chain.nroots = self.chain.nroots, count
         try:
             return self.chain.follower.solve_casida(shared, warm=False)
         finally:

@@ -5,14 +5,16 @@ factorization from `pbc_isdf.build_isdf_kpts` and the polarizability from
 `pbc_isdf_rpa`. Structure follows Yeh & Morales, JCTC 2024, 20, 3184, eqs
 20-27:
 
-    Sigma^k(i.tau) = -(1/Nq) sum_q  G^{k-q}(i.tau) * Wt^q(i.tau)
+    Sigma^k(i.tau) = -(1/Nq) sum_q  G^{k+q}(i.tau) * Wt^q(i.tau)
 
 elementwise in the interpolation index, exactly as the polarizability was a
 product there. Two things carry over from the polarizability and one is new:
 
-  * the q-sum is a CONVOLUTION over the mesh, sum_q G_{k-q} * W_q, so it is
-    the plain product of FFTs -- simpler than the polarizability's, which was
-    a correlation and needed an index negation. Same O(Nk ln Nk).
+  * the q-sum has the form of the polarizability's k-sum, a product of one
+    factor at q and one at k+q, so the same FFT routine does both. The sign
+    follows from the interpolation basis: under a lattice translation R of
+    r_mu, G^k and Sigma^k take the phase e^{+ik.R} and Wt^q takes e^{-iq.R},
+    so G^{k+q} * Wt^q is the product that carries momentum k.
   * G^< and G^> are the occupied and virtual branches, and Sigma is built from
     both: cosine on their SUM, sine on their DIFFERENCE.
   * The RANGE TRAP, and it is the live one here. The tau grid must be resolved
@@ -57,9 +59,10 @@ from src.SingleReference.GW.qp_solve import (imaginary_axis_sample_points,
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
 from src.SingleReference.Periodic.pbc_isdf_rpa import (
-    chemical_potential, green_functions_tau, polarizability_q_frequency,
-    require_integer_occupation)
-from src.SingleReference.Periodic.pbc_occupations import (fermi_level_from_mf,
+    chemical_potential, chemical_potential_from_mf, green_function_tau_matsubara,
+    green_functions_tau, polarizability_q_frequency, polarizability_tau_all_q_fft,
+    require_fermi_occupation, require_integer_occupation)
+from src.SingleReference.Periodic.pbc_occupations import (frontier_states,
                                                           split_transition_window,
                                                           transition_window)
 from src.SingleReference.Periodic.pbc_rpa_damping import kmesh_from_kpts
@@ -109,41 +112,21 @@ def _pi_at(Pi, q):
     return Pi(q) if callable(Pi) else Pi[q]
 
 
-def self_energy_tau_convolution(G, Wt, kmesh):
-    """sum_q G^{k-q} * Wt^q for every k, elementwise in (mu, nu).
-
-    A CONVOLUTION over the mesh, unlike the polarizability's correlation, so
-    it is the plain product of forward transforms with no index negation:
-    c = ifftn(fftn(G) * fftn(Wt)).
-    """
-    kmesh = tuple(int(n) for n in kmesh)
-    nk = int(np.prod(kmesh))
-    if len(G) != nk or len(Wt) != nk:
-        raise ValueError(f"G has {len(G)}, Wt has {len(Wt)} k-points for kmesh "
-                         f"{kmesh} (expected {nk}) -- the FFT route needs the "
-                         f"full regular mesh in make_kpts order.")
-    shape = kmesh + G.shape[1:]
-    axes = (0, 1, 2)
-    prod = np.fft.fftn(G.reshape(shape), axes=axes) * \
-           np.fft.fftn(Wt.reshape(shape), axes=axes)
-    return np.fft.ifftn(prod, axes=axes).reshape(nk, *G.shape[1:])
-
-
-def self_energy_tau_direct(G, Wt, kminus, k):
-    """sum_q G^{k-q} * Wt^q at one k, by the direct q-sum. Reference only."""
-    return sum(G[kminus[q, k]] * Wt[q] for q in range(len(Wt)))
+def self_energy_tau_direct(G, Wt, kplus, k):
+    """sum_q G^{k+q} * Wt^q at one k, by the direct q-sum. Reference only."""
+    return sum(G[kplus[q, k]] * Wt[q] for q in range(len(Wt)))
 
 
 def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
                      omega_in, omega_out, tau_points, mu=None, ranges=None,
-                     kminus=None, use_fft=True):
+                     kplus=None, use_fft=True):
     """Sigma_c^{n,kn}(i.omega) for a window of states, shape (nstates, nfreq).
 
     The periodic form of the molecular tau route
     (`GW.imaginary_time.self_energy_matrix_imaginary_time`), diagonal here:
 
         Wt^q(i.omega) --cos--> Wt^q(i.tau)                      fitted on rW
-        Sigma^{<,>}_k(tau)   = (1/Nq) sum_q G^{k-q}(tau) * Wt^q(tau)
+        Sigma^{<,>}_k(tau)   = (1/Nq) sum_q G^{k+q}(tau) * Wt^q(tau)
         Sigma(i.omega)       = -1/2 [ cos(S^> + S^<) + i sin(S^> - S^<) ]   on rS
 
     THE TWO RANGES ARE DIFFERENT AND BOTH ARE USED. rW is the
@@ -154,7 +137,7 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     is a silent accuracy loss, not an error.
 
     A window of states costs essentially what one state costs: the expensive
-    object per tau is the (M, M) convolution, which does not depend on the
+    object per tau is the (M, M) sum over q, which does not depend on the
     state at all.
 
     T = 0 ONLY -- a fractional or k-ragged occupation is refused. Use
@@ -173,7 +156,7 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     # only Wt(tau) survives the loop.
     #
     # ONE all-q tensor is IRREDUCIBLE here, unlike in the RPA: the self-energy
-    # is a CONVOLUTION over transfers, sum_q G^{k-q} Wt^q, so every tau needs
+    # is a sum over transfers of products, sum_q G^{k+q} Wt^q, so every tau needs
     # every q at once. A q-outer loop of the kind rpa_ecorr_thc_streaming uses
     # does not exist for this object; the choice is only WHICH representation
     # to keep, and tau is the smaller one when ntau < nfreq.
@@ -199,11 +182,11 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
         G_l, G_g = 0.5 * Go, -0.5 * Gv.conj()
         Wt_t = np.ascontiguousarray(Wt_tau[:, t])
         if use_fft:
-            Sl = self_energy_tau_convolution(G_l, Wt_t, kmesh)[kn]
-            Sg = self_energy_tau_convolution(G_g, Wt_t, kmesh)[kn]
+            Sl = polarizability_tau_all_q_fft(Wt_t, G_l, kmesh)[kn]
+            Sg = polarizability_tau_all_q_fft(Wt_t, G_g, kmesh)[kn]
         else:
-            Sl = self_energy_tau_direct(G_l, Wt_t, kminus, kn)
-            Sg = self_energy_tau_direct(G_g, Wt_t, kminus, kn)
+            Sl = self_energy_tau_direct(G_l, Wt_t, kplus, kn)
+            Sg = self_energy_tau_direct(G_g, Wt_t, kplus, kn)
         sig_l[t] = np.einsum('mp,mp->p', Xn.conj(), (Sl / nq) @ Xn, optimize=True)
         sig_g[t] = np.einsum('mp,mp->p', Xn.conj(), (Sg / nq) @ Xn, optimize=True)
 
@@ -267,50 +250,23 @@ def self_energy_range_k(mo_energy, mo_occ, screening_max, mu=None):
     return self_energy_range(mo_energy, mu, screening_max)
 
 
-def green_function_tau_matsubara(X, mo_energy, mo_occ, tau, beta, mu):
-    """G^k(tau) for 0 <= tau <= beta, shape (nk, M, M). ONE object, no </> split.
-
-        G_{nu mu}(tau) = -sum_m X_{m nu} X^*_{m mu}
-                          [ (1 - f_m/2) e^{-x_m tau} + (f_m/2) e^{-x_m (tau - beta)} ]
-
-    with x = eps - mu. The second term is the antiperiodic wrap G(tau - beta) =
-    -G(tau) that replaces the T = 0 occupied branch; at integer occupations the
-    two terms collapse onto the virtual and occupied sums respectively, which
-    is the molecular Matsubara form.
-
-    Both terms are formed in LOGS, and both need it: for a deep occupied state
-    (1 - f/2) ~ e^{-beta|x|} underflows while e^{-x tau} = e^{|x| tau}
-    overflows, and for a high virtual the same happens in the other term. Each
-    product is bounded on [0, beta]; neither factor is.
-    """
-    e = np.asarray(mo_energy)
-    f = np.asarray(mo_occ, dtype=float)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        log_h, log_p = np.log(1.0 - 0.5 * f), np.log(0.5 * f)
-    G = []
-    for k in range(len(X)):
-        Xk, x = X[k], e[k] - mu
-        w = np.zeros_like(x)
-        hole, part = f[k] < 2.0, f[k] > 0.0
-        w[hole] = np.exp(log_h[k][hole] - x[hole] * tau)
-        w[part] += np.exp(log_p[k][part] - x[part] * (tau - beta))
-        G.append(-(Xk * w) @ Xk.conj().T)
-    return np.asarray(G)
-
-
 def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
                           omega_max, kn, states, mu=None, eps_ir=IR_EPS,
-                          use_fft=True, kminus=None, return_diagnostics=False):
+                          use_fft=True, kplus=None, return_diagnostics=False):
     """Sigma_c^{n,kn}(i.omega_n) on a FERMIONIC Matsubara grid. Metals included.
 
     `Pi_bosonic[q]` must already be evaluated at the BOSONIC sampling
     frequencies this routine derives -- use `bosonic_sampling(beta, omega_max)`
     to get them, so the two cannot drift apart.
 
+    The occupations must be the Fermi function of `beta` and `mu`
+    (`require_fermi_occupation`).
+
     Returns (sigma, omega_fermionic) with sigma of shape (nstates, nfreq) and
     omega SIGNED.
     """
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
+    require_fermi_occupation(mo_energy, mo_occ, beta, mu)
     bF = IRBasis(beta * omega_max, eps=eps_ir, statistics='fermion')
     bB = IRBasis(beta * omega_max, eps=eps_ir, statistics='boson')
     xF = bF.default_tau_sampling()
@@ -356,8 +312,8 @@ def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
     for t, tt in enumerate(tau):
         G = green_function_tau_matsubara(X, mo_energy, mo_occ, tt, beta, mu)
         Wt_t = np.ascontiguousarray(Wt_tau[:, t])
-        S = (self_energy_tau_convolution(G, Wt_t, kmesh)[kn] if use_fft else
-             self_energy_tau_direct(G, Wt_t, kminus, kn))
+        S = (polarizability_tau_all_q_fft(Wt_t, G, kmesh)[kn] if use_fft else
+             self_energy_tau_direct(G, Wt_t, kplus, kn))
         sig_tau[t] = np.einsum('mp,mp->p', Xn.conj(), (S / nq) @ Xn, optimize=True)
     sig_tau = -sig_tau                                   # Sigma(tau) = -G Wt
 
@@ -462,9 +418,12 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
       beta set  -- fermionic IR Matsubara. Metals. Get beta from
                    `matsubara.beta_from_mf` for a Fermi-smeared mean field.
 
-    `states` defaults to (HOMO, LUMO) at k-point `kn`. Returns quasiparticle
-    energies in HARTREE, shape (nstates,), or (energies, diagnostics) when
-    `return_diagnostics`.
+    `states` defaults to `frontier_states` at k-point `kn`: HOMO and LUMO of that
+    k-point with a gap. For a metal they are the levels below and above mu at
+    `kn`, or one state where all levels lie on one side, and their
+    difference is no gap: name the states wanted. diagnostics['states'] lists the
+    states solved for. Returns quasiparticle energies in HARTREE, shape
+    (nstates,), or (energies, diagnostics) when `return_diagnostics`.
 
     NOTE the QP equation is solved for its root (the largest pole strength,
     `Solvers.qp_equation.solve_qp_equation_pole_strength`), never linearised,
@@ -475,29 +434,31 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     mo = [np.asarray(c) for c in mf.mo_coeff]
     mo_energy = np.asarray(mf.mo_energy)
     mo_occ = np.asarray(mf.mo_occ)
-    # the occupied count AT kn: with smearing or a ragged filling it differs
-    # between k-points, and k-point 0's would pick the wrong HOMO/LUMO here
-    nocc = int((mo_occ[kn] > 1e-8).sum())
+    # the occupied count AT kn, by half filling: it differs between the k-points
+    # of a metal, and a tail of the smearing in the LUMO does not count
+    nocc = int((mo_occ[kn] > 1.0).sum())
     kmesh = kmesh_from_kpts(cell, kpts)
     kplus = get_momentum_transfer_map(cell, kpts)
     kw = {} if threshold is None else {'threshold': threshold}
     if states is None:
-        states = [nocc - 1, nocc]
-    states = list(np.atleast_1d(states))
+        states = frontier_states(mo_occ[kn])
+    states = [int(n) for n in np.atleast_1d(states)]
 
-    X, V, info = build_isdf_kpts(cell, mo, kpts, npoints, mesh=mesh,
-                                 coulG_fn=coulG_fn, ke_cutoff=ke_cutoff,
-                                 alpha=alpha)
     if mu is None:
         # A smeared mean field carries what is needed to SOLVE for mu, and
         # chemical_potential's heuristic drifts ~100 meV once states are
         # genuinely partially occupied -- which propagates, since mu sets the
         # self-energy range and the range selects ntau. See
         # pbc_occupations.fermi_level for the measurements, including why
-        # mf.get_fermi() is not this quantity.
-        mu = fermi_level_from_mf(mf)
-        if mu is None:                       # unsmeared: no sigma to invert
-            mu = chemical_potential(mo_energy, mo_occ)
+        # mf.get_fermi() is not this quantity. Occupations that do not belong to
+        # beta are refused here, before the factorization.
+        mu = chemical_potential_from_mf(mf, beta)
+    elif beta is not None:
+        require_fermi_occupation(mo_energy, mo_occ, beta, mu)
+
+    X, V, info = build_isdf_kpts(cell, mo, kpts, npoints, mesh=mesh,
+                                 coulG_fn=coulG_fn, ke_cutoff=ke_cutoff,
+                                 alpha=alpha)
     rW, rS = self_energy_fit_ranges_k(mo_energy, mo_occ, mu)
 
     if exchange_minus_vxc is None:
@@ -511,7 +472,7 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
             raise ValueError(f"exchange_minus_vxc has {len(xmv)} entries for "
                              f"{len(states)} states.")
 
-    diag = {'npoints': len(info['points']), 'alpha': info['alpha'],
+    diag = {'npoints': len(info['points']), 'alpha': info['alpha'], 'states': states,
             'mu': mu, 'rW': rW, 'rS': rS,
             'kmesh': kmesh, 'route': 'matsubara' if beta is not None else 'minimax'}
 

@@ -53,6 +53,38 @@ def df_polarizability_backward_slabs(slabs, B, eps, nocc, tau_points):
                                      len(eps))
 
 
+def df_self_energy_backward(B, Wt_tau, eps, nocc, tau_points, mu, seeds):
+    """(eps_bar, B_bar, Wt_bar) of sum_k <A_l(k), Sigma^<(tau_k)> +
+    <A_g(k), Sigma^>(tau_k)>, the reverse of the density-fitted self-energy
+    (`GW.imaginary_time.density_fitted_tau_points`).
+
+    seeds(k): (A_l, A_g), symmetric (nmo, nmo). Per branch of orbitals m with
+    factor f_m (e^{(e_i - mu) tau}, or -e^{-(e_a - mu) tau}), Q_qm = sum_p
+    A_pq b_pm and b_pm = B[:, p, m]:
+
+        Wt_bar      = sum_qm f_m Q_qm b_qm^T
+        B_bar[:,q,m] = 2 f_m Wt Q_qm
+        eps_bar_m   = tau |f_m| sum_q Q_qm^T Wt b_qm."""
+    naux, nmo = B.shape[0], B.shape[1]
+    eps = np.asarray(eps, float)
+    eps_bar, B_bar = np.zeros(nmo), np.zeros(B.shape)
+    Wt_bar = np.zeros((len(tau_points), naux, naux))
+    for k, tau in enumerate(tau_points):
+        for m, sign, a in zip((slice(0, nocc), slice(nocc, nmo)), (1.0, -1.0),
+                              seeds(k)):
+            f = sign * np.exp(sign * (eps[m] - mu) * tau)
+            Bm = np.ascontiguousarray(B[:, :, m])               # (P, q, m)
+            Q = np.matmul(a, Bm)
+            WQ = (Wt_tau[k] @ Q.reshape(naux, -1)).reshape(Q.shape)
+            eps_bar[m] += tau * np.abs(f) * np.einsum('Pqm,Pqm->m', WQ, Bm,
+                                                      optimize=True)
+            WQ *= f
+            B_bar[:, :, m] += 2.0 * WQ
+            Q *= f
+            Wt_bar[k] += Q.reshape(naux, -1) @ Bm.reshape(naux, -1).T
+    return eps_bar, B_bar, Wt_bar
+
+
 def pair_adjoints_to_orbitals(bov_bar, d_bar, shape, nocc, nvirt, nmo):
     """(eps_bar, B_bar) from adjoints on the pair-major factor and on the
     pair energies e_a - e_i."""

@@ -1,12 +1,14 @@
 """The derivative of a STEOM singles root (`gradients.gwbse.steom_adjoint`).
 
 Water cc-pVDZ, HF, RPA screening, TDA, dense bosons, on the method's smooth
-window (`SmoothWindow()`) and on the index window HOMO-2..LUMO+2 (weights 0
-and 1, mu at the extreme window energies):
+window (`SmoothWindow()`), on one with a buffer of 0.3 Ha, whose edge holds
+HOMO-2, HOMO-1 and LUMO+1 (the only one here with a sizeable weight slope), and
+on the index window HOMO-2..LUMO+2 (weights 0 and 1, mu at the extreme window
+energies):
 - model level, at fixed integrals: d omega along one random direction of
   each input block (F oo and vv, the couplings W, Omega, eps (with the
   weights' slope), (ia|jb), (ij|ab)) from `steom_backward` equals the
-  central difference (Richardson, 1e-3 and 5e-4) to 1e-7 relative, for the
+  central difference (Richardson, 8e-3 and 4e-3) to 1e-7 relative, for the
   singlet and the triplet; the Bloch multipliers solve their equations to
   1e-12;
 - projected bosons (grid subspace, ratio 5): the N^4 reverse gives the dense
@@ -43,7 +45,7 @@ from tests.molecules import WATER
 
 NOCC = 5
 P = np.arange(NOCC - 3, NOCC + 3)
-WINDOWS = {'smooth': sw.SmoothWindow(), 'index': P}
+WINDOWS = {'smooth': sw.SmoothWindow(), 'edge': sw.SmoothWindow(buffer=0.3), 'index': P}
 
 
 @pytest.fixture(scope='module')
@@ -99,16 +101,22 @@ def contract(adj, block, dx):
 @pytest.mark.parametrize('window', list(WINDOWS))
 @pytest.mark.parametrize('spin', ['singlet', 'triplet'])
 def test_model_level_adjoints(inputs, spin, window):
-    window = WINDOWS[window]
+    name, window = window, WINDOWS[window]
     _, line, l, r = omega(inputs, spin, window)
+    if name == 'edge':
+        assert np.count_nonzero(np.abs(line.slopes) > 1.0) >= 2
     adj = sa.steom_backward(line, l, r, spin)
     assert adj['adj_residual'] < 1e-12
+    # The difference's error here is rounding, about 1e-14 / h: the largest miss
+    # over all blocks, spins and windows is 1.8e-12 with a larger step of 8e-3,
+    # 3.3e-12 with 4e-3, 1.7e-11 with 1e-3 and 4.3e-11 with 2.5e-4, against a
+    # bar of 1e-11 for the smallest derivatives.
     for block, dx in directions(inputs, np.random.default_rng(7)).items():
         def at(t):
             return omega({k: (inputs[k] + t * dx[k] if k in dx else inputs[k]) for k in inputs},
                          spin, window)[0]
-        d = {h: (at(h) - at(-h)) / (2 * h) for h in (1e-3, 5e-4)}
-        fd = (4 * d[5e-4] - d[1e-3]) / 3
+        d = {h: (at(h) - at(-h)) / (2 * h) for h in (8e-3, 4e-3)}
+        fd = (4 * d[4e-3] - d[8e-3]) / 3
         an = contract(adj, block, dx)
         assert abs(an - fd) <= 1e-7 * max(abs(fd), 1e-4), (block, an, fd)
 

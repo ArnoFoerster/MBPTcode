@@ -1148,6 +1148,11 @@ ORBITAL_MULTIPLIER_RESIDUAL_TOL = 1e-7
 # its tolerance is unchanged to the bit.
 ORBITAL_MULTIPLIER_STALL_RATIO = 0.1
 
+# A block solve of many orbital-response equations (`cphf.solve_many`) drops
+# the new search directions whose image lies in the span of the others within
+# this ratio of singular values.
+BLOCK_SOLVE_DEPENDENCE_TOL = 1e-6
+
 # BSE Casida solver on the gradient chain: the ISDF Davidson's root count and
 # residual tolerance. Tighter than the solver's own default because
 # Hellmann-Feynman reads the eigenvectors and their convergence lands in the
@@ -1223,6 +1228,12 @@ XC_DERIVATIVE_TILE_GB = 2.0
 # it is refused: it holds the four-index first-derivative integrals of every
 # atom (3 natm nao^4 doubles) beside a few four-index temporaries.
 DENSE_HESSIAN_MAX_GB = 16.0
+# Memory (GB) the tangents of the three-centre projection take for one batch
+# of directions in the analytic derivatives of an AO-product fit
+# (`gradients.ao_fit_second`), and as much again for the adjoints of the batch;
+# a batch that does not hold every direction costs one more pass over the
+# three-centre integrals.
+FIT_TANGENTS_MAX_GB = 6.0
 
 # A followed BSE root closer than this to another root (Ha) is degenerate: its
 # excitation energy is a cusp where a displacement splits the pair and has no
@@ -1575,6 +1586,10 @@ PURITY_FLOOR = 0.99
 # amplitudes are rotated with it. Rotating a block of orbitals that are already
 # pure changes nothing, so the window may hold accidental near-degeneracies.
 SYMMETRY_BLOCK_TOL = 1e-4
+# A root in such a block whose transition amplitude lies in one symmetry
+# channel up to ROOT_CHANNEL_IMPURITY_MAX of its weight is pure already and is
+# not rotated: only roots a solver returned mixed within a degeneracy are.
+ROOT_CHANNEL_IMPURITY_MAX = 1e-8
 
 # Quasiparticle-orbital character (`properties.characters`). The window of
 # canonical orbitals Pipek-Mezey localizes, on the orbital's own side of the
@@ -2934,13 +2949,31 @@ ST_SUBSPACE_PRECISIONS = ('double', 'single')
 # the pair vectors weighted by 1/Delta_ia^2 (Delta^-2 = sum_k w_k tau_k
 # e^{-Delta tau_k} on the minimax time grid of ST_SUBSPACE_SKETCH_NODES nodes),
 # ST_SUBSPACE_SKETCH_OVERSAMPLE columns per point, drawn from the generator
-# seeded with ST_SUBSPACE_SKETCH_SEED, so the same molecule picks the same
-# points on every run.
+# seeded with ST_SUBSPACE_SKETCH_SEED and carried from the grid into each
+# orbital space (`subspace_points.orbital_draw`), so the same molecule picks the
+# same points on every run, whatever phases its orbitals come with.
 ST_SUBSPACE_SKETCH_NODES = 8
 
 ST_SUBSPACE_SKETCH_OVERSAMPLE = 1.25
 
 ST_SUBSPACE_SKETCH_SEED = 7
+
+# Eigenvalues of an orbital space's grid Gram x^T x below this fraction of the
+# largest are left out of the sketch's whitening (`subspace_points.orbital_draw`).
+ST_SUBSPACE_SKETCH_GRAM_TOL = 1e-12
+
+# The sketch's points stop where its pivoted QR's diagonal falls below this
+# fraction of the first entry: further points lie in the span of the earlier
+# ones to rounding, and which one is named depends on the BLAS and its threads
+# (`subspace_points.sketch_pivots`).
+ST_SUBSPACE_SKETCH_RANK_TOL = 1e-12
+
+# Each grid point's sketch row is weighted by 1 + this x u, u uniform on [0, 1)
+# from the sketch's generator, so symmetry-equivalent points (rows of equal
+# norm) are not told apart by rounding (`subspace_points.sketch_pivots`).
+# Well above the QR's norm-downdating error (~sqrt(eps)), small beside the
+# sketch's own randomness.
+ST_SUBSPACE_SKETCH_TIE_SPREAD = 1e-3
 
 # The linearized density of the grid-subspace route (`GW.space_time_vertex`)
 # writes every pole denominator as an exponential sum, 1/x ~ sum_k w_k
@@ -3398,6 +3431,17 @@ SCF_OPTIMIZATION_GRAD_TOL = 1e-8
 # alike, where the reaction field's re-convergence is then refused), so a
 # Hessian held to it could not be taken there at all.
 HESSIAN_SCF_GRAD_TOL = SCF_GRAD_TOL
+
+# Atoms in one block of the analytic Hessian's CPHF solve, the unit its
+# checkpoint keeps (`gradients.df_hessian_checkpoint`).
+HESSIAN_CPHF_BLOCK_ATOMS = 8
+# Largest element of the CPHF residual of a block (Ha) before its solution is
+# accepted, and the corrections tried to reach it.
+HESSIAN_CPHF_RESIDUAL = 1e-6
+HESSIAN_CPHF_CORRECTIONS = 5
+# Largest difference of the total energy (Ha) between the mean field a stored
+# analytic Hessian was started on and the one converged to resume it.
+HESSIAN_RESUME_ENERGY_TOL = 1e-7
 
 # Cycle cap of a production mean field (`photophysics.chain`); the PCM
 # re-convergence copies it.
@@ -4186,8 +4230,9 @@ DF_FORCE_PAIR_TILE_ARRAYS = 16
 # tau and ts and the temporaries of the index products
 EE_TRANSITION_ADJOINT_TILE_ARRAYS = 14
 # ... and in one tile of ee_vector_adjoint.vector_adjoint: tau, ts, the two roots'
-# (Z, W), the denominator, six sides' free doubles (three operator components, two
-# roots) in pairs, another tile's (Z, W) of both roots and the temporaries
+# (Z, W), the denominator, the sides' free doubles in pairs, another tile's (Z, W) of
+# both roots and the temporaries; counted for six sides (three operator components,
+# two roots), where a pass now holds the two of one weight: an upper count
 EE_VECTOR_ADJOINT_TILE_ARRAYS = 30
 # (chunk, nao, block) arrays alive per unit of an AO shell block
 DF_FORCE_BLOCK_ARRAYS = 5
@@ -4253,10 +4298,17 @@ FD_LADDER_RATIO_FLOOR = 1e-12
 # 'none' (refuse a residue) and 'auto' (a backend decided per geometry), and
 # CONTINUATION_ROUTE, the Pade continuation of the space-time Sigma_c(i.omega)
 # (`GW.qp_energy.MODE_CONTINUATIONS`), which takes no residues and has no
-# adjoint: energies at one geometry only.
+# adjoint: energies at one geometry only. The ZERO_FREQUENCY_ROUTES never
+# leave the imaginary axis: the whole quasiparticle Hamiltonian from
+# Sigma_c(i.omega) at omega = 0, without its slope there ('static') or with it
+# ('linearized'), and an adjoint (`gradients.gwbse.qp_zero_frequency`).
 CONTINUATION_ROUTE = 'pade'
+ZERO_FREQUENCY_ROUTES = ('static', 'linearized')
 RESIDUE_ROUTES_ALL = ('explicit', 'laplace', 'sop', 'none', 'auto',
-                      CONTINUATION_ROUTE)
+                      CONTINUATION_ROUTE) + ZERO_FREQUENCY_ROUTES
+# 1 - dSigma_c/d(i.omega) at zero has no eigenvalue below 1; one lower than
+# this much below it is a quadrature error, warned about and flagged.
+QP_INVERSE_Z_BELOW_ONE_TOL = 1e-4
 
 # The spin-coupling factors of a spin-orbit element: with |S_ia>, |T^M_ia> the
 # orthonormal spin-adapted singles and h the coefficient of sigma,
@@ -4279,6 +4331,9 @@ DAVIDSON_DENOMINATOR_FLOOR = 1e-8
 # A new harmonic-Davidson direction that keeps less than HARMONIC_DAVIDSON_DROP of its norm after orthogonalization
 # to the space lies in it and is dropped.
 HARMONIC_DAVIDSON_DROP = 1e-8
+# It is orthogonal to the space to rounding once a pass of the orthogonalization leaves more than
+# HARMONIC_DAVIDSON_KEPT of its norm.
+HARMONIC_DAVIDSON_KEPT = 0.5
 
 # Polarizable sites: Thole's exponential-damping factor (dimensionless), and
 # the separation (Bohr) below which two sites are coincident, which no damping
@@ -4690,3 +4745,48 @@ DIST_DAVIDSON_FOLLOW_TIE_RATIO = 0.5
 # except the device IP root of HOMO-1 at 1.6e-11 (2 threads) to 2.6e-11 (4 threads). 1e-10 with headroom; a defect
 # moves a root by whole mHa.
 EOM_ROOT_THREADED_SUM_TOL = 1e-10
+# Vertex-corrected self-consistent GW (GW.scgw_vertex); defaults of Numerics.scgw_vertex, which a run overrides.
+# omega_max of an IR grid that holds Sigma_c(tau) = -G W is this factor times the reference's max |eps - mu|: it decays
+# with the sum of a one-particle and a screening energy. Its inverse over omega_max is the first panel of the
+# dynamical vertex's time quadrature
+SCGW_WMAX_FACTOR = 3.0
+SCGW_VERTEX_SOLVERS = ('tau', 'dense')
+# GMRES for the rows of the static BSE: relative residual, Krylov space per restart, restarts
+SCGW_VERTEX_GMRES_TOL = 1e-10
+SCGW_VERTEX_GMRES_RESTART = 60
+SCGW_VERTEX_GMRES_RESTARTS = 200
+# The static screening from the BSE's own response: max |delta W0| at its fixed point (orthonormal auxiliary metric)
+# and the most solves at Omega = 0
+SCGW_BSE_SCREENING_TOL = 1e-10
+SCGW_BSE_SCREENING_MAX_CYCLE = 100
+# On ISDF factors the exchange of kernel and closing runs on the interpolation points whose products X_Pt X_Pv span
+# every other point's to this relative squared residual (pivoted Cholesky of the product Gram); 0 is the full grid
+SCGW_VERTEX_EXCHANGE_TOL = 1e-10
+# First-order dynamical vertex: the internal times on Gauss-Legendre panels of QUAD_POINTS nodes, growing by QUAD_RATIO
+# from every breakpoint (5e-10 against a three times denser rule at beta = 1000); G and W~ in their discrete Lehmann
+# representation at DLR_EPS; the screened line at each node kept to eigenvalues above RANK_TOL times its largest
+SCGW_VERTEX_QUAD_POINTS = 8
+SCGW_VERTEX_QUAD_RATIO = 4.0
+SCGW_VERTEX_DLR_EPS = 1e-10
+SCGW_VERTEX_RANK_TOL = 1e-13
+# The nested cycle ends when a rebuilt correction moves the energy by less than ENERGY_TOL and itself by less than
+# CORRECTION_TOL (max abs), Ha, both at the same physical energies (scgw_vertex.correction_change)
+SCGW_VERTEX_ENERGY_TOL = 1e-7
+SCGW_VERTEX_CORRECTION_TOL = 1e-5
+SCGW_VERTEX_MAX_BUILDS = 30
+# A truncation of the vertex (window, rows, line_rank) is flagged when the eigenvalues on the two sides of its cut agree
+# to this: natural occupations, or eigenvalues of W0 and of W~(0) in the orthonormal auxiliary metric
+SCGW_VERTEX_DEGENERACY_TOL = 1e-8
+# The same for rows and line_rank on ISDF factors, whose points do not have the symmetry of the molecule: above the
+# splitting they give the degenerate pairs of W0 (up to 1e-6 on NH3, cc-pVDZ, grid accuracy G2)
+SCGW_VERTEX_DEGENERACY_TOL_ISDF = 1e-5
+# Discrete Lehmann representation (Kaye, Chen, Parcollet, PRB 105, 235115 (2022)), Base.utils.grids.lehmann:
+# Gauss-Legendre points per panel of the pole-selection and fitting grids and per sub-interval of the exponential
+# moments mu_m(x) = int_0^1 e^{-x s} s^m ds, which come from MU_POINTS Gauss-Legendre points below x = MU_SWITCH and
+# from the upward recursion (stable for x > m) above it
+DLR_PANEL_POINTS = 16
+DLR_MU_POINTS = 48
+DLR_MU_SWITCH = 30.0
+# Running integrals over the panels take their columns in blocks whose (poles, panel nodes, columns) step holds about
+# this many doubles (4 MiB), so the recursion runs in cache
+DLR_RUNNING_BLOCK = 2 ** 19

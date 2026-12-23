@@ -1405,7 +1405,8 @@ class CartesianWalk:
                 rejected=self.rejected, rounds=self.rounds,
                 convention_refreezes=list(self.convention_refreezes),
                 carry_probation=self.probation, start_hessian=self.hess0,
-                start_trust=self.trust0, frame_coords=self.frame))
+                start_trust=self.trust0, frame_coords=self.frame,
+                refrozen_here=self.refrozen_here))
 
     def start_or_resume(self, resume):
         """Evaluate the start, or take the walk up as it stood after its last
@@ -1429,6 +1430,7 @@ class CartesianWalk:
             self.convention_refreezes = list(
                 resume.get('convention_refreezes') or [])
             self.probation = bool(resume.get('carry_probation', False))
+            self.refrozen_here = resume.get('refrozen_here', 0)
             if resume.get('start_hessian') is not None:
                 self.hess0 = np.asarray(resume['start_hessian'], float).copy()
                 self.trust0 = resume['start_trust']
@@ -1900,7 +1902,8 @@ class GeometricWalk:
             resume.get('convention_refreezes') or []))
         # convention refreezes since the last accepted step, and the status of
         # a refreeze whose rebuilt surface did not evaluate
-        self.refrozen_here = 0
+        self.refrozen_here = (0 if resume is None
+                              else resume.get('refrozen_here', 0))
         self.refreeze_failure = None
         # set when a convention refusal past the budget was taken as an
         # ordinary rejected step (`refreeze_walk`)
@@ -1922,7 +1925,8 @@ class GeometricWalk:
                 convention_refreezes=list(self.convention_refreezes),
                 carry_probation=self.probation, start_trust=self.radius0,
                 start_hessian=self.hess_start, given_hessian=self.hess_given,
-                learned_hessian=self.learned))
+                learned_hessian=self.learned,
+                refrozen_here=self.refrozen_here))
 
     def start_hessians(self, hess_init):
         """Set the Hessians of this walk from `hess_init` (Ha/Bohr^2, None

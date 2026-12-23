@@ -5,7 +5,8 @@
   * Water/6-31G with the 1s frozen (C2v): every converged satellite root of the restricted IP-UCC (three commutators,
     1h + 2h1p) is one of the lowest doublet eigenvalues of its irrep block of the dense matrix, and every Dyson-UCC root
     (two commutators, 2h1p + 2p1h, harmonic Davidson below the gap middle) a doublet eigenvalue of its block; the
-    labelled satellites are found; the gap probe and the dense check of every Dyson irrep find no missed root; a
+    labelled satellites are found; an irrep asked for more Dyson roots than it has below the shift gives those it has,
+    flagged; the gap probe and the dense check of every Dyson irrep find no missed root; a
     resumed solve takes nothing again.
   * HF/6-31G with the 1s frozen (C_infv in C2v): the Pi partner irrep copied from its pair equals its own solve.
 
@@ -19,7 +20,7 @@ from src.CodeGeneration.ucc.generate import GenerateUCC
 from src.SingleReference.CC.ucc.cache import UCCSpec
 from src.SingleReference.CC.ucc.dyson import DysonUCC
 from src.Base.numerics.constants import UCC_SATELLITE_DOUBLET_MAX_RATIO
-from src.SingleReference.CC.ucc.satellites import (ABELIAN_SUBGROUP, SatelliteSearch, doublet_weights,
+from src.SingleReference.CC.ucc.satellites import (ABELIAN_SUBGROUP, SatelliteRootsFewer, SatelliteSearch, doublet_weights,
                                                    element_irreps, label_irreps, occupied_shells, pi_partners)
 from src.SingleReference.CC.ucc.ucc import IPUCC, AntisymmetricBlock
 
@@ -128,6 +129,47 @@ def test_dyson_roots_are_eigenvalues_and_resume(water):
     dy.matvec_doublet = refuse
     again = search.solve(dy, record=rec)
     assert again['satellites'] == rec['satellites']
+
+
+def test_an_irrep_with_fewer_dyson_roots_than_asked_for(water):
+    mf, search = water
+    dy = DysonUCC(mf, rank=2, bch=2, kmax=2, frozen_core=1)
+    dy.solve_ground()
+    space, dense = search._space(dy), dy.dense_matrix()
+    below = {}
+    for ir in np.unique(space.irreps):
+        doublets, _ = irrep_spectrum(dense, space, int(ir))
+        below[int(ir)] = doublets[doublets < space.shift]
+    ir = min(below, key=lambda k: len(below[k]))
+    want = below[ir]
+    # the irrep's reference roots, and starts on the elements highest above the shift
+    x0 = search._reference_starts(space, ir, len(want), search._choose_sign(space)[0])
+    idx = np.flatnonzero(space.irreps == ir)
+    for j in idx[np.argsort(-space.diag[idx])[:2]]:
+        x0.append(space.project(np.eye(1, space.dim, j)[0]))
+    count = len(want) + 1
+    assert len(x0) >= count
+    with pytest.warns(SatelliteRootsFewer):
+        roots = search.converge_irrep(space, ir, count, x0)
+    assert all(r['converged'] for r in roots)
+    np.testing.assert_allclose(sorted(-r['E'] for r in roots), want, atol=ROOT_TOL)
+    check = search.checks.pop(ir)
+    assert check['missed'] == [] and len(check['dense']['window']) == len(want)
+    assert search.numerical_flags.pop()['flag'] == 'ucc_satellite_fewer_roots'
+
+
+def test_every_dyson_root_below_the_shift_through_solve(water):
+    """A buffer larger than any irrep asks for every root there is, from the reference's own start vectors."""
+    from src.Base.numerics.numerics import Numerics
+    mf, _ = water
+    numerics = Numerics().derive('all roots of each irrep', ucc={'satellite_buffer': 500})
+    search = SatelliteSearch(mf, WATER_LABELS, frozen_core=1, numerics=numerics)
+    dy = DysonUCC(mf, rank=2, bch=2, kmax=2, frozen_core=1)
+    rec = search.solve(dy)
+    space = search._space(dy)
+    assert_exact_roots(rec, dy.dense_matrix(), space, -1.0)
+    assert all(-r['E'] < space.shift for rs in rec['irrep_roots'].values() for r in rs)
+    assert all(check['missed'] == [] for check in rec['irrep_checks'].values())
 
 
 def test_pi_partner_copy_equals_its_own_solve():

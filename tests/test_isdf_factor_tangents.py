@@ -1,38 +1,30 @@
-"""Tangents of the ISDF factors along the nuclear coordinates
-(`gradients.rpa.factor_tangents`), at fixed orbitals, on C1 water/cc-pVDZ
-with the cc-pVDZ-RI fit (AO-product test set, replicated fit, gas phase):
+"""Derivatives of the AO-product interpolation fit along the nuclear
+coordinates at fixed orbitals: `gradients.ao_fit_second` under a factor
+chain's (X_ao, D) (`gradients.rpa.factor_tangents`) and under an ISDF-K mean
+field's exchange (`gradients.ao_exchange_second`), on C1 water/cc-pVDZ with the
+cc-pVDZ-RI fit:
 
-  - the body-frame rotation's tangent is the central difference of
+  - the body frame's rotation: its two derivatives are central differences of
     `BodyFrame.rotation` (planar water: one Kabsch eigenvalue is zero);
   - dX_ao is the Richardson difference of the chain's collocation on G1
     (to its h^4 term, 1e-9 at 4e-3 Bohr);
   - on 60 pivoted points (cond G ~ 60) dD is the Richardson difference of the
-    chain's D, and every coordinate's tangents contracted with random
-    adjoints are the gradient code's collocation and fit branches
-    (`FactorChain.whole_fit_branches`) to rounding;
-  - on G1 (600 points, cond G ~ 1e8) the collocation branch is exact and the
+    chain's D, and the force of random adjoints is the gradient code's
+    collocation and fit branches (`FactorChain.whole_fit_branches`);
+  - on G1 (1200 points, cond G ~ 3e8) the collocation branch is exact and the
     fit branch agrees to the conditioning: the two routes apply G^-1 in
-    different orders, and their difference grows with cond G (8e-12 at
-    cond 3e3, 2e-8 at 5e7), not with the step of any difference;
+    different orders;
   - with the canonical orbital tangents (`MOTangents.canonical`), the
     tangents of (eps, X_mo, D) contracted with E_c^dRPA's own adjoints are
-    the chain's correlation gradient, orbital response included, to
-    rounding (3e-13 on 0.02 Ha/Bohr, 150 points and G1 alike: the energy's
-    adjoints do not reach the fit's ill-conditioned directions);
-  - second order: d^2 Q is the central difference of the rotation's
-    tangent; on 60 points d^2 X_ao and d^2 D are the Richardson differences
-    of the first-order tangents at displaced geometries and symmetric in the
-    two coordinates; on 150 points (cond G ~ 1e4) the fixed-adjoint
-    contraction with E_c^dRPA's own adjoints is the Richardson difference
-    of the first-order contraction to 2e-10 on entries to 1.3. On G1 the
-    same difference is noise-limited at ~3e-6 (the fit's conditioning at
-    displaced geometries), so it is not gated there;
-  - the row fit, a nearly linear reference and degenerate canonical orbitals
-    (NH3, C3v) are refused;
-  - `factor_tangent_gb` bounds the arrays `FactorTangents` holds after a
-    full second-order contraction (to 5%; exact to 1e-4 on 60, 150 and 600
-    points); past it, for a
-    few Hessian products and on the row fit the fit is differenced instead.
+    the chain's correlation gradient, orbital response included;
+  - second order: the fixed part, the columns and their remainder add up to
+    the Richardson difference of the force of adjoints that move, for random
+    adjoints on 60 points and E_c^dRPA's on 150;
+  - a batch of one direction gives what a batch of all of them gives;
+  - the exchange of a range-separated hybrid, bare and long-range channel,
+    against its difference over displaced fits;
+  - the Duchemin-Blase fit, a nearly linear molecule and degenerate canonical
+    orbitals (NH3, C3v) are refused.
 """
 import os
 import sys
@@ -44,18 +36,20 @@ from pyscf import gto, scf
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from src.Base.numerics.constants import (BYTES_PER_GB,
-                                         SCF_DIFFERENTIABLE_GRAD_TOL,
+from src.Base.geometry.body_frame import BodyFrame
+from src.Base.numerics.constants import (SCF_DIFFERENTIABLE_GRAD_TOL,
                                          SCF_TIGHT_CONV_TOL)
 from src.Base.numerics.numerics import Numerics
 from src.gradients.orbital_tangents import MOTangents
-from src.gradients.rpa import separable_correlation
-from src.gradients.rpa.factor_tangents import (FactorTangents,
-                                              factor_tangent_gb,
-                                              rotation_second,
-                                              rotation_tangent)
+from src.gradients.body_frame_derivatives import (has_derivatives,
+                                                  rotation_second,
+                                                  rotation_tangent)
+from src.gradients.isdf_derivatives import isdf_exchange_skeleton
+from src.gradients.isdf_second_derivative import InterpolatedExchange
+from src.gradients.rpa.factor_tangents import FactorTangents, MetricRoot
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.rpa.separable_correlation import analytic_factors
+from tests.test_isdf_hessian import AO, isdf_k
 from tests.isdf_test_grid import g1
 from tests.molecules import BENT_HCN, WATER_C1
 
@@ -92,9 +86,17 @@ def factors(chain, mol):
     return chain.factors(mol, chain.auxmol(mol), chain.coords(mol))
 
 
+def unit(mol, atom, x):
+    v = np.zeros((mol.natm, 3))
+    v[atom, x] = 1.0
+    return v
+
+
 def richardson(f, mol, atom, x):
+    """f(molecule, displacement) -> arrays."""
     def central(h):
-        p, m = f(displaced(mol, atom, x, h)), f(displaced(mol, atom, x, -h))
+        p = f(displaced(mol, atom, x, h), h)
+        m = f(displaced(mol, atom, x, -h), -h)
         return [(a - b) / (2 * h) for a, b in zip(p, m)]
     c1, c2 = central(H), central(H / 2)
     return [(4 * b - a) / 3 for a, b in zip(c1, c2)]
@@ -119,8 +121,8 @@ def adjoint_gap(chain, mol, mf):
     gc, _ = chain.whole_fit_branches(mol, mf, aux, crd, xb, zd)
     _, gf = chain.whole_fit_branches(mol, mf, aux, crd, zx, db)
     C = mf.mo_coeff
-    return (np.abs(ft.contract(xb @ C.T, zd) - gc).max(),
-            np.abs(ft.contract(zx, db) - gf).max(), np.abs(gf).max())
+    return (np.abs(ft.adjoints(xb @ C.T, zd).force() - gc).max(),
+            np.abs(ft.adjoints(zx, db).force() - gf).max(), np.abs(gf).max())
 
 
 def test_rotation_tangent(setup):
@@ -144,9 +146,10 @@ def test_collocation_tangent(setup):
     ft = FactorTangents(chain, mol)
     for atom in range(mol.natm):
         for x in range(3):
-            fX, = richardson(lambda m: [factors(chain, m)[0]], mol, atom, x)
+            fX, = richardson(lambda m, h: [factors(chain, m)[0]], mol, atom,
+                             x)
             # the Richardson difference's own h^4 term, entries of order 1
-            assert np.abs(ft.collocation_tangent(atom, x) - fX).max() < 1e-8
+            assert np.abs(ft.along(unit(mol, atom, x))[0] - fX).max() < 1e-8
 
 
 def test_fit_tangent_well_conditioned(setup):
@@ -154,8 +157,8 @@ def test_fit_tangent_well_conditioned(setup):
     chain = chain_on(mol, pivot_points=FEW_POINTS)
     ft = FactorTangents(chain, mol)
     for atom, x in ((0, 0), (1, 1), (2, 2), (1, 2)):
-        _, dD = ft.along(atom, x)
-        _, fD = richardson(lambda m: factors(chain, m), mol, atom, x)
+        _, dD = ft.along(unit(mol, atom, x))
+        _, fD = richardson(lambda m, h: factors(chain, m), mol, atom, x)
         assert np.abs(dD - fD).max() < 1e-7 * np.abs(dD).max()
     coll, fit, size = adjoint_gap(chain, mol, mf)
     assert coll < 1e-12 and fit < 1e-11 * size
@@ -168,12 +171,24 @@ def test_fit_tangent_on_g1(setup):
     assert fit < 1e-4 * size
 
 
-def test_row_fit_refused(setup):
+def test_where_the_analytic_derivatives_apply(setup):
     mol, _ = setup
-    chain = RPAGroundStateChain(mol, rhf, numerics=Numerics(
-        isdf={'counts': g1(mol), 'fit': 'rows'}, layout={'sliced': True}))
-    with pytest.raises(ValueError, match='replicated whole fit'):
+    assert analytic_factors(chain_on(mol, pivot_points=60), mol) is not None
+    chain = chain_on(mol, test_set='duchemin_blase')
+    assert analytic_factors(chain, mol) is None
+    with pytest.raises(ValueError, match='Duchemin-Blase'):
         FactorTangents(chain, mol)
+    assert has_derivatives(BodyFrame(mol.atom_coords()))
+    # HCN, straight and bent a little: neither frame superposes
+    line = np.array([[0.0, 0.0, -2.0], [0.0, 0.0, 0.0], [0.0, 0.0, 2.2]])
+    assert not has_derivatives(BodyFrame(line))
+    modes = set()
+    for bend in np.geomspace(1e-3, 2.0, 40):
+        frame = BodyFrame(line + np.array([[0, 0, 0], [bend, 0, 0],
+                                           [0, 0, 0]]))
+        modes.add(frame.mode)
+        assert has_derivatives(frame) == (frame.mode == 'kabsch')
+    assert 'blend' in modes
 
 
 def test_nearly_linear_reference_refused():
@@ -202,7 +217,7 @@ def test_tangents_give_the_correlation_gradient(setup, points):
     ours = np.zeros_like(g_c)
     for atom in range(mol.natm):
         for x, (U, _, _, dF) in enumerate(tangents.along_fock(atom)):
-            dX, dD = ft.along(atom, x)
+            dX, dD = ft.along(unit(mol, atom, x))
             dX = dX @ mf.mo_coeff + ft.X @ mf.mo_coeff @ U
             ours[atom, x] = (a.eps_bar @ np.diag(dF)
                              + np.sum(a.x_bar * dX) + np.sum(a.d_bar * dD))
@@ -234,19 +249,45 @@ def test_rotation_second(setup):
         assert np.abs(rotation_second(body, R0, e1, e2) - fd).max() < 1e-7
 
 
-def test_second_tangents(setup):
+def whole_columns(op, mol, directions, column):
+    """The columns of every direction with their remainder, (n, natm, 3)."""
+    op.expect(directions)
+    out = np.array([column(v) for v in directions])
+    return out + op.rest()
+
+
+def coordinates(mol):
+    return np.eye(3 * mol.natm).reshape(-1, mol.natm, 3)
+
+
+def hessian_of_the_fit(ft, mol, moving=None):
+    """(natm, natm, 3, 3): [a, b, x, y] the derivative of `ft.force`[a, x]
+    along (b, y), its adjoints' own change moving = (dX_bar, dD_bar) the same
+    along every coordinate (which makes it unsymmetric)."""
+    zero = moving or (np.zeros_like(ft.X), np.zeros_like(ft.D))
+    cols = whole_columns(ft, mol, coordinates(mol),
+                         lambda v: ft.column(v, *zero))
+    natm = mol.natm
+    # a column per direction (b, y), the force's (a, x) inside
+    return ft.second() + cols.reshape(natm, 3, natm, 3).transpose(2, 0, 3, 1)
+
+
+def test_second_derivative_of_moving_adjoints(setup):
     mol, _ = setup
     chain = chain_on(mol, pivot_points=FEW_POINTS)
     ft = FactorTangents(chain, mol)
-    for a, x, b, y in PAIRS:
-        d2X, d2D = ft.second(a, x, b, y)
-        fX, fD = richardson(lambda m: FactorTangents(chain, m).along(a, x),
-                            mol, b, y)
-        assert np.abs(d2X - fX).max() < 1e-8
-        assert np.abs(d2D - fD).max() < 1e-7 * np.abs(d2D).max()
-        sX, sD = ft.second(b, y, a, x)
-        assert np.abs(d2X - sX).max() < 1e-14
-        assert np.abs(d2D - sD).max() < 1e-10 * np.abs(d2D).max()
+    rng = np.random.default_rng(7)
+    xb, dxb = rng.standard_normal((2,) + ft.X.shape)
+    db, ddb = rng.standard_normal((2,) + ft.D.shape)
+    H = hessian_of_the_fit(ft.adjoints(xb, db), mol, (dxb, ddb))
+    for b, y in ((0, 0), (1, 2), (2, 1)):
+        fd, = richardson(
+            lambda m, h: [FactorTangents(chain, m).adjoints(
+                xb + h * dxb, db + h * ddb).force()], mol, b, y)
+        assert np.abs(H[:, b, :, y] - fd).max() < 1e-7 * np.abs(fd).max()
+    # without the adjoints' motion it is a second derivative: symmetric
+    H = hessian_of_the_fit(ft.adjoints(xb, db), mol)
+    assert np.abs(H - H.transpose(1, 0, 3, 2)).max() < 1e-9 * np.abs(H).max()
 
 
 def test_fixed_adjoint_hessian(setup):
@@ -255,59 +296,75 @@ def test_fixed_adjoint_hessian(setup):
     mol, mf = chain.mean_field(mol, None)
     a = chain.correlation_adjoints(mol, mf)
     xb, db = a.x_bar @ mf.mo_coeff.T, a.d_bar
-    H2 = FactorTangents(chain, mol).second_contract(xb, db)
+    H = hessian_of_the_fit(FactorTangents(chain, mol).adjoints(xb, db), mol)
     for b in range(mol.natm):
         for y in range(3):
             fd, = richardson(
-                lambda m: [FactorTangents(chain, m).contract(xb, db)],
-                mol, b, y)
-            assert np.abs(H2[:, b, :, y] - fd).max() < 1e-8
+                lambda m, h: [FactorTangents(chain, m).adjoints(
+                    xb, db).force()], mol, b, y)
+            assert np.abs(H[:, b, :, y] - fd).max() < 1e-8
 
 
-def held_bytes(obj, seen=None):
-    """Bytes of the distinct numpy buffers reachable from obj through
-    containers and the attributes of the objects it holds (views counted
-    once, through their base; molecules skipped)."""
-    seen = set() if seen is None else seen
-    if isinstance(obj, gto.Mole):
-        return 0
-    if isinstance(obj, np.ndarray):
-        base = obj
-        while isinstance(base.base, np.ndarray):
-            base = base.base
-        if id(base) in seen:
-            return 0
-        seen.add(id(base))
-        return base.nbytes
-    if isinstance(obj, dict):
-        return sum(held_bytes(v, seen) for v in obj.values())
-    if isinstance(obj, (list, tuple)):
-        return sum(held_bytes(v, seen) for v in obj)
-    if hasattr(obj, '__dict__') and id(obj) not in seen:
-        seen.add(id(obj))
-        return held_bytes(vars(obj), seen)
-    return 0
-
-
-def test_memory_estimate_bounds_the_factor_arrays(setup):
+def test_batches_and_blocks_change_nothing(setup, monkeypatch):
     mol, _ = setup
     chain = chain_on(mol, pivot_points=150)
-    mol, mf = chain.mean_field(mol, None)
-    aux, crd = chain.auxmol(mol), chain.coords(mol)
-    ft = FactorTangents(chain, mol)
-    rng = np.random.default_rng(5)
-    ft.second_contract(rng.standard_normal((len(crd), mol.nao)),
-                       rng.standard_normal((len(crd), aux.nao)))
-    held = held_bytes(vars(ft)) / BYTES_PER_GB
-    estimate = factor_tangent_gb(mol, aux, len(crd))
-    assert held <= estimate < 1.05 * held
+    rng = np.random.default_rng(11)
+    found = []
+    for small in (False, True):
+        ft = FactorTangents(chain, mol)
+        if small:
+            ft.fit.batch = 2
+            monkeypatch.setattr('src.gradients.ao_fit_second.'
+                                'THREE_CENTER_BLOCK_BYTES', 1 << 20)
+            assert len(ft.fit._aux_blocks()) > 3
+        else:
+            adjoints = (rng.standard_normal(ft.X.shape),
+                        rng.standard_normal(ft.D.shape))
+        found.append(hessian_of_the_fit(ft.adjoints(*adjoints), mol))
+    assert np.abs(found[0] - found[1]).max() < 1e-10 * np.abs(found[0]).max()
 
 
-def test_where_the_analytic_derivatives_apply(setup, monkeypatch):
+def test_metric_root(setup):
     mol, _ = setup
-    chain = chain_on(mol, pivot_points=60)
-    assert analytic_factors(chain, mol, True) is not None
-    assert analytic_factors(chain, mol, False) is None
-    monkeypatch.setattr(separable_correlation, 'factor_tangent_gb',
-                        lambda *args: 1e6)
-    assert analytic_factors(chain, mol, True) is None
+    rng = np.random.default_rng(5)
+    q = rng.standard_normal((6, 12, 12))
+    V = q[0] @ q[0].T + np.eye(12)
+    dV, dS = q[1] + q[1].T, q[2] + q[2].T
+    S, root, h = q[3], MetricRoot(V), 1e-4
+    p, m = MetricRoot(V + h * dV), MetricRoot(V - h * dV)
+    assert np.abs(root.R @ root.R - V).max() < 1e-11
+    assert np.abs(root.tangent(dV) - (p.R - m.R) / (2 * h)).max() < 1e-6
+    assert np.sum(root.adjoint(S) * dV) == pytest.approx(
+        np.sum(S * root.tangent(dV)), rel=1e-11)
+    fd = (p.adjoint(S + h * dS) - m.adjoint(S - h * dS)) / (2 * h)
+    assert np.abs(root.adjoint_tangent(dV, S, dS) - fd).max() < 1e-6
+
+
+def test_interpolated_exchange(setup):
+    """Two channels, the densities neither equal nor the mean field's."""
+    mol, _ = setup
+    mf = isdf_k('lrc-wpbeh', **dict(AO, pivot_points=150))(mol)
+    channels = [(0.0, 0.3), (0.2, 0.7)]
+    ours = InterpolatedExchange(mf, channels)
+    other = InterpolatedExchange(mf, channels)
+    assert ours.analytic is not None
+    other.analytic = None                   # differenced fits
+    rng = np.random.default_rng(13)
+    A, B, P, R = (0.5 * (q + q.T) * 0.1
+                  for q in rng.standard_normal((4, mol.nao, mol.nao)))
+    g = isdf_exchange_skeleton(mf, dm=A, dm_other=B, prefactor=-4.0,
+                               channels=channels)
+    size = np.abs(g).max()
+    assert np.abs(ours.analytic.force(A, B) - g).max() < 1e-8 * size
+    vs = np.array([unit(mol, 0, 1), unit(mol, 2, 2),
+                   rng.standard_normal((mol.natm, 3))])
+    for v in vs:
+        k = other.matrix(v, P)
+        assert np.abs(ours.matrix(v, P) - k).max() < 1e-6 * np.abs(k).max()
+    fixed = ours.fixed_second(A, B)
+    cols = whole_columns(ours, mol, vs,
+                         lambda v: ours.columns(v, (A, B), [(P, R)]))
+    for v, col in zip(vs, cols):
+        fd = other.columns(v, (A, B), [(P, R)])
+        got = np.einsum('abxy,by->ax', fixed, v) + col
+        assert np.abs(got - fd).max() < 1e-6 * np.abs(fd).max()

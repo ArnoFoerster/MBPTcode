@@ -21,7 +21,9 @@ next surface, lifted by a given energy:
     the budget are ordinary rejected steps; refusing at every radius, they
     collapse the trust radius, and the status says the budget was used;
   - a tie whose lift is past REFREEZE_TOL_MEV counts, starts a round, and
-    rounds that keep jumping still end the walk as before.
+    rounds that keep jumping still end the walk as before;
+  - a walk stopped between two refreezes at one accepted geometry and resumed
+    shrinks its trust radius at the second one, as the uninterrupted walk.
 """
 import warnings
 
@@ -30,7 +32,9 @@ import pytest
 from pyscf import gto
 
 import src.properties.optimize as optimize_module
-from src.Base.numerics.constants import HARTREE_TO_MEV, REFREEZE_TOL_MEV
+from src.Base.numerics.constants import (HARTREE_TO_MEV, REFREEZE_TOL_MEV,
+                                         WALK_STEP_SHRINK)
+from src.Base.utils.record_io import read_record, write_record
 from src.Base.step_failed import QuasiparticleModelLost
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.properties.optimize import optimize, optimize_geometric
@@ -180,6 +184,57 @@ def test_a_tie_past_the_tolerance_counts_and_starts_a_round(
     events = info['convention_refreezes']
     assert events[0]['counted'] and events[0]['round'] == 2
     assert events[-1]['failed'].startswith('RefreezeRoundsExhausted: ')
+
+
+class RefusesTwice(RefusingSpring):
+    """The spring whose first two generations refuse every geometry but their
+    own, as ties; the third walks to the minimum. No energy lift."""
+
+    def __init__(self, mol, target, generation=0):
+        super().__init__(mol, target, 0, 'tie', 0.0, generation)
+
+    def total_gradient(self, mol=None, mf=None):
+        at = self.mol0 if mol is None else mol
+        if self.generation < 2 and not np.allclose(
+                at.atom_coords(), self.mol0.atom_coords(), rtol=0,
+                atol=1e-10):
+            self._refuse()
+        return super().total_gradient(mol, mf)
+
+    def refreeze(self, mol, mf=None):
+        return RefusesTwice(mol, self.target, self.generation + 1)
+
+
+@pytest.mark.filterwarnings('ignore')
+def test_a_walk_resumed_between_two_refreezes_keeps_the_shrunk_radius(
+        water, tmp_path):
+    start, minimum = water
+    target = distances(minimum)
+    paths = []
+
+    def checkpoint(state):
+        path = tmp_path / f'{len(paths)}.json'
+        write_record(path, state)
+        paths.append(path)
+
+    _, whole = optimize(RefusesTwice(start, target), start, verbose=False,
+                        nudge=0, checkpoint=checkpoint)
+    assert whole['converged'], whole['status']
+    first, second = [e['trust'] for e in whole['convention_refreezes']]
+    assert second == WALK_STEP_SHRINK * first
+
+    # stopped right after the first refreeze's checkpoint; the spring writes
+    # no record, so the relaunch hands over the surface of that refreeze
+    state = next(s for s in map(read_record, paths)
+                 if len(s['convention_refreezes']) == 1)
+    _, again = optimize(RefusesTwice(start, target, generation=1), start,
+                        verbose=False, nudge=0, resume=state)
+
+    assert again['converged'], again['status']
+    assert [e['trust'] for e in again['convention_refreezes']] == [
+        first, second]
+    assert [h['trust'] for h in again['history']] == [
+        h['trust'] for h in whole['history']]
 
 
 def test_events_recorded_before_the_rule_count():

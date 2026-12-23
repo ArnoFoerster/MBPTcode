@@ -33,12 +33,14 @@ by (`orbital_fingerprint`, `track_orbital`), and `quasiparticle_order` says
 whether the orbital is the lowest-energy process at all.
 """
 import numpy as np
+import scipy.optimize
 from pyscf import lo, scf as pyscf_scf, symm
 from pyscf.symm.geom import PointGroupSymmetryError
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (CHARACTER_WINDOW, LOCALIZED_ASSIGNMENT_FLOOR,
                                          PURITY_FLOOR, QP_ORDER_SEARCH,
+                                         ROOT_CHANNEL_IMPURITY_MAX,
                                          SYMMETRY_BLOCK_TOL)
 from src.gradients.state_identity import (frontier_window, localized_window,
                                           orbital_channel)
@@ -139,7 +141,8 @@ def symmetric_copy(mol):
     A nearly linear geometry (a walk's minimum a few 1e-4 Angstrom off the
     axis) can pass pyscf's group detection as linear and then fail the
     subgroup's stricter atom matching: it has no symmetry to label in either,
-    so it is None as well."""
+    so it is None as well. So is one whose subgroup in pyscf has no
+    symmetry-adapted basis (S6 in C3, S8 in C4)."""
     sym = mol.copy()
     sym.symmetry, sym.verbose, sym.output = True, 0, None
     try:
@@ -149,6 +152,11 @@ def symmetric_copy(mol):
             sym.build(False, False)
     except PointGroupSymmetryError:
         return None
+    except KeyError as exc:
+        # pyscf's table of operations has no entry for such a subgroup
+        if exc.args == (sym.groupname,):
+            return None
+        raise
     if sym.groupname == 'C1':
         return None
     assert np.array_equal(sym.atom_coords(), mol.atom_coords())
@@ -186,22 +194,41 @@ def _adapting_rotation(sym, mo_coeff, mo_energy, s, part):
 
 
 def _adapted_roots(channel, omega, X, Y):
-    """(X, Y) with every run of roots whose neighbouring energies are closer
-    than SYMMETRY_BLOCK_TOL rotated among themselves into channel-pure roots:
-    a solver returns any rotation within a degenerate pair of roots (the Au
-    and B1u halves of a Delta_u)."""
+    """(X, Y) with the mixed roots of every run of roots whose neighbouring
+    energies are closer than SYMMETRY_BLOCK_TOL rotated among themselves into
+    channel-pure roots: a solver returns any rotation within a degenerate pair
+    of roots (the Au and B1u halves of a Delta_u).
+
+    A root that is channel-pure already (ROOT_CHANNEL_IMPURITY_MAX) is left as
+    it is, so two roots of different irreps that are only close in energy keep
+    their labels in the order of `omega`. Each rotated root takes the place of
+    the mixed root it overlaps most."""
     X, Y = X.copy(), Y.copy()
     order = np.argsort(omega)
     om = np.asarray(omega)[order]
     cuts = np.flatnonzero(np.diff(om) >= SYMMETRY_BLOCK_TOL) + 1
     flat = channel.ravel()
+    labels = np.unique(flat)
     for blk in np.split(order, cuts):
         if len(blk) < 2:
             continue
         v = X[:, blk] + Y[:, blk]
+        weights = np.array([(v[flat == lab] ** 2).sum(axis=0) for lab in labels])
+        total = weights.sum(axis=0)
+        mixed = total - weights.max(axis=0) > ROOT_CHANNEL_IMPURITY_MAX * total
+        blk, v = blk[mixed], v[:, mixed]
+        if len(blk) < 2:
+            continue
         label_op = sum(k * (v[flat == lab].T @ v[flat == lab])
-                       for k, lab in enumerate(np.unique(flat)))
+                       for k, lab in enumerate(labels))
         u = np.linalg.eigh(label_op)[1]
+        u = u[:, scipy.optimize.linear_sum_assignment(u ** 2, maximize=True)[1]]
+        # several roots of one channel: the rotation among them closest to the roots as they came, not eigh's own
+        channel_of = np.argmax([((v[flat == lab] @ u) ** 2).sum(axis=0) for lab in labels], axis=0)
+        for k in np.unique(channel_of):
+            same = np.flatnonzero(channel_of == k)
+            w, _, vt = np.linalg.svd(u[np.ix_(same, same)])
+            u[:, same] = u[:, same] @ (w @ vt).T
         X[:, blk], Y[:, blk] = X[:, blk] @ u, Y[:, blk] @ u
     return X, Y
 
@@ -215,8 +242,8 @@ def symmetry_labels(mol, mo_coeff, mo_energy, nocc, omega, X, Y):
     The orbitals are labelled by their largest irrep weight, after each
     degenerate block of the occupied and of the virtual orbitals is rotated
     into irrep-pure orbitals (`_adapting_rotation`) and the amplitudes with it,
-    X' = U_occ^T X U_virt; then each degenerate block of roots is rotated into
-    channel-pure roots (`_adapted_roots`). The dominant (occ, virt) pair is in
+    X' = U_occ^T X U_virt; then the mixed roots of each degenerate block are
+    rotated into channel-pure roots (`_adapted_roots`), the others kept. The dominant (occ, virt) pair is in
     the rotated orbitals, which are the mean field's own outside degenerate
     blocks.
     'orbital_purity' is the smallest orbital's largest irrep weight: below

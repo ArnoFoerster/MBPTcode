@@ -61,7 +61,7 @@ def test_matrix_diagonal_matches_qp(hf):
 
     eps = get_orbital_energies(mf, representation='spatial')
     q = numerics.quadrature
-    axes = space_time._space_time_grids(
+    axes = space_time.space_time_grids(
         [eps], [nocc], [eps], dict(ntau=q.ntau_st, nfreq=q.nfreq_st,
                                    pade_freq=pade, tau_target=q.tau_target),
         q.w0_gl, None)

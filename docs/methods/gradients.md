@@ -80,6 +80,26 @@ s1_d = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pbe0
 grad_d, energy_d, info_d = s1_d.total_gradient(mol)
 ```
 
+Two more schemes take the self-energy at zero imaginary frequency, measured
+from the middle of the gap, instead of at each orbital's own energy. Nothing
+is continued to the real axis and no root is searched. `QP_SCHEME_LINEARIZED`
+uses the self-energy matrix there together with its slope, which is the
+Dyson equation to first order in the frequency; `QP_SCHEME_STATIC` leaves the
+slope out, which places the levels too far from the gap by about 1/Z. Both
+couple every pair of occupied and every pair of virtual orbitals, and the
+levels far from the gap are the least accurate. They are asked for by name,
+in the gas phase or in a field of point charges:
+
+```python
+from src.Base.numerics.numerics import QP_SCHEME_LINEARIZED
+
+s1_lin = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pbe0'),
+                                  excitation=Excitation('singlet'),
+                                  residues='linearized',
+                                  numerics=Numerics(isdf={'level': 'G1'},
+                                                    qp=QP_SCHEME_LINEARIZED))
+```
+
 Some residue routes cannot carry part of A_sw: the switched coupling needs
 the pole model, and the quasiparticle Hamiltonian cannot run with the analytic
 continuation. Such a choice is refused until that part is switched off by
@@ -303,8 +323,22 @@ field's own E_0 plus the STEOM root, with the mean field's force added to
 the root's, so it reads as a surface of a ground state `'dft'` (the mean
 field is an ISDF-K one, held on the reference's frames so that E_KS is one
 smooth function of the nuclei). `steom_numerics(**sections)` builds the
-`Numerics` with the pivoted-Cholesky cut of the grid subspace that the force
-needs; the sections you pass (`isdf=`, `bse=`, ...) are kept.
+`Numerics` with the pivoted-Cholesky cut of the grid subspace that a walk takes
+(1e-10); the sections you pass (`isdf=`, `bse=`, ...) are kept.
+
+The cut decides how many bosons are left out, and leaving bosons out puts the
+root too high: by about 50 meV at 1e-8 in def2-TZVPP. The force is the
+derivative of the energy at every cut. Walk with the default at 40 vectors per
+orbital, 4 to 7 meV too high for the molecules tested, and take the energy at
+the final geometry once more with
+`isdf={'level': 'G2', 'subspace': {'ratio': 40.0, 'prune_tol': 1e-12}}`, which
+is within 1 meV of the exact RPA bosons. Build that surface without the walk's
+`points_file`: a file belongs to one geometry and one set of grid settings, and
+is refused under others.
+
+A walk through a crossing should follow the state instead of its number:
+`follow='overlap'` takes, at each geometry, the root that overlaps most with
+the one of the last geometry the walk accepted.
 
 The grid subspace's discrete choices are decided once at the reference
 geometry and held (frozen selection). `points_file` names an `.npz` that

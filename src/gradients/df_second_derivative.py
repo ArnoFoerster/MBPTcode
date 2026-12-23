@@ -48,6 +48,81 @@ def three_centre(mol, auxmol, intor, comp, shells=None):
     return out.reshape(comp, mol.nao, mol.nao, -1)
 
 
+def _aux_blocks(mol, auxmol):
+    """[(shell0, shell1, function0, function1)] of the auxiliary basis,
+    blocks whose nine-component integrals stay within
+    THREE_CENTER_BLOCK_BYTES."""
+    loc = auxmol.ao_loc_nr()
+    width = max(1, THREE_CENTER_BLOCK_BYTES
+                // (9 * 8 * mol.nao ** 2))
+    out, s0 = [], 0
+    for s1 in range(1, auxmol.nbas + 1):
+        if s1 == auxmol.nbas or loc[s1 + 1] - loc[s0] > width:
+            out.append((s0, s1, loc[s0], loc[s1]))
+            s0 = s1
+    return out
+
+
+def three_centre_second(mol, auxmol, density):
+    """(natm, natm, 3, 3): sum Gamma3 d2J, the auxiliary functions a block at
+    a time; density(c0, c1): the (nao, nao, c1 - c0) block of Gamma3,
+    symmetric in the AO pair."""
+    natm = mol.natm
+    ao, aux = mol.aoslice_by_atom()[:, 2:], auxmol.aoslice_by_atom()[:, 2:]
+    out = np.zeros((natm, natm, 3, 3))
+    for k0, k1, c0, c1 in _aux_blocks(mol, auxmol):
+        g = density(c0, c1)
+        on_aux = [(max(q0, c0) - c0, max(min(q1, c1), max(q0, c0)) - c0)
+                  for q0, q1 in aux]
+
+        def block(intor):
+            return three_centre(mol, auxmol, intor, 9, (k0, k1))
+        t = np.einsum('kabP,abP->ka', block('int3c2e_ipip1'), g,
+                      optimize=True)
+        for a, (p0, p1) in enumerate(ao):
+            out[a, a] += 2.0 * t[:, p0:p1].sum(axis=1).reshape(3, 3)
+        t = np.einsum('kabP,abP->kP', block('int3c2e_ipip2'), g,
+                      optimize=True)
+        for a, (q0, q1) in enumerate(on_aux):
+            out[a, a] += t[:, q0:q1].sum(axis=1).reshape(3, 3)
+        t = np.einsum('kabP,abP->kab', block('int3c2e_ipvip1'), g,
+                      optimize=True)
+        for a, (p0, p1) in enumerate(ao):
+            for b, (r0, r1) in enumerate(ao):
+                out[a, b] += 2.0 * t[:, p0:p1, r0:r1].sum(
+                    axis=(1, 2)).reshape(3, 3)
+        # AO on a (gradient x), auxiliary on b (gradient y), and the
+        # reverse with the components swapped
+        t = np.einsum('kabP,abP->kaP', block('int3c2e_ip1ip2'), g,
+                      optimize=True)
+        for a, (p0, p1) in enumerate(ao):
+            for b, (s0, s1) in enumerate(on_aux):
+                m = 2.0 * t[:, p0:p1, s0:s1].sum(
+                    axis=(1, 2)).reshape(3, 3)
+                out[a, b] += m
+                out[b, a] += m.T
+    return out
+
+
+def two_centre_second(auxmol, g2):
+    """(natm, natm, 3, 3): sum Gamma2 d2V, Gamma2 symmetric."""
+    natm, naux = auxmol.natm, auxmol.nao
+    aux = auxmol.aoslice_by_atom()[:, 2:]
+    ipip1 = auxmol.intor('int2c2e_ipip1', comp=9).reshape(9, naux, naux)
+    ip1ip2 = auxmol.intor('int2c2e_ip1ip2', comp=9).reshape(9, naux, naux)
+    out = np.zeros((natm, natm, 3, 3))
+    for a in range(natm):
+        q0, q1 = aux[a]
+        out[a, a] += 2.0 * np.einsum('kPQ,PQ->k', ipip1[:, q0:q1],
+                                     g2[q0:q1]).reshape(3, 3)
+        for b in range(natm):
+            s0, s1 = aux[b]
+            out[a, b] += 2.0 * np.einsum('kPQ,PQ->k',
+                                         ip1ip2[:, q0:q1, s0:s1],
+                                         g2[q0:q1, s0:s1]).reshape(3, 3)
+    return out
+
+
 class FittedIntegrals:
     """J, V, W = V^-1 and their nuclear derivatives for one geometry."""
 
@@ -106,7 +181,7 @@ class FittedIntegrals:
         g3 = np.einsum('abcd,cdP->abP', G, self.K, optimize=True)
         g2 = np.einsum('abP,abQ->PQ', self.K, g3, optimize=True)
         g2 = 0.5 * (g2 + g2.T)
-        out = 2.0 * self._three_centre_second(g3) - self._two_centre_second(g2)
+        out = 2.0 * self.fixed_second(g3, -0.5 * g2)
         # products of first derivatives, coordinate by coordinate
         dJ, dV = [], []
         for a in range(natm):
@@ -159,76 +234,6 @@ class FittedIntegrals:
 
     def fixed_second(self, G3, G2):
         """(natm, natm, 3, 3): sum G3 d2J + sum G2 d2V, both symmetric."""
-        return self._three_centre_second(G3) + self._two_centre_second(G2)
-
-    def _aux_blocks(self):
-        """[(shell0, shell1, function0, function1)] of the auxiliary basis,
-        blocks whose nine-component integrals stay within
-        THREE_CENTER_BLOCK_BYTES."""
-        loc = self.auxmol.ao_loc_nr()
-        width = max(1, THREE_CENTER_BLOCK_BYTES
-                    // (9 * 8 * self.mol.nao ** 2))
-        out, s0 = [], 0
-        for s1 in range(1, self.auxmol.nbas + 1):
-            if s1 == self.auxmol.nbas or loc[s1 + 1] - loc[s0] > width:
-                out.append((s0, s1, loc[s0], loc[s1]))
-                s0 = s1
-        return out
-
-    def _three_centre_second(self, g3):
-        """(natm, natm, 3, 3): sum Gamma3 d2J, Gamma3 symmetric in (a, b);
-        the auxiliary functions a block at a time."""
-        mol, auxmol = self.mol, self.auxmol
-        natm = mol.natm
-        out = np.zeros((natm, natm, 3, 3))
-        for k0, k1, c0, c1 in self._aux_blocks():
-            g = g3[..., c0:c1]
-            on_aux = [(max(q0, c0) - c0, max(min(q1, c1), max(q0, c0)) - c0)
-                      for q0, q1 in self.aux[:, 2:]]
-
-            def block(intor):
-                return three_centre(mol, auxmol, intor, 9, (k0, k1))
-            t = np.einsum('kabP,abP->ka', block('int3c2e_ipip1'), g,
-                          optimize=True)
-            for a, (p0, p1) in enumerate(self.ao[:, 2:]):
-                out[a, a] += 2.0 * t[:, p0:p1].sum(axis=1).reshape(3, 3)
-            t = np.einsum('kabP,abP->kP', block('int3c2e_ipip2'), g,
-                          optimize=True)
-            for a, (q0, q1) in enumerate(on_aux):
-                out[a, a] += t[:, q0:q1].sum(axis=1).reshape(3, 3)
-            t = np.einsum('kabP,abP->kab', block('int3c2e_ipvip1'), g,
-                          optimize=True)
-            for a, (p0, p1) in enumerate(self.ao[:, 2:]):
-                for b, (r0, r1) in enumerate(self.ao[:, 2:]):
-                    out[a, b] += 2.0 * t[:, p0:p1, r0:r1].sum(
-                        axis=(1, 2)).reshape(3, 3)
-            # AO on a (gradient x), auxiliary on b (gradient y), and the
-            # reverse with the components swapped
-            t = np.einsum('kabP,abP->kaP', block('int3c2e_ip1ip2'), g,
-                          optimize=True)
-            for a, (p0, p1) in enumerate(self.ao[:, 2:]):
-                for b, (s0, s1) in enumerate(on_aux):
-                    m = 2.0 * t[:, p0:p1, s0:s1].sum(
-                        axis=(1, 2)).reshape(3, 3)
-                    out[a, b] += m
-                    out[b, a] += m.T
-        return out
-
-    def _two_centre_second(self, g2):
-        """(natm, natm, 3, 3): sum Gamma2 d2V, Gamma2 symmetric."""
-        auxmol = self.auxmol
-        natm = self.mol.natm
-        naux = auxmol.nao
-        ipip1 = auxmol.intor('int2c2e_ipip1', comp=9).reshape(9, naux, naux)
-        ip1ip2 = auxmol.intor('int2c2e_ip1ip2', comp=9).reshape(9, naux, naux)
-        out = np.zeros((natm, natm, 3, 3))
-        for a in range(natm):
-            q0, q1 = self.aux[a, 2:]
-            out[a, a] += 2.0 * np.einsum('kPQ,PQ->k', ipip1[:, q0:q1],
-                                         g2[q0:q1]).reshape(3, 3)
-            for b in range(natm):
-                s0, s1 = self.aux[b, 2:]
-                out[a, b] += 2.0 * np.einsum('kPQ,PQ->k',
-                                             ip1ip2[:, q0:q1, s0:s1],
-                                             g2[q0:q1, s0:s1]).reshape(3, 3)
-        return out
+        return (three_centre_second(self.mol, self.auxmol,
+                                    lambda c0, c1: G3[..., c0:c1])
+                + two_centre_second(self.auxmol, G2))

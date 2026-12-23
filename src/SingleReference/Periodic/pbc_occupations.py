@@ -84,6 +84,10 @@ def fermi_level(mo_energy, sigma, nelectron, nkpts=None, method='fermi'):
     that happens to agree when the system is not really metallic. Verified the
     other way round too: Fermi-Dirac at the mu returned here reproduces pyscf's
     own `mo_occ` to 8.7e-13.
+
+    In a gap that is wide against sigma the count does not depend on mu to
+    rounding, and the root search stops anywhere on the flat stretch. The
+    midgap is returned there.
     """
     from scipy.optimize import brentq
 
@@ -108,11 +112,43 @@ def fermi_level(mo_energy, sigma, nelectron, nkpts=None, method='fermi'):
             f"{nelectron} electrons (range spans {excess(lo) + nelectron:.3f} "
             f"to {excess(hi) + nelectron:.3f}) -- the orbital set cannot hold "
             f"the requested count.")
-    return float(brentq(excess, lo, hi, xtol=1e-14, rtol=1e-15))
+    mu = float(brentq(excess, lo, hi, xtol=1e-14, rtol=1e-15))
+    below = e < mu
+    if below.any() and not below.all():
+        midgap = 0.5 * (float(e[below].max()) + float(e[~below].min()))
+        if abs(excess(midgap)) <= 4.0 * np.finfo(float).eps * nelectron:
+            return midgap
+    return mu
+
+
+def frontier_states(mo_occ_k):
+    """The states next to half filling at one k-point: the highest one filled
+    with more than one electron and the lowest one with at most one.
+
+    With a gap these are HOMO and LUMO there, whatever tail a smearing leaves in
+    them. In a metal they are the levels below and above mu at this k-point,
+    which are no band edges. Where all levels lie on one side the list has one entry.
+    A level at exactly half filling may fall on either side by rounding: name the
+    states then.
+    """
+    f = np.asarray(mo_occ_k, dtype=float)
+    n = int((f > 1.0).sum())
+    return [m for m in (n - 1, n) if 0 <= m < len(f)]
+
+
+def is_fermi_smearing(mf):
+    """True when the smearing of `mf` is Fermi-Dirac or it names none. The name is
+    compared without case, as pyscf does; pyscf fills any other name as Gaussian."""
+    return str(getattr(mf, 'smearing_method', 'fermi')).lower() == 'fermi'
 
 
 def fermi_level_from_mf(mf):
     """`fermi_level` for a Fermi-smeared mean field, or None if not smeared.
+
+    The electron number is the one `mf.mo_occ` holds. `cell.nelectron` is
+    another number in three cases: pyscf fills (N + 1) // 2 orbitals of each
+    spin when the count N of the whole mesh is odd, it takes the charge of a
+    cell off once per mesh, and with `mu0` it fixes mu and lets the count go.
 
     Refuses a Gaussian width for the same reason `matsubara.beta_from_mf`
     does: a broadening parameter is not a temperature, so inverting it as one
@@ -121,13 +157,13 @@ def fermi_level_from_mf(mf):
     sigma = getattr(mf, 'sigma', None)
     if not sigma:
         return None
-    method = getattr(mf, 'smearing_method', 'fermi')
-    if method != 'fermi':
+    if not is_fermi_smearing(mf):
         raise NotImplementedError(
-            f"mf carries smearing_method={method!r}; only Fermi-Dirac defines "
-            f"the chemical potential this inverts.")
+            f"mf carries smearing_method={mf.smearing_method!r}; only "
+            f"Fermi-Dirac defines the chemical potential this inverts.")
     e = np.asarray(mf.mo_energy)
-    return fermi_level(e, sigma, mf.cell.nelectron, nkpts=e.shape[0])
+    nelectron = float(np.asarray(mf.mo_occ).sum()) / e.shape[0]
+    return fermi_level(e, sigma, nelectron, nkpts=e.shape[0])
 
 
 def is_integer_occupation(mo_occ, tol=INTEGER_OCCUPATION_TOL):

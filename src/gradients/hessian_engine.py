@@ -39,7 +39,7 @@ import numpy as np
 from src.Base.pyscf.dispersion import dispersion_hessian
 from src.Base.pyscf.pyscf_interface import exchange_channels, xc_hybrid_coeff
 from src.gradients.exchange_derivatives import (
-    long_range_exchange, pyscf_reference, separate_exchange_derivatives)
+    long_range_exchange, separate_exchange_derivatives)
 from src.gradients.grad_engine import (permutation_sum, y_fold_lambda,
                                        ao_backtransform, fold_fock, orbital_Y,
                                        two_electron_skeleton)
@@ -49,8 +49,8 @@ from src.gradients.multipliers import (close_lagrangian,
 from src.gradients.one_electron import one_electron_skeleton
 from src.gradients import xc_grid_derivatives
 from src.gradients.orbital_tangents import (MOTangents, density_tangent,
-                                            eri_derivative, fock_tangent,
-                                            full_response_hessian,
+                                            eri_derivative,
+                                            grid_free_hessian,
                                             is_kohn_sham, mo_transform,
                                             overlap_derivative, rotate_four)
 from src.gradients.second_derivative_skeleton import (one_electron_second,
@@ -131,9 +131,9 @@ def mean_field_hessian(mf, tangents):
     level; the same rotations serve the correlation Hessian. On a Kohn-Sham
     mean field the grid moves with the atoms, as in its energy and force:
     the skeleton Fock derivative is the moving grid's
-    (`orbital_tangents.skeleton_fock_derivatives`) and E_xc's fixed-density
-    second derivative is corrected from pyscf's held grid to the moving one
-    (`xc_grid_derivatives.energy`). The exchange pyscf does not
+    (`orbital_tangents.skeleton_fock_derivatives`), and E_xc's fixed-density
+    second derivative is `xc_grid_derivatives.energy`'s in place of the one
+    pyscf takes on a held grid. The exchange pyscf does not
     differentiate, an ISDF-K mean field's and the long-range channel of a
     density-fitted one, adds -Tr[D K^xy[D]] / 4 (`exchange_derivatives`); its
     orbital response is in `tangents` either way. A functional that names a
@@ -148,7 +148,7 @@ def mean_field_hessian(mf, tangents):
         mo1.append(np.einsum('up,xpi->xui', C, U[:, :, :nocc]))
         e1.append(np.array([d[3][:nocc, :nocc]
                             for d in tangents.along_fock(iatm)]))
-    hobj = full_response_hessian(pyscf_reference(mf))
+    hobj = grid_free_hessian(mf)
     hess = (hobj.hess_elec(mf.mo_energy, C, mf.mo_occ, mo1=mo1, mo_e1=e1,
                            h1ao=tangents.f1)
             + hobj.hess_nuc())
@@ -156,11 +156,8 @@ def mean_field_hessian(mf, tangents):
     if separate is not None:
         hess = hess - 0.25 * separate[1]
     if is_kohn_sham(mf):
-        # pyscf's fixed-density xc term holds the grid in place; the energy's
-        # grid moves with the atoms
-        args = (mf.mol, mf.grids, mf._numint, mf.xc, mf.make_rdm1())
-        hess = (hess + xc_grid_derivatives.energy(*args, moving=True)[1]
-                - xc_grid_derivatives.energy(*args, moving=False)[1])
+        hess = hess + xc_grid_derivatives.energy(
+            mf.mol, mf.grids, mf._numint, mf.xc, mf.make_rdm1())[1]
     return hess + dispersion_hessian(mf)
 
 
@@ -264,6 +261,8 @@ def correlation_hessian_vectors(mol, mf, gammaF, Gamma4_E, target_tangent,
              else [fit.eri_derivative(a) for a in range(natm)])
     out = fixed @ vectors
     for j in range(vectors.shape[1]):
+        if not np.any(vectors[:, j]):
+            continue                      # no displacement, no tangent
         cols = _tangent_columns(mol, mf, state,
                                 [tangents.along_vector(vectors[:, j])],
                                 target_tangent, fit, d_eri)
@@ -292,7 +291,19 @@ def exchange_density(A, B):
     return np.einsum('pr,qs->pqrs', A, B)
 
 
-class KohnShamPieces:
+class WholeColumns:
+    """What `lagrangian_hessian` tells its two-electron operators around the
+    loop over the directions, for one whose columns come whole."""
+
+    def expect(self, directions):
+        """The directions (n, natm, 3) to come, in order."""
+
+    def rest(self):
+        """What the columns left out, one (natm, 3) per direction, or
+        None."""
+
+
+class KohnShamPieces(WholeColumns):
     """The skeleton operators a Kohn-Sham Hessian reads along a nuclear
     direction v (natm, 3): the four-index first derivatives (exact or
     fitted), the overlap's, the skeleton Fock derivative and the moving
@@ -324,9 +335,8 @@ class KohnShamPieces:
         self.ks = is_kohn_sham(mf)
         self.D = mf.make_rdm1()
         nao = mol.nao
-        self.v1 = (xc_grid_derivatives.potential_matrix_derivative(
-            mol, mf.grids, mf._numint, mf.xc, self.D) if self.ks
-            else np.zeros((mol.natm, 3, nao, nao)))
+        self.v1 = (tangents.v1 if self.ks
+                   else np.zeros((mol.natm, 3, nao, nao)))
 
     def _long_range(self, mf):
         """(weight, operator) of the reference's long-range exchange, or
@@ -440,7 +450,7 @@ def combined(v, per_atom):
     return out
 
 
-class FourIndexCorrelation:
+class FourIndexCorrelation(WholeColumns):
     """The correlated energy's two-electron half of a Lagrangian Hessian on
     the four-index route: the two-particle density Gamma4_E contracted with
     (pq|rs), its orbital-rotation gradient and their tangents.
@@ -519,8 +529,8 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     E_dc^x = -Tr[D (K - K_ref)^x[D]] / 4 - E_xc^x[D]. K_ref is c K on a global
     hybrid and one weighted K(w) per channel on a range-separated one
     (`KohnShamPieces`). Its total derivative adds
-    to the fixed-density second derivatives the densities' tangents (the
-    multiplier's from one solve per direction) and the density D's own:
+    to the fixed-density second derivatives the densities' tangents and the
+    density D's own:
     Tr[gamma (J - K_ref/2)^x[dD]] + d/dx Tr[gamma f_xc dD] for the Fock and
     Tr[dD O^x] for E_dc, O = Sigma_x - v_xc.
 
@@ -535,6 +545,19 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     a fixed-density second derivative of each. double_counting=False drops
     E_dc, for a ground state that is the reference's own E_KS.
 
+    The multiplier's tangent dLambda is not solved for in the canonical gauge
+    (`MOTangents.canonical`). It enters g_x linearly, as Tr[dLambda F^x] +
+    Tr[dM S^x], and along x the Fock matrix keeps its zero off-diagonal, so
+    that Tr[dLambda F^x] = -sum U^x Y[dLambda]. With U^x = -S^x/2 + A^x, A^x
+    antisymmetric, the symmetric part cancels dLambda's share of dM and
+    antisym(Y[dLambda]) = -antisym(dY) leaves
+
+        sum_pq A^x_pq dY_pq,
+
+    dY the tangent of the orbital-rotation gradient at fixed Lambda. In
+    another gauge dF is not diagonal, and dLambda is solved for, once per
+    direction.
+
     correlation: `FourIndexCorrelation` or its three-index twin; pieces: the
     mean field's skeleton operators, `KohnShamPieces` or its three-index
     twin. Hybrids and pure functionals (LDA, GGA); the mean field's
@@ -544,7 +567,6 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     natm, nocc = mol.natm, mol.nelectron // 2
     o = slice(0, nocc)
     F = np.diag(eps)
-    zero = np.zeros_like(gammaF)
     p = pieces
     D, G = p.D, tangents.response
 
@@ -554,8 +576,10 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     gS = _sym(gammaF)
     Y_E = correlation.rotation_gradient() + fpy(gammaF) + Y_extra
     c = close_lagrangian(fpy, Y_E, eps, gS, numerics=numerics)
-    lam, gam, M = c.lam, c.gamma, c.M
+    gam, M = c.gamma, c.M
     gam_ao, M_ao = _sym(C @ gam @ C.T), _sym(C @ M @ C.T)
+    antisym = 0.5 * (np.asarray(tangents.rotations)
+                     - np.swapaxes(tangents.rotations, 2, 3))
     Obar = C.T @ mean_field_static_operator(mf) @ C
 
     def kernel_parts(g_ao):
@@ -587,34 +611,18 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
         if p.ks:
             hess -= p.grid('potential', ws_ao, D)[1]
 
-        def respond(x):
+        def bare_response(x):
             vj, vk = mf.get_jk(mol, x, hermi=1)
-            return vj - 0.5 * vk - G(x)
-        Q_s = C.T @ respond(ws_ao) @ C
-        kmd_s, curvature_s = kernel_parts(ws_ao)
+            return vj - 0.5 * vk
 
-    # the Fock partial's orbital-rotation gradient and its tangent
-    held = {}
-
-    def fpy_parts(g):
-        gs = _sym(g)
-        g_ao = C @ gs @ C.T
-        Q = C.T @ G(g_ao) @ C
-        return (gs, g_ao, Q) + kernel_parts(g_ao)
-
-    def dfpy(key, g, dg, U, dF, dD, v):
-        if key not in held:
-            held[key] = fpy_parts(g)
-        gs, g_ao, Q, kmd, curvature = held[key]
-        dgs = _sym(dg)
-        dg_ao = C @ (dgs + U @ gs + gs @ U.T) @ C.T
-        j1, _, k_ref = p.reference_jk1(v, g_ao)
-        dG = G(dg_ao) + j1 - 0.5 * k_ref
-        if p.ks:
-            dG = dG + combined(v, kmd) + curvature(dD)
-        out = 2.0 * dF @ gs + 2.0 * F @ dgs
-        out[:, o] += 4.0 * (U.T @ Q + Q @ U + C.T @ dG @ C)[:, o]
-        return out
+    # G meets the relaxed Fock partial and, with the opposite sign, the shift
+    # (R = J - K/2 - G): one density carries both
+    on_G = gam_ao if shift_weights is None else gam_ao - ws_ao
+    Q = G(on_G)
+    if shift_weights is not None:
+        Q = Q + bare_response(ws_ao)
+    Q = C.T @ Q @ C
+    kmd, curvature = kernel_parts(on_G)
 
     def static_tangent(U, dD, v):
         """dO along v in the MO basis, O = Sigma_x - v_xc, or None where the
@@ -624,15 +632,15 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
             return None
         _, k1, k_ref = p.reference_jk1(v, D, with_j=False)
         vj, vk = mf.get_jk(mol, dD, hermi=1)
-        dO = (-0.5 * (k1 - k_ref) - combined(v, p.v1)
-              + vj - 0.5 * vk - G(dD))
-        return U.T @ Obar + Obar @ U + C.T @ dO @ C
+        dO = -0.5 * (k1 - k_ref) - combined(v, p.v1) + vj - 0.5 * vk
+        return (U.T @ Obar + Obar @ U + C.T @ dO @ C
+                - combined(v, tangents.density_response))
 
     def column(v):
         """(natm, 3): everything but the fixed-density second derivative
         along v."""
         U = combined(v, tangents.rotations)
-        dF = fock_tangent(mf, U, combined(v, p.f1), G)
+        dF = combined(v, tangents.fock)
         dD = density_tangent(C, U, nocc)
         dO = static_tangent(U, dD, v)
         dgF, dY_E, col, dw = correlation.along(
@@ -644,46 +652,57 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
             if dO is not None:
                 dY_E = dY_E + 0.0
                 dY_E[:, o] += 4.0 * dO[:, o]
+        dgs = _sym(dgF)
+        dg_ao = _sym(C @ (dgs + U @ gam + gam @ U.T) @ C.T)
+        j1, _, k_ref = p.reference_jk1(v, gam_ao)
+        dG, on_dG = j1 - 0.5 * k_ref, dg_ao
+        rhs = dY_E + 2.0 * dF @ gam + 2.0 * F @ dgs
         if shift_weights is not None:
             dws = _weight_matrix(dw)
             dws_ao = _sym(C @ (dws + U @ ws + ws @ U.T) @ C.T)
             dA_o = dA_o + dws_ao
             _, k1, k_ref = p.reference_jk1(v, ws_ao, with_j=False)
-            dR = respond(dws_ao) - 0.5 * (k1 - k_ref)
-            if p.ks:
-                dR = dR - combined(v, kmd_s) - curvature_s(dD)
-                col = col - np.einsum('axmn,mn->ax', kmd_s, dD, optimize=True)
-            dY_s = 2.0 * dO @ ws + 2.0 * Obar @ dws
-            dY_s[:, o] += 4.0 * (U.T @ Q_s + Q_s @ U + C.T @ dR @ C)[:, o]
-            dY_E = dY_E + dY_s
-        rhs = (dY_E + dfpy('F', gammaF, dgF, U, dF, dD, v)
-               + dfpy('L', lam, zero, U, dF, dD, v))
-        dlam, _ = solve_orbital_multipliers(fpy, rhs, eps, numerics=numerics)
-        dY = rhs + fpy(dlam)
+            dG = dG + bare_response(dws_ao) - 0.5 * (k1 - k_ref)
+            on_dG = dg_ao - dws_ao
+            rhs = rhs + 2.0 * dO @ ws + 2.0 * Obar @ dws
+        dG = dG + G(on_dG)
+        if p.ks:
+            dG = dG + combined(v, kmd) + curvature(dD)
+            # Tr[gamma f_xc^x dD], gamma what f_xc meets
+            col = col + np.einsum('axmn,mn->ax', kmd, dD, optimize=True)
+        rhs[:, o] += 4.0 * (U.T @ Q + Q @ U + C.T @ dG @ C)[:, o]
+        dgam, dY = dgs, rhs
+        if tangents.is_canonical:
+            col = col + np.einsum('axpq,pq->ax', antisym, rhs, optimize=True)
+        else:
+            dlam, _ = solve_orbital_multipliers(fpy, rhs, eps,
+                                                numerics=numerics)
+            dgam, dY = dgs + dlam, rhs + fpy(dlam)
         dM = -0.25 * (dY + dY.T)
-        dgam = _sym(dgF) + dlam
         dgam_ao = _sym(C @ (dgam + U @ gam + gam @ U.T) @ C.T)
         dM_ao = _sym(C @ (dM + U @ M + M @ U.T) @ C.T)
         col = (col + p.one(dgam_ao, dM_ao)
                + p.energy_columns(v, held_jk, [
                    of_dD + (dD,), (None, (-0.5 * dA_o, 0.5 * dA_o), D)]))
         if p.ks:
-            # Tr[gamma f_xc^x dD], gamma the two folded partials' sum
-            for part in held.values():
-                col = col + np.einsum('axmn,mn->ax', part[3], dD,
-                                      optimize=True)
             col = col - np.einsum('axmn,mn->ax', p.v1, dA_o, optimize=True)
         return col
 
+    n = 3 * natm
+    directions = (np.eye(n) if vectors is None else vectors).T.reshape(
+        -1, natm, 3)
+    # a zero direction displaces nothing: its column is zero
+    moving = np.array([bool(np.any(v)) for v in directions], dtype=bool)
+    columns = np.zeros(directions.shape)
+    if moving.any():
+        for part in (correlation, p):
+            part.expect(directions[moving])
+        columns[moving] = [column(v) for v in directions[moving]]
+        for part in (correlation, p):
+            rest = part.rest()
+            if rest is not None:
+                columns[moving] += rest
+    columns = columns.reshape(-1, n).T
     if vectors is not None:
-        fixed = hess.transpose(0, 2, 1, 3).reshape(3 * natm, 3 * natm)
-        out = fixed @ vectors
-        for j in range(vectors.shape[1]):
-            out[:, j] += column(vectors[:, j].reshape(natm, 3)).ravel()
-        return out
-    for b in range(natm):
-        for x in range(3):
-            v = np.zeros((natm, 3))
-            v[b, x] = 1.0
-            hess[:, b, :, x] += column(v)
-    return hess
+        return hess.transpose(0, 2, 1, 3).reshape(n, n) @ vectors + columns
+    return hess + columns.reshape(natm, 3, natm, 3).transpose(0, 2, 1, 3)

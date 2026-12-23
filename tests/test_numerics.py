@@ -132,6 +132,10 @@ def test_every_choice_moves_the_identity(section, name):
         other = (6, 4)
     if section == 'cc3' and name in ('fno_threshold', 'fno_fraction', 'vir_block', 'occ_block'):
         other = {'fno_threshold': 1e-4, 'fno_fraction': 0.5, 'vir_block': 3, 'occ_block': 2}[name]
+    if (section, name) == ('scgw_vertex', 'solver'):
+        other = 'dense'
+    if (section, name) == ('scgw_vertex', 'pair_tol'):
+        other = 1e-3
     if section == 'gwdensity':
         other = {'nfreq': 24, 'grid': 'gauss_legendre', 'w0_gl': 0.3}[name]
         if name == 'w0_gl':

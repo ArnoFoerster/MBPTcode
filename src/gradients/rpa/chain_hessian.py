@@ -45,10 +45,9 @@ class ChainHessian:
         """B (naux, norb, norb), the factor the targets read."""
         return separable_factor(self, mol, mf).B
 
-    def hessian_correlation(self, mol, mf, target, whole):
-        """The target's half on this chain's factorization; whole: the
-        Hessian itself, not its product with a few directions."""
-        return SeparableCorrelation(self, mol, mf, target, whole)
+    def hessian_correlation(self, mol, mf, target):
+        """The target's half on this chain's factorization."""
+        return SeparableCorrelation(self, mol, mf, target)
 
     def hessian_tangents(self, mol, mf, what):
         """The `MOTangents` of mf, whose solves every Hessian of this mean
@@ -71,8 +70,7 @@ class ChainHessian:
         `vectors` (`hessian_engine.lagrangian_hessian`), on three-index
         quantities. The target reads canonical orbital energies, so its
         tangents are taken in the canonical gauge."""
-        correlation = self.hessian_correlation(mol, mf, target,
-                                               vectors is None)
+        correlation = self.hessian_correlation(mol, mf, target)
         return lagrangian_hessian(
             mol, mf, correlation.gammaF, correlation,
             skeleton_pieces(mf, tangents), y_extra,

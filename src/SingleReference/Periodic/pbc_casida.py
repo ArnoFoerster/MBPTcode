@@ -218,7 +218,8 @@ def screened_block(dfints, W_all, k1, k2, k3, k4, s1, s2, s3, s4):
     Q = dfints.pair_to_q(k1, k2)
     L12 = dfints.Lblock(k1, k2)[:, s1, s2]
     L34 = dfints.Lblock(k3, k4)[:, s3, s4]
-    return np.einsum('Ppq,PR,Rrs->pqrs', L12, W_all[Q].conj(), L34)
+    # pairwise, W with the smaller L-block first: the one intermediate has that block's size
+    return np.einsum('Ppq,PR,Rrs->pqrs', L12, W_all[Q].conj(), L34, optimize=True)
 
 
 def build_bse_matrices(dfints, q, W_all, mo_energy=None):

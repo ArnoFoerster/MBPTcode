@@ -104,7 +104,8 @@ from src.Base import progress
 from src.Base.curve_layout import refreeze_pass_number
 from src.Base.utils.timing import stage as timed_stage
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import CD_NFREQ, CONTINUATION_ROUTE, KAPPA
+from src.Base.numerics.constants import (CD_NFREQ, CONTINUATION_ROUTE,
+                                         KAPPA, ZERO_FREQUENCY_ROUTES)
 from src.Base.numerics.constants import (QP_MODE_A_RESUMED,
                                          QP_SINGLE_LEVEL_BLOCK_TOL)
 from src.gradients.gwbse.qp_factors import is_density_fitted
@@ -152,6 +153,7 @@ from src.gradients.gwbse.qp_set import QuasiparticleSet
 from src.gradients.gwbse.reverse_fold import (HeldReverse, ReversePass,
                                               negated_adjoint, riding_sums)
 from src.gradients.gwbse.state_following import StateFollower
+from src.gradients.gwbse.qp_zero_frequency import ZeroFrequencyGrid
 
 
 def refuse_continuation_choices(numerics):
@@ -160,6 +162,11 @@ def refuse_continuation_choices(numerics):
     pole model's common poles, and the adaptive set, which budgets the pole
     model's cost against the continuation's own shifts."""
     qp = numerics.qp
+    if qp.residue_route in ZERO_FREQUENCY_ROUTES and qp.select is not None:
+        raise ValueError(
+            f'residues={qp.residue_route!r} with an adaptive set: the '
+            'Hamiltonian at zero imaginary frequency holds every orbital and '
+            'selects none.')
     if qp.residue_route != CONTINUATION_ROUTE:
         return
     if qp.hamiltonian:
@@ -486,10 +493,17 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         self.w_grid = TimeFrequencyGrid.minimax_split(
             self.ntau_w, gap, e_max, [0.0], [1.0],
             with_sine=False, with_inverse=False)
-        self.conventions.set_up(qp_set=self.quasiparticles.resolve_qp_set(
-            eps, self.nocc,
-            numerics.qp.window if carried.window is None else carried.window,
-            numerics.qp.degeneracy_tol))
+        zero_frequency = numerics.qp.residue_route in ZERO_FREQUENCY_ROUTES
+        if zero_frequency:
+            # one Hamiltonian of every orbital: no orbital is solved on its
+            # own, so none is held as explicit and matched along a walk
+            self.conventions.set_up(zero_frequency=ZeroFrequencyGrid.build(
+                eps, self.nocc, numerics.quadrature))
+        self.conventions.set_up(
+            qp_set=np.arange(0) if zero_frequency else
+            self.quasiparticles.resolve_qp_set(
+                eps, self.nocc, numerics.qp.window if carried.window is None
+                else carried.window, numerics.qp.degeneracy_tol))
         self.conventions.set_up(
             window=tuple(int(p) for p in self.resolved.qp_set))
         if carried.window is None and isinstance(numerics.qp.window, str) \
@@ -922,9 +936,12 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
     @property
     def conventions_frozen(self):
-        """Whether the first forward has fixed what every later one reads:
-        the contour-deformation quadrature sized and, outside the set, the
-        scissor calibrated."""
+        """Whether everything a later forward reads is fixed: the
+        contour-deformation quadrature sized and, outside the set, the
+        scissor calibrated, both by the first forward. The zero-frequency
+        routes have neither, and their grids are fixed at construction."""
+        if self.residue_route in ZERO_FREQUENCY_ROUTES:
+            return self.conventions.zero_frequency is not None
         view = self.resolved
         return (self.conventions.cd_sized and view.outside_shift is not None
                 and (self.qp_select is None or view.qp_partition is not None))
@@ -937,8 +954,9 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         the first forward, so a copy made earlier would size its own grid and
         read a tape built on another frequency axis. Made afterwards it shares
         every convention, the factorization, the environment and its cache by
-        reference, and keeps its own root-following history and its own
-        record of the Davidsons it runs. `state` and `track` default to this
+        reference, and keeps its own root-following history (no state
+        followed yet, no band, no held irrep: its first evaluation sets
+        them) and its own record of the Davidsons it runs. `state` and `track` default to this
         chain's; the stage timer is shared.
         """
         if spin not in KAPPA:
@@ -952,7 +970,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         view.spin = spin
         view.state = self.state if state is None else int(state)
         view.track = self.track if track is None else track
-        view.followed = view.anchor = None
+        view.followed = view.anchor = view.anchor_follow = None
         view.evaluations = GeometryCache()
         view.follow_log = []
         view.follow_coords = []
@@ -1166,6 +1184,9 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         reverse pass."""
         shared = self.shared_forward(mol, mf)
         qp_h = getattr(shared, 'qp_h', None)
+        if self.residue_route in ZERO_FREQUENCY_ROUTES:
+            # every level is one of this Hamiltonian, coupled or not
+            return shared, qp_h.level(orb, shared.eps_qp, self.nocc)
         level = (None if qp_h is None
                  else qp_h.level(orb, shared.eps_qp, self.nocc))
         if level is not None and abs(
@@ -1562,6 +1583,10 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                 qp_selection=self.selection.selection_record())
         elif floor:
             chain.conventions.set_up(qp_floor=tuple(sorted(floor)))
+        if self.conventions.zero_frequency is not None:
+            chain.conventions.set_up(zero_frequency=ZeroFrequencyGrid.build(
+                chain.mf0.mo_energy, chain.nocc, self.settings.quadrature,
+                ntau_floor=len(self.conventions.zero_frequency.tau)))
         # The shifts are not carried: this geometry calibrates its own, on its
         # own explicit roots. The old ones ride along only so the record can
         # say how far the frozen convention moved.

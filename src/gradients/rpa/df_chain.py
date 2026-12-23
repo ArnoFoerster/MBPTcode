@@ -119,7 +119,7 @@ class DensityFittedChain:
     def hessian_factor(self, mol, mf):
         return self.df_factors_at(mol, mf).B
 
-    def hessian_correlation(self, mol, mf, target, whole):
+    def hessian_correlation(self, mol, mf, target):
         """The target's half on the density-fitted factor."""
         factors = self.df_factors_at(mol, mf)
         return FactorCorrelation(FittedIntegrals(mol, factors.auxmol),

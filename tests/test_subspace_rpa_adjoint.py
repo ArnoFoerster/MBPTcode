@@ -17,16 +17,18 @@ differentiated by `SubspaceRPA.backward`:
   difference of the frozen forward (Richardson at 5e-4 and 2.5e-4) to three
   times that difference's own error estimate, its change from the Richardson
   limit at 1e-3 and 5e-4 plus the round-off of the forward measured at the
-  point (`assert_fd_direction`);
+  point (`assert_fd_direction`); also with fewer singular vectors kept than
+  the rows span, where kept and dropped ones mix;
 - nuclear: water cc-pVDZ, HF, singlet S1, the smooth window, ratio 20,
   pivoted Cholesky cut 1e-8: two components of d omega / dR equal the central difference of
   `excitation` with the subspace frozen (Richardson, 1e-3 and 5e-4 bohr) to
   1e-8 Ha/bohr; a surface rebuilt from its points file holds the same
-  choices;
-- `steom_numerics`: the subspace cut STEOM_SUBSPACE_PRUNE_TOL (1e-8) by
-  default, a named cut (1e-12, 1e-10) kept, the surface's numerics used as
-  given; at the default the force on formaldehyde cc-pVDZ HF S1, ratio 5,
-  against the central difference to 1e-8 Ha/bohr;
+  choices; the file is refused at another cut and at another geometry;
+- `steom_numerics`: the subspace cut STEOM_SUBSPACE_PRUNE_TOL (1e-10) by
+  default, a named cut (1e-12, 1e-8) kept, the surface's numerics used as
+  given; on formaldehyde cc-pVDZ HF S1, ratio 5, the force against the
+  central difference to 1e-8 Ha/bohr at cut 1e-8, at the default and at
+  1e-12, where the vectors' metric has a condition number of 1e13;
 - on an ISDF-K mean field (formaldehyde cc-pVDZ, PBE0, tabulated grid
   '40,25,15,5'), every geometry's mean field fits on the reference's frames
   and pair layout (`MeanFieldSurface`, 7e-6 Ha from E_KS on its own
@@ -39,6 +41,7 @@ Run: python tests/test_subspace_rpa_adjoint.py
 """
 import os
 import sys
+from dataclasses import replace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -71,7 +74,7 @@ def boson_problem(atom, ratio, cuts=None):
     num = Numerics(isdf={'level': 'G2', 'subspace': dict(ratio=ratio, **(cuts or {}))})
     B = df_factors(mol, mf, 'cc-pvdz-ri').B
     fr = freeze_subspace(mol, mf.mo_coeff, mf.mo_energy, nocc, num.isdf)
-    sub = SubspaceRPA(mol, mf.mo_coeff, mf.mo_energy, nocc, B, num.isdf, fr, num)
+    sub = SubspaceRPA(mol, mf.mo_coeff, mf.mo_energy, nocc, B, num.isdf, fr)
     rng = np.random.default_rng(3)
     M = rng.standard_normal((B.shape[0],) * 2)
     return sub, M + M.T, rng
@@ -165,9 +168,19 @@ def test_complete_span_is_dense():
     assert abs(np.sum(adj['B_bar'] * d_B) - fd) < 1e-7 * abs(fd)
 
 
-def test_reverse_against_differences():
+@pytest.mark.parametrize('dropped', [False, True])
+def test_reverse_against_differences(dropped):
     sub, M, rng = boson_problem(WATER, 5.0, CUTS)
     assert not sub.complete
+    if dropped:
+        # a smaller frozen dimension, cut at the widest gap among the last
+        # quarter of the singular values, where the span is well defined
+        n = len(sub.sigma)
+        first = 3 * n // 4
+        k = first + int(np.argmax(sub.sigma[first - 1:n - 1] / sub.sigma[first:n]))
+        sub.frozen = replace(sub.frozen, dim=k)
+        sub.solve(sub.eps, sub.B, sub.x)
+        assert sub.omega.size == k < len(sub.keep)
     adj = adjoints(sub, M)
     base = [sub.eps.copy(), sub.B.copy(), sub.x.copy()]
     for i, key in enumerate(('eps_bar', 'B_bar', 'x_bar')):
@@ -230,7 +243,7 @@ def rigidly_moved(mol):
 
 def test_a_linear_reference_has_its_force():
     mol = gto.M(atom=CYANOGEN, basis='cc-pvdz', verbose=0)
-    num = steom_numerics(isdf={'level': 'G2', 'subspace': {'ratio': 5.0}}, bse={'nroots': 4})
+    num = steom_numerics(isdf={'level': 'G2', 'subspace': dict(ratio=5.0, **CUTS)}, bse={'nroots': 4})
     surf = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=num)
     assert surf.frozen.frames.body.mode == 'axial'
     g, _, _ = surf.excitation_gradient()
@@ -248,12 +261,33 @@ def test_a_linear_reference_has_its_force():
 @pytest.mark.parametrize('atom', [WATER, CYANOGEN])
 def test_a_rigid_motion_keeps_the_energy(atom):
     mol = gto.M(atom=atom, basis='cc-pvdz', verbose=0)
-    num = steom_numerics(isdf={'level': 'G2', 'subspace': {'ratio': 5.0}}, bse={'nroots': 4})
+    num = steom_numerics(isdf={'level': 'G2', 'subspace': dict(ratio=5.0, **CUTS)}, bse={'nroots': 4})
     surf = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=num)
     assert abs(surf.excitation(rigidly_moved(mol)) - surf.excitation(mol)) < 1e-10
 
 
 FORMALDEHYDE = 'C 0 0 -0.5296; O 0 0 0.6741; H 0 0.9348 -1.1165; H 0 -0.9348 -1.1265'
+
+
+@pytest.mark.parametrize('change', ['cut', 'geometry'])
+def test_a_points_file_of_other_settings_is_refused(tmp_path, change):
+    mol = gto.M(atom=FORMALDEHYDE, basis='cc-pvdz', verbose=0)
+    held = str(tmp_path / 'subspace.npz')
+
+    def surface(at, cut):
+        num = steom_numerics(isdf={'level': 'G2', 'subspace': {'ratio': 5.0, 'prune_tol': cut}},
+                             bse={'nroots': 4})
+        return STEOMProjectedSurface(at, 'singlet', 0, scf=tight, numerics=num, points_file=held)
+
+    surface(mol, 1e-8)
+    if change == 'cut':
+        with pytest.raises(ValueError, match='other grid settings'):
+            surface(mol, 1e-12)
+    else:
+        x = mol.atom_coords()
+        x[0, 2] += 0.01
+        with pytest.raises(ValueError, match='another geometry'):
+            surface(mol.set_geom_(x, unit='Bohr', inplace=False), 1e-8)
 
 
 def test_an_isdf_k_mean_field_stands_on_the_reference_frames():
@@ -262,7 +296,7 @@ def test_an_isdf_k_mean_field_stands_on_the_reference_frames():
     mol = gto.M(atom=FORMALDEHYDE, basis='cc-pvdz', verbose=0)
     scf_ = {'route': 'isdf', 'grid_level': '40,25,15,5', 'conv_tol': 1e-11,
             'conv_tol_grad': 1e-9, 'xc_grid': 3}
-    num = steom_numerics(scf=scf_, isdf={'level': 'G2', 'subspace': {'ratio': 5.0}},
+    num = steom_numerics(scf=scf_, isdf={'level': 'G2', 'subspace': dict(ratio=5.0, **CUTS)},
                          bse={'nroots': 4})
     fac = chain.mean_field_factory('pbe0', num, 4000, [], finish='diis', warm_start=None,
                                    span=(None, None))
@@ -299,12 +333,12 @@ if __name__ == '__main__':
 
 def test_default_cut_and_its_force():
     """steom_numerics cuts the subspace at STEOM_SUBSPACE_PRUNE_TOL, a cut
-    named (1e-12, 1e-10) is kept, the surface uses its numerics as given, and
-    at the default the force on formaldehyde (cc-pVDZ, HF, S1, ratio 5)
-    equals the central difference to 1e-8 Ha/bohr."""
+    named (1e-12, 1e-8) is kept, the surface uses its numerics as given, and
+    the force on formaldehyde (cc-pVDZ, HF, S1, ratio 5) equals the central
+    difference to 1e-8 Ha/bohr at cut 1e-8, at the default and at 1e-12."""
     mol = gto.M(atom='C 0 0 -0.5296; O 0 0 0.6741; H 0 0.9348 -1.1165; H 0 -0.9348 -1.1265',
                 basis='cc-pvdz', verbose=0)
-    for cut in (1e-12, 1e-10):
+    for cut in (1e-12, 1e-8):
         named = steom_numerics(isdf={'level': 'G2', 'subspace': {'ratio': 5.0, 'prune_tol': cut}},
                                bse={'nroots': 4})
         assert named.isdf.subspace.prune_tol == cut
@@ -314,15 +348,20 @@ def test_default_cut_and_its_force():
     assert STEOMProjectedSurface(mol, 'singlet', 0, scf=tight,
                                  numerics=plain).numerics is plain
     num = steom_numerics(isdf={'level': 'G2', 'subspace': {'ratio': 5.0}}, bse={'nroots': 4})
-    assert num.isdf.subspace.prune_tol == STEOM_SUBSPACE_PRUNE_TOL == 1e-8
-    surf = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=num)
-    g, _, _ = surf.excitation_gradient()
+    assert num.isdf.subspace.prune_tol == STEOM_SUBSPACE_PRUNE_TOL == 1e-10
+    loose = steom_numerics(isdf={'level': 'G2', 'subspace': dict(ratio=5.0, **CUTS)}, bse={'nroots': 4})
     x0 = mol.atom_coords()
-    for atom, comp in ((0, 2), (2, 2)):
-        d = np.zeros_like(x0)
-        d[atom, comp] = 1.0
+    tightest = steom_numerics(isdf={'level': 'G2', 'subspace': {'ratio': 5.0, 'prune_tol': 1e-12}},
+                              bse={'nroots': 4})
+    for used in (loose, num, tightest):
+        surf = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=used)
+        g, _, _ = surf.excitation_gradient()
+        for atom, comp in ((0, 2), (2, 2)):
+            d = np.zeros_like(x0)
+            d[atom, comp] = 1.0
 
-        def f(x):
-            return surf.excitation(mol.set_geom_(x, unit='Bohr', inplace=False))
+            def f(x):
+                return surf.excitation(mol.set_geom_(x, unit='Bohr', inplace=False))
 
-        assert_fd_force(g[atom, comp], f, x0, d, label=(atom, comp))
+            assert_fd_force(g[atom, comp], f, x0, d,
+                            label=(used.isdf.subspace.prune_tol, atom, comp))

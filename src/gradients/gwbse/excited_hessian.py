@@ -15,8 +15,12 @@ class ExcitedStateHessian(ChainHessian):
 
     def hessian_target(self, mol, mf, what):
         """(Omega of the followed root as a target of the chain's Hessian
-        (`chain_hessian`), the record of its Hessian)."""
+        (`chain_hessian`), the record of its Hessian). The root above the
+        followed one is held as well, so that `root_gap` and the
+        near-degeneracy flag see it."""
         root, shared, solution = self.follower.tracked(mol, mf)
+        root, solution = self.follower.with_the_next_root(shared, solution,
+                                                          root)
         target = DFOmegaTarget(self, shared, solution, root, what,
                                self.hessian_factor(mol, mf))
         return target, {'omega': float(solution.omega[root]),

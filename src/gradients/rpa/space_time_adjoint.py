@@ -36,9 +36,9 @@ X is (M, norb) and D is (M, naux), and nothing may grow faster than they do:
     at a time. Frequencies are visited in blocks sized by `tile_gb`
     (`frequency_blocks`), so nothing scales as (nfreq, naux, naux); at
     naux ~ 5000 each frequency is 200 MB.
-  * The self-energy is not built on the grid. Sigma_pp(tau) = sum_PQ X[P,p]
-    (Zt * G)_PQ X[Q,p] with Zt = D Wt D^T is three (M x M) arrays per tau and
-    O(M^2 naux) to form. The same number is
+  * A few diagonal elements of the self-energy are not built on the grid.
+    Sigma_pp(tau) = sum_PQ X[P,p] (Zt * G)_PQ X[Q,p] with Zt = D Wt D^T is
+    three (M x M) arrays per tau and O(M^2 naux) to form. The same number is
 
         Sigma^<_pp(tau) = sum_i e^{e_i tau} B_p[:,i]^T Wt(tau) B_p[:,i],
         B_p[P,q] = sum_k D[k,P] X[k,p] X[k,q],
@@ -46,7 +46,9 @@ X is (M, norb) and D is (M, naux), and nothing may grow faster than they do:
     the pair density of one bra state in the auxiliary basis, (naux x norb),
     and one GEMM per tau. `three_index_slice` builds it in O(M naux norb) and
     `three_index_slice_backward` chains its adjoint back to X and D at the
-    same cost.
+    same cost. The whole matrix at zero frequency is built on the grid, once
+    per tau point, and `self_energy_backward_tiles` is its adjoint, tile by
+    tile like the polarizability's.
 
 Adjoints are returned with respect to (eps, X, D); dX/dR and dD/dR are a
 separate layer.
@@ -64,8 +66,9 @@ The chain is differentiable up to Sigma_c(i.omega) and no further: the Pade
 continuation to the real axis has a derivative of order 1e11 (water/cc-pVDZ,
 a unit-norm perturbation of Sigma(i.omega) at 8 to 24 Thiele nodes: the
 inverse differences divide by near-zero differences), so a quasiparticle
-gradient needs a continuation-free equation; `contour_deformation` supplies it and
-`qp_space_time` wires the two.
+gradient needs a continuation-free equation: `contour_deformation` supplies
+one, wired by `qp_space_time`, and the self-energy at zero frequency another
+(`gradients.gwbse.qp_zero_frequency`).
 
 The reverse passes differentiate the forward routines the energy routes
 evaluate (`SingleReference.GW.imaginary_time`, `LinearResponse.space_time`,
@@ -78,7 +81,8 @@ import numpy as np
 from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK, ISDF_TILE_GB
 from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import (agreement, allgather_ranges,
-                                              current_comm, partition, reduce_sum)
+                                              current_comm, partition,
+                                              reduce_scatter_rows, reduce_sum)
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.SingleReference.LinearResponse.space_time import (
     ProjRows, chi0_imaginary_frequency, frequency_blocks,
@@ -484,6 +488,90 @@ def _sweep_backward_tiles(slabs, X, D, eps, nocc, grid, mu, block,
     for t in range(len(F.bounds)):
         eps_bar += eps_tile[t]
     return eps_bar, X_bar, D_bar
+
+
+def self_energy_backward_tiles(tiled, Wt, tau_points, seeds, comm=None):
+    """(eps_bar, X_bar, D_bar, Wt_bar) of sum_k <A_l(k), Sigma^<(tau_k)> +
+    <A_g(k), Sigma^>(tau_k)>, the reverse of the one self-energy build
+    (`GW.imaginary_time.self_energy_tau_points`).
+
+    seeds(k): (A_l, A_g), symmetric (nmo, nmo). With Zt = D Wt D^T, the
+    propagators G_l = X_o w X_o^T and G_g = X_v u X_v^T (w = e^{e_o tau},
+    u = e^{-e_v tau}) and the seeds on the grid, P = X A X^T,
+
+        Wt_bar  = D^T R D,  R = P_l * G_l - P_g * G_g
+        D_bar   = 2 R D Wt
+        X_bar   = 2 (Zt * G_l) X A_l - 2 (Zt * G_g) X A_g
+        X_bar_o += 2 (Zt * P_l) X_o w,   X_bar_v -= 2 (Zt * P_g) X_v u
+        eps_bar_i = tau w_i X_i^T (Zt * P_l) X_i
+        eps_bar_a = tau u_a X_a^T (Zt * P_g) X_a.
+
+    Every matrix on the grid is symmetric, so each write lands on a tile's
+    own rows: a rank sweeps every tau point for its own tiles and holds the
+    adjoints of the factors there (`GridTileRows`, the layout of `tiled`).
+    Wt_bar is `ProjRows` over the tau points, each point's sum over the tiles
+    joined over the ranks once. eps_bar is with respect to e_o and e_v, so
+    the chemical potential they are measured from has the adjoint
+    -sum(eps_bar)."""
+    comm = current_comm() if comm is None else comm
+    F, no, nmo, naux = tiled.tiles, tiled.nocc, tiled.nmo, tiled.naux
+    X_bar = GridTileRows.zeros(F.npts, nmo, F.block, comm)
+    D_bar = GridTileRows.zeros(F.npts, naux, F.block, comm)
+    Wt_bar = Wt.zeros_like()
+    eps_tile = np.zeros((len(F.bounds), nmo))
+    items = [(t, t) for t in F.mine]
+    for k, slab in Wt.tau_slices(None):
+        tau = float(tau_points[k])
+        w, u = np.exp(tiled.e_o * tau), np.exp(-tiled.e_v * tau)
+        a_l, a_g = seeds(k)
+        partial = np.zeros((naux, naux))
+
+        def start(t, p, rows):
+            n, x = rows.shape[0], rows[:, :nmo]
+            return (rows[:, nmo:] @ slab, x[:, :no] * w, x[:, no:] * u,
+                    x @ a_l, x @ a_g, np.zeros((n, nmo)), np.zeros((n, nmo)),
+                    np.zeros((n, no)), np.zeros((n, nmo - no)),
+                    np.zeros((n, naux)))
+
+        def step(state, q, rows):
+            DW, xo, xv, xl, xg, y_l, y_g, i_l, i_g, RD = state
+            x_q, D_q = rows[:, :nmo], rows[:, nmo:]
+            Zt = DW @ D_q.T
+            for x_m, cols, x_a, y, inner, sign in (
+                    (xo, slice(0, no), xl, y_l, i_l, 1.0),
+                    (xv, slice(no, nmo), xg, y_g, i_g, -1.0)):
+                G = x_m @ x_q[:, cols].T
+                P = x_a @ x_q.T
+                RD += sign * ((P * G) @ D_q)
+                G *= Zt
+                y += G @ x_q
+                P *= Zt
+                inner += P @ x_q[:, cols]
+
+        def finish(t, p, rows, state):
+            y_l, y_g, i_l, i_g, RD = state[5:]
+            x = rows[:, :nmo]
+            partial[...] += rows[:, nmo:].T @ RD
+            D_bar.tile(t)[...] += 2.0 * (RD @ slab)
+            xt = X_bar.tile(t)
+            xt += 2.0 * (y_l @ a_l)
+            xt -= 2.0 * (y_g @ a_g)
+            xt[:, :no] += 2.0 * i_l * w
+            xt[:, no:] -= 2.0 * i_g * u
+            eps_tile[t, :no] += tau * w * np.einsum('bi,bi->i', x[:, :no], i_l)
+            eps_tile[t, no:] += tau * u * np.einsum('ba,ba->a', x[:, no:], i_g)
+
+        F.sweep(items, start, step, finish,
+                lambda p: (F.bounds[p][1] - F.bounds[p][0]) * 8
+                * (6 * nmo + 2 * naux + F.rows.shape[1]))
+        Wt_bar.rows[k] = reduce_scatter_rows(partial, Wt_bar.comm)
+    if X_bar.comm is not None:
+        allgather_ranges(eps_tile, [[(t, t + 1) for t in X_bar.owned(r)]
+                                    for r in range(X_bar.size)], X_bar.comm)
+    eps_bar = np.zeros(nmo)
+    for t in range(len(F.bounds)):
+        eps_bar += eps_tile[t]
+    return eps_bar, X_bar, D_bar, Wt_bar
 
 
 def factor_tiles(X, D, eps, nocc, block, comm=None):

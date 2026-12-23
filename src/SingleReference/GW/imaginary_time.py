@@ -21,7 +21,8 @@ from src.Base.numerics.constants import (BYTES_PER_GB, DEFAULT_TAU_TARGET, ISDF_
                                          SCREENED_CHUNK_BYTES)
 from src.Base.factorization.sliced_factors import column_tiles
 from src.Base.utils.parallel.mpi_grid import (agreement, contiguous_block,
-                                              current_comm, partition, reduce_sum)
+                                              current_comm, ordered_sum,
+                                              partition, reduce_sum)
 from src.Base.utils.grids.grids import minimax_frequency_grid
 from src.Base.utils.grids.time_frequency import (minimax_transform_weights,
                                           minimax_points_for_ranges,
@@ -593,8 +594,21 @@ def self_energy_diagonal_mo(tiled, Wt, eps, nocc, states, tau_points,
 
 def self_energy_mo_tiles(tiled, Wt, tau_points, take, far=None):
     """[take(Sigma^<(tau), Sigma^>(tau)) for each tau point], on every rank:
-    the ONE self-energy build per tau point of a space-time GW evaluation,
-    every matrix element a caller needs taken from it.
+    every matrix element a caller needs, taken from the one build per tau
+    point (`self_energy_tau_points`) and gathered in tau order."""
+    mine = [(k, take(s_l, s_g)) for k, s_l, s_g in
+            self_energy_tau_points(tiled, Wt, tau_points, far)]
+    comm = Wt.comm
+    every = (mine if comm is None
+             else [pair for part in comm.allgather(mine) for pair in part])
+    got = dict(every)
+    return [got[k] for k in range(len(tau_points))]
+
+
+def self_energy_tau_points(tiled, Wt, tau_points, far=None):
+    """(k, Sigma^<(tau_k), Sigma^>(tau_k)) for this rank's tau points: the
+    ONE self-energy build per tau point of a space-time GW evaluation. A
+    collective: every rank reads the iterator to its end.
 
         Sigma^{<,>}(tau) = X^T (Zt * G^{<,>}(tau)) X,   Zt = (D Wt) D^T,
 
@@ -606,17 +620,14 @@ def self_energy_mo_tiles(tiled, Wt, tau_points, take, far=None):
     (`GridTileRows.sweep`), Y_p = sum_q (Zt * G)_pq X_q, then
     Sigma += X_p^T Y_p, p ascending, all of it GEMMs on the tiles' rows. So
     a tau point's matrix is the same bits at every rank count, one rank
-    included, and the (tau, elements) the owners take are gathered in tau
-    order. A rank holds its tiles, the passing q tile and two (nmo, nmo)
+    included. A rank holds its tiles, the passing q tile and two (nmo, nmo)
     accumulators; Wt(tau) is gathered whole on its owner alone. far: the
     (p, q) tile pairs the far-field screen drops."""
     size, rank = Wt.size_rank()
-    comm = Wt.comm
     F, no, nmo = tiled.tiles, tiled.nocc, tiled.nmo
     naux = tiled.naux
     tau_points = np.asarray(tau_points, float)
     ntau, nt = len(tau_points), len(F.bounds)
-    mine = []
     for k0 in range(0, ntau, size):
         k = k0 + rank
         own = k < ntau
@@ -658,12 +669,31 @@ def self_energy_mo_tiles(tiled, Wt, tau_points, take, far=None):
                 * (naux + 3 * nmo + F.rows.shape[1]))
         if own:
             _record_sigma_build('tiles', k)
-            mine.append((k, take(acc[0], acc[1])))
+            yield k, acc[0], acc[1]
         del slabs, acc
-    every = (mine if comm is None
-             else [pair for part in comm.allgather(mine) for pair in part])
-    got = dict(every)
-    return [got[k] for k in range(ntau)]
+
+
+def self_energy_at_zero(points, weights, tau_points, nmo, comm=None):
+    """(Sigma^c(0), M) in the MO basis, (nmo, nmo) and symmetric, the same on
+    every rank: Sigma^c(i.omega) at omega = 0 and M = 1 - dSigma^c/d(i.omega)
+    there, from `points`, this rank's (k, Sigma^<, Sigma^>) of the one build
+    (`self_energy_tau_points`), and the Laplace quadrature
+    sum_k w_k exp(-x tau_k) = 1/x:
+
+        Sigma^c(0) = -sum_k w_k (Sigma^> + Sigma^<)(tau_k)
+        M - 1      =  sum_k w_k tau_k (Sigma^> - Sigma^<)(tau_k),
+
+    the second from minus the x derivative of the quadrature, 1/x^2. With
+    W(tau) negative semidefinite every term of M - 1 is positive
+    semidefinite. The terms are added in tau order, so the sums are the same
+    bits at every rank count."""
+    terms = [(k, np.stack([-weights[k] * (s_g + s_l),
+                           weights[k] * tau_points[k] * (s_g - s_l)]))
+             for k, s_l, s_g in points]
+    total = ordered_sum(terms, comm, shape=(2, nmo, nmo))
+    sigma0, m = (0.5 * (a + a.T) for a in total)
+    m[np.diag_indices(nmo)] += 1.0
+    return sigma0, m
 
 
 def sigma_ao_to_mo_diagonal(sigma_ao, mo_coeff, states=None):
@@ -728,7 +758,6 @@ def self_energy_density_fitted(B, W_omega, eps, nocc, tau_points, omega_in,
         Sigma^<_pq(tau) =  sum_i e^{(e_i - mu) tau} B[:,p,i]^T Wt(tau) B[:,q,i]
         Sigma^>_pq(tau) = -sum_a e^{-(e_a - mu) tau} B[:,p,a]^T Wt(tau) B[:,q,a]
     as GEMMs, and the states' diagonal read from it."""
-    occ, virt = get_occ_virt_indices(eps, nocc)
     if mu is None:
         mu = particle_hole_window(eps, nocc)[2]
     rW, rS = ranges or sigma_fit_ranges(eps, nocc, mu=mu)
@@ -739,12 +768,23 @@ def self_energy_density_fitted(B, W_omega, eps, nocc, tau_points, omega_in,
                                      warn=False)
     S, _ = minimax_transform_weights(SINE_TW, tau_points, omega_out, *rS,
                                      warn=False)
-    e_o, e_v = eps[occ] - mu, eps[virt] - mu
     states = np.atleast_1d(states)
+    sig_l = np.zeros((len(tau_points), len(states)))
+    sig_g = np.zeros((len(tau_points), len(states)))
+    for k, s_l, s_g in density_fitted_tau_points(B, Wt_tau, eps, nocc,
+                                                 tau_points, mu):
+        sig_l[k] = np.diagonal(s_l)[states]
+        sig_g[k] = np.diagonal(s_g)[states]
+    return -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))
+
+
+def density_fitted_tau_points(B, Wt_tau, eps, nocc, tau_points, mu):
+    """(k, Sigma^<(tau_k), Sigma^>(tau_k)), whole MO matrices, for every tau
+    point: the density-fitted twin of `self_energy_tau_points`, on one rank.
+    Wt_tau: (ntau, naux, naux)."""
+    occ, virt = get_occ_virt_indices(eps, nocc)
+    e_o, e_v = eps[occ] - mu, eps[virt] - mu
     naux, nmo = B.shape[0], B.shape[1]
-    ntau = len(tau_points)
-    sig_l = np.zeros((ntau, len(states)))
-    sig_g = np.zeros((ntau, len(states)))
     # [p, (P, m)] and [(P, m), q] views of B for each branch's orbitals m
     branches = []
     for m, sign in ((occ, 1.0), (virt, -1.0)):
@@ -752,14 +792,14 @@ def self_energy_density_fitted(B, W_omega, eps, nocc, tau_points, omega_in,
         branches.append((m, sign, Bm,
                          np.ascontiguousarray(Bm.transpose(1, 0, 2))
                          .reshape(nmo, naux * len(m))))
-    for k in range(ntau):
+    for k, tau in enumerate(tau_points):
         _record_sigma_build('df', k)
-        tau = tau_points[k]
-        for (m, sign, Bm, Bm_p), e, out in zip(
-                branches, (np.exp(e_o * tau), np.exp(-e_v * tau)),
-                (sig_l, sig_g)):
+        both = []
+        for (m, sign, Bm, Bm_p), e in zip(
+                branches, (np.exp(e_o * tau), np.exp(-e_v * tau))):
             WB = (Wt_tau[k] @ Bm.reshape(naux, -1)).reshape(Bm.shape)
             WB *= e[None, None, :]
             sigma = Bm_p @ WB.transpose(0, 2, 1).reshape(naux * len(m), nmo)
-            out[k] = sign * np.diagonal(sigma)[states]
-    return -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))
+            both.append(sign * sigma)
+            del WB, sigma
+        yield k, both[0], both[1]

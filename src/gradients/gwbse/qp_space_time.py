@@ -70,6 +70,7 @@ from src.Base.numerics.constants import (BYTES_PER_GB, CONTINUATION_ROUTE,
                                          QP_CHAIN_BATCH_GB, QP_FORWARD_TEAM,
                                          QP_PAIR_GRAM_MEMBERS,
                                          RESIDUE_ROUTES_ALL,
+                                         ZERO_FREQUENCY_ROUTES,
                                          LAPLACE_SCREENING_TOL, QP_ROOT_TOL,
                                          SOP_N_POLES)
 from src.Base import progress
@@ -125,7 +126,8 @@ FALLBACK_ROUTE = 'fallback'
 #: The residue routes the kernels take: a residue backend, the pole model,
 #: 'none' (refuse a residue) or 'auto' (a backend decided per geometry); the
 #: continuation takes no contour and is solved by the chain itself.
-KERNEL_RESIDUE_ROUTES = frozenset(RESIDUE_ROUTES_ALL) - {CONTINUATION_ROUTE}
+KERNEL_RESIDUE_ROUTES = (frozenset(RESIDUE_ROUTES_ALL) - {CONTINUATION_ROUTE}
+                         - frozenset(ZERO_FREQUENCY_ROUTES))
 
 
 

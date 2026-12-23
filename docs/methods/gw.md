@@ -185,6 +185,43 @@ print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
 print(out['space_time_subspace']['dlin'])   # nodes, error, cancellation
 ```
 
+**Vertex-corrected self-consistent GW** — `solve_qp_energy_scgw` iterates GW
+to self-consistency on the imaginary axis; with `vertex=ScGWVertex(...)` the
+self-energy it converges is GWGammaInf's, built from the dressed G at the
+fixed point (closed shell). The Bethe–Salpeter equation is solved on the
+bosonic Matsubara points of G itself, with no orbital energies and no
+occupied–virtual split. `kernel` is `'static'` (the static W0) or `'bare'`
+(v in its place); `screening` takes W0 from the RPA (`'rpa'`) or from the
+response of the BSE itself, iterated to its fixed point (`'bse'`);
+`dynamic=True` adds the frequency dependence of the screened interaction in
+the kernel and in the closing of Σ to first order. `mirror=True` gives the
+diagrams that are not their own mirror images full weight, which completes
+the third order of the bare kernel; with a screened W0 part of what it adds
+is already in the screening. This weight exists for the static part only, so
+`mirror=True` and `dynamic=True` together are refused. The vertex correction
+is held fixed while the scGW cycle converges, rebuilt from the converged G,
+and so on until neither the energy nor the correction changes.
+`Numerics(scgw_vertex=...)` holds the solver, the tolerances and the
+truncations for larger molecules (`window`, `pair_tol`, `rows`, `line_rank`).
+`checkpoint` names a file a stopped run resumes from (refused when the
+molecule, basis, Hamiltonian, electron count, `method`, auxiliary basis or
+grid level is another one), and `beta` the inverse temperature (its default
+follows the gap; a larger one is closer to zero temperature):
+
+```python
+from pyscf import gto, scf
+from src.SingleReference.GW.scgw import solve_qp_energy_scgw
+from src.SingleReference.GW.scgw_vertex import ScGWVertex
+
+mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='cc-pvdz')
+mf = scf.RHF(mol).run()
+out = {}
+peaks, A, w, energy, mu = solve_qp_energy_scgw(
+    mf, mol, 1, method='RI', auxbasis='cc-pvdz-ri',
+    vertex=ScGWVertex(dynamic=True), out=out)
+print(out['e_scgw'], energy, out['converged'])   # scGW, with the vertex, Ha
+```
+
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see

@@ -367,7 +367,12 @@ def add_physics(ap):
                     help='how Sigma reaches the real axis: the pole model, '
                          'the explicit residues, or the analytic (Pade) '
                          'continuation, which has no adjoint and serves the '
-                         'stages s0, hess and vert alone')
+                         'stages s0, hess and vert alone; or not at all: '
+                         'linearized (and static) build the whole '
+                         'quasiparticle Hamiltonian from the self-energy at '
+                         'zero imaginary frequency, with (without) its '
+                         'slope there, and take --recipe none and '
+                         '--no-qp-hamiltonian')
     ap.add_argument('--rate-model', default='tadf', choices=('tadf', 'uisc'))
     ap.add_argument('--uisc-modes', type=int, default=UISC_N_MODES)
     ap.add_argument('--uisc-dq', type=float, default=UISC_DQ)
