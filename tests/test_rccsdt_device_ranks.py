@@ -13,11 +13,14 @@ Gates (method - reference, the same settings, one block size for every loop nest
     DIIS on T1/T2 only (diis_t3 False) on 2 ranks = one rank <= GROUND_BAR Ha;
   * rank threads interleaved by force (rank 1 builds its guarded loop functions while rank 0 is held inside pyscf's
     host setup routine dump_flags): 2 ranks = one rank <= GROUND_BAR Ha, T3 <= AMP_BAR, and pyscf.cc.rccsdt's
-    module globals are pyscf's own throughout.
+    module globals are pyscf's own throughout;
+  * a rank that returns first reads the final T3 rows of a rank that is slow in its last DIIS step, bit for bit;
+  * a rank whose own energy change never falls below the tolerance stops in the same cycle as the others.
 """
 import os
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -41,7 +44,7 @@ SYSTEMS = {
     'h2o_631g': dict(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='6-31g'),
 }
 GROUND_BAR = 1e-12        # Ha
-SPREAD_BAR = 1e-14        # Ha
+SPREAD_BAR = 1e-13        # Ha, a few units in the last place: above one BLAS thread the ranks' sums can differ
 AMP_BAR = 1e-12           # max abs
 ROOT_BAR = 1e-10          # Ha
 MATVEC_BAR = 1e-12        # relative to |M x|
@@ -169,6 +172,57 @@ def test_rank_threads_interleaved_in_pyscf_setup(monkeypatch):
     assert held.is_set() and compiled.is_set()
     assert all(g.converged for g in res) and seen and all(seen)
     assert abs(d_e) < GROUND_BAR and d_t3 < AMP_BAR
+
+
+def test_t3_is_final_on_every_rank_when_one_returns(monkeypatch):
+    """Rank 1 waits in every DIIS step between the shared overlaps and the update of its rows; rank 0 reads the whole T3
+    as soon as its own ground state is there."""
+    mf, _ = one_rank('h2o_sto3g')
+    make = rd.DIIS
+
+    def slow_on_rank_1(*args, **kw):
+        reduce = kw.get('reduce')
+        if reduce is not None and not kw['count'][0]:
+
+            def late(row):
+                out = reduce(row)
+                time.sleep(0.1)
+                return out
+            kw['reduce'] = late
+        return make(*args, **kw)
+
+    def read(comm):
+        gs = rd.DeviceRCCSDTGroundState.from_mf(mf, SETTINGS, comm=comm)
+        return gs, gs.t3_packed_host()
+    monkeypatch.setattr(rd, 'DIIS', slow_on_rank_1)
+    res = run_simulated(read, 2)
+    final = res[0][0].t3_packed_host()
+    d = [float(np.abs(t3 - final).max()) for _, t3 in res]
+    print(f'H2O STO-3G, 2 ranks: T3 read on return - final T3, per rank {d[0]:.1e} {d[1]:.1e}')
+    assert all(gs.converged for gs, _ in res) and all(np.array_equal(t3, final) for _, t3 in res)
+
+
+def test_all_ranks_stop_in_the_same_cycle(monkeypatch):
+    """The energy of rank 1 jumps by 1e-9 Ha in every cycle, so its own test never says converged."""
+    mf, _ = one_rank('h2o_sto3g')
+    energy = rd.RCCSDT.energy
+    back = [threading.Event() for _ in range(2)]
+
+    def jumping_on_rank_1(mycc, *args):
+        e = energy(mycc, *args)
+        return e + 1e-9 * ((mycc.cycles or 0) % 2) if mycc._split.rank == 1 else e
+
+    def run(comm):
+        gs = rd.DeviceRCCSDTGroundState.from_mf(mf, SETTINGS, comm=comm)
+        back[comm.Get_rank()].set()
+        if not all(b.wait(20) for b in back):       # the other rank waits in a collective call that nobody answers
+            comm._world.barrier.abort()
+        return gs
+    monkeypatch.setattr(rd.RCCSDT, 'energy', jumping_on_rank_1)
+    res = run_simulated(run, 2)
+    cycles = [gs.record['cycles'] for gs in res]
+    print(f'H2O STO-3G, 2 ranks, energy of rank 1 jumping: cycles {cycles}')
+    assert all(gs.converged for gs in res) and cycles[0] == cycles[1]
 
 
 def test_numpy_ranks_of_separate_processes_refused():

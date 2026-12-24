@@ -378,6 +378,8 @@ def test_a_second_reverse_pass_gives_what_a_first_one_gives(factorization):
     s.total_gradient(mol)
     for _ in range(2):
         got, _ = s.interstate_gradient(0, 1, mol)
+        # two solves leave the sign of each state free
+        got = got * np.sign(np.sum(got * want))
         assert np.abs(got - want).max() < 1e-7
 
 

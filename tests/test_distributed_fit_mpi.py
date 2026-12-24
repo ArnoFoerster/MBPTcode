@@ -40,6 +40,9 @@ Checks, water/cc-pVDZ Hartree-Fock, tiles of `TILE` points (7 tiles):
     on rank 0 alone (`RowFit.metric_root_rows`) is every rank's rows of the
     one-rank run to a few ulp, the root held by rank 0 only and a slab of it
     elsewhere, and the whole-metric D to 1e-12
+  * the nuclear adjoint of the AO-product row fit [explicit], two targets on
+    a node-shared E_bar: the one-rank adjoint to a few ulp, and no
+    node-shared window left behind
 """
 import os
 import sys
@@ -58,6 +61,9 @@ from src.Base.numerics.constants import (FIT_CHOLESKY_BLOCK,
 from src.Base.numerics.numerics import Numerics
 from src.Base.factorization.separable_ri import aux_metric_sqrt, fit_M_streaming
 from src.Base.factorization.sliced_factors import SlicedFactors
+from src.Base.utils.parallel import mpi_grid
+from src.gradients.ao_product_fit_adjoint import ao_product_fit_rows_adjoints
+from src.gradients.isdf_fit_adjoint import AdjointSeeds
 from src.Base.utils.parallel.mpi_grid import distributed, grid_comm, partition
 from src.SingleReference.GW.space_time import (_row_factors,
                                                separable_factors,
@@ -326,6 +332,29 @@ def realization_gate(gate, mf, mol, nocc, part, whole):
                    f'{np.abs(got - ref).max() * HARTREE_TO_EV:.2e} eV')
 
 
+def ao_product_adjoint(gate, mol, comm):
+    gate.section('the AO-product fit adjoint over the ranks')
+    auxmol = df.addons.make_auxmol(mol, auxbasis=AUXBASIS)
+    rng = np.random.default_rng(4)
+    coords = rng.standard_normal((5 * 24 + 7, 3))
+    bars = [rng.standard_normal((len(coords), auxmol.nao_nr()))
+            for _ in range(2)]
+
+    def adjoints(comm):
+        out = ao_product_fit_rows_adjoints(
+            mol, auxmol, coords, [AdjointSeeds(d_bar=b) for b in bars],
+            numerics=Numerics(layout={'fit_gb': 1e-3}), comm=comm, block=24)
+        return [x for o in out for x in (o.fit_centre, o.fit_points)]
+    got = adjoints(comm)
+    want = serial(adjoints, None)
+    gate.check(all(same_arrays([a], [b]) for a, b in zip(got, want)),
+               'every rank holds the one-rank adjoints',
+               f'{max(relative(a, b) for a, b in zip(got, want)):.1e}')
+    if mpi_grid.genuine_mpi(comm):
+        held = len(mpi_grid._node_of(comm).windows)
+        gate.check(held == 0, 'no node-shared window is left', f'{held} held')
+
+
 def main(comm):
     """Every check on this rank of `comm` (None serially); 0 when every rank
     passed."""
@@ -346,6 +375,7 @@ def main(comm):
         views_are_bitwise(gate, mf, mol, production, FIT_CHOLESKY_BLOCK)
         realization_gate(gate, mf, mol, nocc, part, whole)
         metric_root(gate, mol, part, naux)
+        ao_product_adjoint(gate, mol, comm)
     return gate.finish()
 
 

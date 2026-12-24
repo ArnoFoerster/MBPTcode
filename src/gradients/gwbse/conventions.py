@@ -155,7 +155,20 @@ UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'qp_lost', 'absorbed_links', 'outside_curve_layout',
                         'outside_identity', 'qp_recovered_links',
                         'sop_pattern', 'sop_active', 'qp_offdiagonal_active',
-                        'qp_carried', 'qp_cut_before', 'zero_frequency')
+                        'qp_carried', 'qp_cut_before', 'zero_frequency',
+                        'level_reference', 'qp_every', 'qp_own_shift')
+
+
+def level_entry(view, members, vector, chosen_at):
+    """What a quasiparticle surface keeps of the level it took at the
+    geometry of `view`: `vector`, its coefficients (norb,) on the orbitals in
+    slot order (`members` are the orbitals here that `vector` came on);
+    `chosen_at`, the `geometry_hash` where no level before it decided, the
+    reference the path of continued levels starts from."""
+    perm = view.permutation()
+    whole = np.zeros(len(perm))
+    whole[np.asarray(members, int)] = vector
+    return {'vector': whole[perm], 'chosen_at': str(chosen_at)}
 
 
 @dataclass(eq=False)
@@ -211,8 +224,8 @@ class FrozenConventions:
     # later one carries it; None while none was lost, and then left out of
     # the record
     qp_lost: tuple = None
-    # the slots the surface this one was refrozen from had moved outside the
-    # set at its reference (its `qp_low_weight`, carried by `rebuild`): this
+    # the slots the surfaces this one was refrozen from, the last or an earlier
+    # one, had moved outside the set at their references (`rebuild`): this
     # reference moves each outside again, one way, a slot the set holds for a
     # convention included (`QuasiparticleSet.demote_low_weight`); None on a
     # surface not refrozen from one that cut, and then left out of the record
@@ -332,6 +345,22 @@ class FrozenConventions:
     # (`qp_zero_frequency.ZeroFrequencyGrid`), of no slot; None on every
     # other route, and then left out of the record
     zero_frequency: object = None
+    # {slot: `level_entry`}: the one-body level each orbital's quasiparticle
+    # surface stood on at the keys' geometry, which the next geometry
+    # continues by overlap (`ExcitedStateChain._coupled_level`); None until a
+    # level was asked for, and then left out of the record
+    level_reference: dict = None
+    # True where the explicit set is every orbital on the continued
+    # self-energy (`qp_continued`): the orbitals keep their conventions by
+    # their place in the energy order, one unit on each side of the gap, as
+    # the dense quasi-boson surfaces keep theirs; None otherwise, and then
+    # left out of the record
+    qp_every: bool = None
+    # {slot: (shift, Z)} of the orbitals of such a set with no quasiparticle
+    # at the reference: the shift each carries on its mean-field energy
+    # (`QuasiparticleSet.freeze_own_shifts`); None before the reference's
+    # solve and on every other set, and then left out of the record
+    qp_own_shift: dict = None
 
     def __post_init__(self):
         # {geometry_hash: {slot: (w, labels)}}: the branch each solve kept at
@@ -340,6 +369,10 @@ class FrozenConventions:
         # {geometry_hash: slot tuples}: the switched units each forward
         # chained at the last geometries, until `commit` adopts one
         self._held_switched = collections.OrderedDict()
+        # {geometry_hash: {slot: (`level_entry`, the orbitals its vector is
+        # on, in slot order)}}: the level each solve took at the last
+        # geometries, until `commit` adopts one (`hold_level`)
+        self._held_level = collections.OrderedDict()
         # slot pairs at a tie a bare evaluation has warned about (`_matched`)
         self._tie_warned = set()
 
@@ -410,6 +443,11 @@ class FrozenConventions:
         if not self.anchored and np.array_equal(
                 np.asarray(mol.atom_coords()),
                 np.asarray(self.key_mol.atom_coords())):
+            if self.level_reference:
+                # a level carried over is written on the orbitals replaced
+                self.level_reference = {
+                    s: self._on_orbitals(e, self.key_mo, self.key_mol, mo)
+                    for s, e in self.level_reference.items()}
             self.key_mol, self.key_mo = mol, mo.copy()
             return self.live()
         # rank 0 decides, so every rank resolves through the same path
@@ -441,6 +479,11 @@ class FrozenConventions:
         out.qp_follow = dict(self.qp_follow)
         out.qp_pinned = set(self.qp_pinned)
         out.moves = list(self.moves)
+        if self.level_reference is not None:
+            out.level_reference = dict(self.level_reference)
+        # a held level is written in the slot order of its owner's keys
+        out._held_level = collections.OrderedDict(
+            (k, dict(v)) for k, v in self._held_level.items())
         return out
 
     def anchor(self, mol):
@@ -463,6 +506,7 @@ class FrozenConventions:
         if self._held_switched and view.geometry in self._held_switched:
             self.qp_switched = self._held_switched[view.geometry]
         perm = view.permutation()
+        self._commit_levels(view, mol, mf)
         self.track_outside_identity(view)
         for g, rot in view.rotations.items():
             if g in self.group_seeds and rot is not None:
@@ -589,6 +633,79 @@ class FrozenConventions:
             held[view.slot(p)] = (float(w), _labels(labels.get(p)))
         while len(self._held_branch) > EVALUATION_CACHE_SIZE:
             self._held_branch.popitem(last=False)
+
+    def hold_level(self, view, orb, entry, mo):
+        """Hold `entry` (`level_entry`), the level the surface of orbital
+        `orb` took at the geometry of `view` on the orbitals `mo` there, by
+        slot, until `commit` makes it the one the next geometries continue;
+        taken at the keys' own geometry it is that one at once, also where a
+        switched root changed the operator there since the last evaluation.
+        Like the branch, the last EVALUATION_CACHE_SIZE geometries are
+        held."""
+        if view.geometry is None:
+            return
+        slot = view.slot(orb)
+        held = self._held_level.setdefault(view.geometry, {})
+        self._held_level.move_to_end(view.geometry)
+        mo = np.asarray(mo, float)
+        if view.perm is not None:
+            mo = mo[:, view.perm]
+        held[slot] = (entry, mo)
+        while len(self._held_level) > EVALUATION_CACHE_SIZE:
+            self._held_level.popitem(last=False)
+        if (self.key_mol is not None
+                and view.geometry == geometry_hash(self.key_mol)):
+            self.level_reference = {
+                **(self.level_reference or {}),
+                slot: self._on_orbitals(entry, mo, self.key_mol, self.key_mo)}
+
+    @staticmethod
+    def _on_orbitals(entry, mo, mol, onto):
+        """`entry` with its vector on the orbitals `onto` in place of `mo`,
+        both in slot order at the one geometry `mol`: two mean fields there
+        agree in neither the phases nor the turn of a degenerate pair, and
+        the vector is read on the keys' orbitals alone (`level_vector`)."""
+        # rank 0 decides, so every rank takes the same path
+        if lockstep(np.array([np.array_equal(mo, onto)]))[0]:
+            return entry
+        return dict(entry, vector=lockstep(
+            np.asarray(entry['vector'], float)
+            @ body_overlap(mol, mo, mol, onto)))
+
+    def level_vector(self, slot, mol, mo):
+        """The level slot `slot` stood on at the keys' geometry, as its
+        coefficients on the orbitals `mo` at `mol` (norb,): the reference
+        vector carried by the orbitals' overlap between the two geometries
+        (`body_overlap`), so neither the phase nor the order of either set
+        enters."""
+        return lockstep(np.asarray(self.level_reference[slot]['vector'], float)
+                        @ body_overlap(self.key_mol, self.key_mo, mol, mo))
+
+    def levels_at(self, view, mol, mo):
+        """The reference levels in the indices of `view` and on the orbitals
+        `mo` at `mol`, for the surface rebuilt there; None without any.
+        `carried` marks them until that surface has settled each at its own
+        reference geometry (`hold_level`)."""
+        if not self.level_reference:
+            return None
+        return {view.index(s): dict(
+            e, vector=self.level_vector(s, mol, mo), carried=True)
+            for s, e in self.level_reference.items()}
+
+    def _commit_levels(self, view, mol, mf):
+        """The levels the next geometry continues: those held at the step
+        accepted, and one not asked for there carried to its orbitals. Read
+        before the keys move."""
+        if not (self.level_reference or self._held_level):
+            return
+        held = self._held_level.get(view.geometry, {})
+        mo = np.asarray(mf.mo_coeff, float)[:, view.permutation()]
+        out = dict(self.level_reference or {})
+        for s in out:
+            if s not in held:
+                out[s] = dict(out[s], vector=self.level_vector(s, mol, mo))
+        self.level_reference = {**out, **{
+            s: self._on_orbitals(e, at, mol, mo) for s, (e, at) in held.items()}}
 
     def hold_switched(self, view, chains, adopt_unset=True):
         """Hold the units the switched pairs chain together at the geometry
@@ -733,6 +850,12 @@ class FrozenConventions:
             return
         self._writable(view, 'the record of the groups')
         self.qp_subspace_record['groups'] = groups
+
+    def freeze_own_shifts(self, view, shifts):
+        """{orbital: (shift, Z)} of the orbitals without a quasiparticle."""
+        self._writable(view, 'the own shifts')
+        self.qp_own_shift = {int(p): (float(s), float(z))
+                             for p, (s, z) in shifts.items()}
 
     def freeze_offdiagonal(self, view, key, members, record, poles):
         """The orbitals the off-diagonal window of the set `key` couples,
@@ -966,9 +1089,11 @@ class FrozenConventions:
         one_set: the explicit set as one unit per side of the gap (`at`)."""
         norb = self.key_mo.shape[1]
         explicit = [int(p) for p in self.qp_set]
-        if one_set:
+        if one_set or self.qp_every:
             sides = (tuple(p for p in explicit if p < self.nocc),
                      tuple(p for p in explicit if p >= self.nocc))
+            if self.qp_every:
+                return [Unit('set', g) for g in sides if g]
             return ([Unit('set', g) for g in sides if g]
                     + [u for u in self.units() if u.kind == 'shared'])
         groups = list(self.group_slots())
@@ -1114,7 +1239,7 @@ class FrozenConventions:
         rotate into each other. A slot mixed only with slots it already
         shares a group with is warned about as before
         ('qp_switch_mixed')."""
-        if not self.qp_switched or not any(
+        if self.qp_every or not self.qp_switched or not any(
                 set(unit.slots) & set(c) for c in self.qp_switched):
             return []
         slots = list(unit.slots)
@@ -1179,9 +1304,16 @@ class FrozenConventions:
         from, in that geometry's indices: the window, the explicit set and
         the grow-only floor it carries, the groups it carries, the outside
         scissor of this surface for the record of how far it moved, the
-        slots whose branch a walk lost (`lost`) and the slots this surface's
-        reference moved outside the set (`cut`, its `qp_low_weight`)."""
+        slots whose branch a walk lost (`lost`) and the slots a reference
+        moved outside the set (`cut`): this surface's (`qp_low_weight`) and
+        those of the surfaces before it (`qp_cut_before`), which this one's
+        may not have held; one this reference's solve kept in the set (a
+        frontier orbital) is not among them."""
         view = self.set_at(mol, mf)
+        kept = (set() if self.qp_low_weight is None or self.qp_set is None
+                else {int(p) for p in self.qp_set})
+        cut = {int(p) for p in (self.qp_low_weight or {})} | (
+            {int(p) for p in (self.qp_cut_before or ())} - kept)
         return {'window': tuple(sorted(view.index(p) for p in self.window)),
                 'explicit': tuple(int(p) for p in view.qp_set),
                 'floor': view.qp_floor,
@@ -1199,8 +1331,7 @@ class FrozenConventions:
                                for e, q in (self.absorbed_links or ())),
                 'lost': tuple(sorted(view.index(p)
                                      for p in (self.qp_lost or ()))),
-                'cut': tuple(sorted(view.index(p)
-                                    for p in (self.qp_low_weight or {})))}
+                'cut': tuple(sorted(view.index(p) for p in cut))}
 
     def outside_record(self):
         """What the orbitals outside the quasiparticle set carry, in eV, per

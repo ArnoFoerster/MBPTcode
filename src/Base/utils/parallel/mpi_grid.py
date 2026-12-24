@@ -817,12 +817,12 @@ class NodeShared:
 
     def __init__(self, shape, comm):
         shape = tuple(int(x) for x in shape)
-        self.node = None
+        self.node = self._windows = None
         if not genuine_mpi(comm):
             self.array, self.fills = np.empty(shape), True
             return
         node = _node_of(comm)
-        self.node = node.comm
+        self.node, self._windows = node.comm, node
         self.fills = self.node.Get_rank() == 0
         nbytes = 8 * int(np.prod(shape, dtype=np.int64)) if self.fills else 0
         self.array = node.allocate(nbytes, shape)
@@ -831,6 +831,14 @@ class NodeShared:
         """Barrier on the node: the filling rank has written the array."""
         if self.node is not None:
             self.node.Barrier()
+
+    def release(self):
+        """Drop the array and free its window now, where no rank of the node
+        holds a view of it any more, instead of at the next NodeShared on the
+        same communicator. A collective on the node."""
+        self.array = None
+        if self._windows is not None:
+            self._windows.sweep()
 
 
 _NODE_KEY = []

@@ -1148,6 +1148,18 @@ ORBITAL_MULTIPLIER_RESIDUAL_TOL = 1e-7
 # its tolerance is unchanged to the bit.
 ORBITAL_MULTIPLIER_STALL_RATIO = 0.1
 
+# The same solve also ends at the outer cycle whose true residual is, by this
+# share, the operator's error on that cycle's own Krylov vectors
+# (`krylov.floor_share`): most of the residual is then the operator's round-off.
+# Measured on LRC-wPBEh/aug-cc-pVDZ ISDF forces: 1.0 on an acridone-type
+# emitter and on aniline, 0.2 to 0.4 and 0.02 where the next cycle reaches the
+# tolerance (benzaldehyde, acrolein). A further cycle can still lower the
+# residual: on the emitter from 2.3e-9 to 8.2e-10 at four ranks and from 3.0e-9
+# to 2.8e-9 at two, on aniline by 5 to 20 %. The stop gives that up, so it
+# counts only up to ORBITAL_MULTIPLIER_STALL_RATIO times the acceptance
+# threshold.
+ORBITAL_MULTIPLIER_FLOOR_SHARE = 0.5
+
 # A block solve of many orbital-response equations (`cphf.solve_many`) drops
 # the new search directions whose image lies in the span of the others within
 # this ratio of singular values.
@@ -3436,9 +3448,11 @@ HESSIAN_SCF_GRAD_TOL = SCF_GRAD_TOL
 # checkpoint keeps (`gradients.df_hessian_checkpoint`).
 HESSIAN_CPHF_BLOCK_ATOMS = 8
 # Largest element of the CPHF residual of a block (Ha) before its solution is
-# accepted, and the corrections tried to reach it.
+# accepted, and the corrections tried to reach it. A correction whose Krylov solve
+# runs out of pyscf's cycles is tried once more with the last factor times as many.
 HESSIAN_CPHF_RESIDUAL = 1e-6
 HESSIAN_CPHF_CORRECTIONS = 5
+HESSIAN_CPHF_MORE_CYCLES = 4
 # Largest difference of the total energy (Ha) between the mean field a stored
 # analytic Hessian was started on and the one converged to resume it.
 HESSIAN_RESUME_ENERGY_TOL = 1e-7
@@ -4790,3 +4804,14 @@ DLR_MU_SWITCH = 30.0
 # Running integrals over the panels take their columns in blocks whose (poles, panel nodes, columns) step holds about
 # this many doubles (4 MiB), so the recursion runs in cache
 DLR_RUNNING_BLOCK = 2 ** 19
+# How far the localized orbitals at -k may be from the complex conjugates of those at k, as a deviation of their overlap
+# matrix from a unitary one, and how large (Ha) the imaginary part of the BSE matrix may be in the basis that is real
+# under time reversal (fragments.kpoint_pairs). What is dropped is antisymmetric, so it moves an eigenvalue by its
+# square over a gap; a mean field that broke time reversal, or orbitals and integrals of two different runs, miss by
+# orders of magnitude more.
+KPOINT_TIME_REVERSAL_TOL = 1e-6
+# How far (Ha) the interactions (pp|rr) of zero momentum transfer in a set of k-point integrals may be from those of the
+# mean field's own Gaussian fit for the integrals to count as that fit (Periodic.pbc_bse_operator). Two builds of one fit
+# agree to the precision of the lattice sums, 1e-8 by default; a constant c per k-point moves them by N_k c, for a
+# Madelung constant some tenths of a Ha.
+GAUSSIAN_FIT_MATCH_TOL = 1e-6

@@ -501,8 +501,18 @@ def slab_head_value(cell, kmesh, kappa=None, shape='cell'):
     for a square one, but 4.2% for a 2:1 rectangle -- small where the cell is
     round, not small where it is not, which is the same reason the response's
     own anisotropy cannot be ignored either.
+
+    shape='lattice', bare head only: the value with which the momentum-transfer
+    SUM of 2pi/q equals its integral over all q, `lattice_head`. The averages
+    above are right for the cell at the origin alone and leave the error of
+    all the others, about a tenth of the head at every mesh.
     """
     k = 0.0 if kappa is None else kappa
+    if shape == 'lattice':
+        if callable(k) or k != 0.0:
+            raise ValueError("shape='lattice' is the bare head; a screened one "
+                             "needs shape='cell' or 'disc'")
+        return lattice_head(cell, kmesh)
     if shape == 'cell':
         return head_average_polygon(minibz_polygon(cell, kmesh), k)
     if shape == 'disc':
@@ -510,7 +520,33 @@ def slab_head_value(cell, kmesh, kappa=None, shape='cell'):
             raise ValueError("an angle-dependent kappa needs shape='cell'; "
                              "the equal-area disc is isotropic by construction")
         return head_average_2d(minibz_disc_radius(cell, kmesh), k)
-    raise ValueError(f"unknown shape {shape!r}, expected 'cell' or 'disc'")
+    raise ValueError(f"unknown shape {shape!r}, expected 'cell', 'disc' or "
+                     f"'lattice'")
+
+
+def lattice_head(cell, kmesh):
+    """N A chi0, the bare 2pi/q at q = 0 that makes the transfer sum exact.
+
+    With N in-plane k-points and the cell area A, a constant chi0 added to the
+    interaction of every orbital with itself has to make up for
+
+        chi0 = 1/(2 pi)^2 int d^2q (2 pi/q) - 1/(N A) sum'_q (2 pi/q)
+             = M / sqrt(N A) ,
+
+    the sum running over all transfers but q = 0. M = 3.900 for a square lattice
+    and 3.921 for a hexagonal one; the average over the mini-BZ cell at the
+    origin gives 3.525 for the square. chi0 is the Madelung constant of the
+    k-mesh's supercell with the truncated 2D kernel, so an exchange matrix built
+    by pyscf with exxdiv='ewald' holds the same constant. Exchange and the
+    electron-hole attraction must take it together: neutral excitations then
+    do not see it, and shift by the difference otherwise.
+    """
+    if cell.dimension != 2 or cell.low_dim_ft_type == 'inf_vacuum':
+        raise ValueError("the lattice head belongs to the truncated kernel of a "
+                         "cell with dimension=2")
+    kmesh = [int(kmesh[0]), int(kmesh[1]), 1]
+    madelung = float(tools.madelung(cell, cell.make_kpts(kmesh)))
+    return kmesh[0] * kmesh[1] * inplane_cell_area(cell) * madelung
 
 
 def sa_head_normalization(cell):
@@ -576,13 +612,22 @@ def make_coulG_2d_head(cell, kmesh, kappa=0.0, shape='cell', base_coulG_fn=None)
 
     `kappa > 0` uses the metal-screened head <2pi/(q+kappa)>, since a slab head
     is admissible only when metal-screened (module docstring); `shape='cell'`
-    integrates the exact mini-BZ polygon, `'disc'` its equal-area disc.
+    integrates the exact mini-BZ polygon, `'disc'` its equal-area disc, and
+    `'lattice'` takes the value pyscf's exxdiv='ewald' puts into the exchange
+    (`lattice_head`): the one to use where the integrals meet such an exchange,
+    as in a BSE for an insulating slab.
     """
     L, finite = sa_head_normalization(cell)
     head = slab_head_value(cell, kmesh, kappa=kappa, shape=shape)
     value = L * head + finite
     if value <= 0.0:
         R = minibz_disc_radius(cell, kmesh)
+        if shape == 'lattice':
+            raise ValueError(
+                f"the lattice head still leaves v(G=0) = {value:.4g} <= 0: the "
+                f"cell height {L:.4g} must be below {2.0 * head / np.pi:.4g} "
+                f"bohr for this k-mesh. Refine the in-plane mesh or shorten the "
+                f"vacuum.")
         raise ValueError(
             f"restoring the 2D head still leaves v(G=0) = {value:.4g} <= 0 "
             f"(L<2pi/q> = {L * head:.4g}, finite part = {finite:.4g}). The "

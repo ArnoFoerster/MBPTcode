@@ -298,6 +298,28 @@ def spectrum_symmetry(ev):
     return out
 
 
+def leading_pairs(ev):
+    """{spin: [{'omega' (Ha), 'occ', 'virt', 'weight'}, ...]} of every root in
+    the evaluation `ev` (closed shell), in the solver's root order: the
+    largest element of X + Y on the mean field's own orbitals, counted from 0
+    over all of them. Unlike `spectrum_symmetry` it needs no point group;
+    inside a degenerate shell the orbital it names is arbitrary."""
+    nocc = ev.mol.nelectron // 2
+    out = {}
+    for spin in sorted(ev.spectrum):
+        omega, X, Y = ev.spectrum[spin]
+        v = np.asarray(X) + np.asarray(Y)
+        nvirt = v.shape[0] // nocc
+        rows = []
+        for n, w in enumerate(np.asarray(omega)):
+            at = int(np.abs(v[:, n]).argmax())
+            rows.append({'omega': float(w), 'occ': at // nvirt,
+                         'virt': nocc + at % nvirt,
+                         'weight': float(abs(v[at, n]))})
+        out[spin] = rows
+    return out
+
+
 def select(mol, mo_coeff, nocc, omega, X, Y, target_irrep):
     """(index of the LOWEST root with `target_irrep`, the per-root labels).
 

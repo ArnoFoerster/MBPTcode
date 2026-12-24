@@ -64,7 +64,7 @@ def walk_verdict(flag_sets):
 
 def refreeze_status(drift):
     """The status of a refreeze loop that did not converge: its drift at the
-    minimum (meV), or the text of the pass that raised."""
+    minimum (meV), or the text of the pass that failed."""
     if isinstance(drift, (int, float)):
         return (f'the refreeze loop did not converge, its drift at the '
                 f'minimum {drift:+.3f} meV in size above REFREEZE_TOL_MEV')

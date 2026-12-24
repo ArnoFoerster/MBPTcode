@@ -54,6 +54,7 @@ PACKAGES = ('src/gradients', 'src/properties')
 #: layer.
 KERNEL_MODULES = frozenset({'src/gradients/gwbse/qp_space_time.py',
                             'src/gradients/gwbse/qp_zero_frequency.py',
+                            'src/gradients/gwbse/qp_continued.py',
                             'src/gradients/gwbse/qp_factors.py',
                             'src/gradients/rpa/space_time_adjoint.py',
                             'src/gradients/gwbse/reaction_field_adjoint.py'})

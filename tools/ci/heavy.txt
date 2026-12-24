@@ -40,3 +40,4 @@ pytest test_qp_ks_block_fd.py
 pytest test_qb_triazine_force_fd.py
 pytest test_ip_ucc_water.py  # ~51 min on one workstation: the water oracle at M=2..4, generated M=2..4
 pytest test_lapack_safe_eigh_past_the_boundary.py  # about 30 GB and 11 min on a 128-core node at 32 threads
+pytest test_cc3_forces_formaldehyde.py  # CC3 and multilevel CC3 forces on formaldehyde against differences, 16 to 24 GB and half an hour to an hour a state

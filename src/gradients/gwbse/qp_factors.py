@@ -24,7 +24,7 @@ from src.Base.factorization.factor_storage import (audit_view, is_sliced,
                                                    whole_shape)
 from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import (OwnedSlices, contiguous_block,
-                                              reduce_sum)
+                                              partition, reduce_sum)
 from src.SingleReference.GW.imaginary_time import (density_fitted_tau_points,
                                                    screened_interaction_rows,
                                                    self_energy_tau_points)
@@ -32,7 +32,8 @@ from src.SingleReference.LinearResponse.df_space_time import (
     df_chi0_direct, df_chi0_frequency, df_polarizability_tau,
     particle_hole_factor)
 from src.SingleReference.LinearResponse.space_time import (
-    ProjRows, chi0_frequency_rows, grid_factor_tiles, layout_numerics, polarizability_projected_rows,
+    ProjRows, chi0_frequency_rows, dyson_screening, grid_factor_tiles,
+    layout_numerics, layout_tile_gb, polarizability_projected_rows,
     polarizability_tile_rows, three_index_ov)
 from src.Base.utils.grids.time_frequency import (DIRECT_FREQUENCY_METHOD,
                                                  TimeFrequencyGrid)
@@ -420,3 +421,58 @@ class DensityFittedFactors:
     @staticmethod
     def result(bars):
         return bars[0], None
+
+
+def read_on_tiles(factors, numerics):
+    """The separable factors read in the grid tiles of the run's `numerics`,
+    on every rank count (`SeparableFactors.on_tiles`); the density-fitted
+    factor has none."""
+    if isinstance(factors, SeparableFactors):
+        factors.tile_gb = layout_tile_gb(numerics)
+        factors.on_tiles = True
+
+
+def axis_screening(factors, eps, nocc, grid, comm=None):
+    """(W - 1 at this rank's frequencies {k: matrix}, W(tau) by rows), what a
+    self-energy on the imaginary axis is built from. grid: the quadratures,
+    chi0 the time-frequency grid of chi0 and to_tau (ntau, nfreq) the
+    transform of W - 1 to the time points."""
+    rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
+    chi0 = factors.chi0_rows(eps, nocc, grid.chi0, comm)
+    naux = chi0.naux
+    screened = {k: dyson_screening(c, None, correlation=True)
+                for k, c in chi0.gather_slices(
+                    partition(chi0.shape[0], rank, size))}
+    del chi0
+    return screened, screened_interaction_rows(screened, grid.to_tau, naux,
+                                               comm)
+
+
+def self_energy_adjoint(factors, screened, w_tau, eps, nocc, grid, mu, seeds,
+                        rows_block=None, comm=None):
+    """(eps_bar, e_sigma, bars) of the adjoints seeds(k) on Sigma^< and
+    Sigma^> at the time points grid.tau: through the one self-energy build
+    onto the factors and W(tau), and through W onto chi0. screened, w_tau:
+    `axis_screening`. e_sigma is the self-energy's own part of eps_bar, whose
+    propagators read eps - mu; bars the factors' adjoints, in tiles of
+    `rows_block` grid points over ranks."""
+    rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
+    naux = w_tau.naux
+    bars = factors.zero_adjoints(naux, rows_block, eps, nocc, comm)
+    e_sigma, w_bar = factors.self_energy_backward(
+        bars, w_tau, eps, nocc, grid.tau, mu, seeds, rows_block, comm)
+    # W(tau) = sum_nu c [W(nu) - 1]: back to each frequency's whole adjoint
+    # on its owner, and through the inversion, W W_bar W
+    w_nu = screened_interaction_rows(
+        {k: a.copy() for k, a in w_bar.gather_slices(
+            partition(len(grid.tau), rank, size))}, grid.to_tau.T, naux, comm)
+    chi0_bar = {}
+    for k, a in w_nu.gather_slices(
+            partition(grid.to_tau.shape[1], rank, size)):
+        w = screened[k] + np.eye(naux)
+        a = w @ (0.5 * (a + a.T)) @ w
+        chi0_bar[k] = 0.5 * (a + a.T)
+    del w_nu, w_bar
+    return (e_sigma + factors.chi0_backward(bars, chi0_bar, eps, nocc,
+                                            grid.chi0, rows_block, comm),
+            e_sigma, bars)

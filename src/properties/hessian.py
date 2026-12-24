@@ -94,7 +94,7 @@ import pathlib
 
 import numpy as np
 
-from src.Base.numerical_flags import flag
+from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, FD_LADDER_RATIO_FLOOR,
                                          HESSIAN_ASYMMETRY_WORST,
                                          HESSIAN_FD_ASYMMETRY_TOL,
@@ -104,6 +104,7 @@ from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, FD_LADDER_RATIO_FLOOR
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.factorization.isdf_jk import (FrozenFrames, frozen_frames,
                                             frozen_pair_layout, interpolated_exchange)
+from src.Base.pyscf.scf_convergence import SCFHistory, current_histories
 from src.Base.utils.finite_difference import central_difference
 from src.Base.utils.record_io import read_record, record_hash, write_record
 from src.Base.geometry.geometry import displaced, grid_key
@@ -179,6 +180,39 @@ class ForeignForceCache(RuntimeError):
     their pattern included). Raised instead of mixing the two."""
 
 
+class ForceEvents:
+    """What happened while a displaced force was computed: the numerical
+    flags raised, over every rank that worked on it, and how the SCFs ended
+    that the enclosing stage counts (`scf_convergence.kept_in`). Kept beside
+    the force, so that a Hessian that reads it back reports what the one that
+    computed it did."""
+
+    def __init__(self):
+        histories = current_histories()
+        self.histories = [] if histories is None else histories
+
+    def of(self, compute):
+        """(compute(), its events as text)."""
+        since, raised = len(self.histories), []
+        with collecting(raised):
+            out = compute()
+        return out, json.dumps({'flags': gathered(raised), 'scf': [
+            h.outcome() for h in self.histories[since:]]}, default=float)
+
+    def add_scfs(self, text):
+        """Append the histories of a force this rank did not compute."""
+        if text:
+            self.histories.extend(SCFHistory.from_outcome(o)
+                                  for o in json.loads(text)['scf'])
+
+    def replay(self, text):
+        """Raise the flags of a kept force again and append its histories."""
+        if text:
+            for entry in json.loads(text)['flags']:
+                flag(entry['flag'], entry['message'], RuntimeWarning)
+        self.add_scfs(text)
+
+
 class ForceCache:
     """The displaced forces of one finite-difference Hessian on disk, one
     file per displacement, each carrying what it is a force of: the
@@ -228,15 +262,21 @@ class ForceCache:
                         f'aside or point the cache elsewhere')
             return np.array(held['gradient'])
 
+    def events(self, ia, x, sign):
+        """The events kept with this displacement's force (`ForceEvents`),
+        '' in a file written before they were."""
+        with np.load(self.path(ia, x, sign)) as held:
+            return str(held['events']) if 'events' in held else ''
+
     def put(self, ia, x, sign, gradient, every_rank=False, pole_counts=None,
-            root=None):
+            root=None, events=''):
         """Keep one force, atomically, from rank 0, or from the calling rank
         where `every_rank` (the displacements were spread over the ranks and
         each file has one writer). pole_counts: {orbital: poles} of the
         sum-over-poles model the force was taken on (`sop_pole_counts`),
         kept beside it; None or empty for a surface without one. root: the
         root the surface followed there (`displaced_root`), None for a
-        surface that follows none."""
+        surface that follows none. events: `ForceEvents.of`'s text."""
         if not (every_rank or writes()):
             return
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -248,6 +288,7 @@ class ForceCache:
                      pole_orbitals=np.array(list(counts), int),
                      pole_counts=np.array(list(counts.values()), int),
                      root=np.array(NO_ROOT if root is None else int(root)),
+                     events=np.array(events),
                      **self.header)
         os.replace(tmp, path)
 
@@ -519,6 +560,11 @@ def numerical_hessian(mol, scf_factory, step=None, map_fn=None,
         forces (`surface_identity.mean_field_identity` of the one at `mol`);
         required with `cache_dir`.
 
+    How the SCFs of a force ended and the flags it raised are kept with it
+    (`ForceEvents`); every rank's list of the stage's SCFs
+    (`scf_convergence.kept_in`) holds those of all the displaced forces,
+    computed on whichever rank or read back.
+
     The default step is `walk.fd_step`. Differencing a GRADIENT
     rather than an energy is what makes 1e-3 Bohr comfortable here: the noise
     being divided by h is the force's, which on the interpolated route sits at
@@ -540,7 +586,7 @@ def numerical_hessian(mol, scf_factory, step=None, map_fn=None,
     if isinstance(pair_layout, str) and pair_layout == REFERENCE_LAYOUT:
         pair_layout = reference_pair_layout(mol, scf_factory, map_fn)
     frames = stencil_frames(mol, frames)
-    reused = [0]
+    reused, events = [0], ForceEvents()
     if cache_dir is not None and identity is None:
         raise ValueError(
             'cache_dir needs `identity`, the record of what the factory\'s '
@@ -563,6 +609,7 @@ def numerical_hessian(mol, scf_factory, step=None, map_fn=None,
                 g = cache.get(ia, x, sign)
                 if g is not None:
                     held[(ia, x, sign)] = g
+                    events.replay(cache.events(ia, x, sign))
         reused[0] += len(held)
 
         def one(item):
@@ -570,21 +617,27 @@ def numerical_hessian(mol, scf_factory, step=None, map_fn=None,
             # inside the job, so the block holds on whichever thread or rank
             # runs it
             with frozen_pair_layout(pair_layout), frozen_frames(frames):
-                g = gradient_at(mol, scf_factory, ia, x, sign, h)
+                g, raised = events.of(
+                    lambda: gradient_at(mol, scf_factory, ia, x, sign, h))
             if cache is not None:
                 # kept by the rank that computed it: the displacements are
                 # spread over the ranks, each file has one writer
-                cache.put(ia, x, sign, g, every_rank=True)
+                cache.put(ia, x, sign, g, every_rank=True, events=raised)
             if verbose:
                 print(f'  [hess {k + 1:4d}/{len(jobs)}] atom {ia:3d} '
                       f'{"xyz"[x]} {"+" if sign > 0 else "-"}'
                       f'{h * BOHR_TO_ANGSTROM:.5f} A  |g|max '
                       f'{np.abs(g).max():.3e}', flush=True)
-            return (ia, x, sign), g
+            mine.add((ia, x, sign))
+            return (ia, x, sign), (g, raised)
 
         todo = [(k, job) for k, job in enumerate(jobs) if job not in held]
+        mine = set()
         computed = dict(runner(one, todo))
-        return {job: held[job] if job in held else computed[job]
+        for job, (_, raised) in computed.items():
+            if job not in mine:
+                events.add_scfs(raised)
+        return {job: held[job] if job in held else computed[job][0]
                 for job in jobs}
 
     gradients = forces_at(step, cache_dir)
@@ -760,19 +813,21 @@ def surface_hessian(surface, mol, step=None, verbose=False,
     cache = (None if cache_dir is None
              else ForceCache(cache_dir, mol, step, surface, frames))
     gradients, patterns, reused = {}, {}, 0
+    events = ForceEvents()
     for k, (ia, x, sign) in enumerate(jobs):
         g = None if cache is None else cache.get(ia, x, sign)
         if g is None:
             at = displaced(mol, component_step(mol, ia, x, sign * step))
             with frozen_frames(frames):
-                g, _, _ = evaluate(surface, at)
+                (g, _, _), raised = events.of(lambda: evaluate(surface, at))
             g = np.asarray(g)
             pattern = (displaced_root(surface, at), sop_pole_counts(surface, at))
             if cache is not None:
                 cache.put(ia, x, sign, g, pole_counts=pattern[1],
-                          root=pattern[0])
+                          root=pattern[0], events=raised)
         else:
             reused += 1
+            events.replay(cache.events(ia, x, sign))
             pattern = cache.pattern(ia, x, sign)
         gradients[(ia, x, sign)] = g
         patterns[(ia, x, sign)] = pattern

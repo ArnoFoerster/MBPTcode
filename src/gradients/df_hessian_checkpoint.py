@@ -65,10 +65,25 @@ def _first_order(mf, h1ao, atoms):
     return np.asarray(h1), np.asarray(s1)
 
 
+def within_cycles(solve):
+    """`solve()`, or None where pyscf's Krylov solver ran out of cycles: it
+    raises there and hands back no iterate."""
+    try:
+        return solve()
+    except RuntimeError as exc:
+        if 'Krylov solver failed to converge' not in str(exc):
+            raise
+        return None
+
+
 def converged_cphf(hessian, fx, mo1, h1ao, atoms):
     """(mo1, mo_e1, residual) of `atoms`, (3, nao, nocc) and (3, nocc, nocc)
     per atom, with the CPHF residual brought below HESSIAN_CPHF_RESIDUAL,
-    starting from the first-order orbitals `mo1` of pyscf's `solve_mo1`.
+    starting from the first-order orbitals `mo1` of pyscf's `solve_mo1`, or
+    from the overlap's part alone (None: that solve ran out of cycles). A
+    correction out of cycles is tried once more with
+    HESSIAN_CPHF_MORE_CYCLES times as many; after that the solution it
+    started from is kept.
     `hessian` is pyscf's object, whose solver settings the corrections take;
     residual: the largest element left, above the bar where the corrections
     did not reach it."""
@@ -78,7 +93,11 @@ def converged_cphf(hessian, fx, mo1, h1ao, atoms):
     nmo, nocc = C.shape[1], e_i.size
     h1, s1 = _first_order(mf, h1ao, atoms)
     SC = mf.get_ovlp() @ C
-    x = np.asarray([SC.T @ m for block in mo1 for m in block])
+    if mo1 is None:
+        x = np.zeros_like(h1)
+        x[:, occupied] = -0.5 * s1[:, occupied]
+    else:
+        x = np.asarray([SC.T @ m for block in mo1 for m in block])
 
     def virtual_response(dx_vir):
         dx = np.zeros((dx_vir.size // ((nmo - nocc) * nocc), nmo, nocc))
@@ -95,10 +114,17 @@ def converged_cphf(hessian, fx, mo1, h1ao, atoms):
             break
         # solved for a right-hand side of order one: the Krylov solver's
         # linear-dependence floor is absolute
-        x[:, ~occupied] += largest * cphf.solve(
-            virtual_response, energy, mf.mo_occ, residual / largest, None,
-            max_cycle=hessian.max_cycle, tol=mf.conv_tol_cpscf,
-            level_shift=hessian.level_shift)[0].reshape(residual.shape)
+        for cycles in (hessian.max_cycle,
+                       constants.HESSIAN_CPHF_MORE_CYCLES * hessian.max_cycle):
+            solved = within_cycles(lambda: cphf.solve(
+                virtual_response, energy, mf.mo_occ, residual / largest, None,
+                max_cycle=cycles, tol=mf.conv_tol_cpscf,
+                level_shift=hessian.level_shift))
+            if solved is not None:
+                break
+        else:
+            break
+        x[:, ~occupied] += largest * solved[0].reshape(residual.shape)
     e1 = fock[:, occupied] + x[:, occupied] * (e_i[:, None] - e_i)
     first = np.asarray([C @ m for m in x])
     return (first.reshape(len(atoms), 3, C.shape[0], nocc),
@@ -186,10 +212,14 @@ def checkpointed_hessian(mf, directory, identity):
             def compute():
                 # the memory bound only splits the block, which is the unit
                 # kept here
-                m, _ = solve(mo_energy, mo_coeff, mo_occ, h1ao, response,
-                             block, 1e12, verbose)
+                solved = within_cycles(lambda: solve(
+                    mo_energy, mo_coeff, mo_occ, h1ao, response, block, 1e12,
+                    verbose))
                 first, e, residual = converged_cphf(
-                    hessian, response, [m[ia] for ia in block], h1ao, block)
+                    hessian, response,
+                    None if solved is None else [solved[0][ia]
+                                                 for ia in block],
+                    h1ao, block)
                 return {'mo1': first, 'e1': e, 'residual': residual}
 
             done = parts.kept(f'cphf_{k}', compute)
@@ -197,8 +227,9 @@ def checkpointed_hessian(mf, directory, identity):
                 numerical_flags.flag(
                     'hessian_cphf_unconverged',
                     f'CPHF residual {float(done["residual"]):.1e} of atoms '
-                    f'{block} after {constants.HESSIAN_CPHF_CORRECTIONS} '
-                    f'corrections (bar {constants.HESSIAN_CPHF_RESIDUAL:.0e})',
+                    f'{block} after at most '
+                    f'{constants.HESSIAN_CPHF_CORRECTIONS} corrections '
+                    f'(bar {constants.HESSIAN_CPHF_RESIDUAL:.0e})',
                     CPHFUnconverged)
             for n, ia in enumerate(block):
                 mo1[ia], e1[ia] = done['mo1'][n], done['e1'][n]

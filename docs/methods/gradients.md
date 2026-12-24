@@ -100,9 +100,33 @@ s1_lin = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pb
                                                     qp=QP_SCHEME_LINEARIZED))
 ```
 
+The self-energy can also be continued from the imaginary axis in place of the
+pole model: a Padé fit through a number of points there, one per matrix
+element, evaluated where the scheme needs it. It runs A_sw, the diagonal
+scheme and the off-diagonal window, with the explicit set or with every
+orbital (`qp_states=QPStates('all')`), in the gas phase:
+
+```python
+s1_pade = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pbe0'),
+                                   excitation=Excitation('singlet'),
+                                   numerics=Numerics(isdf={'level': 'G1'},
+                                                     qp={'continued_points': 16}))
+```
+
+A staged run takes `--qp-continued-points 16`. Three things to know. The fit
+does not converge steadily with the number of points: more points can be worse,
+so compare two numbers before trusting a last meV. The weights of the fit are
+not all positive, so a good quasiparticle can have a pole strength Z slightly
+above 1; a root is accepted up to Z = 2, and each above 1 is flagged
+`z_outside`. An orbital for which the fit finds no quasiparticle leaves the
+explicit set, as it does with the pole model.
+
+The energy of one quasiparticle level (`ChargedExcitation`) and the analytic
+Hessian need the pole model and are refused here.
+
 Some residue routes cannot carry part of A_sw: the switched coupling needs
-the pole model, and the quasiparticle Hamiltonian cannot run with the analytic
-continuation. Such a choice is refused until that part is switched off by
+the pole model or `continued_points`, and the quasiparticle Hamiltonian cannot
+run with `residues='pade'`. Such a choice is refused until that part is switched off by
 name. Use `qp={'switch': None}` (`--no-qp-switch`) to keep the groups alone,
 or `QP_SCHEME_D` (`--no-qp-hamiltonian`) for neither.
 
@@ -242,9 +266,10 @@ Three facts decide what a BSE@GW force needs.
   `qp='g0w0'` is the default and is the declared kind.
 - Every continuation has its own adjoint: contour deformation, the pole model
   (`'sop'`), the Laplace residues and the explicit residues, with a quasiparticle
-  Hamiltonian of grouped orbitals where the scheme A_sw asks for one. The Pade
-  continuation has no adjoint, and the staged runs take it for vertical
-  energies only. The
+  Hamiltonian of grouped orbitals where the scheme A_sw asks for one. The
+  route `residues='pade'` has no adjoint, and the staged runs take it for
+  vertical energies only; the continuation with a force is
+  `continued_points`. The
   [quasiparticle scheme](#the-quasiparticle-scheme) section says what the
   default carries.
 - A surface that cannot provide an ingredient a property asks for is refused

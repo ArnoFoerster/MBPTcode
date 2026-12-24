@@ -56,7 +56,7 @@ from src.Base.factorization.separable_ri import UnrepresentedOrbitals
 from src.SingleReference.GW.space_time import separable_factors
 from src.SingleReference.BSE.solve import solve_bse_df, solve_bse_isdf
 from src.photophysics import chain
-from src.photophysics.records import label, log
+from src.photophysics.records import key_of, label, log
 from src.gradients.gwbse.surface_factory import reference_mean_field
 
 #: The spins whose followed root each checked stage compares: the stage's
@@ -181,7 +181,10 @@ def check_stage(run, stage):
         out.update(verdict='fail', reason=str(exc))
         log(f'{stage} check: ISDF factors refused: {exc}')
         return out
-    followed = {'singlet': ('singlet', d.singlet - 1),
+    # a singlet named by its transition is the record's emitter
+    followed = {'singlet': (('singlet', d.singlet - 1)
+                            if d.singlet_transition is None
+                            else key_of(props['emitter'])),
                 'triplet': ('triplet', d.triplet - 1)}
     failed = []
     for spin in STAGE_SPINS[stage]:

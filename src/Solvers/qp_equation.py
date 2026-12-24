@@ -116,27 +116,43 @@ def qp_start(eps, p, nocc, offset=QP_POLE_OFFSET):
     return float(eps[p] + (offset if p < nocc else -offset))
 
 
-def quasiparticle_weight(z, z_min=QP_WINDOW_Z_MIN):
+def quasiparticle_weight(z, z_min=QP_WINDOW_Z_MIN, z_max=1.0):
     """Whether a root's pole strength Z = 1/(1 - dSigma/dw) is a
-    quasiparticle's: finite and in (z_min, 1]. A positive-weight self-energy
-    has dSigma/dw <= 0, so Z > 1 is no root of a Dyson equation; at or below
-    QP_WINDOW_Z_MIN the root carries less than half the spectral weight and
-    the state has no quasiparticle. z_min = 0 is the bare validity test."""
+    quasiparticle's: finite and in (z_min, z_max]. A positive-weight
+    self-energy has dSigma/dw <= 0, so Z > 1 is no root of a Dyson equation;
+    at or below QP_WINDOW_Z_MIN the root carries less than half the spectral
+    weight and the state has no quasiparticle. z_min = 0 is the bare validity
+    test. z_max above 1 is for a self-energy whose weights are not all positive
+    (a continuation), whose slope at a quasiparticle can be slightly
+    positive."""
     z = float(z)
-    return bool(np.isfinite(z) and z_min < z <= 1.0)
+    return bool(np.isfinite(z) and z_min < z <= z_max)
 
 
-def select_qp_root(roots, weights, z_min=0.0, near=None):
+def _rank(z, z_max=1.0):
+    """The order of a root's weight in the choice of the largest: the weight
+    itself for z_max = 1. With a bound above 1 (`SampledEquation.z_max`) the
+    quasiparticles of Z up to 1 by weight, then those above 1, nearest 1
+    first, then the satellites by weight."""
+    if z_max <= 1.0:
+        return (0, z)
+    if z > 1.0:
+        return (1, -z)
+    return (2 if z > QP_WINDOW_Z_MIN else 0, z)
+
+
+def select_qp_root(roots, weights, z_min=0.0, near=None, z_max=1.0):
     """Index of the root of largest weight among those passing
     `quasiparticle_weight(z, z_min)`, or with `near` the one closest to it
     among them (a root followed from a reference); None if none passes. The
     default z_min = 0 admits every valid weight, so the caller decides from the
     returned Z whether it is a quasiparticle."""
-    ok = [i for i, z in enumerate(weights) if quasiparticle_weight(z, z_min)]
+    ok = [i for i, z in enumerate(weights)
+          if quasiparticle_weight(z, z_min, z_max)]
     if not ok:
         return None
     if near is None:
-        return max(ok, key=lambda i: weights[i])
+        return max(ok, key=lambda i: _rank(weights[i], z_max))
     return min(ok, key=lambda i: abs(roots[i] - near))
 
 
@@ -227,7 +243,9 @@ def find_qp_root(source, a, follow=None, z_min=QP_WINDOW_Z_MIN, label='',
     that root through an avoided crossing with a satellite: that root is
     kept (`QPRoot.switched`, the root left), and the caller follows it from
     here. A positive-weight self-energy has at most one root above
-    QP_WINDOW_Z_MIN, so the switch is unique and does not return. Where the
+    QP_WINDOW_Z_MIN, so the switch is unique and does not return; one with
+    weights of both signs (`SampledEquation.z_max` above 1) can have two, and
+    the nearer is followed. Where the
     branch has gone (no valid root between its poles, poles gone or
     reordered), the largest weight is kept again (followed=False). Nothing
     is refused for a weight: `QPRoot.flipped` tells the caller that the
@@ -247,16 +265,17 @@ def find_qp_root(source, a, follow=None, z_min=QP_WINDOW_Z_MIN, label='',
                              else (follow, None))
     keep = bool(keep and keep[0])
     got = source.follow_root(float(w_prev), labels, a)
+    z_max = getattr(source, 'z_max', 1.0)
     if got is not None and got[3] is not None:
         # () is a largest weight the source was told not to search for
         w, z, labels, largest = got
-        if _switches(z, largest or None, z_min, keep):
+        if _switches(z, largest or None, z_min, keep, z_max):
             # a sampled self-energy's poles are unknown: no labels to follow
             return _flag_outside(QPRoot(
                 largest[0], largest[1], True, (), None, largest, True,
                 (w, z)), label)
-        return _flag_outside(QPRoot(w, z, quasiparticle_weight(z, z_min), (),
-                                    labels, largest or None, True), label)
+        return _flag_outside(QPRoot(w, z, quasiparticle_weight(
+            z, z_min, z_max), (), labels, largest or None, True), label)
     if got is not None and getattr(source, 'outweighs', None) is not None \
             and source.outweighs(got[1]):
         # the followed root is the largest weight: the search would find it
@@ -281,31 +300,32 @@ def find_qp_root(source, a, follow=None, z_min=QP_WINDOW_Z_MIN, label='',
         return _flag_outside(best._replace(largest=largest, followed=False),
                              label)
     w, z, labels, _ = got
-    if _switches(z, largest, z_min, keep):
+    if _switches(z, largest, z_min, keep, z_max):
         return _flag_outside(best._replace(largest=largest, followed=True,
                                            switched=(w, z)), label)
     found = () if best is None else best.found
-    return _flag_outside(QPRoot(w, z, quasiparticle_weight(z, z_min), found,
-                                labels, largest, True), label)
+    return _flag_outside(QPRoot(w, z, quasiparticle_weight(z, z_min, z_max),
+                                found, labels, largest, True), label)
 
 
-def _switches(z, largest, z_min, keep):
+def _switches(z, largest, z_min, keep, z_max=1.0):
     """Whether the followed root of pole strength z is left for `largest`:
     it has lost the quasiparticle (`_lost_weight`), on a branch no walk
     pinned, or on a pinned one whose root is a satellite, Z at or below
     SOP_QP_REFIT_Z_MIN. A pin holds the weak root an avoided crossing leaves
     at the last accepted geometry; it does not hold a satellite beside the
     quasiparticle, whose root can lie eV away from it."""
-    if not _lost_weight(z, largest, z_min):
+    if not _lost_weight(z, largest, z_min, z_max):
         return False
     return not keep or not quasiparticle_weight(z, SOP_QP_REFIT_Z_MIN)
 
 
-def _lost_weight(z, largest, z_min):
+def _lost_weight(z, largest, z_min, z_max=1.0):
     """Whether a followed root of pole strength z has lost the quasiparticle
     to `largest` (w, Z): z at or below z_min and Z above it."""
-    return bool(largest is not None and not quasiparticle_weight(z, z_min)
-                and quasiparticle_weight(largest[1], z_min)
+    return bool(largest is not None
+                and not quasiparticle_weight(z, z_min, z_max)
+                and quasiparticle_weight(largest[1], z_min, z_max)
                 and largest[1] > z)
 
 
@@ -314,13 +334,15 @@ def _largest_root(source, a, z_min, label, refuse_unconverged, report=True):
     with `report` False, no root at all is the NaN root alone, for the
     caller to report."""
     found, k, window = [], None, None
+    z_max = getattr(source, 'z_max', 1.0)
     windows = list(source.windows(a))
     for i, window in enumerate(windows):
         # a window widened past only has to show it holds no quasiparticle
         found = _weighed_roots(source, *window, a, z_min if i + 1 < len(
             windows) else -np.inf)
-        k = select_qp_root([w for w, _, _ in found], [z for _, z, _ in found])
-        if k is not None and quasiparticle_weight(found[k][1], z_min):
+        k = select_qp_root([w for w, _, _ in found], [z for _, z, _ in found],
+                           z_max=z_max)
+        if k is not None and quasiparticle_weight(found[k][1], z_min, z_max):
             return _rooted(found, k, True)
     refused = getattr(source, 'refused', None)
     if refused is not None:
@@ -422,7 +444,7 @@ def _weighed_outward(source, lo, hi, a, enough=-np.inf):
     return [rz for _, got in found for rz in got]
 
 
-def _note_branch(got, label, tol, out):
+def note_branch(got, label, tol, out):
     """Hand a followed root's branch to `out` (a dict: 'labels', 'largest',
     'followed', 'flipped', 'switched' (w, Z) of the root a switch left,
     'no_root' for a NaN root and 'z_outside' for a root kept with Z outside
@@ -1334,6 +1356,11 @@ class SampledEquation:
         largest weight beside a root below QP_WINDOW_Z_MIN; the root's
         `QPRoot.largest` is then None (not searched), and no warning is
         raised for it.
+    z_max: the largest Z a root is accepted with (`quasiparticle_weight`); 1
+        unless the self-energy's weights are not all positive. A root above 1
+        is taken only where a window holds no quasiparticle of Z up to 1
+        (a satellite does not count as one), or where it is the root nearest
+        the one followed.
     No bound on one bracket's Z is known. With positive_weight the weights
     of all roots sum to one (`weight_sum`): the grid is walked outward from
     the bare level (`outward`) and ends once the weights found leave no
@@ -1345,8 +1372,9 @@ class SampledEquation:
                  n_omega=QP_GRAPHICAL_N_OMEGA, tol=QP_GRAPHICAL_TOL,
                  max_iter=QP_GRAPHICAL_MAX_BISECTION, windows=None,
                  refusals=(), positive_weight=False, rescan=True,
-                 split_depth=QP_SCAN_SPLIT_DEPTH):
+                 split_depth=QP_SCAN_SPLIT_DEPTH, z_max=1.0):
         self.positive_weight, self.rescan = positive_weight, rescan
+        self.z_max = float(z_max)
         self.split_depth = int(split_depth)
         self.weight_sum = 1.0 if positive_weight else None
         self.vectorized = vectorized
@@ -1481,7 +1509,7 @@ class SampledEquation:
                                           value(c + 1), self.split_depth):
                         solved[br] = self.solve(br)
                         for w, z in solved[br]:
-                            if quasiparticle_weight(z, 0.0) and (
+                            if quasiparticle_weight(z, 0.0, self.z_max) and (
                                     best is None or abs(w - follow)
                                     < abs(best[0] - follow)):
                                 best = (w, z)
@@ -1491,7 +1519,7 @@ class SampledEquation:
             if (abs(best[0] - follow) <= min(follow - lo, hi - follow)
                     or i == len(windows) - 1):
                 largest = best
-                if not quasiparticle_weight(best[1]):
+                if not quasiparticle_weight(best[1], z_max=self.z_max):
                     cells = (self.outward(lo, hi, a, f)
                              if self.weight_sum is not None
                              else [self.brackets(lo, hi)[0]])
@@ -1504,15 +1532,16 @@ class SampledEquation:
         """(w, Z) of the largest valid weight among the brackets of `cells`
         (lists of brackets): those in `solved` ({bracket: roots}) as found,
         every other refined where the weight estimated at its secant root
-        (1/f' there) exceeds the largest so far. With `weight_sum`, the
+        (1/f' there) exceeds the largest so far, or that one is above 1.
+        With `weight_sum`, the
         cells end once the weights refined, plus QP_WEIGHT_SUM_SLACK, leave
         no more of that sum than the largest of them."""
         top, weighed = best, 0.0
         for got in solved.values():
             for w, z in got:
-                if quasiparticle_weight(z, 0.0):
+                if quasiparticle_weight(z, 0.0, self.z_max):
                     weighed += z
-                    if z > top[1]:
+                    if _rank(z, self.z_max) > _rank(top[1], self.z_max):
                         top = (w, z)
         for brackets in cells:
             if self.weight_sum is not None and (
@@ -1524,13 +1553,17 @@ class SampledEquation:
                     continue
                 x = l if l == r else l - fl * (r - l) / (fr - fl)
                 z = self._weight(x)
-                if not quasiparticle_weight(z, 0.0) or z <= top[1]:
+                # beside a root above 1 every bracket is refined: an estimate
+                # above 1 can be a root below it, which is taken first
+                if (not quasiparticle_weight(z, 0.0, self.z_max)
+                        or (top[1] <= 1.0 and _rank(z, self.z_max)
+                            <= _rank(top[1], self.z_max))):
                     continue
                 solved[(l, r, fl, fr)] = got = self.solve((l, r, fl, fr))
                 for w, z in got:
-                    if quasiparticle_weight(z, 0.0):
+                    if quasiparticle_weight(z, 0.0, self.z_max):
                         weighed += z
-                        if z > top[1]:
+                        if _rank(z, self.z_max) > _rank(top[1], self.z_max):
                             top = (w, z)
         if self.weight_sum is not None:
             for w, z in self._hidden_beside(solved, weighed, top[1], best[0]):
@@ -1720,7 +1753,7 @@ def solve_qp_equation_pole_strength(func, eigKS, tol=QP_GRAPHICAL_TOL, nOmega=QP
     fprime: f'(w) in closed form (refinement by bracketed Newton, exact Z);
     follow: `find_qp_root`'s, a walk's previous root followed (a warning
     where the largest weight has left it, `branch_warning`); out: a dict
-    that receives its branch instead (`_note_branch`: 'flipped' is the
+    that receives its branch instead (`note_branch`: 'flipped' is the
     named flag a record copies).
     return_diagnostics=True additionally returns the full list of
     (root, Z) pairs found, for inspecting the satellite structure;
@@ -1730,7 +1763,7 @@ def solve_qp_equation_pole_strength(func, eigKS, tol=QP_GRAPHICAL_TOL, nOmega=QP
                              n_omega=nOmega, tol=tol, max_iter=max_bisection)
     got = find_qp_root(source, eigKS, follow=follow, z_min=z_min,
                        refuse_unconverged=refuse_unconverged)
-    _note_branch(got, '', tol, out)
+    note_branch(got, '', tol, out)
     res = (got.w, list(got.found)) if return_diagnostics else (got.w,)
     res = res + (got.quasiparticle,) if full_output else res
     return res if len(res) > 1 else res[0]
@@ -1750,7 +1783,7 @@ def solve_qp_equation_scan(residual, fprime, a, follow=None,
     `QPNoRoot` warning and 'no_root' in `out`; refusals: `SampledEquation`'s,
     the exceptions that mark a point unevaluable.
     follow: a walk's previous root, (w, None) or w (`find_qp_root`); out: a
-    dict that receives its branch (`_note_branch`), else a warning where the
+    dict that receives its branch (`note_branch`), else a warning where the
     largest weight has left it. positive_weight: `SampledEquation`'s, a
     bracket where f falls is a pole of Sigma and is not refined; rescan:
     `SampledEquation`'s, False reports no largest weight beside a followed
@@ -1759,7 +1792,7 @@ def solve_qp_equation_scan(residual, fprime, a, follow=None,
                              max_iter=max_iter, refusals=refusals,
                              positive_weight=positive_weight, rescan=rescan)
     got = find_qp_root(source, a, follow=follow, label=label)
-    _note_branch(got, label, tol, out)
+    note_branch(got, label, tol, out)
     return float(got.w), float(got.z)
 
 
@@ -1771,7 +1804,7 @@ def solve_qp_equation_poles(num, pol, a, tol=QP_ROOT_TOL, label='',
     lets beat the best Z found skipped. With `follow` = (w, labels), the
     root continuing the previous geometry's, between the same labelled poles
     (`find_qp_root`); out: a dict that receives its branch and the labels of
-    the root kept (`_note_branch`), else a warning where the largest weight
+    the root kept (`note_branch`), else a warning where the largest weight
     has left it. Each root costs O(poles) per
     refinement step, never the (poles + 1)^3 of an eigensolve of the
     arrowhead matrix.
@@ -1782,7 +1815,7 @@ def solve_qp_equation_poles(num, pol, a, tol=QP_ROOT_TOL, label='',
     """
     got = find_qp_root(PoleSum(num, pol, a, tol), a, follow=follow,
                        label=label)
-    _note_branch(got, label, tol, out)
+    note_branch(got, label, tol, out)
     return float(got.w), float(got.z)
 
 
@@ -1817,7 +1850,7 @@ def bracketed_root(num, pol, a, w0, labels=None, tol=QB_QP_ROOT_TOL, out=None):
     with `follow`): between the poles labelled `labels` (`bracket_labels` of
     the reference root) wherever they have moved, or, labels None, in the
     interval holding w0. A warning where the largest weight has left it;
-    out: a dict that receives its branch instead (`_note_branch`,
+    out: a dict that receives its branch instead (`note_branch`,
     'flipped').
 
     The poles are pruned as `largest_weight_root` prunes them (Weyl's
@@ -1828,7 +1861,7 @@ def bracketed_root(num, pol, a, w0, labels=None, tol=QB_QP_ROOT_TOL, out=None):
     the root, onto a root of Z ~ 1e-28 where they drift across it."""
     got = find_qp_root(PoleSum(num, pol, a, tol, prune=True), a,
                        follow=(w0, labels))
-    _note_branch(got, '', tol, out)
+    note_branch(got, '', tol, out)
     return float(got.w), float(got.z)
 
 

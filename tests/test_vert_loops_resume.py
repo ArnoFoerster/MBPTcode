@@ -138,6 +138,12 @@ def test_a_vertical_stopped_in_the_triplets_loop_resumes_there(tmp_path,
     stop_at = 2
     with pytest.raises(Stop):    # a stop that never fires fails here
         vert(tmp_path / 'part', monkeypatch, stop=(stopped, stop_at))
+    apart, compare = [], sl._slow_apart
+
+    def compared(saved, now):
+        apart.append(compare(saved, now))
+        return apart[-1]
+    monkeypatch.setattr(sl, '_slow_apart', compared)
     again, seen, run = vert(tmp_path / 'part', monkeypatch)
     # 1. every loop that had finished solved once, the stopped one resumed
     by_loop = dict(seen)
@@ -149,10 +155,13 @@ def test_a_vertical_stopped_in_the_triplets_loop_resumes_there(tmp_path,
     assert by_loop[stopped][0] == stop_at
     same_vertical(again, whole)
     # the non-equilibrium loops stood on S0's charges solved once more: the
-    # resume says so
-    assert any('solvation_loop_resumed_on_nearby_slow_charges' in fl
-               for loops in again['absorption_flags'].values()
-               for fl in loops.values())
+    # resume says so where those are not the checkpoint's to the bit (with one
+    # BLAS thread they can be)
+    assert apart
+    assert any(a is not None for a in apart) == any(
+        'solvation_loop_resumed_on_nearby_slow_charges' in fl
+        for loops in again['absorption_flags'].values()
+        for fl in loops.values())
     # 3. the checkpoints are gone with the record written
     assert loop_files(run) == [] and not run.store.has('vert_loops')
 

@@ -172,6 +172,8 @@ optional third-party one.
 | ADC(2) out of solvent equilibrium: the force of G_neq(X | S0) for S1 and T1 in toluene against central differences, the MP2 ground state's loop response by lambda differences (`MP2State.loop_response`) | `test_adc2_noneq` (slow) |
 | the TADF stages on a method plug-in (`photophysics.method_stages`, ADC(2)): the run and its table, a relaunch that computes nothing, another declaration refused, an unconverged walk set aside, refusals | `test_method_stages` (formaldehyde 6-31G walks, minutes) |
 | the fragment population callback answers pyscf's full-tensor and `mode='pop'` (2.14) calls with the same localization cost | `test_population_tensor_pyscf_modes` |
+| the fragment partition of the periodic BSE: one k-point is the molecule, a 3-point mesh is the supercell, the blocks are complete | `test_kpoint_partition` |
+| the same over ranks: mean fields apart by rounding and phases give rank 0's pairs, matrix and diabats | `test_kpoint_partition_ranks` |
 | the fragment partition's checkpoint over ranks: rank 0 reads, every rank gets its verdict and arrays bit for bit | `test_fragment_checkpoint_ranks` (thread-ranks under pytest; `mpirun -n 2` as a script) |
 | the triplet fragment partition (GW-BSE and ADC(2)) and the triplet-triplet (Dexter) coupling with its gradient | `test_fragment_triplet_transfer` |
 | triplet-triplet annihilation: the triplet-pair configuration model against full CI; golden-rule transfer rates between molecules | `test_tta_coupling`, `test_transfer_rates` |
@@ -187,7 +189,7 @@ optional third-party one.
 | periodic: GDF integrals, response, W, BSE, self-energy | `test_pbc_df_integrals`, `test_pbc_casida`, `test_pbc_w`, `test_pbc_bse`, `test_pbc_amplitudes`, `test_pbc_self_energy`, `test_pbc_sigma_folding`, `test_pbc_rpa`, `test_pbc_kpath`, `test_pbc_gdf_build` (factors from one open file, and built over ranks), `test_pbc_symmetry` (k-mesh point group) |
 | periodic: ISDF / THC | `test_pbc_isdf_gamma`, `test_pbc_isdf_kpts`, `test_pbc_isdf_kindex`, `test_pbc_isdf_symm`, `test_pbc_isdf_rpa`, `test_pbc_isdf_gw`, `test_pbc_isdf_2d`, `test_thc_rank_grids`, `test_thc_metallic_frequency_grid` |
 | periodic: metals | `test_pbc_occupations`, `test_metallic_grid_wiring` |
-| periodic: slabs | `test_pbc_rpa_damping`, `test_pbc_low_dim_support_wiring`, `test_pbc_2d_head`, `test_pbc_smallq`, `test_pbc_wav`, `test_pbc_solvent_screening` |
+| periodic: slabs | `test_pbc_rpa_damping`, `test_pbc_low_dim_support_wiring`, `test_pbc_2d_head`, `test_pbc_lattice_head`, `test_pbc_smallq`, `test_pbc_wav`, `test_pbc_solvent_screening` |
 
 The periodic tests run the same way (`python tests/test_pbc_isdf_gw.py`); the
 pytest-style ones hand themselves to `pytest.main` and return its exit code.

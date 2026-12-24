@@ -71,7 +71,8 @@ class QuasiparticleModelLost(StepFailed):
     frozen, has lost the quasiparticle there (an exact G0W0 self-energy's
     roots carry weights summing to one). `entries`: per orbital, the branch
     log's record (`QuasiparticleSet._log_qp_branches`). A walk refreezes at
-    its last accepted geometry, where the pole model is fitted afresh
+    its last accepted geometry, or at its start where nothing is accepted yet
+    (`start_refreeze`), where the pole model is fitted afresh
     (`convention_refreeze`); a solvation loop rebuilds its state model at
     these nuclei (`refreeze_here`); anything else refuses by this name."""
 

@@ -154,10 +154,10 @@ def check_caller_settings_reach_solver(monkeypatch):
 
 
 def check_lazy_amplitudes():
-    """No amplitude solve at construction; on first use the same amplitudes as the cached object."""
+    """No amplitude solve at construction; on first use the same amplitudes as the cached object, on its mean field
+    (two threaded SCF runs of one molecule differ in their last bits)."""
     ref = eomcc('h2o_sto3g')
-    mf = scf.RHF(gto.M(verbose=0, **SYSTEMS['h2o_sto3g'])).run(conv_tol=1e-12)
-    eom = EOMCC(mf, level='ccsdt', numerics=TIGHT_GROUND)
+    eom = EOMCC(_MEAN_FIELD['h2o_sto3g'], level='ccsdt', numerics=TIGHT_GROUND)
     lazy = eom._ground is None
     same = (all(np.array_equal(getattr(eom, k), getattr(ref, k)) for k in ('t1', 't2', 't3'))
             and eom.e_cc == ref.e_cc and eom.e_tot == ref.e_tot and eom.t_converged == ref.t_converged)

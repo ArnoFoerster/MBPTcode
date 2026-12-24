@@ -23,6 +23,11 @@ model records the index it picked.
    follows nothing, and records the root picked.
 4. The declaration refuses it outside scheme B and leaves its identity as it
    was where it is not set.
+5. From the command line to the built model: `--singlet-transition` parsed
+   once, held by the declaration, and handed by the run's own scheme-B states
+   to the first chain as the anchor, and a chain rebuilt in the loop keeps
+   the state it held. The record of such a run:
+   tests/test_singlet_transition_vertical.py.
 
 Run: python -m pytest -q tests/test_singlet_transition.py
 """
@@ -137,18 +142,18 @@ def model(transition, track='overlap'):
     m.spin, m.state, m.bse_tda, m.environment = 'singlet', 0, True, None
     m.chain, m._owns_chain, m._handover, m._pivot_floor = None, True, None, None
     m._absorbed, m._tied, m._links = (), (), ()
-    m._transition = parse_transition(transition)
+    m._transition = transition
     m.build_chain = lambda *a, **k: chain
     return m, held
 
 
 def test_the_model_hands_its_first_chain_the_anchor(mean_field):
     _, mf = mean_field
-    m, held = model('H-1:L')
+    m, held = model(((1, 0, 1.0),))
     GWBSEState._chain(m, mf)
     assert len(held) == 1 and np.allclose(held[0][0][2][:, 0],
                                           unit(m.mol, (1, 0, 1.0)))
-    m, _ = model('H-1:L', track=None)
+    m, _ = model(((1, 0, 1.0),), track=None)
     with pytest.raises(ValueError, match='root followed'):
         GWBSEState._chain(m, mf)
 
@@ -162,3 +167,75 @@ def test_the_declaration_refuses_it_outside_scheme_b_and_keeps_the_identity():
     from src.photophysics.declaration import DeclarationRefused
     with pytest.raises(DeclarationRefused, match='singlet_transition'):
         replace(d, singlet_transition=((1, 0, 1.0),))
+
+
+@pytest.mark.parametrize('given, parsed', [
+    (('H-1:L',), ((1, 0, 1.0),)),
+    (('H:L', 'H-1:L+1*0.5'), ((0, 0, 1.0), (1, 1, 0.5)))])
+def test_the_command_line_option_reaches_the_first_chain(tmp_path, given,
+                                                         parsed):
+    """The option through the declaration and the run's scheme-B states to the
+    anchor the model's first chain is handed; the triplet keeps its index."""
+    from tests.photophysics_cases import SCHEME_B_RUN, WATER_AUG, run_of
+    options = [o for g in given for o in ('--singlet-transition', g)]
+    # a basis with a JK fitting set, which the run's own mean field needs
+    run = run_of(tmp_path, *SCHEME_B_RUN, *WATER_AUG, '--basis', 'cc-pvdz',
+                 *options)
+    mol = run.mol_in
+    mf = scf.RHF(mol).run()
+    assert run.declaration.singlet_transition == parsed
+    _, make_state, _ = run.loop
+    field = SimpleNamespace(transition_environment=lambda: None)
+    state = make_state('singlet')(mol, field)
+    held = []
+    state.build_chain = lambda *a, **k: SimpleNamespace(
+        followed=None, track='overlap', absorb_groups=lambda groups, **kw: None,
+        follower=SimpleNamespace(hand_over=held.append))
+    state._chain(mf)
+    (followed, anchor), = held
+    assert followed is anchor
+    assert np.allclose(followed[2][:, 0], unit(mol, *parsed))
+    assert make_state('triplet')(mol, field)._transition is None
+
+
+@pytest.mark.parametrize('rebuild', ['loop', 'walk'])
+@pytest.mark.parametrize('chosen', [('--singlet-transition', 'H-1:L'),
+                                    ('--singlet', '2')])
+def test_a_rebuilt_chain_keeps_the_state_and_not_its_index(
+        tmp_path, monkeypatch, chosen, rebuild):
+    """A state named by its transition or by its index, on the run's own chain
+    builder with planted roots: the chain built after a refreeze, by a loop at
+    the same nuclei or by a walk, follows the state the first one held by
+    overlap, where two roots stand in the other order in the charges it is
+    built in."""
+    from src.gradients.gwbse.conventions import ConventionsLost
+    from src.photophysics import chain as built
+    from tests.photophysics_cases import SCHEME_B_RUN, WATER_AUG, run_of
+    monkeypatch.setattr(built, 'surface_of', lambda spec, excitation, m, *a, **k:
+                        chain_of(m, state=excitation.root - 1))
+    monkeypatch.setattr(built, 'driven_chain', lambda surface: surface)
+    # the stand-in resolves no quasiparticle set for the run to carry
+    monkeypatch.setattr(built.CarriedQPSet, 'hold', lambda self, held: None)
+    run = run_of(tmp_path, *SCHEME_B_RUN, *WATER_AUG, '--basis', 'cc-pvdz',
+                 *chosen)
+    mol = run.mol_in
+    mf = scf.RHF(mol).run()
+    state = run.loop[1]('singlet')(
+        mol, SimpleNamespace(transition_environment=lambda: None))
+
+    def taken(chain, x):
+        solution = CasidaSolution(np.arange(x.shape[1], dtype=float), x,
+                                  np.zeros_like(x), {})
+        return chain.follower.tracked_root(
+            mol, mf, SimpleNamespace(mol=mol, mf=mf), solution, widen=False)[0]
+    x = roots(mol)
+    first = state._chain(mf)
+    assert taken(first, x) == 1
+    if rebuild == 'walk':
+        state = state.refrozen(mol)
+    else:
+        assert state.refreeze_here(ConventionsLost(
+            'lost', mixing=(), conventions=first.conventions))['refrozen']
+    rebuilt = state._chain(mf)
+    assert rebuilt is not first
+    assert taken(rebuilt, x[:, [1, 0, 2]]) == 0

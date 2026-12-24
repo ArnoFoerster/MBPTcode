@@ -97,7 +97,7 @@ class PartitionCheckpoint:
         """Fix the key and the fingerprint of this build (a collective: the
         operator acts once on the probe block). `settings`: the build's
         `tol`, `margin` and `dense_max`, recorded in the key as given; `work`:
-        the build's working basis (`partition.FragmentCanonical`)."""
+        the build's working basis (`partition.working_basis`)."""
         probe_rng = np.random.default_rng(
             constants.FRAGMENT_CHECKPOINT_PROBE_SEED)
         dim = operator.dim
@@ -106,12 +106,13 @@ class PartitionCheckpoint:
         x = probe_rng.standard_normal(
             (dim, constants.FRAGMENT_CHECKPOINT_PROBE_COLUMNS))
         y = np.asarray(operator.apply(x), float)
-        proj_o = probe_rng.standard_normal(orbitals.u_occ.shape[1])
-        proj_v = probe_rng.standard_normal(orbitals.u_vir.shape[1])
+        work_occ, work_vir = work.mo_vectors()
+        proj_o = probe_rng.standard_normal(work_occ.shape[1])
+        proj_v = probe_rng.standard_normal(work_vir.shape[1])
         self.fingerprint = dict(
             eps_qp=np.asarray(eps_qp, float),
-            work_occ=work.mo_vectors()[0] @ proj_o,
-            work_vir=work.mo_vectors()[1] @ proj_v,
+            work_occ=work_occ @ proj_o,
+            work_vir=work_vir @ proj_v,
             probe=y[rows])
         self.key = dict(
             version=VERSION, tag=self.tag, tda=bool(operator.tda),

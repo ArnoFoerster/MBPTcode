@@ -46,7 +46,7 @@ from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          ZERO_FREQUENCY_ROUTES)
 from src.Base.basis.basis_map import atom_elements, basis_keys
 from src.Base.declaration import KERNELS, QPStates
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import Numerics, solvated_window_refusal
 from src.environments.solvent_vocabulary import (GAS, SCHEME_B, SCHEME_B_BARE,
                                                  SOLVENT_SCHEMES)
 from src.Base.utils.record_io import record_hash
@@ -725,6 +725,10 @@ def refuse_choices(d):
                 "the quasiparticle Hamiltonian's groups are solved on the pole "
                 "model's poles, which the continuation does not build "
                 '(--no-qp-hamiltonian)')
+    unsolvated = solvated_window_refusal(d.numerics.qp)
+    if unsolvated is not None and not d.gas:
+        raise DeclarationRefused(
+            f'environment {d.environment!r}: {unsolvated}')
     cut = d.numerics.span.cut
     if cut is not None and not 0 < cut < 1:
         raise DeclarationRefused(

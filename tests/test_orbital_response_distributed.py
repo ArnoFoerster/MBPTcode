@@ -15,7 +15,10 @@ Gated here:
     rank 0 raising raises on every rank instead of leaving them in a
     reduction; an operator with a round-off floor above the tolerance stops
     on rank 0's stall test (`stall=`), on every rank after the same number
-    of applications, serially and under ranks on the same solution;
+    of applications, serially and under ranks on the same solution, in the
+    cycle that reaches the floor; one small denominator, whose error fills
+    the preconditioned residual alone, does not stop it; what scipy keeps of
+    a cycle's step is the operator on that step;
   * `ISDFJK.build` refuses under ranks once a `DistributedISDFJK` divides it,
     and builds serially;
   * `DistributedNumInt.nr_rks_fxc` on the kernel `cache_xc_kernel` returned
@@ -43,7 +46,9 @@ from src.Base.factorization.distributed_df import distributed_fock
 from src.Base.factorization.distributed_isdf_jk import DistributedISDFJK
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.Base.factorization.separable_ri import resolve_isdf_grid
-from src.Base.utils.linear_algebra.krylov import lgmres_root_driven
+from src.Base.utils.linear_algebra import krylov
+from src.Base.utils.linear_algebra.krylov import (Stall, floor_share,
+                                                  lgmres_root_driven)
 from src.Base.utils.parallel.mpi_grid import distributed, reduce_sum
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from tests.pins import assert_same
@@ -138,7 +143,7 @@ def test_a_stalled_solve_stops_on_rank_zeros_test(size):
     with distributed(None):
         x_ref, info_ref = lgmres_root_driven(floored(a, np.arange(N), 1e-10),
                                              rhs, precond, ATOL, MAX_ITER,
-                                             stall=(bar, 0.1))
+                                             stall=Stall(bar, 0.1, 0.5, np.diag(a)))
         _, info_cap = lgmres_root_driven(floored(a, np.arange(N), 1e-10),
                                          rhs, precond, ATOL, MAX_ITER)
     assert info_ref == 0 and info_cap == MAX_ITER
@@ -157,7 +162,7 @@ def test_a_stalled_solve_stops_on_rank_zeros_test(size):
             reduce_sum(out, comm)
             return out
         return lgmres_root_driven(matvec, rhs, precond, ATOL, MAX_ITER,
-                                  stall=(bar, 0.1))
+                                  stall=Stall(bar, 0.1, 0.5, np.diag(a)))
 
     out = run_simulated(solve, size)
     assert len(set(calls.values())) == 1, calls
@@ -165,6 +170,127 @@ def test_a_stalled_solve_stops_on_rank_zeros_test(size):
         assert info == 0
         assert np.array_equal(x, out[0][0])
     assert np.abs(out[0][0] - x_ref).max() < 1e-9
+
+
+def test_a_solve_ends_with_the_cycle_that_reaches_the_floor():
+    """Two cycles have to be compared to see that the residual no longer
+    falls; the departure of the operator from its Krylov vectors shows it a
+    cycle earlier, on a residual of the same size. With the bar less than ten
+    times above that residual, only the comparison of two cycles counts."""
+    a, precond, rhs = system()
+    far = 1e-7 * np.linalg.norm(rhs)
+    calls, res = {}, {}
+    for bar, share in ((far, 0.5), (far, np.inf), (None, 0.5)):
+        near = bar is None
+        bar = 5.0 * res[0.5] if near else bar
+        apply, seen = floored(a, np.arange(N), 1e-10), []
+
+        def counted(v):
+            seen.append(1)
+            return apply(v)
+        with distributed(None):
+            x, info = lgmres_root_driven(counted, rhs, precond, ATOL,
+                                         MAX_ITER,
+                                         stall=Stall(bar, 0.1, share,
+                                                     np.diag(a)))
+        assert info == 0
+        key = 'near' if near else share
+        calls[key], res[key] = len(seen), np.linalg.norm(a @ x - rhs)
+    print(f'\ncalls {calls}, residuals {res}')
+    assert calls[0.5] < calls[np.inf] == calls['near']
+    assert res[0.5] < 10.0 * 1e-10 * np.sqrt(N)
+
+
+def test_a_small_denominator_does_not_end_the_solve(monkeypatch):
+    """One denominator of 4e-6 among ones of order one, as an orbital pair
+    split by the grid alone has, and an operator error on its row. lgmres ends
+    its first cycle by the preconditioned residual, the true one still far
+    above the tolerance. The error is all of the preconditioned residual and
+    nothing of the true one: the solve goes on, on the bits of the one that
+    does not look at the departure."""
+    rng = np.random.default_rng(5)
+    m = np.linspace(1.0, 5.0, N)
+    m[0] = 4e-6
+    s = rng.standard_normal((N, N))
+    root = np.sqrt(m)
+    a = np.diag(m) + 0.02 * root[:, None] * (s + s.T) * root
+    rhs = rng.standard_normal(N)
+    rhs[0] = 1.0
+    bar = 1e-4 * np.linalg.norm(rhs)
+    noisy, seen = floored(a, np.arange(1), 1e-17), []
+
+    def matvec(v):
+        out = a @ v
+        out[0] = noisy(v)[0]
+        return out
+
+    def recorded(steps, dx, adx, residual, denominators):
+        share = floor_share(steps, dx, adx, residual, denominators)
+        left = adx / m - np.linalg.norm(dx) * steps[-1][1]
+        seen.append((np.linalg.norm(residual), share,
+                     np.linalg.norm(left) / np.linalg.norm(residual / m)))
+        return share
+    monkeypatch.setattr(krylov, 'floor_share', recorded)
+    with distributed(None):
+        x, info = lgmres_root_driven(matvec, rhs, lambda v: v / m, ATOL,
+                                     MAX_ITER, stall=Stall(bar, 0.1, 0.5, m))
+        x_ref, info_ref = lgmres_root_driven(matvec, rhs, lambda v: v / m,
+                                             ATOL, MAX_ITER,
+                                             stall=Stall(bar, 0.1))
+    print('\nresidual, share, share in the preconditioned norm:', seen)
+    assert seen[0][0] > 100.0 * ATOL
+    assert seen[0][1] < 0.1 and seen[0][2] > 0.5
+    assert info == info_ref == 0
+    assert np.array_equal(x, x_ref)
+    assert np.linalg.norm(a @ x - rhs) < 0.1 * seen[0][0]
+
+
+def test_the_kept_product_is_the_operator_on_the_step():
+    """scipy's `outer_v`: the last entry is the cycle's normalized step and
+    the preconditioned operator on it, to round-off. Without that entry, or
+    with one of another form, no departure is seen."""
+    a, precond, rhs = system()
+    steps, points = [], []
+    scipy.sparse.linalg.lgmres(
+        scipy.sparse.linalg.LinearOperator((N, N), matvec=lambda v: a @ v),
+        rhs, M=scipy.sparse.linalg.LinearOperator((N, N), matvec=precond),
+        rtol=0.0, atol=1e-6, inner_m=2, maxiter=MAX_ITER, outer_v=steps,
+        callback=lambda x: points.append(
+            (np.array(x), [tuple(np.array(v) for v in s) for s in steps])))
+    assert len(points) > 2
+    for (before, _), (after, kept) in zip(points, points[1:]):
+        dx = after - before
+        unit, product = kept[-1]
+        size = np.linalg.norm(dx)
+        assert np.abs(unit - dx / size).max() < 1e-8
+        assert np.abs(product - precond(a @ unit)).max() < 1e-12
+        args = dx, a @ dx, a @ after - rhs, np.diag(a)
+        assert floor_share(kept, *args) < 1e-4
+        for other in ([], [(unit, None)], [unit], [(unit[1:], product[1:])],
+                      [(-unit, product)]):
+            assert floor_share(other, *args) == 0.0
+
+
+def test_an_error_that_does_not_grow_with_the_vector_costs_one_cycle():
+    """The case the early stop gives up: the operator's error, 1e-13 on
+    every vector, is large on the unit Krylov vectors of a solution of size
+    1e4 and small on the short steps of a second cycle, which would reach the
+    tolerance. The solve ends on the first cycle's residual, here far below
+    the tenth of the caller's bar that bounds it."""
+    a, precond, rhs = system()
+    rhs = 1e4 * rhs
+    bar, atol = 1e-7 * np.linalg.norm(rhs), 1e-10
+    res = {}
+    for share in (0.5, np.inf):
+        with distributed(None):
+            x, info = lgmres_root_driven(floored(a, np.arange(N), 1e-13), rhs,
+                                         precond, atol, MAX_ITER,
+                                         stall=Stall(bar, 0.1, share, np.diag(a)))
+        assert info == 0
+        res[share] = np.linalg.norm(a @ x - rhs)
+    print(f'\nresiduals {res}, bar {bar:.1e}')
+    assert res[np.inf] <= 2.0 * atol
+    assert atol < res[0.5] < 1e-4 * bar
 
 
 def test_a_raise_on_rank_zero_reaches_every_rank():

@@ -456,7 +456,8 @@ def walk_evaluate(surface, mol, trial=True, stood=None):
                 if f['flag'] == 'qp_root_switched']
     if switched and trial and stood is not None:
         entries = protocol_member(surface, 'qp_switches_at')(mol)
-        if entries and all(quasiparticle_weight(e['z']) for e in entries):
+        if entries and all(e.get('quasiparticle', quasiparticle_weight(e['z']))
+                           for e in entries):
             flag('qp_root_switched_at_refreeze',
                  'the surface rebuilt at the last accepted geometry switched '
                  'quasiparticle roots there, in its own evaluation; each new '
@@ -1040,14 +1041,16 @@ def start_refreeze(walk, exc):
     nothing, or a walk past WALK_CONVENTION_REFREEZES_MAX events.
 
     A `PivotsShort` is refrozen at the start `walk.mol` on the grown pivot
-    count it asks for. A `ConventionsLost` naming partners (a frozen group
+    count it asks for, a `QuasiparticleModelLost` with the self-energy model
+    built afresh there. A `ConventionsLost` naming partners (a frozen group
     mixed with orbitals outside it between the keys' geometry and a nudged
     or displaced start) is refrozen where its keys are, with those orbitals
     absorbed into the group: `absorbed` is in the keys' indices, and the
     start is then matched against the group that holds them. A walk held
     in a point group is not refrozen at keys further than
     HOLD_POINT_GROUP_TOL_BOHR from it."""
-    if (not isinstance(exc, (PivotsShort, ConventionsLost))
+    if (not isinstance(exc, (PivotsShort, ConventionsLost,
+                             QuasiparticleModelLost))
             or counted_refreezes(walk.convention_refreezes)
             >= WALK_CONVENTION_REFREEZES_MAX):
         return False
@@ -1068,8 +1071,9 @@ def start_refreeze(walk, exc):
         convention_event(0, exc, None, None, None))
     if getattr(walk, 'verbose', False):
         how = ('with the orbitals it names absorbed at the keys\' geometry'
-               if lost else f'on {exc.factorization.pivot_request} pivoted '
-               f'points')
+               if lost else 'with the self-energy model built afresh'
+               if isinstance(exc, QuasiparticleModelLost) else
+               f'on {exc.factorization.pivot_request} pivoted points')
         print(f'  [opt   0] {walk.convention_refreezes[-1]["status"]}: '
               f'refrozen at the start {how}', flush=True)
     return True
@@ -1443,8 +1447,8 @@ class CartesianWalk:
                                                                  False)
                 break
             except StepFailed as exc:
-                # a default pivot count too small at the start: refrozen there
-                # on more points (`start_refreeze`)
+                # a convention event at the start: refrozen before any step
+                # (`start_refreeze`)
                 if start_refreeze(self, exc):
                     continue
                 # a refrozen surface that does not evaluate at the minimum of
@@ -2424,7 +2428,8 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
     (else the walk before stands, above); the
     first walk's are kept as `first_walk_converged`, ... `history` stays the
     first walk's, the one that starts at the input geometry; the refrozen
-    walk's is in `refreeze_info`. `energy`, `omega` and `hessian` are the
+    walk's is in `refreeze_info`, which is the last pass's also where that
+    pass failed. `energy`, `omega` and `hessian` are the
     rebuilt surface's, which is `final_surface`.
     """
     first_de = resolved_de(info)
@@ -2445,15 +2450,14 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
                 rebuilt = surface.refreeze(mol)
         moved, walked = walk(rebuilt, mol, info['hessian'], **kw)
     except REBUILD_FAILURES as exc:
-        return mol, refreeze_pass_lost(info, surface, npass, first_de, 'raised',
-                                       f'{type(exc).__name__}: {exc}')
+        walked = {'converged': False, 'status': f'{type(exc).__name__}: {exc}'}
+        return mol, refreeze_pass_lost(info, walked, surface, npass, first_de,
+                                       'raised')
     if not walked.get('history'):
         # the walk ended before its first evaluation counted (the state below
         # the reference on the rebuilt surface): no drift was measured
-        info['refreeze_info'] = walked
-        return mol, refreeze_pass_lost(info, surface, npass, first_de,
-                                       'gave no evaluation',
-                                       str(walked.get('status')))
+        return mol, refreeze_pass_lost(info, walked, surface, npass, first_de,
+                                       'gave no evaluation')
     # the surface the refrozen walk ended on, which a convention event of
     # its own may have refrozen again
     rebuilt = walked.pop('final_surface', rebuilt)
@@ -2507,16 +2511,21 @@ def _refreeze_pass(walk, surface, mol, info, verbose, checkpoint=None,
         f'meV, {why}: the geometry of the last pass is kept and flagged'))
 
 
-def refreeze_pass_lost(info, surface, npass, first_de, event, reason):
+def refreeze_pass_lost(info, walked, surface, npass, first_de, event):
     """`info` of a refreeze loop whose pass `npass` left no walk to read: the
     rebuild or the walk raised, or the walk ended with an empty history
-    (`event` says which, `reason` why). As with an SCF that does not converge, the minimum of the pass
-    before stands on `surface`, the surface it is a minimum of, flagged
-    'refreeze_not_converged' (`not_converged`)."""
+    (`event` says which, the status of `walked` why). As with an SCF that
+    does not converge, the minimum of the pass before stands on `surface`,
+    the surface it is a minimum of, flagged 'refreeze_not_converged'
+    (`not_converged`). `walked`, the failed walk's record, is kept in
+    `refreeze_info` as `refreeze_pass_failed` keeps its; of a pass that
+    raised it holds `converged` False and the error as `status`."""
+    reason = str(walked.get('status'))
     info.setdefault('refreeze_drift', None)
     info.setdefault('refreeze_drift_meV', None)
     info.setdefault('refreeze_shift', None)
-    info.update(refreeze_converged=False, final_surface=surface,
+    info.update(refreeze_converged=False, refreeze_info=walked,
+                final_surface=surface,
                 refreeze_failed={'pass': npass, 'reason': reason})
     info.setdefault('first_walk_de_meV', first_de)
     return not_converged(info, (

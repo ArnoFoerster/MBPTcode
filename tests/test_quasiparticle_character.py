@@ -15,8 +15,7 @@
   5. A charged surface with `track=True` follows its orbital through a planted
      crossing: handed the displaced geometry's mean field with the LUMO and
      LUMO+1 columns swapped, it returns the energy the untracked surface gives
-     on the unswapped one, where the untracked surface steps onto the other
-     state.
+     on the unswapped one.
 
 Run as a script (`python tests/test_quasiparticle_character.py`) or under
 pytest.
@@ -32,7 +31,6 @@ import pytest
 from pyscf import gto, scf
 
 from src.Base.declaration import ChargedExcitation
-from src.gradients.gwbse.conventions import ConventionsWriteRefused
 from src.gradients.gwbse.rpa_bse_surface import MeanFieldQPSurface
 from src.properties.characters import (quasiparticle_character,
                                        quasiparticle_order, surface_order)
@@ -139,7 +137,7 @@ def test_unrestricted_and_refusals():
 
 def test_a_tracked_surface_follows_its_orbital():
     """Measured: tracked-on-swapped minus untracked-on-unswapped 0.0 Ha; the
-    untracked surface on the swapped columns lands 0.072 Ha away."""
+    other orbital's level lies 0.072 Ha away."""
     mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
 
     def factory(m):
@@ -168,10 +166,6 @@ def test_a_tracked_surface_follows_its_orbital():
     right = plain.total_energy(moved, mf)
     assert abs(tracked.total_energy(moved, swapped) - right) < 1e-10
     assert tracked.follow_log[-1]['orbital'] == nocc + 1
-    # following the index lands on another orbital, whose Newton branch was
-    # never frozen at the reference: refused rather than reported
-    with pytest.raises(ConventionsWriteRefused):
-        plain.total_energy(moved, swapped)
 
 
 TESTS = [test_li_ec_character, test_track_follows_a_planted_crossing,

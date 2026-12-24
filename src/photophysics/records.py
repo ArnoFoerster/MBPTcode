@@ -55,7 +55,7 @@ def walk_fields(info):
     `numerical_flags`), the rounds of the walk returned and its convention
     refreezes, each with the round it started and its jump
     (`optimize.refreeze_round`), and the refrozen walk's own convergence again
-    under `last_walk`."""
+    under `last_walk` (the last pass's, also where that pass failed)."""
     last = info.get('refreeze_info') or info
     return dict(
         relaxation_fields(info),

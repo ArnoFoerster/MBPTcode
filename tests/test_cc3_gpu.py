@@ -502,11 +502,35 @@ def _bitwise(a, b):
     return np.array_equal(np.asarray(a), np.asarray(b))
 
 
+#: How far the moments and the left triples density of the two layouts of the doubles may differ on the stand-in, as a
+#: fraction of an array's largest element. The stand-in computes with the host's BLAS, whose sums depend on the strides
+#: of its operands: up to 7.2e-16 with OpenBLAS (water 6-31G, formaldehyde aug-cc-pVDZ).
+LAYOUT_ROUND_OFF = 2e-15
+
+
+def _same_layouts(got, ref, device):
+    """(moments, T3 doubles image[, triples densities]) of the two layouts of the doubles, or one such result a state:
+    bit for bit, except the moments and the left density on the stand-in (LAYOUT_ROUND_OFF)."""
+    if device == 'gpu':
+        return _bitwise(got, ref)
+    if isinstance(ref[0], tuple):
+        return len(got) == len(ref) and all(_same_layouts(g, r, device) for g, r in zip(got, ref))
+    (moments, *rest), (ref_moments, *ref_rest) = got, ref
+    summed = [(moments, ref_moments)]
+    if len(ref_rest) == 2 and len(rest) == 2:
+        dens, ref_dens = dict(rest[1]), dict(ref_rest[1])
+        summed.append((dens.pop('left'), ref_dens.pop('left')))
+        rest, ref_rest = [rest[0], dens], [ref_rest[0], ref_dens]
+    close = all(np.shape(a) == np.shape(b) and np.max(np.abs(a - b)) <= LAYOUT_ROUND_OFF * np.max(np.abs(b))
+                for a, b in summed)
+    return close and _bitwise(rest, ref_rest)
+
+
 @pytest.mark.parametrize('spin', SPINS)
 @pytest.mark.parametrize('budget', [None, 1e-9])
 def test_doubles_in_host_memory_give_the_device_bits(system, spin, budget, device, monkeypatch):
     """cc3.device_doubles 'host' (the doubles' layouts in host memory, the slices each triple reads copied to the
-    device through the pass's SliceCache) = 'device' bit for bit: moments, T3 doubles image and, for a singlet, the
+    device through the pass's SliceCache) = 'device' (`_same_layouts`): moments, T3 doubles image and, for a singlet, the
     triples densities; also with a cache budget below one slice (every read copies again). No array with four axes
     reaches the device, and host memory holds one layout per doubles array (the [i, j] slices are cut out of the [i]
     layout): 4 for a singlet pass (R2, T2 as source and ground, L2), 8 for a triplet (R2 abab and aaaa, T2, L2 abab
@@ -540,19 +564,19 @@ def test_doubles_in_host_memory_give_the_device_bits(system, spin, budget, devic
     assert len(made) == (4 if spin == 'singlet' else 8), made
     if device == 'stand_in':
         assert max(seen) <= 3
-    assert _bitwise(got, ref)
+    assert _same_layouts(got, ref, device)
 
 
 def test_paired_correction_with_doubles_in_host_memory_gives_the_device_bits(system, device):
     """run_pair (singlet and triplet in one pass, one SliceCache, each state with its own ground-state inputs) with
-    the doubles in host memory = on the device, bit for bit."""
+    the doubles in host memory = on the device (`_same_layouts`)."""
     cpu, s_args = _correction_inputs(system, 'singlet')
     _, t_args = _correction_inputs(system, 'triplet', seed=5)
 
     def run(doubles):
         c = TriplesCorrection(cpu.no, cpu.nv, cpu.eps, block=2, device='gpu', doubles=doubles)
         return c.run_pair(s_args, t_args, densities=True)
-    assert _bitwise(run('host'), run('device'))
+    assert _same_layouts(run('host'), run('device'), device)
 
 
 def test_device_doubles_setting_is_checked_and_auto_follows_the_device_memory(monkeypatch, device):
@@ -1026,7 +1050,10 @@ def test_device_inner_space_keeps_the_products(device, budget, monkeypatch):
         spaces.append((u, s.xp is np))
     (u_host, _), (u_dev, moved) = spaces
     assert moved == (budget == 'tight')
-    assert u_host.shape == u_dev.shape and np.max(np.abs(u_host - u_dev)) < 1e-12
+    assert u_host.shape == u_dev.shape
+    # the QR of a compression gives a vector the sign of a coordinate that can be zero to rounding
+    sign = np.where(np.sum(u_host * u_dev, axis=1) < 0, -1.0, 1.0)
+    assert np.max(np.abs(u_host - sign[:, None] * u_dev)) < 1e-12
 
 
 @pytest.mark.parametrize('spin', SPINS)

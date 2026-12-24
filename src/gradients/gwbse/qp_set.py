@@ -20,13 +20,14 @@ from src.Base.numerics.constants import (HARTREE_TO_EV, QP_FALLBACK_AC_AGREE_EV,
                                          QP_BLOCK_CORRECTION_TOL, QP_HAMILTONIAN_WINDOW,
                                          QP_SUBSPACE_PROBE_STEPS, CD_NFREQ,
                                          CD_NFREQ_SOP, CONTINUATION_ROUTE,
-                                         QP_DEGENERACY_TOL,
+                                         QP_DEGENERACY_TOL, QP_KS_BLOCK_SWITCH,
                                          QP_MODEL_WEIGHT_SUM_MAX,
                                          QP_MODEL_Z_SLACK,
                                          QP_OFFDIAGONAL_CUT, QP_WINDOW_Z_MIN,
                                          QP_SWITCH_FORWARD_EXCESS,
                                          QP_SWITCH_FORWARD_MEMORY_FRACTION,
                                          SOP_QP_REFIT_Z_MIN)
+from src.Base.numerics.numerics import solvated_window_refusal
 from src.Base.utils.parallel.memory import allocation_max_memory_mb
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
 from src.SingleReference.LinearResponse.space_time import layout_tile_gb
@@ -76,6 +77,11 @@ from src.gradients.gwbse.qp_space_time import (carried_analytically, gram_route,
                                                qp_set_gradient,
                                                require_working_set_fits,
                                                WindowColumns, window_cut)
+from src.gradients.gwbse.qp_continued import (CONTINUED_Z_MAX,
+                                              ContinuedCoupling,
+                                              continued_ks_pairs,
+                                              continued_set_gradient)
+from src.gradients.gwbse.qp_frozen_blend import FrozenShiftBlend
 from src.gradients.gwbse.qp_ks_block import (DiagonalModel, KSBlock,
                                               KSBlockPair, OffModel,
                                               ks_gap_weight)
@@ -447,6 +453,22 @@ class QPHamiltonian:
         between two roots leaves each on its own root, whatever the order of
         their mean-field energies; the eigenvector is on `members`, its sign
         fixed so that its element on `orb` is positive.""" 
+        members = self._linked_to(orb, nocc)
+        if len(members) < 2:
+            return None
+        w, u = self._block_levels(members, eps_qp)
+        k = members.index(int(orb))
+        roots = np.asarray(eps_qp, float)[members]
+        rank = int(np.argsort(np.argsort(roots, kind='stable'),
+                              kind='stable')[k])
+        v = u[:, rank]
+        if v[k] < 0.0:
+            v = -v
+        return np.array(members), float(w[rank]), v
+
+    def _linked_to(self, orb, nocc):
+        """The orbitals of `orb`'s side that h links to it, directly or
+        through each other, `orb` among them, ascending."""
         h = np.asarray(self.h, float)
         side = (np.arange(len(h)) < nocc) == (orb < nocc)
         linked = (np.abs(h) > 0.0) & side[:, None] & side[None, :]
@@ -458,20 +480,53 @@ class QPHamiltonian:
                 if int(q) not in members:
                     members.add(int(q))
                     front.append(int(q))
-        if len(members) < 2:
-            return None
-        members = sorted(members)
+        return sorted(members)
+
+    def _block_levels(self, members, eps_qp):
+        """(eigenvalues, eigenvectors) of the block of diag(eps_qp) + h on
+        `members`."""
         matrix = (np.diag(np.asarray(eps_qp, float)[members])
-                  + h[np.ix_(members, members)])
-        w, u = np.linalg.eigh(0.5 * (matrix + matrix.T))
-        k = members.index(int(orb))
-        roots = np.asarray(eps_qp, float)[members]
-        rank = int(np.argsort(np.argsort(roots, kind='stable'),
-                              kind='stable')[k])
-        v = u[:, rank]
-        if v[k] < 0.0:
-            v = -v
-        return np.array(members), float(w[rank]), v
+                  + np.asarray(self.h, float)[np.ix_(members, members)])
+        return np.linalg.eigh(0.5 * (matrix + matrix.T))
+
+    def level_blocks(self, orb, eps_qp, nocc):
+        """[(members, eigenvalues, eigenvectors)] of every block of the
+        one-body operator on `orb`'s side, an orbital linked to nothing as a
+        block of its own: the levels `level_like` chooses among."""
+        h = np.asarray(self.h, float)
+        side = np.flatnonzero((np.arange(len(h)) < nocc) == (orb < nocc))
+        out, seen = [], set()
+        for p in (int(q) for q in side):
+            if p in seen:
+                continue
+            if np.count_nonzero(h[p, side]) == np.count_nonzero(h[p, p]):
+                out.append((np.array([p]), np.array([eps_qp[p] + h[p, p]]),
+                            np.ones((1, 1))))
+                continue
+            members = self._linked_to(p, nocc)
+            seen.update(members)
+            out.append((np.array(members),
+                        *self._block_levels(members, eps_qp)))
+        return out
+
+    def level_like(self, orb, eps_qp, nocc, reference):
+        """((members, eigenvalue, eigenvector), spectrum) of the
+        level on `orb`'s side that continues `reference`, an orbital given by
+        its coefficients (norb,) on the orbitals here: the eigenvector of
+        largest squared overlap with it, over every block, since past a
+        crossing the character may sit on an orbital nothing couples to `orb`
+        any more. The eigenvector's sign is the one of positive overlap.
+        spectrum: (weight, eigenvalue) of every level, heaviest first."""
+        found = []
+        for members, w, u in self.level_blocks(orb, eps_qp, nocc):
+            s = np.asarray(reference, float)[members] @ u
+            found += [(float(s[k] ** 2), float(w[k]), members,
+                       -u[:, k] if s[k] < 0.0 else u[:, k])
+                      for k in range(len(members))]
+        # a stable sort: equal weights keep the order of the orbitals
+        found.sort(key=lambda f: -f[0])
+        _, value, members, v = found[0]
+        return (members, value, v), [f[:2] for f in found]
 
     def level_adjoint(self, members, v):
         """(norb, norb) adjoint of the level (`level`) on H's elements, as
@@ -638,6 +693,23 @@ class QuasiparticleSet:
             self.build_cd_grid(nfreq, eps)
         self.chain.conventions.quadrature_sized()
 
+    def level_quadrature(self, orb):
+        """(imaginary-time grid, frequencies, weights) one orbital's own solve
+        reads (`ExcitedStateChain._quasiparticle_solve`): the frozen ones of
+        the set for a member; for an orbital outside it, which may be
+        integrated on the contour, at least `CD_NFREQ` points, on the range of
+        the reference geometry's energies. The set's quadrature is left as it
+        is, so neither number depends on which was asked for first."""
+        c = self.chain.conventions
+        if (c.nfreq_cd >= CD_NFREQ
+                or int(orb) in {int(p) for p in self.chain.resolved.qp_set}):
+            return c.gw_grid, c.nu, c.wt
+        nu, wt, grid, _ = cd_frequency_grid(
+            np.asarray(self.chain.mf0.mo_energy, float), self.chain.nocc,
+            ntau=self.chain.ntau_gw, nfreq_cd=CD_NFREQ,
+            e_min_below_gap=self.chain.e_min_below_gap)
+        return grid, nu, wt
+
     @staticmethod
     def resolve_qp_set(eps, nocc, window, tol):
         """The quasiparticle set: a SEQUENCE of orbital indices -- the set a
@@ -736,7 +808,8 @@ class QuasiparticleSet:
             entry = {'orbital': view.slot(p), 'index': int(p),
                      'geometry': view.geometry,
                      'root': float(roots[p]), 'z': float(weights[p]),
-                     'quasiparticle': quasiparticle_weight(weights[p]),
+                     'quasiparticle': quasiparticle_weight(
+                     weights[p], z_max=self.z_max()),
                      'followed': bool(branch.get('followed')),
                      'largest_root': None if largest is None
                      else float(largest[0]),
@@ -825,7 +898,8 @@ class QuasiparticleSet:
                  'geometry': view.geometry, 'switched': True,
                  'pinned': bool(pinned),
                  'root': float(roots[p]), 'z': float(weights[p]),
-                 'quasiparticle': quasiparticle_weight(weights[p]),
+                 'quasiparticle': quasiparticle_weight(
+                     weights[p], z_max=self.z_max()),
                  'followed': True,
                  'left_root': float(w0), 'left_z': float(z0),
                  'jump_meV': float((roots[p] - w0) * 1e3 * HARTREE_TO_EV),
@@ -939,7 +1013,7 @@ class QuasiparticleSet:
                   for si, p in enumerate(np.atleast_1d(states))}
         grew = False
         for p, route in self._routes_taken(route_out).items():
-            if route in ('sop', 'scissor') or p in view.scissor_map:
+            if route in ('sop', 'scissor', 'shift') or p in view.scissor_map:
                 continue
             self.chain.conventions.freeze_scissor(
                 view, p, float(roots[p]) - float(eps[p] + static[p]))
@@ -1014,6 +1088,8 @@ class QuasiparticleSet:
         (`initial_poles`), decided once
         here, warned about and flagged 'sop_qp_root_refit'. The same on
         every rank: it reads the gathered roots and eps alone."""
+        if getattr(self.chain, 'qp_continued', None) is not None:
+            return {}                   # no fit to have lost it
         z_min = float(getattr(self.chain, 'sop_refit_z_min', 0.0))
         fitted = route_out.get('sop_poles') or {}
         routes = route_out.get('routes') or {}
@@ -1067,8 +1143,9 @@ class QuasiparticleSet:
         if z_of is None:
             return
         z_of = lockstep(np.array(z_of, float))
+        own = self.chain.conventions.qp_own_shift or {}
         flagged = {int(p): float(z) for p, z in zip(states, z_of)
-                   if not is_quasiparticle_root(z)}
+                   if int(p) not in own and not is_quasiparticle_root(z)}
         roots = route_out.get('roots', {})
         if self.chain.conventions.qp_set_settled and self.chain.resolved.qp_subspaces:
             grouped = {p for b in self.chain.resolved.qp_coupled for p in b}
@@ -1123,6 +1200,14 @@ class QuasiparticleSet:
                 # the quasiparticle Hamiltonian couples degenerate members
                 for b in record['kept']:
                     b['why'] = 'qp_hamiltonian: coupled in its subspace'
+                record = {'kept': [], 'rejected': (record['rejected']
+                                                   + record['kept'])}
+                found = ()
+            elif self.chain.conventions.qp_every:
+                # matched by energy order: a block frozen by its places could
+                # hold other orbitals further along a walk
+                for b in record['kept']:
+                    b['why'] = 'every orbital keeps its own correction'
                 record = {'kept': [], 'rejected': (record['rejected']
                                                    + record['kept'])}
                 found = ()
@@ -1277,6 +1362,13 @@ class QuasiparticleSet:
         absorbed at a tie (`tied`) alone, under the Kohn-Sham pair rule
         (`qp_ks_block`), whose range decides which of them are solved
         (`_solved_tied`)."""
+        if (getattr(self.chain, 'qp_continued', None) is not None
+                and self.chain.resolved.tied):
+            flag('qp_tied_pair_diagonal',
+                 f'tied pairs {sorted(tuple(t) for t in self.chain.resolved.tied)}'
+                 f' keep their own roots on the continued self-energy, which '
+                 f'solves no group', RuntimeWarning, stacklevel=2)
+            return False
         if self.chain.qp_groups:
             return True
         return bool(self.chain.qp_hamiltonian
@@ -1688,6 +1780,13 @@ class QuasiparticleSet:
         pos = {int(p): i for i, p in enumerate(key + passive)}
         own = route_out.get('sop_poles') or {}
         inside = set(key)
+        if getattr(self.chain, 'qp_continued', None) is not None:
+            if qp_h is not None:
+                raise ValueError('the continued self-energy solves no group')
+            if continuum is not None:
+                raise NotImplementedError(
+                    solvated_window_refusal(self.chain.settings.qp))
+            return self._continued_window(mf, eps, ws, route_out, pos, key)
         shift = None if continuum is None else np.asarray(continuum[4], float)
 
         def energy(p):
@@ -1756,6 +1855,53 @@ class QuasiparticleSet:
                              + coupling.pairs, groups, window=coupling,
                              ks_block=block)
 
+    def _continued_window(self, mf, eps, ws, route_out, pos, key):
+        """`window_hamiltonian` on the continued self-energy: the elements at
+        mid-gap are values on its axis, for every orbital alike, so no poles
+        are fitted. The members are frozen as there, |eps - mu| <
+        qp.offdiagonal at the reference; of an every-orbital set, every
+        orbital that takes couplings (`uncoupled`), with no cut, as on the
+        dense quasi-boson surfaces."""
+        c, nocc = self.chain.conventions, self.chain.nocc
+        frozen = self.chain.resolved.qp_offdiagonal
+        if frozen is None or frozen[0] != key:
+            apart = self.uncoupled()
+            members = ([p for p in key if p not in apart] if c.qp_every else
+                       list(window_members(eps, nocc,
+                                           self.chain.qp_offdiagonal)))
+            c.freeze_offdiagonal(self.chain.resolved, key, members, {
+                'rule': ('every orbital of reference pole strength in '
+                         f'(0, {self.z_max():g}]'
+                         if c.qp_every else '|eps - mu| < window, mu mid-gap, '
+                                            'at the reference geometry'),
+                'window_Ha': (None if c.qp_every
+                              else float(self.chain.qp_offdiagonal)),
+                'members': members,
+                'scissored': [p for p in members if p not in set(key)],
+                'left_out': len(eps) - len(members)}, {})
+        members = sorted(self.chain.resolved.qp_offdiagonal[1])
+        pairs = cross_pairs([(p,) for p in members], nocc)
+        if not pairs:
+            return None
+        tape = route_out['tape']
+        coupling = ContinuedCoupling.build(
+            members, [(pos[a], pos[b], a, b) for a, b in pairs], tape)
+        static = np.zeros((len(eps), len(eps)))
+        if self.chain.is_ks:
+            static[np.ix_(members, members)] = qp_xc_correction_matrix(
+                mf, members)
+        full = coupling.elements(static)
+        h = np.zeros((len(eps), len(eps)))
+        for (a, b), v in full.items():
+            h[a, b] = h[b, a] = v
+        routes, inside = self._routes_taken(route_out), set(key)
+        block = self.ks_block(
+            h, coupling, eps,
+            {p: float(ws[pos[p]]) for p in members if p in inside
+             and routes.get(p) not in ('shift', 'scissor')}, full, tape)
+        return QPHamiltonian(h, coupling.pairs, [], window=coupling,
+                             ks_block=block)
+
     def switched_hamiltonian(self, qp_h, mf, eps, ws, route_out,
                              continuum=None):
         """`qp_h` (None, or the groups' `QPHamiltonian`) with the switched
@@ -1781,8 +1927,10 @@ class QuasiparticleSet:
         pos = {p: i for i, p in enumerate(key)}
         groups = [] if qp_h is None else list(qp_h.groups)
         grouped = {int(p) for g in groups for p in g.orbitals}
-        lone = [p for p in key if p not in grouped
-                and routes.get(p) == 'sop' and poles_of.get(p) is not None]
+        apart = self.uncoupled()
+        lone = [p for p in key if p not in grouped and p not in apart
+                and (routes.get(p) == 'shift' or routes.get(p) == 'sop'
+                     and poles_of.get(p) is not None)]
         units, vectors = [], []
         for g in groups:
             e, u = np.linalg.eigh(np.asarray(g.hamiltonian, float))
@@ -1810,7 +1958,8 @@ class QuasiparticleSet:
         # one energy, so its couplings rotate with it (`KSEnergyBlend`)
         rule = (None if self.chain.qp_offdiagonal_at == QP_MODE_A_RESUMED
                 else self.chain.qp_ks_block)
-        energy_blend = ks_energy_blend(lone, eps, nocc, rule)
+        energy_blend = ks_energy_blend(
+            [p for p in lone if routes.get(p) != 'shift'], eps, nocc, rule)
         unit_roots = None
         if energy_blend is not None:
             first = len(groups)
@@ -1860,9 +2009,6 @@ class QuasiparticleSet:
                  for p in lone}
         linked = sorted({k for i, j, *_ in links for k in (i, j)})
         members = {p for k in linked for p in units[k][0]}
-        w_units = build_units(members, groups, poles_of, roots, eps, nocc,
-                              self.chain.conventions.nu,
-                            cols=WindowColumns(len(eps), current_comm()))
         partners = {}
         for i, j, *_ in links:
             for a, b in ((i, j), (j, i)):
@@ -1871,30 +2017,39 @@ class QuasiparticleSet:
                         for a in units[i][0] for b in units[j][0]})
         tape = route_out['tape']
         at = [(pos[a], pos[b]) for a, b in pairs]
-        held = tape.pair_wcs or {}
-        self._note_switch_read(key, pairs, at, held)
-        grid = self.chain.conventions.gw_grid
-        blocks = pair_blocks(at, pair_contraction_block_gb(
-            grid, tape.Bps.shape[1]), layout_tile_gb(self.chain.settings))
-        require_working_set_fits(
-            'switched pairs',
-            window_working_set_gb(
-                w_units, pairs,
-                max((sum(1 for n in b if at[n] not in held) for b in blocks),
-                    default=0),
-                grid, tape.Bps.shape[1], nocc, partners=partners)
-            | gram_working_set_gb(at, held, grid, tape.Bps.shape[1],
-                                  current_comm()),
-            {'members': len(members), 'units': len(w_units),
-             'pairs': len(pairs), 'blocks': len(blocks)},
-            getattr(getattr(self.chain, 'mf0', None), 'max_memory', None),
-            current_comm())
-        self._window_amplitudes(w_units, pairs, at, tape, grid, nocc,
-                                partners=partners)
-        coupling = WindowCoupling(
-            tuple(sorted(members)), w_units,
-            [(pos[a], pos[b], a, b) for a, b in pairs],
-            float(self.chain.qp_offdiagonal_eta), **self._coupling_point(eps))
+        if getattr(self.chain, 'qp_continued', None) is not None:
+            if groups:
+                raise ValueError('the continued self-energy solves no group')
+            coupling = ContinuedCoupling.build(
+                members, [(pos[a], pos[b], a, b) for a, b in pairs], tape)
+        else:
+            w_units = build_units(members, groups, poles_of, roots, eps, nocc,
+                                  self.chain.conventions.nu,
+                                  cols=WindowColumns(len(eps), current_comm()))
+            held = tape.pair_wcs or {}
+            self._note_switch_read(key, pairs, at, held)
+            grid = self.chain.conventions.gw_grid
+            blocks = pair_blocks(at, pair_contraction_block_gb(
+                grid, tape.Bps.shape[1]), layout_tile_gb(self.chain.settings))
+            require_working_set_fits(
+                'switched pairs',
+                window_working_set_gb(
+                    w_units, pairs,
+                    max((sum(1 for n in b if at[n] not in held) for b in blocks),
+                        default=0),
+                    grid, tape.Bps.shape[1], nocc, partners=partners)
+                | gram_working_set_gb(at, held, grid, tape.Bps.shape[1],
+                                      current_comm()),
+                {'members': len(members), 'units': len(w_units),
+                 'pairs': len(pairs), 'blocks': len(blocks)},
+                getattr(getattr(self.chain, 'mf0', None), 'max_memory', None),
+                current_comm())
+            self._window_amplitudes(w_units, pairs, at, tape, grid, nocc,
+                                    partners=partners)
+            coupling = WindowCoupling(
+                tuple(sorted(members)), w_units,
+                [(pos[a], pos[b], a, b) for a, b in pairs],
+                float(self.chain.qp_offdiagonal_eta), **self._coupling_point(eps))
         orbitals = sorted(members)
         static = np.zeros((len(eps), len(eps)))
         if self.chain.is_ks:
@@ -1924,6 +2079,8 @@ class QuasiparticleSet:
                 scale[(min(p, q), max(p, q))] = (
                     float(s_ij), *((float(gi[0]), float(gj[0])) if p < q
                                    else (float(gj[0]), float(gi[0]))))
+        # an orbital on its own shift has no root for the pair rule
+        roots = {p: w for p, w in roots.items() if routes.get(p) != 'shift'}
         block = self.ks_block(h, coupling, eps, roots, full, tape, scale)
         return QPHamiltonian(h, ([] if qp_h is None else list(qp_h.pairs))
                              + coupling.pairs + blend_pairs, groups,
@@ -1960,8 +2117,10 @@ class QuasiparticleSet:
         lone = {u.orbitals[0]: u for u in coupling.units
                 if u.group is None and len(u.orbitals) == 1}
         states = [int(x) for x in np.asarray(tape.states)]
-        pairs = []
-        for _, _, a, b in coupling.pairs:
+        continued = getattr(self.chain, 'qp_continued', None) is not None
+        pairs = (continued_ks_pairs(rule, coupling, eps, roots, full, pos,
+                                    scale) if continued else [])
+        for _, _, a, b in (() if continued else coupling.pairs):
             p, q = min(a, b), max(a, b)
             if not all(x in roots and x in lone and x in pos and x in states
                        for x in (p, q)):
@@ -2686,9 +2845,11 @@ class QuasiparticleSet:
             if not (settling and self.demote_low_weight(route_out, eps)):
                 break
             settling = False
-            if tape is not None:
-                tape.release()
-            tape = None
+            if getattr(self.chain, 'qp_continued', None) is None:
+                if tape is not None:
+                    tape.release()
+                tape = None
+            # (the continued self-energy holds the smaller set too: one build)
             # the set shrank: the static term of the orbitals kept
             pos = {int(p): i for i, p in enumerate(states)}
             keep = [pos[int(p)] for p in self.chain.resolved.qp_set]
@@ -2721,22 +2882,98 @@ class QuasiparticleSet:
             progress.tick('gw/qp', solves, f'{len(states)} states')
             route_out = {}
             grid = self.chain.conventions
-            out = qp_set_gradient(
+            continued = getattr(self.chain, 'qp_continued', None)
+            kw = self.qp_kw()
+            out = continued_set_gradient(
+                x_mo, d_sigma, eps, self.chain.nocc, states, weights,
+                grid=continued,
+                # the diagonal scheme has no pair rule of its own; its
+                # mid-gap energy still moves smoothly at a frontier tie
+                rule=(self.chain.qp_ks_block if self.chain.qp_hamiltonian
+                      else QP_KS_BLOCK_SWITCH),
+                xc_correction=xc_correction, route_out=route_out, tape=tape,
+                pairs=pairs, every=bool(grid.qp_every),
+                own_shifts=self.own_shifts(eps),
+                held=self.chain.resolved.qp_set, rows_block=rows_block,
+                numerics=self.chain.settings, seeds=kw['w0'], **{
+                    k: kw[k] for k in ('scissor', 'z0', 'follow', 'sop_poles')}
+            ) if continued is not None else qp_set_gradient(
                 x_mo, d_sigma, eps, self.chain.nocc, grid.gw_grid, grid.nu,
                 grid.wt, states, weights, mu=mu,
                 xc_correction=xc_correction, route_out=route_out,
                 tape=tape, rows_block=rows_block, timer=self.chain.timer,
                 pairs=pairs, wc_pairs=self._forward_pairs(eps, states),
-                passive=self.passive_orbitals(eps, states), **self.qp_kw())
+                passive=self.passive_orbitals(eps, states), **kw)
             tape = route_out.get('tape', tape)
             if whole_set:
                 self._flag_z_outside(route_out, states)
             # A root frozen here, or a calibrated shift, is read by the solve
             # AFTER the one that froze it, so either triggers one repeat.
-            if not self.freeze_qp_branch(route_out, eps, xc_correction,
-                                          states):
+            again = self.freeze_qp_branch(route_out, eps, xc_correction,
+                                          states)
+            if whole_set and self.freeze_own_shifts(route_out, eps):
+                again = True
+            if not again:
                 break
         return out, route_out, tape
+
+    def freeze_own_shifts(self, route_out, eps):
+        """At the reference's first solve of an every-orbital set
+        (`FrozenConventions.qp_every`): each orbital whose root has pole
+        strength QP_WINDOW_Z_MIN or less has no quasiparticle and carries that
+        root from here on as a shift on its mean-field energy, root - eps_p,
+        as on the dense quasi-boson surfaces (`dense_surfaces.frozen_shifts`);
+        one for which no root was found, the value of Sigma at eps_p. True
+        where there are any, and the set is solved again with them."""
+        c = self.chain.conventions
+        if not c.qp_every or c.qp_own_shift is not None:
+            return False
+        weights, roots = route_out['weights'], route_out['roots']
+        own = {}
+        for p, z in sorted(weights.items()):
+            if np.isfinite(roots[p]) and z > QP_WINDOW_Z_MIN:
+                continue
+            level = (roots[p] if np.isfinite(roots[p])
+                     else route_out['at_level'][p])
+            own[int(p)] = (float(level) - float(eps[p]), float(z))
+        c.freeze_own_shifts(self.chain.resolved, own)
+        if own:
+            flag('qp_frozen_shift',
+                 f'orbitals with roots of pole strength at or below '
+                 f'{QP_WINDOW_Z_MIN} at the reference geometry, orbital: Z '
+                 f'{ {p: round(z, 4) for p, (_, z) in own.items()} }; each '
+                 f'carries that root as a shift on its mean-field energy and '
+                 f'takes no part in the Kohn-Sham pair rule', RuntimeWarning,
+                 stacklevel=3)
+        return bool(own)
+
+    def own_shifts(self, eps):
+        """The `FrozenShiftBlend` of this geometry's own shifts
+        (`freeze_own_shifts`): one shared shift where two of them are
+        near-degenerate in the mean field; None without any."""
+        own = self.chain.conventions.qp_own_shift
+        if not own:
+            return None
+        blend = FrozenShiftBlend(
+            eps, {p: s for p, (s, _) in own.items()}, self.chain.nocc,
+            self.chain.qp_ks_block or QP_KS_BLOCK_SWITCH)
+        blend.flag()
+        return blend
+
+    def uncoupled(self):
+        """The orbitals of an every-orbital set that take no couplings: a
+        reference root of pole strength outside (0, `z_max`], as on the dense
+        quasi-boson surfaces (`viable_orbitals`). Empty on every other set."""
+        c = self.chain.conventions
+        return {int(p) for p, why in c.qp_z_outside.items()
+                if not quasiparticle_weight(why['z'], 0.0, self.z_max())
+                } if c.qp_every else set()
+
+    def z_max(self):
+        """The largest Z a quasiparticle root is accepted with: 1, or
+        CONTINUED_Z_MAX on the continued self-energy."""
+        return (1.0 if getattr(self.chain, 'qp_continued', None) is None
+                else CONTINUED_Z_MAX)
 
     def demote_beyond_reach(self, eps):
         """Before the reference's first solve of the whole set, with
@@ -2761,7 +2998,8 @@ class QuasiparticleSet:
         takes (`FrozenConventions.absorbed_links`) leaves with it, one way
         (`linked_edges_leave`), flagged 'qp_absorbed_link_left'."""
         if (getattr(self.chain, 'qp_beyond_reach', 'explicit') != 'outside'
-                or self.chain.residue_route != 'sop'):
+                or self.chain.residue_route != 'sop'
+                or getattr(self.chain.conventions, 'qp_every', None)):
             return []
         view = self.chain.resolved
         kw = self.qp_kw()
@@ -2858,7 +3096,7 @@ class QuasiparticleSet:
                 'z': float(z.get(p, np.nan)),
                 'root': float(roots[p]) if p in roots else float('nan'),
                 'route': routes.get(p),
-                'reason': 'the reference of the surface this one was '
+                'reason': 'the reference of a surface this one was '
                           'refrozen from moved it outside the set, with no '
                           'quasiparticle there'})
         # THE RECOVERY REFREEZE RESOLVES THE UNIT THAT WAS REFUSED, and

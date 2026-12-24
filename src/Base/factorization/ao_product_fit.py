@@ -129,7 +129,7 @@ from src.Base.factorization.separable_ri import (Held, RowFit,
 from src.Base.factorization.shell_runs import shell_ranges
 from src.Base.utils.parallel.memory import fits
 from src.Base.utils.parallel.mpi_grid import (allgather_blocks,
-                                              allgather_ranges, broadcast_rows,
+                                              allgather_ranges,
                                               contiguous_block,
                                               current_comm, exchange_blocks,
                                               lockstep, node_comm,
@@ -322,19 +322,23 @@ def fit_shell_runs(mol, auxmol, numerics=None, comp=1):
     return shell_ranges(mol.ao_loc_nr(), max_aos)
 
 
-def three_centre_block(mol, auxmol, run, intor='int3c2e', comp=1, aux_shells=None):
+def three_centre_block(mol, auxmol, run, intor='int3c2e', comp=1, aux_shells=None,
+                       nu_shells=None):
     """(mu nu|P) for the AOs mu of one shell run (sh0, sh1, a0, a1)
-    (`fit_shell_runs`) and the auxiliary functions of the auxiliary shells
-    aux_shells = (k0, k1) (None: all), shape (a1 - a0, nao, naux), or
-    (comp, a1 - a0, nao, naux) for a derivative integral: the one fetch of a
+    (`fit_shell_runs`), the AOs nu of the shells nu_shells = (n0, n1) (None:
+    all) and the auxiliary functions of the auxiliary shells aux_shells =
+    (k0, k1) (None: all), shape (a1 - a0, nnu, naux), or
+    (comp, a1 - a0, nnu, naux) for a derivative integral: the one fetch of a
     three-centre block. Its memory is pyscf's, P slowest and mu fastest, so
     transpose(..., 3, 2, 1) of it is C-contiguous."""
     sh0, sh1, a0, a1 = run
+    n0, n1 = (0, mol.nbas) if nu_shells is None else nu_shells
     k0, k1 = (0, auxmol.nbas) if aux_shells is None else aux_shells
     block = pyscf_df.incore.aux_e2(
         mol, auxmol, intor=intor, aosym='s1', comp=comp,
-        shls_slice=(sh0, sh1, 0, mol.nbas, k0, k1))
-    shape = (a1 - a0, mol.nao_nr(), block.shape[-1])
+        shls_slice=(sh0, sh1, n0, n1, k0, k1))
+    ao_loc = mol.ao_loc_nr()
+    shape = (a1 - a0, int(ao_loc[n1] - ao_loc[n0]), block.shape[-1])
     return block.reshape(shape if comp == 1 else (comp,) + shape)
 
 
@@ -484,18 +488,29 @@ def lower_block(mol, auxmol, run):
     return block.reshape((a1 - a0) * a1, auxmol.nao_nr())
 
 
-def pair_products(X, a0, a1):
+def pair_order(runs):
+    """The shell runs' indices, most pairs with nu up to the run's end
+    first (`lower_block`): the order the symmetric passes take them in."""
+    cost = [(a1 - a0) * a1 for _, _, a0, a1 in runs]
+    return sorted(range(len(runs)), key=lambda ib: (-cost[ib], ib))
+
+
+def pair_products(X, a0, a1, m_fastest=False):
     """K[g, (m, n)] = w_n X_gm X_gn for m in a0:a1 and n < a1, w_n = 2 below
     a0 and 1 inside the run: with `lower_block`, sum over the runs of
     K B = sum_mn (P|mn) X_gm X_gn, each pair m != n of two runs taken once
-    for both orders (exactly: the weight is a power of two)."""
+    for both orders (exactly: the weight is a power of two). m_fastest: the
+    pairs as K[g, (n, m)], the order of an integral block's own memory
+    (`three_centre_block`)."""
     W = X[:, :a1].copy()
     W[:, :a0] *= 2.0
+    if m_fastest:
+        return (W[:, :, None] * X[:, None, a0:a1]).reshape(len(X), -1)
     return (X[:, a0:a1, None] * W[:, None, :]).reshape(len(X), -1)
 
 
 def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
-                    also=None, node=None):
+                    node=None):
     """{t: E^T_t}, E[P, g] = sum_mn (P|mn) X_gm X_gn on this rank's tiles
     (X_own, {tile: collocation}), one pass over the shell runs
     (`fit_shell_runs`), largest first.
@@ -507,22 +522,15 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
     bits at every rank and node count. node: the ranks that share the block
     (`node_comm` of `comm` when None; a test hands smaller groups).
 
-    Without `also` the pass reads the pairs once, by the symmetry (P|mn) =
-    (P|nm): a run of AOs m takes nu up to its end (`lower_block`) and adds
-    E^T += K B, one matrix product over the pairs (`pair_products`), half
-    the integrals and half the products of the full pass. There the block
-    stays with the rank that evaluated it: the node's tiles' collocations
-    are shared once, the run's owner makes K B for every tile of the node,
-    tile by tile, and each tile's owner receives its products of the round
-    and adds them in run order (`_owner_products`), a tile's rows where the
-    block is the run's pairs times naux. With `also` the run's owner makes
-    the half-transformed run of every tile of the node and each tile's owner
-    receives its own, the tiles' j-th of every rank in one exchange
-    (`_owner_transforms`), a tile's points where the block has every AO.
-    also(t, T, a0, a1), where given, is called with each tile's
-    half-transformed run T[m, P, g] = sum_n (m n|P) X[g, n]
-    (`half_transformed`, every nu) and its AO span (the adjoint reads the
-    pass through it), on the tile's owner, in run order.
+    The pass reads the pairs once, by the symmetry (P|mn) = (P|nm): a run of
+    AOs m takes nu up to its end (`lower_block`) and adds E^T += K B, one
+    matrix product over the pairs (`pair_products`), half the integrals and
+    half the products of a pass over every pair. The block stays with the
+    rank that evaluated it: the node's tiles' collocations are shared once,
+    the run's owner makes K B for every tile of the node, tile by tile, and
+    each tile's owner receives its products of the round and adds them in run
+    order (`_owner_products`), a tile's rows where the block is the run's
+    pairs times naux.
     """
     comm = current_comm() if comm is None else comm
     split = node is None
@@ -530,19 +538,12 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
         node = node_comm(comm)
     rank, nranks = (0, 1) if node is None else (node.Get_rank(),
                                                 node.Get_size())
-    nao, naux = mol.nao_nr(), auxmol.nao_nr()
+    naux = auxmol.nao_nr()
     runs = fit_shell_runs(mol, auxmol, numerics)
-    lower = also is None
-    cost = [(a1 - a0) * (a1 if lower else nao) for _, _, a0, a1 in runs]
-    order = sorted(range(len(runs)), key=lambda ib: (-cost[ib], ib))
+    order = pair_order(runs)
     Et = {t: np.zeros((len(x), naux)) for t, x in X_own.items()}
     if hold is not None:
         hold('E_rows', total_bytes(Et.values()))
-        if not lower:
-            # every rank names them, a node without tiles too, so the
-            # ledgers have the same keys on every rank
-            for name in ('node_tiles', 'run_transforms', 'run_received'):
-                hold(name, 0)
     try:
         # the node's tiles on every rank of it, in tile order per rank, for
         # the runs' owners to make every tile's products
@@ -553,46 +554,22 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
                                    for _, X_t in part))
         for c0 in range(0, len(order), nranks):
             batch = order[c0:c0 + nranks]
-            own = None
-            if rank < len(batch):
-                run = runs[batch[rank]]
-                own = (np.ascontiguousarray(lower_block(mol, auxmol, run))
-                       if lower else half_transform_operand(
-                           three_centre_block(mol, auxmol, run)))
+            own = (np.ascontiguousarray(lower_block(mol, auxmol,
+                                                    runs[batch[rank]]))
+                   if rank < len(batch) else None)
+            if hold is not None and own is not None:
+                hold('run_block', own.nbytes)
             if node_tiles is not None:
-                if hold is not None and own is not None:
-                    hold('run_block', own.nbytes)
-                if lower:
-                    _owner_products(own, runs, batch, node_tiles, X_own, Et,
-                                    naux, node, hold)
-                else:
-                    _owner_transforms(own, runs, batch, node_tiles, X_own,
-                                      Et, also, naux, node, hold)
-                own = None
+                _owner_products(own, runs, batch, node_tiles, X_own, Et,
+                                naux, node, hold)
                 continue
-            for pos, ib in enumerate(batch):
-                a0, a1 = runs[ib][2], runs[ib][3]
-                nb = a1 - a0
-                shape = (nb * a1, naux) if lower else (nb * naux, nao)
-                operand = own if pos == rank else np.empty(shape)
-                broadcast_rows(operand, pos, node)
+            _, _, a0, a1 = runs[batch[0]]
+            for t, X_t in X_own.items():
+                K = pair_products(X_t, a0, a1)
                 if hold is not None:
-                    hold('run_block', operand.nbytes
-                         + (0 if own is None or pos == rank else own.nbytes))
-                for t, X_t in X_own.items():
-                    if lower:
-                        K = pair_products(X_t, a0, a1)
-                        if hold is not None:
-                            hold('pair_products', K.nbytes)
-                        Et[t] += K @ operand
-                        del K
-                        continue
-                    T = half_transformed(operand, X_t, 0, len(X_t), nb)
-                    Et[t] += np.einsum('mPg,gm->gP', T, X_t[:, a0:a1])
-                    also(t, T, a0, a1)
-                    del T
-                del operand
-            own = None
+                    hold('pair_products', K.nbytes)
+                Et[t] += K @ own
+                del K
     finally:
         if split and node is not None and node is not comm:
             node.Free()
@@ -639,46 +616,6 @@ def _owner_products(own, runs, batch, node_tiles, X_own, Et, naux, node,
         for t, X_t in sorted(X_own.items()):
             Et[t] += got[pos][r:r + len(X_t)]
             r += len(X_t)
-
-
-def _owner_transforms(own, runs, batch, node_tiles, X_own, Et, also, naux,
-                      node, hold):
-    """One round of `projection_rows`' full pass (with `also`) on a node:
-    this rank's run operand `own` (None past the round's runs) half-
-    transformed on every tile of the node (`half_transformed`, the call a
-    tile's owner would make), sent to the tiles' owners slot by slot -- the
-    j-th tile of every rank in one exchange -- and every tile of this rank
-    adding the round's runs in run order and handing each to `also`."""
-    rank, nranks = node.Get_rank(), node.Get_size()
-    mine = sorted(X_own.items())
-    nb = [runs[ib][3] - runs[ib][2] for ib in batch]
-    for j in range(max(len(part) for part in node_tiles)):
-        send = [np.empty((0, 0))] * nranks
-        if own is not None:
-            for peer, part in enumerate(node_tiles):
-                if j < len(part):
-                    X_t = part[j][1]
-                    send[peer] = half_transformed(
-                        own, X_t, 0, len(X_t), nb[rank]).reshape(-1, len(X_t))
-        made = sum(b.nbytes for b in send)
-        g = len(mine[j][1]) if j < len(mine) else 0
-        recv = [(nb[pos] * naux if pos < len(batch) and g else 0, g)
-                for pos in range(nranks)]
-        got = exchange_blocks(send, recv, node)
-        send = None
-        if hold is not None:
-            hold('run_transforms', made)
-            hold('run_received', sum(b.nbytes for b in got))
-        if not g:
-            continue
-        t, X_t = mine[j]
-        for pos, ib in enumerate(batch):
-            a0, a1 = runs[ib][2], runs[ib][3]
-            T = got[pos].reshape(nb[pos], naux, g)
-            Et[t] += np.einsum('mPg,gm->gP', T, X_t[:, a0:a1])
-            also(t, T, a0, a1)
-            del T
-        got = None
 
 
 def ao_product_fit_rows(mol, auxmol, coords, numerics=None, comm=None,

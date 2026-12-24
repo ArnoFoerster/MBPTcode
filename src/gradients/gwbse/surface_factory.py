@@ -1201,8 +1201,9 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
     used_residues = resolve_residues(residues, row)
     spec, explicit = resolve_states(qp_states, row, mol, mf, numerics, excitation,
                                     carried=qp_explicit)
-    if qp_explicit is None:
-        # a declared set is refused beyond the pole model's reach; a carried
+    if qp_explicit is None and numerics.qp.continued_points is None:
+        # a declared set is refused beyond the pole model's reach (the
+        # continued self-energy solves every member it is given); a carried
         # one is the set of another surface of the calculation, and a member
         # the model no longer admits here takes the fallback route, as on a
         # refreeze (`qp_space_time.pole_model_route`)
@@ -1222,6 +1223,12 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         held = driven_chain(surface)
         if hasattr(held, 'qp_low_weight_outside'):
             held.qp_low_weight_outside = True
+    if spec is not None and spec.kind == 'admitted':
+        # an admitted set that holds every orbital keeps its own rules: it
+        # may lose members at the reference, an every-orbital set never does
+        frozen = getattr(driven_chain(surface), 'conventions', None)
+        if getattr(frozen, 'qp_every', None):
+            frozen.set_up(qp_every=None)
     declare_physics(surface, physics)
     surface.realization = Realization(
         chi0=chi0 if row.post_scf else None, residues=used_residues,

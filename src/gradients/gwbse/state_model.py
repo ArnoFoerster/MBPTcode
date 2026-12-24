@@ -387,9 +387,9 @@ class GWBSEState:
         # a followed state handed over by `refrozen`, for the chain built first
         self._handover = None
         # a named transition the first chain is anchored on instead of the
-        # root index (`transition_anchor`): the state of that character
-        self._transition = (None if transition is None
-                            else parse_transition(transition))
+        # root index (`transition_anchor`), in the parsed form ((k, l, w), ...):
+        # the state of that character
+        self._transition = transition
         self._absorbed = tuple(tuple(int(p) for p in g) for g in absorbed)
         # the default pivot count a chain this model replaces grew to, which
         # the chain built next starts from (`FrozenFactorization.carried_floor`)
@@ -703,8 +703,9 @@ class GWBSEState:
                 numerics=self.numerics,
                 factorization=(None if floor is None else FrozenFactorization(
                     self.mol, self.numerics, pivot_floor=floor)))
-            if self._handover is not None:
-                self.chain.follower.hand_over(self._handover)
+        if self._handover is not None:
+            # by overlap whoever built the chain: a builder is given the index
+            self.chain.follower.hand_over(self._handover)
         # a chain after served factors: where its count can grow no further
         # a miss warns and carries on (`FrozenFactorization.refused`)
         factorization = getattr(self.chain, 'factorization', None)

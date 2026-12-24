@@ -267,6 +267,12 @@ def qp_bookkeeping(surface, mol):
     if window is not None:
         # the off-diagonal window the energies were taken on
         record['offdiagonal'] = window
+    own = getattr(frozen, 'qp_own_shift', None)
+    if own is not None:
+        # the orbitals of an every-orbital set without a quasiparticle at the
+        # reference: the shift each carries and the pole strength found there
+        record['own_shift'] = {int(p): {'shift_eV': s * HARTREE_TO_EV, 'z': z}
+                               for p, (s, z) in sorted(own.items())}
     if not cubic:
         record.update(outside_treatment='mean-field', n_scissor=0,
                       scissor_tiers=[], route=None, inside_scissor_eV={},

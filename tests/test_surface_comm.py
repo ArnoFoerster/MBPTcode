@@ -52,8 +52,10 @@ energy, force and diagnostics on the way out. Five gates:
       (to a few ulp: a second run), rank 1's Mole ends holding rank 0's
       coordinates bitwise, and an
       audited run counts one repaired lockstep on rank 1 (the geometry, by
-      the ulp) and nothing downstream. Run on a factory that converges its
-      own SCF and on a build-only one, whose SCF the ranks converge together
+      the ulp) and nothing downstream, on one pyscf thread a rank. At any
+      thread count every rank ends with rank 0's geometry, energy and force
+      bitwise. Run on a factory that converges its own SCF and on a
+      build-only one, whose SCF the ranks converge together
       (`converged_factory`).
   (e) The chain's own share of the gradient: the orbital response,
       collocation and fit branch a chain forms from the kernels' adjoints are
@@ -103,7 +105,8 @@ from tests.pins import assert_pin, assert_same, recorded_blas
 from src.gradients.gwbse.surface_factory import (potential_energy_surface,
                                                  reference_mean_field)
 from tests.isdf_test_grid import g1, g1_numerics, g1_numerics_d, DUCHEMIN_BLASE_FIT, duchemin_blase
-from tests.threads_helper import pyscf_one_thread  # noqa: F401  (fixture)
+from tests.threads_helper import (one_blas_thread, one_thread_a_rank,
+                                  pyscf_one_thread)  # noqa: F401  (fixture)
 from tests.molecules import WATER_ROUNDED
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -270,8 +273,10 @@ def test_every_rank_evaluates_the_serial_surface(own, size, pyscf_one_thread):
     """Every rank's energy and force the serial surface's within
     RANK_SPLIT_ENERGY_TOL and RANK_SPLIT_FORCE_TOL, each rank's SCF the
     serial one's bits; every rank rank 0's, bitwise."""
-    ref_e, ref_g = at_reference(own())
-    results = run_simulated(lambda comm: at_reference(own()), size)
+    with one_blas_thread():
+        ref_e, ref_g = at_reference(own())
+        results = run_simulated(
+            one_thread_a_rank(lambda comm: at_reference(own())), size)
     d_e = max(abs(e - ref_e) for e, _ in results)
     d_g = max(np.abs(g - ref_g).max() for _, g in results)
     print(f'[info] {size} ranks: force |d| {d_g:.2e} = '
@@ -286,7 +291,8 @@ def test_every_rank_evaluates_the_serial_surface(own, size, pyscf_one_thread):
 
 
 # --------------------------------------------------------------------- (c)
-def test_the_entry_point_builds_the_direct_surface_inside_the_context():
+def test_the_entry_point_builds_the_direct_surface_inside_the_context(
+        pyscf_one_thread):
     """`potential_energy_surface` resolves its OWN qp_window/scissor
     (the admitted set, 'calibrate') before building the row's
     class, which is a different realization from `RPABSESurface`'s raw
@@ -311,8 +317,10 @@ def test_the_entry_point_builds_the_direct_surface_inside_the_context():
                               bse={'solver': ex.solver}))
         return dispatched.total_energy(), direct.total_energy()
 
-    serial = one_rank(None)
-    for e_dispatch, e_direct in run_simulated(one_rank, 2):
+    with one_blas_thread():
+        serial = one_rank(None)
+        ranks = run_simulated(one_thread_a_rank(one_rank), 2)
+    for e_dispatch, e_direct in ranks:
         # two surfaces, each with its own forward: to a few ulp, not bitwise
         assert_same(e_dispatch, e_direct, label='dispatched vs direct')
         assert abs(e_dispatch - serial[0]) <= RANK_SPLIT_ENERGY_TOL
@@ -348,8 +356,7 @@ def build_only_chain():
 def perturbed_evaluation(comm, perturb, build=self_converged_chain):
     """One audited evaluation of the BSE@GW chain at the displaced geometry,
     with rank 1's copy of that geometry one ulp off when `perturb`."""
-    mol = own_water()
-    chain = ExcitedStateChain(mol, chain_scf, mf=chain_scf(mol), numerics=duchemin_blase(g1_numerics(mol)))
+    chain = build()
     here = own_water(H2O_DISPLACED)
     if perturb and comm.Get_rank() == 1:
         coords = here.atom_coords()
@@ -366,8 +373,11 @@ def perturbed_evaluation(comm, perturb, build=self_converged_chain):
 @pytest.mark.parametrize('build', [self_converged_chain, build_only_chain],
                          ids=['self-converging', 'build-only'])
 def test_the_geometry_lockstep_repairs_a_one_ulp_rank(build, size):
-    clean = run_simulated(perturbed_evaluation, size, False, build)
-    out = run_simulated(perturbed_evaluation, size, True, build)
+    """What the lockstep counts, on one pyscf thread a rank: with more, each
+    rank's own mean field has its own last bits, and their repairs count too."""
+    ranks = one_thread_a_rank(perturbed_evaluation)
+    clean = run_simulated(ranks, size, False, build)
+    out = run_simulated(ranks, size, True, build)
     x = clean[0][3][PERTURBED]
     ulp = np.nextafter(x, np.inf) - x
     for (g, e, stats, coords), (g0, e0, _, coords0) in zip(out, clean):
@@ -384,6 +394,25 @@ def test_the_geometry_lockstep_repairs_a_one_ulp_rank(build, size):
         assert stats['max_abs_diff'] == (ulp if rank == 1 else 0.0)
     for _, _, stats, _ in clean:
         assert stats['mismatched_calls'] == 0
+
+
+@pytest.mark.parametrize('size', SIZES)
+@pytest.mark.parametrize('build', [self_converged_chain, build_only_chain],
+                         ids=['self-converging', 'build-only'])
+def test_every_rank_ends_on_rank_zeros_surface(build, size):
+    """The same moved rank at whatever thread count the run has: its geometry
+    is repaired and every rank ends with rank 0's geometry, energy and force,
+    bitwise, however the ranks' own mean fields differed on the way."""
+    out = run_simulated(perturbed_evaluation, size, True, build)
+    given = own_water(H2O_DISPLACED).atom_coords()
+    g0, e0, _, _ = out[0]
+    for g, e, stats, coords in out:
+        assert np.array_equal(coords, given)
+        assert e == e0 and np.array_equal(g, g0)
+        assert stats.get('disagreements', 0) == 0
+    moved = out[1][2]
+    ulp = np.nextafter(given[PERTURBED], np.inf) - given[PERTURBED]
+    assert moved['mismatched_calls'] >= 1 and moved['max_abs_diff'] >= ulp
 
 
 # --------------------------------------------------------------------- (e)
@@ -405,9 +434,10 @@ def test_the_chains_own_share_of_the_gradient_is_rank_zeros(
         return ExcitedStateChain(mol, chain_scf,
                                  mf=chain_scf(mol), numerics=duchemin_blase(g1_numerics(mol))).excitation_gradient()[0]
 
-    serial = ExcitedStateChain(own_water(), chain_scf, numerics=duchemin_blase(g1_numerics(own_water())))
-    clean = serial.excitation_gradient()[0]
-    out = run_simulated(one_rank, 2)
+    with one_blas_thread():
+        serial = ExcitedStateChain(own_water(), chain_scf, numerics=duchemin_blase(g1_numerics(own_water())))
+        clean = serial.excitation_gradient()[0]
+        out = run_simulated(one_thread_a_rank(one_rank), 2)
     for g in out:
         assert np.array_equal(g, out[0])
     d = np.abs(out[0] - clean).max()

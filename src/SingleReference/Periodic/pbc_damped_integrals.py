@@ -32,7 +32,10 @@ def build_dfintegrals_coulG(mf, coulG_fn=None, auxbasis='weigend', mesh=None,
                             check_support=True):
     """PBCDFIntegrals with 3-center MO factors built from an explicit Coulomb
     kernel coulG_fn(cell, q, Gv) -> v(q+G). Default: bare pyscf get_coulG.
-    Pass a damped kernel (pbc_rpa_damping.make_coulG_damped) for AUTO damping."""
+    Pass a damped kernel (pbc_rpa_damping.make_coulG_damped) for AUTO damping.
+    The result keeps the kernel as `coulG_fn`: which constant the factors hold at
+    zero transfer decides what goes into the levels of a BSE
+    (pbc_bse_operator.mean_field_levels)."""
     kpts = np.asarray(mf.kpts)
     cell, coulG_fn = kernel_cell(mf.cell, kpts, coulG_fn, mesh, check_support)
     mo = np.asarray(mf.mo_coeff)
@@ -41,5 +44,7 @@ def build_dfintegrals_coulG(mf, coulG_fn=None, auxbasis='weigend', mesh=None,
 
     L = [np.ascontiguousarray(Lhalf.transpose(1, 0, 2, 3))
          for _, Lhalf in gspace_ri_factors(cell, aux, mo, kpts, coulG_fn)]
-    return PBCDFIntegrals(L, kconserv_pair, mf.mo_energy, mf.mo_occ, kpts,
-                          cell=cell, mf=mf)
+    dfints = PBCDFIntegrals(L, kconserv_pair, mf.mo_energy, mf.mo_occ, kpts,
+                            cell=cell, mf=mf)
+    dfints.coulG_fn = coulG_fn
+    return dfints

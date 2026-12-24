@@ -28,6 +28,9 @@ Checks:
   6. Sigma^solv has the image-charge sign structure (occupied up, virtual
      down) and a metal substrate screens harder than water.
   7. An over-tight cavity is refused rather than silently over-screening.
+  8. Partly filled levels, on random factors of a three-point mesh (there q and
+     -q differ): Sigma^solv is the sum over all levels with weight
+     (1 - f)/2, and a level with f = 1 contributes nothing.
 """
 import os
 import sys
@@ -39,6 +42,7 @@ import pytest
 from pyscf.pbc import gto as pgto, scf as pscf
 from pyscf.pbc.df import ft_ao
 
+from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals
 from src.SingleReference.Periodic.pbc_rpa import make_auxcell, ri_rpa_ecorr_from_dfints
 from src.SingleReference.Periodic.pbc_rpa_damping import (nyquist_params,
                                                           make_coulG_damped,
@@ -317,6 +321,59 @@ def test_overtight_cavity_is_refused(cell, mf, coulG):
     assert ok
 
 
+def random_factors(mo_occ, seed, naux=60):
+    """PBCDFIntegrals with random L^{k1,k2} on a ring of k-points, k2 = k1 + q,
+    that obey L^{k2,k1}_{P,qp} = conj(L^{k1,k2}_{P,pq}) exactly."""
+    rng = np.random.default_rng(seed)
+    nk, nmo = mo_occ.shape
+    L = np.zeros((nk, nk, naux, nmo, nmo), dtype=complex)       # [q, k1]
+    for k1 in range(nk):
+        for k2 in range(k1, nk):
+            A = rng.normal(size=(naux, nmo, nmo)) + 1j * rng.normal(size=(naux, nmo, nmo))
+            if k1 == k2:
+                A = A + A.conj().transpose(0, 2, 1)
+            L[(k2 - k1) % nk, k1] = A
+            L[(k1 - k2) % nk, k2] = A.conj().transpose(0, 2, 1)
+    ring = (np.arange(nk)[:, None] + np.arange(nk)) % nk
+    energies = np.tile(np.arange(nmo, dtype=float), (nk, 1))
+    return PBCDFIntegrals(list(L), ring, energies, mo_occ, np.zeros((nk, 3)))
+
+
+def test_fractional_occupations_match_the_sum_over_all_levels():
+    # a metal's k-points: some levels partly filled, all full, an empty level
+    # below a partly filled one
+    mo_occ = np.array([[2.0, 1.6, 0.3, 0.0], [2.0, 2.0, 2.0, 2.0], [1.9, 0.0, 0.7, 0.0]])
+    bare, screened = random_factors(mo_occ, 1), random_factors(mo_occ, 2)
+    nk, nmo = mo_occ.shape
+    ref = np.zeros((nk, nmo, nmo), dtype=complex)
+    for k in range(nk):
+        for kp in range(nk):
+            for m in range(nmo):
+                for dfints, sign in ((screened, 1.0), (bare, -1.0)):
+                    pm = dfints.L[(kp - k) % nk][k][:, :, m]
+                    mq = dfints.L[(k - kp) % nk][kp][:, m, :]
+                    ref[k] += sign * 0.5 * (1.0 - mo_occ[kp, m]) / nk * (pm.T @ mq)
+    err = np.abs(solvent_cohsex_kpts(bare, screened) - ref).max() / np.abs(ref).max()
+    assert check(err < 1e-12, 'Sigma^solv == the sum over all levels, weight (1 - f)/2',
+                 f'{err:.1e}')
+
+
+def test_a_half_filled_level_contributes_nothing():
+    mo_occ = np.array([[2.0, 2.0, 0.0, 0.0], [2.0, 1.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]])
+    k_half, m_half = 1, 1
+    bare, screened = random_factors(mo_occ, 3), random_factors(mo_occ, 4)
+    sigma = solvent_cohsex_kpts(bare, screened)
+    for dfints in (bare, screened):                  # take the level out of every sum
+        for k in range(len(mo_occ)):
+            dfints.Lblock(k, k_half)[:, :, m_half] = 0.0
+            dfints.Lblock(k_half, k)[:, m_half, :] = 0.0
+    diff = np.abs(sigma - solvent_cohsex_kpts(bare, screened))
+    diff[k_half, m_half, :] = diff[k_half, :, m_half] = 0.0     # its own elements went too
+    err = diff.max() / np.abs(sigma).max()
+    assert check(err < 1e-12, 'a level with f = 1 contributes nothing to Sigma^solv',
+                 f'{err:.1e}')
+
+
 def _run(label, fn, *args):
     """Run one check, report, and KEEP GOING -- see the note in
     tests/test_pbc_occupations.py: which checks fail TOGETHER is the diagnosis,
@@ -344,6 +401,9 @@ if __name__ == '__main__':
                    test_vacuum_and_signs, cell_, mf_, coulG_)
     all_ok &= _run('7. over-tight cavity',
                    test_overtight_cavity_is_refused, cell_, mf_, coulG_)
+    all_ok &= _run('8. partly filled levels',
+                   test_fractional_occupations_match_the_sum_over_all_levels)
+    all_ok &= _run('8. a half-filled level', test_a_half_filled_level_contributes_nothing)
     all_ok &= _run('5. in-plane supercell folding', test_inplane_folding)
 
     print('\nALL PASSED' if all_ok else '\nFAILURES DETECTED')

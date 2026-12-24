@@ -20,6 +20,9 @@ WHAT EACH GATE IS FOR:
   so f_vo is not zero and its term is tested; without it the element is
   off by more than the tolerance by orders of magnitude).
 - the bare singles block <S|H|S'> equals the FCI elements.
+- every contraction is a chain of pairwise steps, also when the singles times
+  the occupied orbitals outnumber the virtual ones: a step over three arrays at
+  once costs orders of magnitude more on a real molecule.
 """
 import os
 import sys
@@ -32,6 +35,7 @@ from pyscf import fci, gto, scf
 from pyscf.fci import addons, direct_spin1
 from scipy.linalg import expm
 
+from src.fragments import tta_coupling as tta
 from src.fragments.localization import FragmentOrbitals
 from src.fragments.tta_coupling import local_factors, triplet_pair_elements
 
@@ -171,6 +175,44 @@ def test_the_triplets_must_sit_on_two_fragments(system):
     with pytest.raises(ValueError, match='different fragments'):
         triplet_pair_elements(mol, mf.get_hcore(), orb.c_occ, orb.c_vir, AUX,
                               ta, ta, singles)
+
+
+def test_every_contraction_is_pairwise(monkeypatch):
+    """No einsum contracts three arrays in one step, and the elements of many
+    singles are those of each pair of singles alone. Random integrals."""
+    rng = np.random.default_rng(2)
+    no, nv, k = 6, 5, 4
+    n = no + nv
+    b = rng.normal(size=(7, n, n))
+    b = b + b.transpose(0, 2, 1)
+    h = rng.normal(size=(n, n))
+    c = np.eye(n)
+    ta, tb = np.zeros((2, no, nv))
+    ta[:3, :2], tb[3:, 2:] = rng.normal(size=(3, 2)), rng.normal(size=(3, 3))
+    singles = rng.normal(size=(k, no, nv))
+    monkeypatch.setattr(tta, 'local_factors',
+                        lambda *args: iter([b[:4], b[4:]]))
+    einsum, joint = np.einsum, []
+
+    def recorded(subscripts, *arrays, optimize=False, **kw):
+        path = np.einsum_path(subscripts, *arrays, optimize=optimize)[0][1:]
+        if any(len(step) > 2 for step in path):
+            joint.append(subscripts)
+        return einsum(subscripts, *arrays, optimize=optimize, **kw)
+
+    def elements(x):
+        return triplet_pair_elements(None, h + h.T, c[:, :no], c[:, no:], AUX,
+                                     ta, tb, x)
+    with monkeypatch.context() as patch:
+        patch.setattr(np, 'einsum', recorded)
+        full = elements(singles)
+    assert joint == []
+    for m in range(k):
+        for q in range(m):
+            two = elements(singles[[m, q]])
+            sub = full['ss'][np.ix_([m, q], [m, q])]
+            assert np.abs(two['ss'] - sub).max() < 1e-11 * np.abs(sub).max()
+            assert np.abs(two['tt'] - full['tt'][[m, q]]).max() < 1e-11
 
 
 if __name__ == '__main__':

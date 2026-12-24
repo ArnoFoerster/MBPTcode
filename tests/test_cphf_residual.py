@@ -162,6 +162,37 @@ def test_a_block_solve_restarts_from_its_true_residual():
     assert res.max() < 2e-11
 
 
+def test_no_application_is_repeated(monkeypatch):
+    """The operator is not called on the zero vector the solve starts from,
+    nor again on the solution for its true residual; the answer is the one
+    with every call made, to the bit."""
+    rng = np.random.default_rng(7)
+    n = 60
+    a = rng.normal(size=(n, n))
+    d = 1.0 + 3.0 * rng.random(n)
+    a = np.diag(d) + 0.05 * (a + a.T)
+    rhs = rng.normal(size=n)
+
+    def solved():
+        seen = []
+
+        def apply(v):
+            seen.append(np.array(v))
+            return a @ v
+        return seen, cphf.solve_operator(apply, rhs, d, Numerics())
+
+    seen, (x, res, info) = solved()
+    assert info == 0 and res < 1e-10
+    assert all(v.any() for v in seen)
+    assert not any(np.array_equal(v, w) for v, w in zip(seen, seen[1:]))
+    monkeypatch.setattr(cphf, 'without_repeats', lambda apply: apply)
+    every, (x_every, res_every, _) = solved()
+    assert np.array_equal(x, x_every) and res == res_every
+    assert sum(not v.any() for v in every) >= 1
+    assert np.array_equal(every[-1], every[-2])
+    assert len(seen) == len(every) - 1 - sum(not v.any() for v in every)
+
+
 def test_an_unreachable_block_solve_is_flagged():
     d = np.array([1.0, 2.0])
     rhs = np.ones((3, 2))

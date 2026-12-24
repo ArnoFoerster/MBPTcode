@@ -71,8 +71,9 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     rebuilt its surface with at the same geometry; ground: E_0 under every
     state (`state_model.GROUND_STATES`), on a dRPA ground state 'rpa' also
     the reference's surface its first model's ground chain, moved to every
-    later geometry. transitions: {kind: a named-transition spec}
-    (`state_model.parse_transition`), the root of that kind chosen by its
+    later geometry. transitions: {kind: ((k, l, w), ...)}, a named transition
+    as `state_model.parse_transition` reads it from the command line and the
+    declaration holds it, the root of that kind chosen by its
     character at the first evaluation instead of by `roots`
     (`GWBSEState`'s transition)."""
     roots = dict({'singlet': 0, 'triplet': 0}, **(roots or {}))

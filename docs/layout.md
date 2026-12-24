@@ -176,7 +176,9 @@ src/SingleReference/
                                quasi-boson BSE; the upfolded BSE; BSE(2) and
                                its quasiparticle sequences
     Periodic/                  k-point RPA, BSE and GW (see
-                               methods/periodic.md)
+                               methods/periodic.md); pbc_bse_operator.py is
+                               the dense BSE at q = 0 that the fragment
+                               partition takes
     common/                    pieces several methods share: MP1 amplitudes,
                                ERI blocks, DF amplitudes
 src/EffectiveHamiltonian/
@@ -201,7 +203,9 @@ src/fragments/                 fragment-localized orbitals and the fragment
                                charge-transfer-mediated triplet-pair
                                coupling of triplet-triplet annihilation);
                                kpoint_localization.py splits the orbitals of a
-                               molecule on a surface at every k-point
+                               molecule on a surface at every k-point,
+                               kpoint_pairs.py makes its electron-hole pairs
+                               at q = 0 a real vector space
 src/gradients/                 the method-neutral core: surface.py (the
                                PotentialEnergySurface base class and the
                                ingredients a property may ask of a surface),

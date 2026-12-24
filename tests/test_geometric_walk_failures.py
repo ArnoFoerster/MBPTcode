@@ -32,8 +32,8 @@ from src.Base.step_failed import StepFailed
 from src.SingleReference.GW.qp_states import CurveCrossesGap
 from src.SingleReference.GW.real_screening import ResidueRefused
 import src.properties.optimize as optimize_module
-from src.properties.optimize import (ReferenceCrossed, optimize,
-                                     optimize_geometric)
+from src.properties.optimize import (ReferenceCrossed, RefreezeNotConverged,
+                                     optimize, optimize_geometric)
 
 geometric_optimize = pytest.importorskip('geometric.optimize')
 from geometric.errors import GeomOptNotConvergedError  # noqa: E402
@@ -217,15 +217,22 @@ class FailsOnceRebuilt(Harmonic):
     ArithmeticError('diverged')], ids=lambda e: type(e).__name__)
 def test_the_first_minimum_survives_a_rebuilt_surface_that_fails(
         monkeypatch, water, error):
+    """The walk on the rebuilt surface raises at its start, so the refreeze
+    loop is told of the error itself: a walk that ended there with a status
+    instead would be warned about as one that gave no evaluation."""
     stub(monkeypatch, ['converge', 'converge'])
-    with pytest.warns(RuntimeWarning):
+    with pytest.warns(RefreezeNotConverged,
+                      match='pass 1 of the refreeze loop raised'):
         mol_opt, info = optimize_geometric(
             FailsOnceRebuilt(water, error), water, refreeze=1, verbose=False)
     assert np.allclose(mol_opt.atom_coords(), water.atom_coords() + MOVE,
                        atol=1e-10)
     assert info['converged'] is True
     assert info['refreeze_failed']['pass'] == 1
-    assert type(error).__name__ in info['refreeze_failed']['reason']
+    assert info['refreeze_failed']['reason'] == (
+        f'{type(error).__name__}: {error}')
+    assert info['refreeze_info'] == {
+        'converged': False, 'status': f'{type(error).__name__}: {error}'}
     assert 'refreeze_not_converged' in [f['flag'] for f in info['walk_flags']]
 
 

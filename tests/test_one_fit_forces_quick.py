@@ -6,8 +6,10 @@ reports, serially on the replicated fit and on the row fit under ranks, and the
 ISDF-K mean-field force is the derivative of the ISDF-K SCF energy. Cheaper in
 three ways:
 
-  * formaldehyde/cc-pVDZ only (6 of 1444 pairs screened, so the screen is
-    still gated); ethylene, the SOP route's noisy case, stays nightly;
+  * formaldehyde/cc-pVDZ only, which keeps every pair at the default
+    tolerance; ethylene, whose screen drops pairs and which is the SOP
+    route's noisy case, stays with the long file, and so does the gate of the
+    screened estimator;
   * one difference along a seeded direction over every coordinate
     (tests/directional_difference.py) instead of three components, four
     energies instead of twelve;
@@ -30,7 +32,6 @@ from src.Base.factorization.distributed_df import distributed_mean_field
 from src.Base.factorization.distributed_isdf_jk import distributed_isdf_jk
 from src.Base.utils.parallel.mpi_grid import distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
-from src.gradients.isdf_derivatives import product_pairs
 from src.gradients.isdf_mean_field import isdf_mean_field_gradient
 from tests import directional_difference as dd
 from tests.test_one_fit_forces_follow_their_energy import (BAR, MF_COMPONENTS,
@@ -51,8 +52,6 @@ def test_the_chain_force_follows_its_energy_along_a_direction(route):
     with distributed(None):
         serial = ROUTES[route](mol)
         assert serial.chain.fit == 'replicated' and not serial.chain.sliced
-        screened = len(product_pairs(mol)[0]) - len(serial.chain.layout[0])
-        assert screened > 0, 'the screen drops no pair: no gate of the fit'
         force = serial.force()
         fd = dd.difference(serial.energy, mol, d, STEP)
     miss = dd.along(force, d) - fd

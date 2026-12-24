@@ -6,16 +6,15 @@ doubles at the reference geometry (CCSD space the leading va, triples space the 
 the displacement (mlcc3_gradient.carried_rotation: the reference's AO virtual vectors projected on each displaced
 geometry's virtual space, orthonormalized together, each group semicanonical). The differenced energies come from the
 PRODUCTION multilevel solvers (mlcc.multilevel.MLCC3, ground and root residual 1e-11) on the carried space; the
-analytic forces stand on the oracle. Molecules as tests/test_cc3_gradient.py: water 6-31G, one frozen core, CCSD
-4 occupied / 6 virtual, triples 4 / 4; formaldehyde twisted, cc-pVDZ, two frozen cores, CCSD 6 / 20, triples 6 / 13;
-correlation fit cc-pvdz-ri, JK fit cc-pvdz-jkfit. Checks:
+analytic forces stand on the oracle. Water as tests/test_cc3_gradient.py: 6-31G, one frozen core, CCSD 4 occupied /
+6 virtual, triples 4 / 4; correlation fit cc-pvdz-ri, JK fit cc-pvdz-jkfit. Checks:
 
   1. water: S0, S1 and T1 forces against five-point central differences of the energy (h = 1e-3 Bohr) on four
      coordinates, to 1e-8 Ha/Bohr;
   2. water limits: with empty spaces the force is the production CC2 force (gradients.cc2.cc2_gradient), the virtuals
      rotated at random, so the rotation back to the canonical orbitals is checked; with every orbital in both spaces
-     it is the CC3 force (gradients.cc3.cc3_gradient); S0 and T1, to 1e-10 Ha/Bohr;
-  3. formaldehyde (slow): S0, S1 and T1 forces against five-point differences on four coordinates, to 1e-8 Ha/Bohr.
+     it is the CC3 force (gradients.cc3.cc3_gradient); S0 and T1, to 1e-10 Ha/Bohr.
+The forces on formaldehyde: tests/test_cc3_forces_formaldehyde.py.
 
 Run: python -m pytest tests/test_mlcc3_gradient.py
 """
@@ -33,13 +32,11 @@ from src.gradients.cc3.cc3_gradient import CC3Reference, cc3_force
 from src.gradients.cc3.mlcc3_gradient import (MLCC3Reference, ao_virtuals, carried_rotation, cc2_natural_rotation,
                                               mlcc3_force)
 from tests.adc_common import AUX, NF, five_point
-from tests.test_cc3_gradient import (FD_STEP, FORCE_TOL, H2CO_COORDS, KINDS, NF_H2CO, NUMERICS, WATER_COORDS, h2co,
-                                     water)
+from tests.test_cc3_gradient import FD_STEP, FORCE_TOL, KINDS, NUMERICS, WATER_COORDS, water
 
 LIMIT_TOL = 1e-10
-# (CCSD (occupied, virtual), triples (occupied, virtual)) of each molecule
+# (CCSD (occupied, virtual), triples (occupied, virtual))
 WATER_SPACES = ((4, 6), (4, 4))
-H2CO_SPACES = ((6, 20), (6, 13))
 
 
 def reference(mol, mf, nf, spaces):
@@ -102,8 +99,3 @@ def test_water_limits_are_cc2_and_cc3(kind):
     g3, _ = cc3_force(mol, mf, NF, AUX, spin=kind, nstates=1, numerics=NUMERICS)
     print(f'  {kind or "S0"} full spaces - CC3: {np.abs(g - g3).max():.1e}')
     assert np.abs(g - g3).max() < LIMIT_TOL
-
-
-@pytest.mark.parametrize('kind', KINDS)
-def test_formaldehyde_forces_are_finite_differences(kind):
-    assert fd_gate(h2co, NF_H2CO, H2CO_SPACES, H2CO_COORDS, kind) < FORCE_TOL

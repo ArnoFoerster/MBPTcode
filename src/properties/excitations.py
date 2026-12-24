@@ -434,7 +434,7 @@ def relaxation_flags(stage, info):
     (`WalkNotRelaxed`): 'walk_not_converged' (the last walk's status), or
     'walk_budget_exhausted_descending' for a walk that reached its iteration
     cap still on its way down (`still_descending`), and
-    'refreeze_not_converged' (the drift, meV, or the pass that raised and
+    'refreeze_not_converged' (the drift, meV, or the pass that failed and
     why), 'refreeze_pass_failed' (a pass whose walk did not converge: the
     minimum of the pass before stands, and its walk's convergence is the one
     read; `optimize.refreeze_pass_failed`), and 'held_walk_left_group' (Bohr) for a walk held in a point group
@@ -443,10 +443,11 @@ def relaxation_flags(stage, info):
     carries on where the walk stopped (the policy: refuse inputs, warn
     numerics)."""
     name = stage.upper()
-    # a refreeze pass that raised or whose walk did not converge leaves the
-    # minimum of the pass before standing, with that walk's convergence in
-    # `info` itself (`refreeze_pass_failed`); its failed walk is not the
-    # walk whose geometry the record holds
+    # a refreeze pass that raised, gave no evaluation or whose walk did not
+    # converge leaves the minimum of the pass before standing, with that
+    # walk's convergence in `info` itself (`refreeze_pass_lost`,
+    # `refreeze_pass_failed`); its failed walk is not the walk whose geometry
+    # the record holds
     failed = info.get('refreeze_failed')
     last = info if failed is not None else (info.get('refreeze_info') or info)
     flags = {}
@@ -472,7 +473,7 @@ def relaxation_flags(stage, info):
         flags['refreeze_pass_failed'] = (f'pass {failed["pass"]}: '
                                          f'{failed["reason"]}')
     if info.get('refreeze') == 'not converged' and failed is not None:
-        flags['refreeze_not_converged'] = (f'pass {failed["pass"]} raised: '
+        flags['refreeze_not_converged'] = (f'pass {failed["pass"]} failed: '
                                            f'{failed["reason"]}')
         flag('refreeze_not_converged',
              f'{name}: pass {failed["pass"]} of the refreeze loop failed '

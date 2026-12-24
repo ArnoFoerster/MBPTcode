@@ -114,7 +114,11 @@ class _FollowsOrbital:
     geometry's Pipek-Mezey localized orbitals and followed through the
     cross-geometry overlap (`state_identity.track_orbital`). An index
     is the wrong label near a crossing: the canonical orbitals reorder and a
-    surface following the index steps onto the other state. Each followed
+    surface following the index steps onto the other state. A chain that
+    couples orbitals follows the level itself, by its overlap with the one
+    of the last accepted geometry (`ExcitedStateChain.level_carrier`), and
+    is asked for the declared orbital's slot; a fingerprint beside it would
+    follow the character twice. Each followed
     orbital is logged in `follow_log`, a match two candidates nearly tie for
     with its 'ambiguous' entry (`track_orbital(out=)`); the declaration stays
     the reference's.
@@ -123,13 +127,17 @@ class _FollowsOrbital:
     def offset_at(self, mol, mf):
         """The quasiparticle's orbital at (mol, mf), as an offset from the HOMO."""
         reference = self.nocc - 1 + self.state
-        if not self.track:
+        if not self.track or mol is self.mol0:
             return self.state
+        carried = self.excited.level_carrier(reference, mol, mf)
+        if carried is not None:
+            index, orbital, weight = carried
+            self.follow_log.append({'orbital': orbital, 'reference': reference,
+                                    'similarity': weight})
+            return index - (self.nocc - 1)
         if self._fingerprint is None:
             _, mf0 = self.mean_field()
             self._fingerprint = orbital_fingerprint(mf0, reference)
-        if mol is self.mol0:
-            return self.state
         # an ambiguous match is warned about by track_orbital and flagged in
         # the entry (the policy: refuse inputs, warn numerics)
         seen = {}

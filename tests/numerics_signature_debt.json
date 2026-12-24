@@ -618,7 +618,7 @@
  "src/Solvers/davidson.py::pick": [
   "nroots"
  ],
- "src/Solvers/qp_equation.py::_note_branch": [
+ "src/Solvers/qp_equation.py::note_branch": [
   "tol"
  ],
  "src/Solvers/qp_equation.py::_bracketed_newton": [

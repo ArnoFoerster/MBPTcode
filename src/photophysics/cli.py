@@ -476,6 +476,16 @@ def add_numerics(ap):
                      metavar='HA',
                      help='the broadening of those elements; omitted is '
                           'QP_OFFDIAGONAL_ETA (0.1 eV)')
+    num.add_argument('--qp-continued-points', type=int, default=None,
+                     metavar='N',
+                     help='the scheme A_sw, the diagonal one '
+                          '(--no-qp-hamiltonian) or the off-diagonal window '
+                          '(--qp-offdiagonal), with its self-energy '
+                          'continued from N points of the imaginary axis in '
+                          'place of the pole model. A root of '
+                          'pole strength up to 2 is accepted, each above 1 '
+                          'flagged z_outside. In a solvent the window is '
+                          'refused, the other two run')
     num.add_argument('--outside-scissor', default=TADF_OUTSIDE_SCISSOR)
     num.add_argument('--qp-curve-core', type=curve_core_arg, default=None,
                      metavar='HA',
@@ -703,7 +713,9 @@ def production_numerics(args):
             'offdiagonal': args.qp_offdiagonal,
             **qp_scheme_of(args),
             **({} if args.qp_offdiagonal_eta is None
-               else {'offdiagonal_eta': args.qp_offdiagonal_eta})},
+               else {'offdiagonal_eta': args.qp_offdiagonal_eta}),
+            **({} if getattr(args, 'qp_continued_points', None) is None
+               else {'continued_points': args.qp_continued_points})},
         bse=bse, **loop)
     return numerics.solved_for_the_loop('bse') if loop else numerics
 

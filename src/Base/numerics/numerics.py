@@ -490,6 +490,13 @@ def qp_scheme_name(qp):
     if qp.places_offdiagonal and qp.offdiagonal_at == QP_MODE_A_RESUMED:
         return qp_scheme_name(replace(qp, offdiagonal_at=QP_OFFDIAGONAL_AT)) + \
             ', off-diagonal elements at the roots (mode A, resumed from its record)'
+    if qp.continued_points is not None:
+        return (('D (diagonal)' if not qp.hamiltonian else
+                 'A_sw' if qp.offdiagonal is None else
+                 f'the off-diagonal window of {qp.offdiagonal:g} Ha (of every '
+                 f'orbital where the set is every orbital)')
+                + f' on the self-energy continued from '
+                  f'{qp.continued_points} points')
     if qp.offdiagonal is not None:
         return (f'the off-diagonal window of {qp.offdiagonal:g} Ha'
                 + (' with the groups' if qp.hamiltonian else ''))
@@ -499,6 +506,21 @@ def qp_scheme_name(qp):
     if qp.hamiltonian:
         return 'A (the groups, no switched pairs)'
     return 'D (diagonal)'
+
+
+def solvated_window_refusal(qp):
+    """Why the scheme of a `QPNumerics` does not run in a continuum that
+    dresses the interaction, or None: the off-diagonal window on the
+    continued self-energy, for the chain, the window and a run's
+    declaration."""
+    if qp.continued_points is None or qp.offdiagonal is None:
+        return None
+    return ('qp continued_points with the off-diagonal window '
+            "(qp.offdiagonal) in a continuum: the reaction field's part of "
+            "the window's elements is not built on the continued self-energy. "
+            'Take the switched pairs (qp.switch, the default A_sw), the '
+            'diagonal scheme (qp.hamiltonian False), the pole model '
+            '(continued_points None) or the gas phase')
 
 
 #: QPNumerics.curve_core omitted: decided from outside_scissor at construction
@@ -614,6 +636,14 @@ class QPNumerics:
         the log-spaced start poles instead, warned about and flagged
         'sop_qp_root_refit'.
 
+    continued_points: another numerical route to the pole model's schemes,
+        energy and force: the same scheme on the self-energy continued from this many points of the
+        imaginary axis (`gwbse/qp_continued`); None, the pole model. A root
+        is accepted with a pole strength up to `CONTINUED_Z_MAX` = 2, since
+        the weights of a continuation are not all positive; each above 1 is
+        flagged 'z_outside'. In a continuum the switched pairs and the
+        diagonal scheme run; the off-diagonal window (offdiagonal) is refused.
+
     The quasiparticle problem of `calc_qp_energy` on a window, on every route
     (both 'none' is the route's own diagonal equation):
     f_ov: 'none' (the route's own orbitals and energies, Sigma_x - v_xc
@@ -649,6 +679,7 @@ class QPNumerics:
     n_poles: int = SOP_N_POLES
     sop_stride: Optional[int] = None
     sop_refit_z_min: float = SOP_QP_REFIT_Z_MIN
+    continued_points: Optional[int] = None
     f_ov: str = 'none'
     static_update: str = 'none'
     matrix_levels: int = FOV_WINDOW_LEVELS
@@ -755,6 +786,23 @@ class QPNumerics:
                                  f'below zero, or None; got '
                                  f'{self.curve_core!r}')
             object.__setattr__(self, 'curve_core', float(self.curve_core))
+        if self.continued_points is not None:
+            if (self.residue_route != 'sop'
+                    or self.hamiltonian != ((self.switch is None)
+                                            != (self.offdiagonal is None))
+                    or (self.switch is not None
+                        and self.offdiagonal is not None)
+                    or self.offdiagonal_at != QP_OFFDIAGONAL_AT):
+                raise ValueError('qp continued_points replaces the pole model '
+                                 'of the scheme A_sw, of the diagonal scheme '
+                                 'or of the off-diagonal window under the '
+                                 'quasiparticle Hamiltonian, and of no '
+                                 'other')
+            if not int(self.continued_points) > 1:
+                raise ValueError('qp continued_points is a number of points '
+                                 'above one')
+            object.__setattr__(self, 'continued_points',
+                               int(self.continued_points))
         if not float(self.offdiagonal_eta) > 0.0:
             raise ValueError(f'qp offdiagonal_eta is a broadening (Ha) above '
                              f'zero; got {self.offdiagonal_eta!r}')

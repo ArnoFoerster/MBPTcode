@@ -364,6 +364,8 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
       2. `solver` is checked (mode='casida': the dense-pair memory rule; any
          other mode: 'auto' only), and a non-default `eta` is refused on the
          imaginary-axis modes, which broaden nothing.
+         `numerics.qp.continued_points`, a setting of the GW-BSE surfaces,
+         is refused on every mode.
       3. `numerics.qp.f_ov` or `numerics.qp.static_update` set enters the
          window problem (`GW.fov_mode`): the Dyson equation of F[D] +
          Sigma_c(w) on a window of levels, on the route's own or the
@@ -570,6 +572,13 @@ def calc_qp_energy(mf, selfenergy='GW', polarizability='RPA', df=True,
             f"one at eta={DEFAULT_BROADENING_ETA!r} under another name. "
             f"mode='casida' is the only route eta acts on.")
     numerics = route_kwargs.get('numerics')
+    if numerics is not None and numerics.qp.continued_points is not None:
+        raise ValueError(
+            'calc_qp_energy does not read numerics.qp continued_points, which '
+            'names the self-energy of the GW-BSE surfaces '
+            '(potential_energy_surface). Leave it None here; the Pade '
+            "continuation of this function is continuation='pade' on "
+            "mode='space-time' or 'imagfrequency'.")
     if subspace:
         return _qp_energy_space_time_subspace(
             mf, mol, selfenergy, polarizability, df, state, tda, dm_correction,

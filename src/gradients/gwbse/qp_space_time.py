@@ -153,7 +153,7 @@ def frozen_start(w0, p, eps, nocc):
     return qp_start(eps, p, nocc) if root is None else root
 
 
-def rescans_beside(z0, p):
+def rescans_beside(z0, p, z_max=1.0):
     """Whether a followed root of p below QP_WINDOW_Z_MIN has its window
     rescanned for the largest weight beside it (the branch warning, and the
     quasiparticle kept where the followed root has lost it to that root,
@@ -164,7 +164,7 @@ def rescans_beside(z0, p):
     every geometry, and the rescan of its whole window was most of the cost of
     a displaced contour-deformation solve."""
     z = z0.get(int(p)) if isinstance(z0, Mapping) else None
-    return z is None or quasiparticle_weight(z)
+    return z is None or quasiparticle_weight(z, z_max=z_max)
 
 
 def followed_branch(follow, w0, p):
@@ -1704,7 +1704,7 @@ class QPSetPass:
             # `follow`: a displaced geometry follows each root's branch
             # (`followed_branch`). 'branches': per followed orbital, whether
             # its branch continued and the largest weight here
-            # (`Solvers.qp_equation._note_branch`).
+            # (`Solvers.qp_equation.note_branch`).
             route_out['weights'] = self.weights_of
             route_out['roots'] = roots
             route_out['labels'] = self.labels

@@ -35,6 +35,7 @@ from src.Base.step_failed import StepFailed
 from src.SingleReference.GW.qp_states import CurveCrossesGap
 from src.SingleReference.GW.real_screening import ResidueRefused
 from src.photophysics import stages
+from src.photophysics.records import walk_fields
 from src.properties.excitations import WalkNotRelaxed, relaxation_flags
 from src.properties.optimize import HAVE_GEOMETRIC, RefreezeNotConverged, relax
 
@@ -129,19 +130,22 @@ def test_a_rebuild_that_raises_keeps_the_first_minimum(engine, breaks, n2):
     assert info['refreeze_converged'] is False
     assert info['refreeze_failed'] == {
         'pass': 1, 'reason': f'{breaks.__name__}: {MESSAGE}'}
+    assert info['refreeze_info'] == {
+        'converged': False, 'status': f'{breaks.__name__}: {MESSAGE}'}
     assert info['refreeze_drift'] is None
     assert [f['flag'] for f in info['walk_flags']] == ['refreeze_not_converged']
     with pytest.warns(WalkNotRelaxed, match='pass 1 of the refreeze loop'):
         flags = relaxation_flags('t1', info)
     assert flags == {'refreeze_not_converged':
-                     f'pass 1 raised: {breaks.__name__}: {MESSAGE}'}
+                     f'pass 1 failed: {breaks.__name__}: {MESSAGE}'}
 
 
 @ENGINES
 def test_a_later_pass_that_raises_keeps_the_minimum_before(engine, n2,
                                                            monkeypatch):
     """The second pass's rebuild raises: the first pass's minimum and drift
-    stand, the record says pass 2."""
+    stand, the record says pass 2, and its last walk is the pass that failed,
+    not the converged walk of pass 1."""
     monkeypatch.setattr('src.properties.optimize.REFREEZE_TOL_MEV', 0.1)
     with pytest.warns(RefreezeNotConverged, match='minimum of pass 1 is kept'):
         mol, info = _relax(engine, HarmonicBond(n2, breaks=LostRoot,
@@ -150,6 +154,10 @@ def test_a_later_pass_that_raises_keeps_the_minimum_before(engine, n2,
     assert info['refreeze_failed']['pass'] == 2
     assert [p['pass'] for p in info['refreeze_passes']] == [1]
     assert info['refreeze_drift_meV'] == info['refreeze_passes'][0]['drift_meV']
+    assert info['converged'] is True
+    last = walk_fields(info)['last_walk']
+    assert last['converged'] is False
+    assert last['status'] == f'LostRoot: {MESSAGE}'
 
 
 def test_an_error_that_is_no_numerical_failure_leaves_the_walk(n2):

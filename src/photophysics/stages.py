@@ -270,7 +270,7 @@ from src.Base.numerics.numerics import SolventNumerics
 from src.environments.environment import equilibrium_environment
 from src.Base.geometry.geometry import elements_of, molecule_at
 from src.Base.orbital_spaces import occupied_count
-from src.Base.pyscf.scf_convergence import (WarmStart, restore_warm_start,
+from src.Base.pyscf.scf_convergence import (WarmStart, kept_in, restore_warm_start,
                                             warm_start_record)
 from src.Base.factorization.separable_ri import (frame_turning_record, resolve_isdf_grid,
                                                  shell_tuple)
@@ -294,15 +294,15 @@ from src.photophysics.recipes import resolved_declaration
 from src.photophysics.minimum import (GW_BSE, R0_SOC_WITHHELD, GroundModes,
                                       from_gw_bse_record, withheld_at_r0)
 from src.Base.utils.timing import CLOCKED_STAGES, announce_stages
-from src.photophysics.records import (StageRefused, following, label, log, stamped,
-                                      refreeze_summary, walk_fields)
+from src.photophysics.records import (StageRefused, following, key_of, label, log,
+                                      refreeze_summary, stamped, walk_fields)
 from src.photophysics.walks import (checked_minimum, read_restart,
                                     restart_from, restart_provenance,
                                     trajectory_entry, walk_progress)
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.gradients.rpa.factor_chain import PivotsShort
-from src.properties.characters import spectrum_symmetry
+from src.properties.characters import leading_pairs, spectrum_symmetry
 from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import (WalkNotRelaxed, grid_record,
                                         relaxation_fields, relaxation_flags,
@@ -582,14 +582,39 @@ class Run:
         self.partition = None
         self.first = {}      # {stage: (manifold, evaluation[, mol])}
         self.mol0 = None
-        self.s_key = ('singlet', d.singlet - 1)
+        # the root a named singlet transition picked (`s_key`)
+        self._picked = None
         self.t_key = ('triplet', d.triplet - 1)
         self.states = (tuple(('singlet', i) for i in range(d.n_states))
                        + tuple(('triplet', j) for j in range(d.n_states)))
-        self.couplings = (following(*self.s_key), following(*self.t_key))
         #: The spins every evaluation must solve (`walked_spins`, set by
         #: `run_tadf` from its stages); None: every spin.
         self.required_spins = None
+
+    @property
+    def s_key(self):
+        """The (spin, root) key of the run's singlet: the declared index, or,
+        for a singlet named by its transition, the root the vertical's loops
+        picked in S0's charges (`picked_singlet`), read back from the vert
+        record by a relaunch; the declared index before the vertical."""
+        named = self.declaration.singlet_transition is not None
+        if named and self._picked is None and self.store.has('vert'):
+            self._picked, = (key_of(name)[1] for name in
+                             self.read('vert')['absorption_eV']
+                             if key_of(name)[0] == 'singlet')
+        return ('singlet', self.declaration.singlet - 1
+                if self._picked is None else self._picked)
+
+    def picked_singlet(self, root):
+        """Take the zero-based `root` a named transition picked as the run's
+        singlet: every later stage, label and property is that root's."""
+        self._picked = int(root)
+
+    @property
+    def couplings(self):
+        """The derivative couplings of the rates: each followed state with
+        the root above it."""
+        return following(*self.s_key), following(*self.t_key)
 
     # ---------------------------------------------------- span and stamps
     @functools.cached_property
@@ -2023,6 +2048,7 @@ def vertical(run, walks_next=False):
                                else run.partition.as_record()),
               'factor_layout': chain.factor_layout(man),
               'root_symmetry': spectrum_symmetry(ev),
+              'root_pairs': leading_pairs(ev),
               'method': GW_BSE, 'kernel': d.kernel, 'solvation': d.solvation}
     run.write('vert', record)
     report_properties('vert (R0)', props)
@@ -2061,6 +2087,18 @@ def scheme_b_vertical(run):
         make_field, make_state, 'triplet', run.mol0, loop_kw,
         starts={'partner': r['singlet']['loops']['eq_state'].q},
         checkpoint_of=kept)
+    if getattr(d, 'singlet_transition', None) is not None:
+        # picked at the loops' first evaluation, which stands in S0's
+        # equilibrium charges as the properties below do
+        picked = [m.picked for m in (r['singlet']['models']['eq_state'],
+                                     r['singlet']['models']['neq_state'])
+                  if m.picked is not None]
+        if not picked:
+            raise StageRefused('no loop of the vertical evaluated the singlet '
+                               'its transition names: it has no root')
+        run.picked_singlet(picked[0])
+    # the picked root and the one above it are reported wherever they lie
+    n_states = max(d.n_states, run.s_key[1] + 2)
 
     # R0's own derivatives, which no rate reads, only where declared
     at_r0 = d.policies.properties == 'all' and d.policies.vert_derivatives
@@ -2093,7 +2131,7 @@ def scheme_b_vertical(run):
         refreezes[label(run.s_key)]['props'] = [props_event]
     e0 = r['singlet']['G']['eq_ground']
     props = None if ev is None else free_energies(
-        geometry_properties(ev, run.s_key, run.t_key, d.n_states,
+        geometry_properties(ev, run.s_key, run.t_key, n_states,
                             derivatives=at_r0, spin_orbit=at_r0,
                             numerics=d.numerics),
         {label(run.s_key): e0 + r['singlet']['absorption'],
@@ -3160,7 +3198,8 @@ def flag_scfs(run, name, stage):
     (`Base.progress`), whoever drives the stages."""
     since = len(run.histories)
     raised = []
-    with collecting(raised), progress.reporting(progress_sink()), \
+    with collecting(raised), kept_in(run.histories), \
+            progress.reporting(progress_sink()), \
             progress.where(name, key='stage'):
         record = stage(run)
     short = run.unconverged_scfs(since)

@@ -20,10 +20,9 @@ denominators (diag, or `precond` where given), to an absolute residual of
 iterations. Under ranks it is root-driven (`krylov.lgmres_root_driven`):
 rank 0 iterates, every rank applies the operator with it (a collective
 coupling stays one) and ends on rank 0's x. A solve whose true residual is
-already below the acceptance bar ends at the first outer cycle that lowers
-it by less than ORBITAL_MULTIPLIER_STALL_RATIO: there the operator's
-round-off floor lies above `multiplier_tol`, and lgmres would restart on it
-to its ceiling.
+already below the acceptance bar ends at the first outer cycle that shows
+the operator's round-off floor above `multiplier_tol`, on which lgmres would
+restart to its ceiling (`krylov.Stall`).
 
 The true residual |rhs - A x| is recomputed from the solution, since lgmres
 reports success on stagnation too, and checked against
@@ -49,18 +48,38 @@ import numpy as np
 from pyscf import lib, scf
 
 from src.Base.numerics.constants import (BLOCK_SOLVE_DEPENDENCE_TOL,
+                                         ORBITAL_MULTIPLIER_FLOOR_SHARE,
                                          ORBITAL_MULTIPLIER_STALL_RATIO,
                                          SCF_KERNEL_AUX_BLOCK,
                                          SCF_KERNEL_DEVICE_GB)
 from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.device import device_of
 from src.Base.numerical_flags import flag
-from src.Base.utils.linear_algebra.krylov import lgmres_root_driven
+from src.Base.utils.linear_algebra.krylov import (Stall,
+                                                  lgmres_root_driven)
 from src.Base.utils.parallel.mpi_grid import lockstep, ordered_sum
 
 class CphfNotConverged(RuntimeWarning):
     """An orbital-response solve that ended above its true-residual tolerance
     (its last iterate returned)."""
+
+
+def without_repeats(apply):
+    """The linear `apply` on flat vectors, not called where its answer is
+    known: a zero vector, which lgmres starts from, and the vector of the
+    call before, since it ends on the residual of its solution, which is
+    formed here again. The answers are `apply`'s to the bit. Under ranks every
+    rank holds the same vectors, so all of them skip the same calls."""
+    last = []
+
+    def applied(v):
+        v = np.array(v, dtype=float)
+        if not v.any():
+            return np.zeros_like(v)
+        if not (last and np.array_equal(v, last[0])):
+            last[:] = v, np.array(apply(v), dtype=float)
+        return last[1].copy()
+    return applied
 
 
 def solve_operator(apply, rhs, denominators, numerics, flags=None):
@@ -71,11 +90,13 @@ def solve_operator(apply, rhs, denominators, numerics, flags=None):
     s = required_numerics(numerics, 'cphf.solve_operator').scf
     m = np.asarray(denominators, float)
     scale = max(1.0, np.linalg.norm(rhs))
+    apply = without_repeats(apply)
     x, info = lgmres_root_driven(
         apply, rhs, lambda v: v / m, atol=s.multiplier_tol * scale,
         maxiter=s.multiplier_max_iter,
-        stall=(s.multiplier_residual_tol * scale,
-               ORBITAL_MULTIPLIER_STALL_RATIO))
+        stall=Stall(s.multiplier_residual_tol * scale,
+                    ORBITAL_MULTIPLIER_STALL_RATIO,
+                    ORBITAL_MULTIPLIER_FLOOR_SHARE, denominators=m))
     res = lockstep(np.linalg.norm(apply(x) - rhs))
     if info != 0 or res > s.multiplier_residual_tol * scale:
         not_converged(f'orbital-response solve not converged: info={info}, '
@@ -109,11 +130,12 @@ def solve_many(coupling, diag, rhs, numerics, flags=None):
     response build is shared by the whole batch. Each step adds the
     preconditioned residuals of the open right-hand sides to the space and
     minimizes every residual over all of it (block GCR), so a direction is
-    also solved by its neighbours' vectors. The tolerances, the stall rule
-    and the failure policy are `solve_operator`'s, each right-hand side
-    against its own max(1, |rhs_j|), on true residuals recomputed from x. A
-    recomputed residual has a part inside the space again, which no new
-    direction removes: it is minimized over the whole space first."""
+    also solved by its neighbours' vectors. The tolerances and the failure
+    policy are `solve_operator`'s, each right-hand side against its own
+    max(1, |rhs_j|), on true residuals recomputed from x. It stops on the
+    round-off floor by ORBITAL_MULTIPLIER_STALL_RATIO alone. A recomputed
+    residual has a part inside the space again, which no new direction
+    removes: it is minimized over the whole space first."""
     s = required_numerics(numerics, 'cphf.solve_many').scf
     rhs = np.asarray(rhs, float)
     shape, k = rhs.shape, len(rhs)

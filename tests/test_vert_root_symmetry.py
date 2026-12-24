@@ -21,7 +21,8 @@ root's label, from the run's own mean field, which is built without symmetry:
     symmetric SCF; a geometry without symmetry (twisted formaldehyde)
     gets None;
   * the vert stage of the gas-phase formaldehyde run records C2v labels for
-    both spins, n -> pi* (A2) the lowest singlet and triplet, every one pure.
+    both spins, n -> pi* (A2) the lowest singlet and triplet, every one pure,
+    and each root's leading orbital pair ('root_pairs').
 
 Run: python -m pytest -q tests/test_vert_root_symmetry.py
 """
@@ -219,13 +220,17 @@ def test_nearly_linear_geometry_has_no_labels():
 
 def test_the_vert_record_labels_both_spins(tmp_path):
     run = run_at_r0(tmp_path, declaration('--properties', 'energies'))
-    rec = stages.vertical(run)['root_symmetry']
+    vert = stages.vertical(run)
+    rec, pairs = vert['root_symmetry'], vert['root_pairs']
     assert rec['group'] == 'C2v' and rec['orbital_purity'] > PURITY_FLOOR
     for spin in ('singlet', 'triplet'):
         roots = rec[spin]
         assert roots and all(r['purity'] > PURITY_FLOOR for r in roots)
         assert [r['omega'] for r in roots] == sorted(r['omega'] for r in roots)
         assert roots[0]['irrep'] == 'A2'
+        # and names each root's leading orbital pair: n -> pi*, HOMO -> LUMO
+        assert [p['omega'] for p in pairs[spin]] == [r['omega'] for r in roots]
+        assert (pairs[spin][0]['occ'], pairs[spin][0]['virt']) == (7, 8)
 
 
 if __name__ == '__main__':

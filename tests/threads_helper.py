@@ -1,6 +1,7 @@
 """One pyscf OpenMP thread for a test, so its K partials add in one order;
 one BLAS thread for a block of it."""
 import contextlib
+import functools
 import warnings
 
 import pyscf.lib
@@ -19,6 +20,26 @@ def pyscf_one_thread():
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         pyscf.lib.num_threads(threads)
+
+
+def one_thread_a_rank(fn):
+    """`fn` with pyscf's OpenMP on one thread in the thread that calls it. A
+    thread has its own OpenMP setting, so `pyscf_one_thread`, which sets the
+    main thread's, does not reach the simulated ranks: hand `run_simulated`
+    this instead, and every rank's mean field repeats its bits."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            threads = pyscf.lib.num_threads()
+            pyscf.lib.num_threads(1)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                pyscf.lib.num_threads(threads)
+    return run
 
 
 def one_blas_thread(on=True):

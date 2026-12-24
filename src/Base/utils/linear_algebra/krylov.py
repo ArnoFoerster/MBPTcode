@@ -14,14 +14,27 @@ coupled-cluster solvers, with its Krylov vectors in host or file-mapped
 rows, is `Solvers.gmres`.
 
 An operator whose round-off floor lies above the requested tolerance stalls
-lgmres there: each outer cycle restarts on a residual it cannot lower, and
-the solve runs to its iteration ceiling. `lgmres_root_driven(stall=)` stops
+lgmres there: the outer cycles restart on a residual that is mostly the
+operator's round-off, and the solve can run to its iteration ceiling. `lgmres_root_driven(stall=)` stops
 such a solve once its true residual is below a bar the caller accepts and an
-outer cycle no longer lowers it by the given ratio. The true residual is the
-one lgmres itself forms at the start of every outer cycle, so the check costs
-no operator application and leaves every iterate, and a solve that reaches
-its tolerance, unchanged to the bit.
+outer cycle ends with either sign of the floor (`Stall`):
+  * the residual is, by a given share, the difference between the operator on
+    the cycle's step and the same product combined from the Krylov vectors
+    (`floor_share`): the residual is mostly the operator's error on the
+    vectors of this cycle. The next cycle could still end lower, by chance of
+    the round-off or where the error does not grow with the vector (an
+    absolute screening threshold). The solve gives that up, on a residual of
+    at most `ratio` times the bar: above that this sign does not count. The
+    norm is the residual's own: in the preconditioned one, the error on a
+    single small denominator hides residuals that still fall;
+  * the cycle lowered the residual by less than a given ratio.
+The true residual is the one lgmres itself forms at the start of every outer
+cycle, and the combined product the one it keeps for its next cycle, so the
+check costs no operator application and leaves every iterate unchanged to the
+bit.
 """
+from typing import NamedTuple
+
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, lgmres
 
@@ -34,9 +47,7 @@ def lgmres_root_driven(matvec, rhs, precond, atol, maxiter, comm=None,
     """(x, info) of scipy's lgmres on matvec x = rhs, preconditioned by
     `precond`, with `rtol=0` and `atol`; rank 0's on every rank.
 
-    stall: None, or (bar, ratio): the solve also ends, with info 0, at the
-    first outer cycle whose true residual is above `atol`, at most `bar` and
-    above `ratio` times the previous cycle's (module docstring).
+    stall: None, or the `Stall` by which the solve also ends, with info 0.
 
     Serially, and on a world of one, this is scipy's call. What rank 0
     raises is raised on every rank, with rank 0's reason attached.
@@ -68,25 +79,67 @@ def lgmres_root_driven(matvec, rhs, precond, atol, maxiter, comm=None,
     return x, int(info)
 
 
+#: |difference| of two unit vectors taken for the same step: x_after - x_before
+#: carries the round-off of x, which a small late step feels most
+STEP_MATCH = 1e-3
+
+
+class Stall(NamedTuple):
+    """The solve ends at the first outer cycle whose true residual is above its
+    tolerance, at most `bar`, and either above `ratio` times the previous
+    cycle's or, where it is at most `ratio` times `bar`, made up to at least
+    `share` of the operator's departure from the Krylov vectors
+    (`floor_share`; module docstring).
+
+    denominators: what the preconditioner divides by; None leaves the test on
+    the departure out."""
+    bar: float
+    ratio: float
+    share: float = np.inf
+    denominators: np.ndarray = None
+
+
 class _Stalled(Exception):
-    """An outer cycle that no longer lowers the residual, with its iterate."""
+    """An outer cycle that ends on the operator's floor, with its iterate."""
 
     def __init__(self, x):
         super().__init__('stalled')
         self.x = x
 
 
+def floor_share(steps, dx, adx, residual, denominators):
+    """|A dx - |dx| m w| / |residual|: how much of the residual is the departure
+    of the operator from the Krylov vectors on the last cycle's step dx, w
+    their combination for the preconditioned operator on dx / |dx| and m the
+    denominators, which take it back to the residual's own norm.
+
+    steps: scipy's `outer_v`, whose last entry is (dx / |dx|, w). What scipy
+    keeps there is its own affair: 0.0, no departure seen, where the entry is
+    missing, has another form or does not belong to dx."""
+    size = np.linalg.norm(dx)
+    try:
+        unit, product = (np.asarray(v, float).ravel() for v in steps[-1])
+    except (IndexError, TypeError, ValueError):
+        return 0.0
+    if (not size or unit.shape != dx.shape or product.shape != dx.shape
+            or np.linalg.norm(unit - dx / size) > STEP_MATCH):
+        return 0.0
+    departure = adx - size * np.ravel(denominators) * product
+    return float(np.linalg.norm(departure) / np.linalg.norm(residual))
+
+
 def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall):
     """scipy's lgmres with `rtol=0`, ended early by `stall` (module
     docstring): lgmres forms the true residual from matvec(x) just before it
     calls back with x, so the callback reads that residual off the last
-    application instead of applying the operator again."""
+    application instead of applying the operator again; the last entry of
+    `outer_v` is the cycle's step dx and the preconditioned A dx combined from
+    the Krylov vectors, both over |dx|."""
     n = int(np.size(rhs))
     if stall is None:
         return lgmres(LinearOperator((n, n), matvec=matvec), rhs,
                       M=precond_op, rtol=0.0, atol=atol, maxiter=maxiter)
-    bar, ratio = stall
-    last, previous = [None, None], [None]
+    last, previous, steps = [None, None], [None], []
 
     def recorded(v):
         out = matvec(v)
@@ -97,16 +150,23 @@ def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall):
         xk = np.ravel(xk)
         if last[0] is None or not np.array_equal(last[0], xk):
             return
-        r = float(np.linalg.norm(np.ravel(last[1]) - rhs))
-        if (atol < r <= bar and previous[0] is not None
-                and r > ratio * previous[0]):
-            raise _Stalled(np.array(xk, dtype=float))
-        previous[0] = r
+        ax = np.array(last[1], dtype=float).ravel()
+        r = float(np.linalg.norm(ax - rhs))
+        if atol < r <= stall.bar and previous[0] is not None:
+            r_before, x_before, ax_before = previous[0]
+            if r > stall.ratio * r_before or (
+                    r <= stall.ratio * stall.bar
+                    and stall.denominators is not None
+                    and floor_share(steps, last[0] - x_before, ax - ax_before,
+                                    ax - rhs, stall.denominators)
+                    >= stall.share):
+                raise _Stalled(last[0].copy())
+        previous[0] = r, last[0], ax
 
     try:
         return lgmres(LinearOperator((n, n), matvec=recorded), rhs,
                       M=precond_op, rtol=0.0, atol=atol, maxiter=maxiter,
-                      callback=check)
+                      callback=check, outer_v=steps)
     except _Stalled as stop:
         return stop.x, 0
 

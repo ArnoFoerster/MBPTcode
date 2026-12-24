@@ -312,7 +312,8 @@ def old_identity(numerics):
     for name in ('test_set', 'pivot_points', 'pivot_points_per_atom'):  # at their default
         values['scf'].pop(name)
     for name in ('offdiagonal', 'offdiagonal_eta', 'switch', 'beyond_reach',
-                 'curve_core', 'sop_refit_z_min', 'f_ov', 'static_update',
+                 'curve_core', 'sop_refit_z_min', 'continued_points',
+                 'f_ov', 'static_update',
                  'matrix_levels', 'matrix_valence', 'offdiagonal_at',
                  'ks_block'):
         values['qp'].pop(name)                     # left out at their default

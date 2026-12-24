@@ -54,13 +54,11 @@ from src.Base.numerics.constants import (QP_INVERSE_Z_BELOW_ONE_TOL,
 from src.Base.utils.grids.grids import minimax_time_grid
 from src.Base.utils.grids.time_frequency import (COSINE_WT,
                                                  minimax_transform_weights)
-from src.Base.utils.parallel.mpi_grid import current_comm, partition
-from src.SingleReference.GW.imaginary_time import (screened_interaction_rows,
-                                                   self_energy_at_zero)
+from src.Base.utils.parallel.mpi_grid import current_comm
+from src.SingleReference.GW.imaginary_time import self_energy_at_zero
 from src.SingleReference.GW.space_time import space_time_grids
-from src.SingleReference.LinearResponse.space_time import (dyson_screening,
-                                                           layout_tile_gb)
-from src.gradients.gwbse.qp_factors import SeparableFactors, qp_factors
+from src.gradients.gwbse.qp_factors import (axis_screening, qp_factors,
+                                            read_on_tiles, self_energy_adjoint)
 from src.gradients.gwbse.qp_ks_block import sqrt_and_kernel, sqrt_backward
 from src.gradients.gwbse.qp_set import QPHamiltonian
 from src.gradients.gwbse.qp_window import mid_gap, mid_gap_weights
@@ -139,14 +137,19 @@ class ZeroFrequencyHamiltonian(QPHamiltonian):
         weight of `orb`. The order of the diagonal elements does not name it
         here, since every pair is coupled and the eigenvalues of two irreps
         can stand in the other order than their diagonal elements."""
-        side = (np.arange(len(self.h)) < nocc) == (orb < nocc)
-        members = np.flatnonzero(side)
-        w, u = np.linalg.eigh(np.diag(np.asarray(eps_qp, float)[members])
-                              + self.h[np.ix_(members, members)])
+        ((members, w, u),) = self.level_blocks(orb, eps_qp, nocc)
         k = int(np.searchsorted(members, orb))
         root = int(np.argmax(u[k] ** 2))
         v = u[:, root]
         return members, float(w[root]), -v if v[k] < 0.0 else v
+
+    def level_blocks(self, orb, eps_qp, nocc):
+        """The whole side of `orb` as one block."""
+        side = (np.arange(len(self.h)) < nocc) == (orb < nocc)
+        members = np.flatnonzero(side)
+        return [(members, *np.linalg.eigh(
+            np.diag(np.asarray(eps_qp, float)[members])
+            + self.h[np.ix_(members, members)]))]
 
 
 @dataclass(eq=False)
@@ -181,8 +184,8 @@ class ZeroFrequencyTape:
         among it; f_bar is also the weight matrix of Sigma_x - v_xc."""
         eps, nocc, grid, comm = self.eps, self.nocc, self.grid, self.comm
         if self.w_tau is None:
-            self.screened, self.w_tau = _screening(self.factors, eps, nocc,
-                                                   grid, comm)
+            self.screened, self.w_tau = axis_screening(
+                self.factors, eps, nocc, grid, comm)
         h_bar = 0.5 * (h_bar + h_bar.T)
         if self.root is None:
             f_bar, m_bar = h_bar, np.zeros_like(h_bar)
@@ -193,28 +196,9 @@ class ZeroFrequencyTape:
             w = grid.weights[k]
             even, odd = -w * f_bar, w * grid.tau[k] * m_bar
             return even - odd, even + odd
-        naux = self.w_tau.naux
-        bars = self.factors.zero_adjoints(naux, rows_block, eps, nocc, comm)
-        e_sigma, w_bar = self.factors.self_energy_backward(
-            bars, self.w_tau, eps, nocc, grid.tau, self.mu, seeds, rows_block,
-            comm)
-        # W(tau) = sum_nu c [W(nu) - 1]: back to each frequency's whole
-        # adjoint on its owner, and through the inversion, W W_bar W
-        rank, size = ((0, 1) if comm is None
-                      else (comm.Get_rank(), comm.Get_size()))
-        w_nu = screened_interaction_rows(
-            dict((k, a.copy()) for k, a in w_bar.gather_slices(
-                partition(len(grid.tau), rank, size))),
-            grid.to_tau.T, naux, comm)
-        chi0_bar = {}
-        for k, a in w_nu.gather_slices(
-                partition(grid.to_tau.shape[1], rank, size)):
-            w = self.screened[k] + np.eye(naux)
-            a = w @ (0.5 * (a + a.T)) @ w
-            chi0_bar[k] = 0.5 * (a + a.T)
-        del w_nu, w_bar
-        eps_bar = e_sigma + self.factors.chi0_backward(
-            bars, chi0_bar, eps, nocc, grid.chi0, rows_block, comm)
+        eps_bar, e_sigma, bars = self_energy_adjoint(
+            self.factors, self.screened, self.w_tau, eps, nocc, grid, self.mu,
+            seeds, rows_block, comm)
         # mu: H's constant, F's, and the origin of the orbital energies in
         # the self-energy's propagators
         mu_bar = np.trace(h_bar) - np.trace(f_bar) - e_sigma.sum()
@@ -240,11 +224,9 @@ def zero_frequency_hamiltonian(x_mo, d, eps, nocc, static, scheme, grid,
     eps = np.array(eps, float)
     norb = len(eps)
     factors = qp_factors(x_mo, d)
-    if isinstance(factors, SeparableFactors):
-        factors.tile_gb = layout_tile_gb(numerics)
-        factors.on_tiles = True
+    read_on_tiles(factors, numerics)
     mu = mid_gap(eps, nocc, rule)
-    screened, w_tau = _screening(factors, eps, nocc, grid, comm)
+    screened, w_tau = axis_screening(factors, eps, nocc, grid, comm)
     sigma0, m = self_energy_at_zero(
         factors.self_energy_points(w_tau, eps, nocc, grid.tau, mu, comm),
         grid.weights, grid.tau, norb, comm)
@@ -261,19 +243,6 @@ def zero_frequency_hamiltonian(x_mo, d, eps, nocc, static, scheme, grid,
                              mid_gap_weights(eps, nocc, rule), grid, screened,
                              w_tau, f, root, comm)
     return eps_qp, ZeroFrequencyHamiltonian(off, [], [], nocc=nocc), tape
-
-
-def _screening(factors, eps, nocc, grid, comm=None):
-    """(W - 1 at this rank's frequencies, W(tau) by rows)."""
-    rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
-    chi0 = factors.chi0_rows(eps, nocc, grid.chi0, comm)
-    naux = chi0.naux
-    screened = {k: dyson_screening(c, None, correlation=True)
-                for k, c in chi0.gather_slices(
-                    partition(chi0.shape[0], rank, size))}
-    del chi0
-    return screened, screened_interaction_rows(screened, grid.to_tau, naux,
-                                               comm)
 
 
 def linearized_matrix(f, m):

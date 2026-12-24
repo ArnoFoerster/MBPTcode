@@ -1260,9 +1260,14 @@ def _cc_loop(mycc, eris=None, tamps=None, **kw):
         log.info("cycle = %2d  E_corr(%s) = % .12f  dE = % .12e  norm(d tamps) = %.8e  ndiis %d" % (
             istep + 1, name, e_corr, e_corr - e_corr_old, normt, nd))
         cput1 = log.timer(f'{name} iter', *cput1)
-        if abs(e_corr - e_corr_old) < tol and normt < tolnormt:
+        stop = abs(e_corr - e_corr_old) < tol and normt < tolnormt
+        if split is not None:
+            stop = split.comm.allgather(stop)[0]    # one decision: the ranks' T1 and T2 can differ in the last bit
+        if stop:
             converged = True
             break
+    if split is not None:
+        split.barrier()                         # every rank's T3 rows final (the last DIIS step) for any reader
     log.timer(name, *cput0)
     return converged, e_corr, tamps
 

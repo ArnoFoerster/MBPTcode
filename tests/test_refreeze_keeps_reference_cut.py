@@ -7,7 +7,8 @@ refreeze rebuilt the set from the carried window and floor, and a slot the
 floor held was exempt from the cut, so an orbital the reference had cut came
 back, on a satellite root or with a lost branch at the walk's next step.
 
-- `FrozenConventions.rebuild` carries the reference's cut slots (`cut`);
+- `FrozenConventions.rebuild` carries the reference's cut slots (`cut`), and
+  those of the references before it, which its own set may not have held;
 - the refrozen reference moves a carried slot outside again, one way, a slot
   the floor holds included, with the reason;
 - conventions frozen without a cut keep the record they had.
@@ -64,4 +65,36 @@ def test_the_refrozen_reference_moves_a_held_cut_orbital_out():
     assert 'refrozen from moved it outside' in c.qp_low_weight[22]['reason']
     assert [f['flag'] for f in raised] == ['qp_low_weight_outside']
     # and the next rebuild carries it on
+    assert c.rebuild(None, None)['cut'] == (22,)
+
+
+def test_the_cut_outlives_a_surface_that_did_not_hold_the_orbital():
+    """The surface refrozen from one that cut 22 leaves it out of its window,
+    so its own reference cuts nothing; its walk mixes 21 with 22, and the
+    next rebuild absorbs 22 with the cut still on it."""
+    members = [18, 19, 21]
+    c = FrozenConventions(qp_set=np.asarray(members), nocc=20,
+                          qp_cut_before=(22,))
+    chain = _Chain()
+    chain.conventions = c
+    chain.resolved = c.live()
+    eps = np.linspace(-1.0, 1.0, 40)
+    route_out = {'routes': {p: 'sop' for p in members},
+                 'roots': {p: float(eps[p]) for p in members},
+                 'weights': {p: 0.93 for p in members}}
+    assert not QuasiparticleSet(chain).demote_low_weight(route_out, eps)
+    assert c.absorb([((21,), (22,))])
+    carried = c.rebuild(None, None)
+    assert (21, 22) in carried['absorbed']
+    assert carried['cut'] == (22,)
+
+
+def test_a_cut_orbital_the_set_kept_is_not_carried_as_cut():
+    """A frontier orbital stays in the set whatever was cut before
+    (`frontier_kept`); the next rebuild does not send it out."""
+    c = FrozenConventions(qp_set=np.asarray([18, 19, 20]), nocc=20,
+                          qp_cut_before=(20, 22))
+    # before the reference solve nothing is kept or cut yet
+    assert c.rebuild(None, None)['cut'] == (20, 22)
+    c.qp_low_weight = {}
     assert c.rebuild(None, None)['cut'] == (22,)

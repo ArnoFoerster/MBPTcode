@@ -95,11 +95,20 @@ all it reads:
                          K is taken at
     apply_domega(x)      dK/dOmega x at `omega` (read only when omega is set)
 
+THE ORBITALS. The partition reads `nocc`, `pair_labels()`, `to_local` and
+`to_canonical` of the localized orbitals. Three functions know how the pairs
+are laid out: `pair_count`, `diabat_phase` and `working_basis`. As written
+they take the pairs to be the product of one occupied and one virtual set, a
+molecule's; an orbital class with another layout registers its own
+(`functools.singledispatch`; `src.fragments.kpoint_pairs`, where the pairs are
+a sum over k-points of products).
+
 WHAT IS NOT HERE. No nuclear derivatives: those are
 `src.gradients.fragment_diabatic`, and their finite-difference reference is
 `tests/fragment_diabatic_fd.py`.
 """
 from dataclasses import dataclass, field
+from functools import singledispatch
 
 import numpy as np
 from scipy.linalg import eigh, null_space
@@ -134,9 +143,15 @@ def dense_limit(operator):
             else FRAGMENT_MATRIX_FREE_DENSE_MAX)
 
 
+@singledispatch
+def pair_count(orbitals):
+    """n_ov, the electron-hole pairs of the localized orbitals."""
+    return orbitals.nocc * orbitals.nvir
+
+
 def _halves(rotate, orbitals, v):
     v = np.asarray(v, float)
-    n_ov = orbitals.nocc * orbitals.nvir
+    n_ov = pair_count(orbitals)
     if v.shape[0] == n_ov:
         return rotate(v)
     if v.shape[0] != 2 * n_ov:
@@ -164,6 +179,7 @@ def split_xy(v, n_ov):
     return v[:n_ov], v[n_ov:]
 
 
+@singledispatch
 def diabat_phase(orbitals, v):
     """+1 or -1: the sign that makes a^T T b positive, where T = C_occ (X + Y)
     C_vir^T is the AO transition density of the local-basis vector `v` (X
@@ -263,6 +279,13 @@ class FragmentCanonical:
     def from_local(self, x):
         """(dim, k) local -> working; the transpose of `to_local`."""
         return self._pairs(np.asarray(x, float), self.r_occ.T, self.r_vir.T)
+
+
+@singledispatch
+def working_basis(orbitals, eps):
+    """The basis the partition is solved in, with the members of
+    `FragmentCanonical`: `to_local`, `from_local`, `diagonal`, `mo_vectors`."""
+    return FragmentCanonical(orbitals, eps)
 
 
 def flag_numerics(flags, name, text, **detail):
@@ -510,7 +533,7 @@ class FragmentPartition:
 
         # every solve below runs in the fragment-canonical working basis
         # (`FragmentCanonical`); p and y return to the local basis at the end
-        work = FragmentCanonical(orbitals, operator.eps)
+        work = working_basis(orbitals, operator.eps)
 
         def k_loc(x):
             x = to_canonical(orbitals, work.to_local(x))
