@@ -25,7 +25,9 @@ tiles t % size.
   * `held_skeletons` with an exchange and a grid channel claims every tile of
     both passes from one window on each of 3 and 12 simulated ranks (12:
     more ranks than exchange tiles), the exchange tiles first, and its sum is
-    the one-rank sum and the two passes evaluated apart bit for bit.
+    the one-rank sum and the two passes evaluated apart bit for bit. The grid
+    pass is claimed by runs of tiles, one for each thread, and the window
+    names a run by its first tile.
 
 The one-electron skeleton of the Lagrangian looped over every atom on every
 rank.
@@ -231,8 +233,9 @@ def test_held_skeleton_passes_share_one_pool(lrc_water, size, monkeypatch):
     out = run_simulated(rank, size)
     for r, got in enumerate(out):
         assert got.shape == one.shape and np.array_equal(got, one), f'rank {r}'
-    # one window per rank, holding every tile of both passes: the grid's
-    # tiles are claimed by whoever is free, not dealt t % size
+    # one window per rank, holding every exchange tile and the first tile of
+    # every run of the grid pass: the grid's runs are claimed by whoever is
+    # free, not dealt t % size
     assert len(windows) == size
     for order in windows:
         passes = {p for p, _ in order}

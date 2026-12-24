@@ -295,7 +295,7 @@ from src.photophysics.minimum import (GW_BSE, R0_SOC_WITHHELD, GroundModes,
                                       from_gw_bse_record, withheld_at_r0)
 from src.Base.utils.timing import CLOCKED_STAGES, announce_stages
 from src.photophysics.records import (StageRefused, following, key_of, label, log,
-                                      refreeze_summary, stamped, walk_fields)
+                                      refreeze_summary, shown, stamped, walk_fields)
 from src.photophysics.walks import (checked_minimum, read_restart,
                                     restart_from, restart_provenance,
                                     trajectory_entry, walk_progress)
@@ -712,7 +712,9 @@ class Run:
                                      f' ({where})',
                                make_ground=make_state('S0'), noneq=noneq,
                                final_grad_max=resolved_conv(None)['opt_grad_max'],
-                               checkpoint=checkpoint, **loop_kw)
+                               checkpoint=checkpoint,
+                               rebuild=lambda: self.loop_surface(
+                                   kind, mol, where, absorbed), **loop_kw)
 
     def vert_absorbed(self, key, mol):
         """The orbital groups the vertical's loops of state `key` rebuilt its
@@ -1406,8 +1408,9 @@ class Run:
         # the policy: refuse inputs, warn numerics
         again['numerical_flags'] = flags
         # the surface of the new minimum, which its Hessian stage stands on
-        self.write_walked(f'{stage}_escape', moved, again, walked_['root'],
-                          walked_['final'])
+        if start_evaluated(again):
+            self.write_walked(f'{stage}_escape', moved, again, walked_['root'],
+                              walked_['final'])
         return moved, again, walked_['root'], walked_['final'], record
 
     def analytic_df_hessian(self):
@@ -1854,8 +1857,8 @@ def ground_minimum(run):
     run.store.write_xyz('s0.xyz', run.mol0,
                         f'S0 minimum {d.reference}/{run.mol0.basis} '
                         f'{d.environment}')
-    log(f's0: E {info.get("energy"):.9f} Ha, {info.get("cycles")} cycles, '
-        f'residual {info.get("opt_grad_max"):.2e}', t0)
+    log(f's0: E {shown(info.get("energy"), ".9f")} Ha, {info.get("cycles")} cycles, '
+        f'residual {shown(info.get("opt_grad_max"), ".2e")}', t0)
     return run.read('s0')
 
 
@@ -2220,11 +2223,18 @@ def resume_point(run, stage, start, progress=True):
     return walked, held
 
 
+def start_evaluated(info):
+    """Whether the walk whose record is `info` evaluated its start; a record
+    that keeps no history counts as one that did."""
+    return bool(info.get('converged') or info.get('history', True))
+
+
 def walked_minimum(run, stage, surface, start, resume, hess_init=None,
                    restart=None):
     """(minimum, info, root, surface) of the walk of `stage` on `surface`
     from `start`, flagged where it did not relax (`Run.flag_unrelaxed`),
-    and kept as '<stage>_walked'. restart: `Run.restart_start`'s answer: a
+    and kept as '<stage>_walked', unless its start did not evaluate
+    (`start_evaluated`). restart: `Run.restart_start`'s answer: a
     walk not resumed from its own progress starts on its Hessian, not
     nudged, and names the record in `restarted_from`."""
     nudge = None
@@ -2240,7 +2250,8 @@ def walked_minimum(run, stage, surface, start, resume, hess_init=None,
     if restart is not None and resume is None:
         info['restarted_from'] = restart[2]
     run.flag_unrelaxed(stage, info)
-    run.write_walked(stage, mol, info, root, final)
+    if start_evaluated(info):
+        run.write_walked(stage, mol, info, root, final)
     return mol, info, root, final
 
 
@@ -2344,7 +2355,7 @@ def evaluated_minimum(run, stage, walked, t0, extra):
     run.store.write_xyz(f'{stage}.xyz', mol, f'{label(key)} minimum')
     report_properties(f'{stage} minimum ({label(key)})', props)
     log(f'{stage}: {info.get("cycles")} cycles, residual '
-        f'{info.get("opt_grad_max"):.2e}'
+        f'{shown(info.get("opt_grad_max"), ".2e")}'
         + (f', walk E {info.get("energy")} vs evaluation '
            f'{props["energy"][label(key)]}' if singlet else '')
         + f'; {refreeze_summary(record)}', t0)
@@ -2455,7 +2466,7 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
     report_properties(f'{stage} minimum ({label(key)}, in its equilibrium '
                       f'charges)', props)
     log(f'{stage}: {info.get("cycles")} cycles, residual '
-        f'{info.get("opt_grad_max"):.2e}, G_eq {g_walk:.9f} Ha, emission '
+        f'{shown(info.get("opt_grad_max"), ".2e")}, G_eq {g_walk:.9f} Ha, emission '
         f'{record["emission_eV"]:.4f} eV; {refreeze_summary(record)}', t0)
     if record['numerical_flags']:
         log(f'{stage}: FLAGGED {record["numerical_flags"]}')

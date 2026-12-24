@@ -401,6 +401,8 @@ def unrestricted_bse(mf, mol=None, numerics=None, solver='davidson',
         raise ValueError(f'kernel={kernel!r}; choose one of {KERNELS}')
     if solver not in ('dense', 'davidson'):
         raise ValueError(f"solver={solver!r}; 'dense' or 'davidson'")
+    from src.SingleReference.BSE.solve import refuse_unread_self_energy
+    refuse_unread_self_energy(qp, 'G0W0', numerics, 'unrestricted_bse')
     num = numerics_or_default(numerics)
     nocc = noccs_of(mf)
     norb = np.asarray(mf.mo_coeff).shape[-1]

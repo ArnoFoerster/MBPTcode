@@ -156,7 +156,8 @@ UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'outside_identity', 'qp_recovered_links',
                         'sop_pattern', 'sop_active', 'qp_offdiagonal_active',
                         'qp_carried', 'qp_cut_before', 'zero_frequency',
-                        'level_reference', 'qp_every', 'qp_own_shift')
+                        'level_reference', 'qp_every', 'qp_own_shift',
+                        'qp_continued')
 
 
 def level_entry(view, members, vector, chosen_at):
@@ -345,15 +346,19 @@ class FrozenConventions:
     # (`qp_zero_frequency.ZeroFrequencyGrid`), of no slot; None on every
     # other route, and then left out of the record
     zero_frequency: object = None
+    # the grids of the self-energy continued from the imaginary axis
+    # (`qp_continued.ContinuedGrid`), of no slot; None on every other route,
+    # and then left out of the record
+    qp_continued: object = None
     # {slot: `level_entry`}: the one-body level each orbital's quasiparticle
     # surface stood on at the keys' geometry, which the next geometry
     # continues by overlap (`ExcitedStateChain._coupled_level`); None until a
     # level was asked for, and then left out of the record
     level_reference: dict = None
-    # True where the explicit set is every orbital on the continued
-    # self-energy (`qp_continued`): the orbitals keep their conventions by
-    # their place in the energy order, one unit on each side of the gap, as
-    # the dense quasi-boson surfaces keep theirs; None otherwise, and then
+    # True where the explicit set is every orbital on a self-energy that
+    # stands in for the pole model (`qp_elements`): the orbitals keep their
+    # conventions by their place in the energy order, one unit on each side of
+    # the gap, as the dense quasi-boson surfaces keep theirs; None otherwise, and then
     # left out of the record
     qp_every: bool = None
     # {slot: (shift, Z)} of the orbitals of such a set with no quasiparticle

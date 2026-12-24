@@ -486,6 +486,11 @@ def add_numerics(ap):
                           'pole strength up to 2 is accepted, each above 1 '
                           'flagged z_outside. In a solvent the window is '
                           'refused, the other two run')
+    num.add_argument('--qp-exact-poles', action='store_true',
+                     help='the same schemes with their self-energy on every '
+                          'pole of the direct RPA: the reference for the '
+                          'explicit set on small molecules, density-fitted '
+                          'factors in the gas phase (--realization df_tau)')
     num.add_argument('--outside-scissor', default=TADF_OUTSIDE_SCISSOR)
     num.add_argument('--qp-curve-core', type=curve_core_arg, default=None,
                      metavar='HA',
@@ -715,7 +720,9 @@ def production_numerics(args):
             **({} if args.qp_offdiagonal_eta is None
                else {'offdiagonal_eta': args.qp_offdiagonal_eta}),
             **({} if getattr(args, 'qp_continued_points', None) is None
-               else {'continued_points': args.qp_continued_points})},
+               else {'continued_points': args.qp_continued_points}),
+            **({'exact_poles': True}
+               if getattr(args, 'qp_exact_poles', False) else {})},
         bse=bse, **loop)
     return numerics.solved_for_the_loop('bse') if loop else numerics
 

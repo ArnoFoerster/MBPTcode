@@ -25,7 +25,6 @@ def standin_fields():
     return dict(
         settings=Numerics(), timer=None,
         spin='singlet', state=0, bse_tda=False,
-        qp_continued=None,
         conventions=FrozenConventions(), resolved_view=None,
         followed=None, anchor=None, evaluations=GeometryCache(),
         follow_log=[], follow_coords=[], anchor_follow=None,

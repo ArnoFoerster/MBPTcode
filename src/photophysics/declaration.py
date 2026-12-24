@@ -787,6 +787,10 @@ def refuse_realization(d):
                                  f'{REALIZATIONS}')
     if d.realization in CLOSED_REALIZATIONS:
         raise DeclarationRefused(CLOSED_REALIZATIONS[d.realization])
+    if d.numerics.qp.exact_poles and d.realization == 'isdf':
+        raise DeclarationRefused(
+            'numerics.qp.exact_poles is built on the density-fitted factor: '
+            "take realization 'df_tau'")
     if d.realization == 'isdf':
         return
     if d.environment != GAS:

@@ -17,6 +17,9 @@ walked the same surface again to fail the same way. Now:
 - every minimum is checkpointed before the rebuild that follows it
   (`minimum_state`, `rebuild` True), and a resume from that state starts the
   next pass at the minimum, evaluating nothing of the walk before;
+- a state inside a pass keeps the surface of the minimum before it
+  (`minimum_surface`), so a resumed pass that fails returns that minimum on
+  its own surface; it used to return it on the rebuilt one;
 - under scheme B `Run.walk` hands such a state to the walk instead of
   starting a new walk from its geometry.
 
@@ -34,8 +37,9 @@ from src.Base.geometry.point_group import PointGroupNotHeld
 from src.Base.step_failed import StepFailed
 from src.SingleReference.GW.qp_states import CurveCrossesGap
 from src.SingleReference.GW.real_screening import ResidueRefused
+from src.gradients.solvated_surface import SolvatedSurface
 from src.photophysics import stages
-from src.photophysics.records import walk_fields
+from src.photophysics.records import shown, walk_fields
 from src.properties.excitations import WalkNotRelaxed, relaxation_flags
 from src.properties.optimize import HAVE_GEOMETRIC, RefreezeNotConverged, relax
 
@@ -215,6 +219,116 @@ def test_a_resume_at_a_stored_minimum_walks_only_the_next_pass(engine, n2):
                                                   abs=1e-10)
     assert got['refreeze_drift'] == want['refreeze_drift']
     assert got['refreeze'] == want['refreeze'] == 'measured'
+
+
+class RecordedBond(HarmonicBond):
+    """The toy with a record it takes in itself, as a solvated surface does;
+    with `lose_rebuilt` a surface it was rebuilt to raises on every
+    evaluation."""
+    lose_rebuilt = False
+
+    def to_record(self):
+        return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
+                'r_e': float(self.r_e), 'built': int(self.built)}
+
+    def restore(self, record):
+        self.r_e, self.built = record['r_e'], record['built']
+        return self
+
+    def unevaluated_twin(self):
+        out = type(self)(self.mol0)
+        out.lose_rebuilt = self.lose_rebuilt
+        return out
+
+    def total_gradient(self, mol=None, mf=None):
+        if self.lose_rebuilt and self.built:
+            raise LostRoot(MESSAGE)
+        return super().total_gradient(mol, mf)
+
+
+def _state_inside_pass_1(engine, mol):
+    """The first state of the walk on the rebuilt surface."""
+    states = []
+    _relax(engine, RecordedBond(mol), mol, checkpoint=states.append)
+    return next(s for s in states if s['pass'] == 1 and not s.get('rebuild'))
+
+
+@ENGINES
+def test_a_resumed_pass_that_fails_returns_the_minimum_on_its_surface(engine,
+                                                                      n2):
+    """A relaunch inside pass 1 whose walk does not converge returns the first
+    minimum on the surface it is a minimum of (r_e = R_E), as in one launch;
+    returned on the rebuilt one (R_E + MOVE) a force there would not vanish."""
+    held = _state_inside_pass_1(engine, n2)
+    toy = RecordedBond(n2)
+    toy.lose_rebuilt = True
+    with pytest.warns(RefreezeNotConverged, match='minimum of pass 0 is kept'):
+        mol, info = _relax(engine, toy, n2, resume=held)
+    assert np.array_equal(mol.atom_coords(), held['minimum'])
+    assert info['refreeze_failed']['pass'] == 1
+    assert info['final_surface'].r_e == R_E
+    assert info['final_surface'].built == 0
+    assert np.abs(info['final_surface'].total_gradient(mol)[0]).max() < 1e-3
+    assert info['converged'] is True
+
+
+@ENGINES
+def test_a_resumed_pass_without_the_minimums_surface_is_not_converged(engine,
+                                                                      n2):
+    """A state written before states kept that surface: the minimum comes back
+    on the rebuilt surface, and says that it is no minimum of it."""
+    held = _state_inside_pass_1(engine, n2)
+    held = {k: v for k, v in held.items()
+            if k not in ('minimum_surface', 'minimum_identity')}
+    toy = RecordedBond(n2)
+    toy.lose_rebuilt = True
+    with pytest.warns(RefreezeNotConverged, match='it is no minimum'):
+        mol, info = _relax(engine, toy, n2, resume=held)
+    assert np.array_equal(mol.atom_coords(), held['minimum'])
+    assert info['final_surface'].built == 1
+    assert info['converged'] is False
+    assert info['refreeze_converged'] is False
+    assert 'could not be restored' in info['status']
+    assert [f['flag'] for f in info['walk_flags']] == ['refreeze_not_converged']
+
+
+@pytest.mark.parametrize('history, stored', [([], False), ([{'e': -1.0}], True)])
+def test_a_walk_whose_start_did_not_evaluate_is_not_stored(history, stored):
+    """There is no walk to keep. Its closing log line has no residual to
+    print."""
+    assert shown(None, '.2e') == 'none'
+    assert shown(3e-3, '.2e') == '3.00e-03'
+    kept = []
+    info = {'converged': False, 'history': history, 'status': 'LinAlgError'}
+    run = SimpleNamespace(
+        walk=lambda *a, **kw: ('mol', info, 0, 'surface'),
+        flag_unrelaxed=lambda stage, info: None,
+        write_walked=lambda *a: kept.append(a))
+    out = stages.walked_minimum(run, 's1', 'surface', 'start', None)
+    assert out == ('mol', info, 0, 'surface')
+    assert bool(kept) is stored
+
+
+def test_a_solvated_surface_gives_a_twin_with_state_models_of_its_own(n2):
+    """`make_state` keeps the first model it built, so a copy that shared it
+    stood on the other surface's chain at its second evaluation."""
+    def make_state():
+        first = []
+
+        def build(mol, field):
+            if not first:
+                first.append(object())
+            return first[0]
+        return build
+
+    def surface():
+        return SolvatedSurface(n2, None, make_state(), rebuild=surface)
+    walked = surface()
+    twin = walked.unevaluated_twin()
+    assert twin.make_state(n2, None) is not walked.make_state(n2, None)
+    assert twin.flags is walked.flags and twin.loop_log is walked.loop_log
+    assert twin.last is None
+    assert SolvatedSurface(n2, None, make_state()).unevaluated_twin() is None
 
 
 def test_a_resume_at_a_stored_minimum_that_fails_again_stops(n2):

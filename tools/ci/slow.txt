@@ -290,5 +290,6 @@ pytest test_analytic_hessian_route.py  # --hessian analytic and the stages hess_
 pytest test_low_modes.py  # soft modes and hybrid Hessian from Hessian products, spring models, ethylene's symmetry species and formaldehyde's dRPA ground state
 pytest test_qp_zero_frequency.py
 pytest test_qp_continued.py  # the schemes on a continued self-energy: adjoints, ranks, one self-energy build, total forces
+pytest test_qp_exact_poles.py  # the schemes on the exact RPA poles: elements and adjoints, total forces, the dense surface with every orbital
 pytest test_scgw_vertex_self_energy.py
 pytest test_held_s1_t1_walks.py  # formaldehyde S1 and T2 walks held in C2v (minutes)

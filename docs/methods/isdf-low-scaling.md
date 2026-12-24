@@ -21,7 +21,11 @@ largest residual diagonal falls below that fraction of the largest diagonal of
 the AO-product Gram matrix, and the points it kept are the count.
 Give the threshold or a count (`pivot_points` or `pivot_points_per_atom`),
 never both; a smaller threshold keeps more points, and the first points of
-a threshold run are those of a count run of that size. A walk decides the
+a threshold run are those of a count run of that size. Factors on a threshold
+therefore reuse the pivoting of the ISDF-K mean field converged just before
+them, if it stands on the same level's candidate points (its `ao_products`
+fit) and its count reached the threshold; otherwise, and for a linear
+molecule, they pivot themselves, to the same points. A walk decides the
 count at its first geometry and at each refreeze and keeps it in between. The
 orbital check and the growth of the count apply as for a count; the levels'
 floors do not.

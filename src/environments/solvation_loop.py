@@ -240,7 +240,8 @@ from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import read_record, write_record
 from src.Base.utils import timing
 from src.Base.utils.timing import stage as timed_stage
-from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root, lockstep
+from src.Base.utils.parallel.mpi_grid import (agreed, broadcast, current_comm,
+                                              is_root, lockstep)
 
 #: The version of the checkpoint a loop writes (module docstring).
 CHECKPOINT_FORMAT = 1
@@ -769,6 +770,12 @@ def loop_stalled(history, since=0, loop=None, n=SOLVATION_LOOP_STALL_CYCLES):
             f'{shown}')
 
 
+#: The failures of a state model's evaluation the loop answers, or its caller
+#: does: one outcome on every rank (`mpi_grid.agreed`).
+STATE_FAILURES = (StepFailed, UnrepresentedOrbitals, ArithmeticError,
+                  np.linalg.LinAlgError)
+
+
 def _refreezing(state, operator, cycle, events, own):
     """The state's answer in `operator`, its surface rebuilt here first when
     it raises `StepFailed` and the model knows the event (module docstring,
@@ -777,10 +784,11 @@ def _refreezing(state, operator, cycle, events, own):
     `own` either way."""
     try:
         with convention_events_handled():
-            return state(*operator)
+            return agreed(state, *operator, events=STATE_FAILURES)
     except StepFailed as exc:
         rebuild = getattr(state, 'refreeze_here', None)
-        event = None if rebuild is None else rebuild(exc)
+        event = None if rebuild is None else agreed(
+            rebuild, exc, events=STATE_FAILURES)
         if event is None:
             raise
         lost = f'{type(exc).__name__}: {exc}'
@@ -789,7 +797,7 @@ def _refreezing(state, operator, cycle, events, own):
         return None
     try:
         with convention_events_handled():
-            r = state(*operator)
+            r = agreed(state, *operator, events=STATE_FAILURES)
     except (StepFailed, UnrepresentedOrbitals) as again:
         events[-1].update(refrozen=False,
                           failed=f'{type(again).__name__}: {again}')

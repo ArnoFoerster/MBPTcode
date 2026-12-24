@@ -8,14 +8,16 @@ tensordot that uses them: this module is that opt_einsum backend (`BACKEND`), wh
 `tensordot`, `transpose` and `einsum` opt_einsum imports by name. The matrices
 handed to BLAS are the same ones numpy builds, so results do not change. Off for
 every caller until switched on; the DF ADC operators switch it on
-(threaded_transposes_default).
+(threaded_transposes_default). take_threaded and add_rows_threaded are the
+threaded gather and scatter of a matrix's rows or columns, for any caller.
 """
 import math
 
 import numpy as np
 
 from src.Base.numerics.constants import THREADED_COPY_MAX_THREADS
-from src.Base.utils.parallel.threads import budget, pool
+from src.Base.utils.parallel.threads import (budget, openmp_threads, pool,
+                                             row_map)
 
 _COPY_POOL = None
 _COPY_THREADS = 1
@@ -52,6 +54,35 @@ def ascontiguous_threaded(x):
 
     list(_COPY_POOL.map(copy, range(0, n0, step)))
     return out
+
+
+def take_threaded(a, index, axis):
+    """numpy.take(a, index, axis) of a matrix `a` (axis 0 or 1), the rows of the
+    result cut over the process's OpenMP thread count. `index` is taken as
+    valid (mode 'clip', which writes into the result directly)."""
+    n = len(index)
+    out = np.empty((n, a.shape[1]) if axis == 0 else (a.shape[0], n))
+
+    def part(r0, r1):
+        if axis == 0:
+            np.take(a, index[r0:r1], axis=0, out=out[r0:r1], mode='clip')
+        else:
+            np.take(a[r0:r1], index, axis=1, out=out[r0:r1], mode='clip')
+    row_map(part, len(out), openmp_threads())
+    return out
+
+
+def add_rows_threaded(out, index, block):
+    """out[index] += block, the rows `index` distinct and ascending, their
+    stretches of consecutive rows cut over the process's OpenMP threads."""
+    first = np.flatnonzero(np.diff(index, prepend=-2) != 1)
+    ends = np.append(first[1:], len(index))
+
+    def part(s0, s1):
+        for i0, i1 in zip(first[s0:s1], ends[s0:s1]):
+            r0 = index[i0]
+            out[r0:r0 + i1 - i0] += block[i0:i1]
+    row_map(part, len(first), openmp_threads())
 
 
 def _matrix_view(x, shape2d):

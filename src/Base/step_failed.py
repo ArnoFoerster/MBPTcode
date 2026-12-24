@@ -46,6 +46,28 @@ class StepFailed(RuntimeError):
     the last accepted one; the only exception a walk catches."""
 
 
+def event_content(exc):
+    """What a caller decides by when it answers `exc`, as plain integers: the
+    orbitals a convention event mixed, linked, tied, switched or lost; None for
+    an error that names none. Two ranks with the same class and another content
+    would rebuild different surfaces (`mpi_grid.agreed`)."""
+    def plain(x):
+        if isinstance(x, (list, tuple, set, frozenset)):
+            return tuple(plain(y) for y in (sorted(x) if isinstance(
+                x, (set, frozenset)) else x))
+        return int(x)
+    content = []
+    for name in ('mixing', 'links', 'ties', 'diagonal_swap'):
+        if getattr(exc, name, None):
+            content.append((name, plain(getattr(exc, name))))
+    for name in ('lost', 'switches', 'entries'):
+        held = getattr(exc, name, None)
+        if held:
+            content.append((name, tuple(sorted(
+                int(e.get('orbital', -1)) for e in held))))
+    return tuple(content) or None
+
+
 class DavidsonRefusal(StepFailed):
     """Roots a caller differentiates left above the residual it needs: their
     eigenvectors, and every derivative read off them, are wrong by it."""

@@ -19,6 +19,13 @@ Gated here:
     cycle that reaches the floor; one small denominator, whose error fills
     the preconditioned residual alone, does not stop it; what scipy keeps of
     a cycle's step is the operator on that step;
+  * a floor above the caller's bar ends the solve after `Stall.restarts`
+    restarts in a row without a lower residual, on the iterate of the lowest
+    one, at 1 and 3 ranks; a residual that still falls, that finds a lower
+    value now and then, or that is not the operator's round-off never ends it;
+    a slow solve that is above the bar for several restarts and then reaches
+    it is the same to the bit with that rule and without; the ceiling counts
+    operator applications and returns the iterate of the lowest residual;
   * `ISDFJK.build` refuses under ranks once a `DistributedISDFJK` divides it,
     and builds serially;
   * `DistributedNumInt.nr_rks_fxc` on the kernel `cache_xc_kernel` returned
@@ -146,7 +153,7 @@ def test_a_stalled_solve_stops_on_rank_zeros_test(size):
                                              stall=Stall(bar, 0.1, 0.5, np.diag(a)))
         _, info_cap = lgmres_root_driven(floored(a, np.arange(N), 1e-10),
                                          rhs, precond, ATOL, MAX_ITER)
-    assert info_ref == 0 and info_cap == MAX_ITER
+    assert info_ref == 0 and MAX_ITER <= info_cap <= MAX_ITER + 30
     assert np.linalg.norm(a @ x_ref - rhs) < bar
     calls = {}
 
@@ -291,6 +298,147 @@ def test_an_error_that_does_not_grow_with_the_vector_costs_one_cycle():
     print(f'\nresiduals {res}, bar {bar:.1e}')
     assert res[np.inf] <= 2.0 * atol
     assert atol < res[0.5] < 1e-4 * bar
+
+
+def replayed(monkeypatch, cycles, bar, maxiter=10 ** 6, restarts=3):
+    """(the outer cycle whose iterate `lgmres_root_driven` returns, info, the
+    outer cycles it ran) where scipy's lgmres is replaced by one whose outer
+    cycles end on the given residuals, each with the given share of the
+    operator's departure: `cycles` = [(residual, share), ...], from |rhs| = 1
+    at the start. The operator is the identity; info is -1 where nothing ended
+    the solve before the cycles were used up."""
+    rng = np.random.default_rng(2)
+    rhs = np.eye(N)[0]
+    m = np.linspace(1.0, 2.0, N)
+    units = rng.standard_normal((len(cycles), N))
+    units /= np.linalg.norm(units, axis=1)[:, None]
+    points = [np.zeros(N)] + [rhs + r * u for (r, _), u in zip(cycles, units)]
+    ran = []
+
+    def lgmres(op, b, M, rtol, atol, maxiter, callback, outer_v):
+        for k, x in enumerate(points):
+            ran.append(k)
+            op.matvec(x)
+            callback(x)
+            if k + 1 < len(points):
+                dx, (r, share) = points[k + 1] - x, cycles[k]
+                size = np.linalg.norm(dx)
+                outer_v.append((dx / size,
+                                (dx - share * r * units[k]) / (size * m)))
+        return points[-1], -1
+    monkeypatch.setattr(krylov, 'lgmres', lgmres)
+    with distributed(None):
+        x, info = lgmres_root_driven(lambda v: 1.0 * v, rhs, lambda v: v / m,
+                                     1e-11, maxiter,
+                                     stall=Stall(bar, 0.1, 0.5, m, restarts))
+    kept = [k for k, p in enumerate(points) if np.array_equal(p, x)]
+    assert len(kept) == 1
+    return kept[0], info, ran[-1]
+
+
+#: true residuals of an emitter's solve at its restarts, all of them the
+#: operator's round-off (ORBITAL_MULTIPLIER_FLOOR_RESTARTS), over a bar of 1e-7
+HOVERING = [2.617e-7, 3.903e-7, 2.952e-7, 1.547e-7, 2.893e-7, 2.220e-7,
+            4.083e-7, 4.982e-7, 2.293e-7, 1.727e-7, 3.887e-7, 6.458e-7]
+
+
+def test_a_floor_above_the_bar_ends_on_the_lowest_residual(monkeypatch):
+    """The measured residuals: the fourth is the lowest, three more find no
+    lower one, and the solve ends on the fourth iterate. Without the rule it
+    runs on."""
+    cycles = [(r, 1.0) for r in HOVERING]
+    assert replayed(monkeypatch, cycles, 1e-7) == (4, 0, 7)
+    assert replayed(monkeypatch, cycles, 1e-7, restarts=None) == (12, -1, 12)
+
+
+def test_a_solve_that_still_improves_is_not_ended(monkeypatch):
+    """Above the bar: a residual that falls by a twentieth a restart, one that
+    finds a lower value every third restart, and one that stands still but is
+    not the operator's round-off all run on."""
+    falling = [(1e-5 * 0.95 ** k, 1.0) for k in range(40)]
+    now_and_then = [(1e-5 * 0.9 ** (k // 3) * (1.0 if k % 3 == 0 else 2.0), 1.0)
+                    for k in range(40)]
+    unfinished = [(r, 0.4) for r in HOVERING]
+    for cycles in (falling, now_and_then, unfinished):
+        kept, info, ran = replayed(monkeypatch, cycles, 1e-7)
+        assert (kept, info, ran) == (len(cycles), -1, len(cycles))
+
+
+def test_a_solve_that_reaches_the_bar_first_ends_as_before(monkeypatch):
+    """Below the bar after two idle restarts: the iterate, info and number of
+    restarts are those of the solve without the rule."""
+    cycles = [(r, 1.0) for r in HOVERING[:3] + [0.8e-7] + HOVERING[3:]]
+    assert (replayed(monkeypatch, cycles, 1e-7) == (4, 0, 4)
+            == replayed(monkeypatch, cycles, 1e-7, restarts=None))
+
+
+def test_the_ceiling_counts_applications(monkeypatch):
+    """One application a cycle here, and one for the start: the fifth is the
+    fourth restart's, and the lowest residual up to there is returned."""
+    cycles = [(r, 0.0) for r in HOVERING]
+    assert replayed(monkeypatch, cycles, 1e-7, maxiter=4) == (1, 4, 3)
+    assert replayed(monkeypatch, cycles, 1e-7, maxiter=5) == (4, 5, 4)
+
+
+def test_a_slow_solve_above_the_bar_is_not_ended():
+    """scipy's lgmres on a tridiagonal operator of condition number 400, which
+    takes several restarts above the bar: the rule leaves the solve alone, and
+    its solution has the bits of the solve without the rule."""
+    n = 200
+    a = 2.01 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    m = np.full(n, 2.01)
+    rhs = np.random.default_rng(3).standard_normal(n)
+    bar, out = 1e-7 * np.linalg.norm(rhs), []
+    for restarts in (None, 3):
+        seen = []
+        with distributed(None):
+            x, info = lgmres_root_driven(
+                lambda v: a @ v, rhs, lambda v: v / m, 1e-10, 10000,
+                stall=Stall(bar, 0.1, 0.5, m, restarts),
+                report=lambda *row: seen.append(row))
+        out.append((x, info, seen))
+    print([f'{r:.1e}' for _, _, r in seen])
+    assert sum(r > bar for _, _, r in seen) >= 3
+    assert np.array_equal(out[0][0], out[1][0]) and out[0][1:] == out[1][1:]
+    assert out[1][1] == 0 and np.linalg.norm(a @ out[1][0] - rhs) < bar
+
+
+@pytest.mark.parametrize('size', (1, 3))
+def test_scipys_lgmres_on_a_floor_above_the_bar_ends(size):
+    """An operator error of 1e-5 over a bar of 1e-7 |rhs|: every rank ends on
+    rank 0's iterate after the same applications, long before the ceiling, and
+    serially that iterate has the lowest residual of all restarts."""
+    a, precond, rhs = system()
+    stall = Stall(1e-7 * np.linalg.norm(rhs), 0.1, 0.5, np.diag(a), 3)
+    ceiling, calls, seen = 10000, {}, []
+
+    def solve(comm):
+        rank = comm.Get_rank()
+        rows = np.array_split(np.arange(N), comm.Get_size())[rank]
+        mine = floored(a, rows, 1e-5)
+
+        def matvec(v):
+            with _LOCK:
+                calls[rank] = calls.get(rank, 0) + 1
+            out = mine(v)
+            reduce_sum(out, comm)
+            return out
+        return lgmres_root_driven(matvec, rhs, precond, ATOL, ceiling,
+                                  stall=stall,
+                                  report=lambda *row: seen.append(row))
+
+    out = run_simulated(solve, size)
+    assert len(set(calls.values())) == 1, calls
+    assert [k for k, _, _ in seen] == list(range(1, len(seen) + 1))
+    assert len(seen) > 3 and seen[-1][1] == calls[0] < ceiling
+    for x, info in out:
+        assert info == 0
+        assert np.array_equal(x, out[0][0])
+    x = out[0][0]
+    if size == 1:
+        reached = np.linalg.norm(floored(a, np.arange(N), 1e-5)(x) - rhs)
+        assert reached == pytest.approx(min(r for _, _, r in seen), rel=1e-6)
+    assert np.linalg.norm(a @ x - rhs) < 100.0 * 1e-5 * np.sqrt(N)
 
 
 def test_a_raise_on_rank_zero_reaches_every_rank():

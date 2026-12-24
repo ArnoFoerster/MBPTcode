@@ -42,7 +42,9 @@ from src.Base.numerics.constants import (BYTES_PER_GB,
                                          DOWNFOLDING_SRG_S,
                                          GW_DENSITY_W_FIT_TIKHONOV)
 from src.Base.numerics.numerics import (NumericsMismatch,
-                                        numerics_or_default, rpa_quadrature)
+                                        numerics_or_default,
+                                        refuse_surface_self_energy,
+                                        rpa_quadrature)
 from src.Base.orbital_spaces import (closed_shell_nocc, particle_hole_window,
                                      transition_range, unrestricted_nocc)
 from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
@@ -232,7 +234,9 @@ def run(mf, mode='casida', df=True, numerics=None, qp=False, **opts):
         and the tau and frequency counts of `_space_time`.
     qp: False, or True for the quasiparticle spectrum as well: one-shot
         diagonal G0W0 on this run's W for every orbital of every spin
-        channel, kept as low.qp (`quasiparticles`).
+        channel, kept as low.qp (`quasiparticles`). numerics.qp
+        `continued_points` and `exact_poles`, settings of the GW-BSE
+        surfaces, are refused beside it.
 
     On casida E_RPA,corr comes from the same solve as Omega and X+Y; on
     imagfrequency from `rpa_correlation_energy_imaginary_axis` on the
@@ -245,6 +249,10 @@ def run(mf, mode='casida', df=True, numerics=None, qp=False, **opts):
     if not isinstance(qp, (bool, np.bool_)):
         raise TypeError(f"qp={qp!r}: True (the one-shot G0W0 spectrum) or "
                         f"False.")
+    if qp:
+        refuse_surface_self_energy(
+            numerics, 'run_low_level(..., qp=True)',
+            "the run's quasiparticles are those of calc_qp_energy on its mode.")
     eps, nocc, channels = _reference(mf)
     _require_route(mode, df, channels)
     route = {'casida': _casida_fields,

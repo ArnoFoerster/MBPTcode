@@ -33,6 +33,7 @@ import h5py
 from pyscf import lib
 from src.Solvers.diis import DIIS
 from src.Base.numerics.constants import SURFACE_GRID_ACCURACY
+from src.Base.numerics.numerics import refuse_surface_self_energy
 from src.Base.pyscf.pyscf_interface import get_orbital_energies
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid)
 from src.Base.utils.parallel.mpi_grid import is_root
@@ -476,6 +477,9 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
     """
     if vertex is None and not (numerics is None and checkpoint is None and out is None):
         raise ValueError('numerics, checkpoint and out belong to the vertex cycle: pass vertex')
+    refuse_surface_self_energy(
+        numerics, 'solve_qp_energy_scgw',
+        'the cycle continues its converged self-energy by Pade.')
     if vertex is not None:
         if ref_file is not None or skip_scf:
             raise ValueError('vertex takes neither ref_file nor skip_scf')

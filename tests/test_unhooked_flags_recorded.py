@@ -43,8 +43,11 @@ def test_an_ambiguous_orbital_match_is_in_the_follow_log(monkeypatch):
     surface = rpa_bse_surface._FollowsOrbital.__new__(
         rpa_bse_surface._FollowsOrbital)
     surface.nocc, surface.state, surface.track = 5, 0, True
-    surface._fingerprint, surface.mol0, surface.follow_log = {}, object(), []
-    assert surface.offset_at(object(), None) == 0
+    surface._fingerprint, surface.follow_log = {}, []
+    surface.excited = SimpleNamespace(level_carrier=lambda orb, mol, mf: None)
+    surface.mol0, moved = (SimpleNamespace(
+        atom_coords=lambda z=z: np.array([[0.0, 0.0, z]])) for z in (0.0, 0.1))
+    assert surface.offset_at(moved, None) == 0
     entry, = surface.follow_log
     assert entry['ambiguous'] == AMBIGUOUS and entry['orbital'] == 4
 

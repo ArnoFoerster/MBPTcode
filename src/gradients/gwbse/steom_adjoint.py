@@ -351,7 +351,11 @@ class STEOMSurface(DenseBSESurface):
     (default: the method's) or an index window (a check of the reverse)."""
 
     def __init__(self, mol, spin='singlet', root=0, scf=None, numerics=None, window=None):
-        from src.Base.numerics.numerics import Numerics
+        from src.Base.numerics.numerics import (Numerics,
+                                                refuse_surface_self_energy)
+        refuse_surface_self_energy(
+            numerics, 'STEOMSurface',
+            'the STEOM lines come from every pole of the RPA.')
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             super().__init__(mol, 'BSEtda@GW', 0, qp_orbs=[mol.nelectron // 2 - 1], scf=scf,

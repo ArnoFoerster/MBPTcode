@@ -27,7 +27,8 @@ import numpy as np
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import HARTREE_TO_EV
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.Base.pyscf.pyscf_interface import get_orbital_energies
 from src.Solvers.diis import DIIS
 from src.SingleReference.GW import qp_energy  # module import: it imports this file
@@ -119,6 +120,9 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
     channel's step rebuilds the one W from both spins of the iterate.
     """
     mol = mf.mol if mol is None else mol
+    refuse_surface_self_energy(
+        route_kw.get('numerics'), 'evgw_eigenvalues',
+        'the loop runs on the self-energy of its mode.')
     loop = numerics_or_default(route_kw.get('numerics')).evgw
     tol, max_cycle, diis_size, diis_start, damping = (
         loop.tol, loop.max_cycle, loop.diis_size, loop.diis_start, loop.damping)

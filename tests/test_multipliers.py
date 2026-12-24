@@ -62,7 +62,7 @@ from src.gradients.gwbse.targets import rpa_partials
 from tests.pins import assert_same
 from tests.molecules import WATER_ROUNDED
 
-#: a solve cut to five lgmres iterations
+#: a solve cut at the first restart past five operator applications
 FIVE_ITERATIONS = Numerics(scf={'multiplier_max_iter': 5})
 
 BASIS = 'cc-pvdz'
@@ -398,9 +398,8 @@ def _floored_matvec(eps, floor):
 def test_a_solve_on_its_round_off_floor_ends_below_the_residual_bar():
     """A matvec whose round-off floor (1e-10) lies above the lgmres tolerance
     (1e-11) but far below the residual bar (1e-7) ends within a few outer
-    cycles, unflagged, where it ran to the iteration ceiling (3000 outer
-    cycles) and was flagged before; its multiplier is the floor-free one to
-    the floor."""
+    cycles, unflagged, where lgmres alone runs to its ceiling; its multiplier
+    is the floor-free one to the floor."""
     eps = np.array([-1.1, -0.7, -0.4, 0.2, 0.5, 0.9, 1.4, 2.0])
     rng = np.random.default_rng(5)
     Y_E = 0.3 * rng.standard_normal((8, 8))
@@ -415,3 +414,21 @@ def test_a_solve_on_its_round_off_floor_ends_below_the_residual_bar():
     Lam_ref, res_ref = solve_orbital_multipliers(exact, Y_E, eps, numerics=Numerics())
     assert res_ref < ORBITAL_MULTIPLIER_TOL * max(1.0, np.linalg.norm(Y_E))
     assert np.abs(Lam - Lam_ref).max() < 1e-8
+
+
+def test_a_floor_above_the_residual_bar_ends_the_solve_flagged():
+    """A matvec whose round-off (1e-5) lies above the residual bar (1e-7): the
+    solve ends long before its ceiling, warned about and flagged, on a
+    multiplier that is the floor-free one to the size of that round-off."""
+    eps = np.array([-1.1, -0.7, -0.4, 0.2, 0.5, 0.9, 1.4, 2.0])
+    Y_E = 0.3 * np.random.default_rng(5).standard_normal((8, 8))
+    floored, flags = _floored_matvec(eps, 1e-5), []
+    with collecting(flags), pytest.warns(CphfNotConverged, match='round-off'):
+        Lam, res = solve_orbital_multipliers(floored, Y_E, eps,
+                                             numerics=Numerics())
+    assert [f['flag'] for f in flags] == ['orbital_response_not_converged']
+    assert res > ORBITAL_MULTIPLIER_RESIDUAL_TOL
+    assert floored.calls < ORBITAL_MULTIPLIER_MAX_ITER / 2, floored.calls
+    Lam_ref, _ = solve_orbital_multipliers(_floored_matvec(eps, 0.0), Y_E, eps,
+                                           numerics=Numerics())
+    assert np.abs(Lam - Lam_ref).max() < 1e-3

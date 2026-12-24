@@ -54,7 +54,8 @@ from pyscf.scf import diis as scf_diis
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import HARTREE_TO_EV
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.SingleReference.GW.self_energy import get_method_info
 from src.Base.environment_seam import environment_of
 from src.Base.pyscf.pyscf_interface import get_density_fitting_coefficients
@@ -208,6 +209,9 @@ def qsgw_eigenvalues(mf, mol=None, screening='updated', mixing='diis',
     (alpha, beta) pair. ROHF/ROKS is refused.
     """
     mol = mf.mol if mol is None else mol
+    refuse_surface_self_energy(
+        numerics, 'qsgw_eigenvalues',
+        'the loop runs on the poles of its own Casida problem.')
     loop = numerics_or_default(numerics).qsgw
     (max_cycle, tol, dm_tol, diis_size, mixing_lambda, flow, block_elems,
      eta) = (loop.max_cycle, loop.tol, loop.dm_tol, loop.diis_size,

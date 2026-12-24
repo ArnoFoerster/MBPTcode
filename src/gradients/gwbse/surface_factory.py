@@ -539,23 +539,26 @@ def build_rpa_bse(row, setup):
 
 
 def build_rpa_qp(row, setup):
-    """E_HF + E_c^dRPA -/+ eps^QP_p, the charged state on the dRPA ground state."""
+    """E_HF + E_c^dRPA -/+ eps^QP_p, the charged state on the dRPA ground state.
+    It follows its orbital by character (`_FollowsOrbital`): a walk on the
+    declared index goes over to another ion where two orbitals swap."""
     nocc = setup.mol.nelectron // 2
     surface = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
                       environment=setup.environment,
                       state=setup.excitation.orbital - (nocc - 1),
-                      equilibrium=setup.excitation.equilibrium,
+                      equilibrium=setup.excitation.equilibrium, track=True,
                       **excited_kwargs(setup, row))
     return surface, excited_numerics(surface.excited)
 
 
 def build_dft_qp(row, setup):
-    """E_KS -/+ eps^QP_p, the charged state on the mean field's own energy."""
+    """E_KS -/+ eps^QP_p, the charged state on the mean field's own energy,
+    following its orbital as `build_rpa_qp`'s."""
     nocc = setup.mol.nelectron // 2
     surface = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
                       environment=setup.environment,
                       state=setup.excitation.orbital - (nocc - 1),
-                      equilibrium=setup.excitation.equilibrium,
+                      equilibrium=setup.excitation.equilibrium, track=True,
                       **excited_kwargs(setup, row))
     return surface, excited_numerics(surface.excited)
 
@@ -893,6 +896,18 @@ def refuse_unread_numerics(row, numerics, options):
             f'is in force and is not.')
 
 
+def refuse_exact_poles(factorization, environment):
+    """The self-energy on the exact RPA poles (qp exact_poles) is built on the
+    density-fitted factor in the gas phase alone."""
+    if factorization != 'df':
+        raise ValueError(f'qp exact_poles with factorization={factorization!r}: '
+                         f"it needs the density-fitted factor "
+                         f"(factorization='df')")
+    if not isinstance(resolve_environment(environment), NoEnvironment):
+        raise NotImplementedError('qp exact_poles in an environment: it is '
+                                  'implemented in the gas phase alone')
+
+
 def refuse_undeclared_state(excitation, mol):
     """Refuse a state no realization can honour as declared."""
     if isinstance(excitation, Excitation) and excitation.irrep is not None:
@@ -1188,6 +1203,9 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
                         f'{type(numerics).__name__}: build it with Numerics(...) '
                         f'or numerics_of({{...}})')
     refuse_unread_numerics(row, numerics, options)
+    if numerics.qp.exact_poles:
+        refuse_exact_poles(resolved_factorization(row, factorization),
+                           environment)
     if settings is not None and not row.reads_settings:
         raise TypeError(f'{row.cls.__name__} does not stand on a given '
                         f'Numerics: only the dRPA ground chain does')
@@ -1201,9 +1219,9 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
     used_residues = resolve_residues(residues, row)
     spec, explicit = resolve_states(qp_states, row, mol, mf, numerics, excitation,
                                     carried=qp_explicit)
-    if qp_explicit is None and numerics.qp.continued_points is None:
-        # a declared set is refused beyond the pole model's reach (the
-        # continued self-energy solves every member it is given); a carried
+    if qp_explicit is None and not numerics.qp.replaces_pole_model:
+        # a declared set is refused beyond the pole model's reach (what
+        # replaces the model solves every member it is given); a carried
         # one is the set of another surface of the calculation, and a member
         # the model no longer admits here takes the fallback route, as on a
         # refreeze (`qp_space_time.pole_model_route`)

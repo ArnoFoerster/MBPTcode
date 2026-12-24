@@ -85,7 +85,8 @@ from src.Base.numerics.constants import (BYTES_PER_GB, CD_NFREQ, CD_NTAU, HARTRE
 from pyscf import scf as pyscf_scf
 
 from src.Base.environment_seam import environment_of
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.Base.pyscf.pyscf_interface import (get_orbital_energies,
                                             require_closed_shell_or_unrestricted,
                                             spin_index)
@@ -1105,6 +1106,9 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
                  the static exchange and the Eq. (18) shift are the
                  channel's own.
     """
+    refuse_surface_self_energy(
+        numerics, 'solve_qp_energy_contour',
+        "continuation='cd', 'laplace' or 'sop' names the self-energy.")
     numerics = numerics_or_default(numerics)
     q, qp = numerics.quadrature, numerics.qp
     ntau, e_min_below_gap = q.ntau_gw, q.e_min_below_gap

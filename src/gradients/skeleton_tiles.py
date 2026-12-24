@@ -86,7 +86,12 @@ moving centres, contracted with w_k f_k without forming dw/dR. The mean
 field's own sorted grid is cut into fixed runs of `XC_SKELETON_TILE` points,
 tile t rank t % size's; each gives one (natm, 3) addend, the addends are
 gathered verbatim and summed in tile order on every rank, so the result is
-the same bits at every rank count, one rank included.
+the same bits at every rank count, one rank included. A rank takes a run of
+its tiles at a time, one for each of its threads (`_XCGridPass`): pyscf's
+kernels run tile after tile on the main thread, each on its own OpenMP pool,
+and the NumPy work between and after them is dealt over the threads, one tile
+on one thread, so a tile's addend takes the same operations in a run of any
+length.
 
 The mean field's own force. At fixed D the energy of a `j_route='df-direct'`
 SCF differentiates term by term, each in fixed tiles gathered verbatim
@@ -109,7 +114,8 @@ from pyscf.dft import gen_grid, numint, radi
 from pyscf.scf import _vhf
 
 from src.Base.factorization.test_sets import row_fit
-from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, SKELETON_AUX_TILE,
+from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, MB_PER_GB,
+                                         SKELETON_AUX_TILE,
                                          SKELETON_EXCHANGE_OCC_BLOCK,
                                          SKELETON_EXCHANGE_TILE,
                                          THREE_CENTER_BLOCK_BYTES, XC_SKELETON_TILE)
@@ -128,6 +134,9 @@ from src.Base.utils.parallel.mpi_grid import (allgather_ranges, broadcast_rows, 
                                               exchange_blocks, lockstep,
                                               exchange_rows, ordered_sum,
                                               partition)
+from src.Base.utils.parallel.memory import fits, left_mb
+from src.Base.utils.parallel.threads import (blas_single_threaded,
+                                             openmp_threads, row_map)
 
 
 class FittedFockSkeleton:
@@ -844,129 +853,246 @@ def becke_weight_response(mol, coords, owner, phi, adjust):
     return grad
 
 
-def _xc_tile_addend(mol, ni, xc_code, xctype, coords, weight, owner, g_ao,
-                    dm, adjust, cutoff):
-    """(natm, 3) of one tile's points: the fixed-grid AO term, the points
-    riding with their owners, and the weights' response (module docstring).
-    g_ao None: of E_xc[dm] itself, f = e_xc and v in place of the kernel."""
-    natm = mol.natm
-    out = np.zeros((natm, 3))
-    real = owner >= 0
-    coords, weight, owner = coords[real], weight[real], owner[real]
-    if len(weight) == 0:
-        return out
-    mask = gen_grid.make_mask(mol, coords)
-    ao = ni.eval_ao(mol, coords, deriv=1 if xctype == 'LDA' else 2,
-                    non0tab=mask, cutoff=cutoff)
-    shls, loc = (0, mol.nbas), mol.ao_loc_nr()
-    ncomp = 1 if xctype == 'LDA' else 4
-    cD = [numint._dot_ao_dm(mol, ao[i], dm, mask, shls, loc)
-          for i in range(ncomp)]
-    cg = (None if g_ao is None
-          else [numint._dot_ao_dm(mol, ao[i], g_ao, mask, shls, loc)
-                for i in range(ncomp)])
+class _XCTile:
+    """One tile's points of the xc skeleton, whose (natm, 3) is the fixed-grid
+    AO term, the points riding with their owners, and the weights' response
+    (module docstring). g_ao None: of E_xc[dm] itself, f = e_xc and v in place
+    of the kernel.
 
-    def density(c):
+    Made in four steps, in this order: the constructor (the AO values and
+    their products with the densities) and `kernel` (the functional) call
+    pyscf, whose OpenMP pool they use, and belong to the calling thread;
+    `densities` and `addend` are NumPy on this tile's own arrays, for any
+    thread.
+    """
+
+    def __init__(self, mol, ni, xc_code, xctype, coords, weight, owner, g_ao,
+                 dm, adjust, cutoff):
+        self.mol, self.ni, self.xc_code = mol, ni, xc_code
+        self.xctype, self.adjust = xctype, adjust
+        real = owner >= 0
+        self.coords, self.weight = coords[real], weight[real]
+        self.owner = owner[real]
+        if len(self.weight) == 0:
+            return
+        mask = gen_grid.make_mask(mol, self.coords)
+        self.ao = ni.eval_ao(mol, self.coords,
+                             deriv=1 if xctype == 'LDA' else 2,
+                             non0tab=mask, cutoff=cutoff)
+        shls, loc = (0, mol.nbas), mol.ao_loc_nr()
+        ncomp = 1 if xctype == 'LDA' else 4
+        self.cD, self.cg = (
+            None if x is None
+            else [numint._dot_ao_dm(mol, self.ao[i], x, mask, shls, loc)
+                  for i in range(ncomp)]
+            for x in (dm, g_ao))
+
+    def _density(self, c):
         """rho_i of a symmetric AO matrix from its c_i = ao_i X (pyscf's
         'eff' layout: rho, grad rho, tau = |grad phi|^2 X / 2)."""
+        ao = self.ao
         rows = [np.einsum('km,km->k', ao[0], c[0])]
-        if xctype != 'LDA':
+        if self.xctype != 'LDA':
             rows += [2.0 * np.einsum('km,km->k', ao[i], c[0])
                      for i in (1, 2, 3)]
-        if xctype == 'MGGA':
+        if self.xctype == 'MGGA':
             rows.append(0.5 * sum(np.einsum('km,km->k', ao[i], c[i])
                                   for i in (1, 2, 3)))
         return np.array(rows)
 
-    rho = density(cD)
-    nvar, n = rho.shape
-    rho_in = rho[0] if xctype == 'LDA' else rho
-    if cg is None:
-        exc, v = ni.eval_xc_eff(xc_code, rho_in, deriv=1, xctype=xctype,
-                                spin=0)[:2]
-        f = exc * rho[0]
-        # the energy is first order in rho: v where T has its kernel
-        wu, wv = weight * np.reshape(v, (nvar, n)), None
-    else:
-        rho_g = density(cg)
-        v, fxc = ni.eval_xc_eff(xc_code, rho_in, deriv=2, xctype=xctype,
-                                spin=0)[1:3]
-        v = np.reshape(v, (nvar, n))
-        fxc = np.reshape(fxc, (nvar, nvar, n))
-        f = np.einsum('ik,ik->k', v, rho_g)
-        # the density's response to the AOs moving goes through the kernel
-        wu = weight * np.einsum('ijk,ik->jk', fxc, rho_g)
-        wv = weight * v
+    def densities(self):
+        """rho_i of the density and of g_ao."""
+        if len(self.weight) == 0:
+            return
+        self.rho = self._density(self.cD)
+        self.rho_g = None if self.cg is None else self._density(self.cg)
 
-    def mix(j, i):
-        """wu_j c^D_i + wv_j c^g_i: one (coefficient, c) pair per density."""
-        t = wu[j][:, None] * cD[i]
-        if wv is not None:
-            t += wv[j][:, None] * cg[i]
-        return t
+    def kernel(self):
+        """The functional's derivatives at the tile's points."""
+        if len(self.weight) == 0:
+            return
+        rho_in = self.rho[0] if self.xctype == 'LDA' else self.rho
+        self.exc, self.v, self.fxc = self.ni.eval_xc_eff(
+            self.xc_code, rho_in, deriv=1 if self.cg is None else 2,
+            xctype=self.xctype, spin=0)[:3]
 
-    # q_x[k, m] = w [v_0 d_x phi_m c_0 + v_i (d_x phi_m c_i + d_x d_i phi_m c_0)
-    # + (v_tau / 2) d_x d_i phi_m c_i], one (v, c) pair per density: (u, D)
-    # and (v, g); -2 sum_{k, m on B} q_x is the fixed-grid d/dR_B
-    b = mix(0, 0)
-    lean = []
-    if xctype != 'LDA':
-        for i in (1, 2, 3):
-            b += mix(i, i)
-            e_i = mix(i, 0)
-            if xctype == 'MGGA':
-                e_i += 0.5 * mix(4, i)
-            lean.append(e_i)
-    # pyscf's deriv=2 AO rows of d_x d_i: xx xy xz yy yz zz from row 4
-    hessian_rows = ((4, 5, 6), (5, 7, 8), (6, 8, 9))
-    by_ao = np.zeros((3, mol.nao_nr()))
-    by_point = np.zeros((3, len(weight)))
-    for x in range(3):
-        q = ao[1 + x] * b
-        for i, e_i in enumerate(lean):
-            q += ao[hessian_rows[x][i]] * e_i
-        by_ao[x] = q.sum(axis=0)
-        by_point[x] = q.sum(axis=1)
-    out -= 2.0 * functions_to_atoms(by_ao, mol)
-    # grad_r f = -sum_B d_B f at a point: the point term is +2 sum_m q_x
-    np.add.at(out, owner, 2.0 * by_point.T)
-    return out + becke_weight_response(mol, coords, owner, weight * f, adjust)
+    def addend(self):
+        """The tile's (natm, 3)."""
+        mol, weight, owner = self.mol, self.weight, self.owner
+        out = np.zeros((mol.natm, 3))
+        if len(weight) == 0:
+            return out
+        ao = self.ao
+        cD, cg, rho, rho_g = self.cD, self.cg, self.rho, self.rho_g
+        nvar, n = rho.shape
+        v = np.reshape(self.v, (nvar, n))
+        if cg is None:
+            f = self.exc * rho[0]
+            # the energy is first order in rho: v where T has its kernel
+            wu, wv = weight * v, None
+        else:
+            fxc = np.reshape(self.fxc, (nvar, nvar, n))
+            f = np.einsum('ik,ik->k', v, rho_g)
+            # the density's response to the AOs moving goes through the kernel
+            wu = weight * np.einsum('ijk,ik->jk', fxc, rho_g)
+            wv = weight * v
+
+        def mix(j, i):
+            """wu_j c^D_i + wv_j c^g_i: one (coefficient, c) pair per density."""
+            t = wu[j][:, None] * cD[i]
+            if wv is not None:
+                t += wv[j][:, None] * cg[i]
+            return t
+
+        # q_x[k, m] = w [v_0 d_x phi_m c_0 + v_i (d_x phi_m c_i + d_x d_i phi_m
+        # c_0) + (v_tau / 2) d_x d_i phi_m c_i], one (v, c) pair per density:
+        # (u, D) and (v, g); -2 sum_{k, m on B} q_x is the fixed-grid d/dR_B
+        b = mix(0, 0)
+        lean = []
+        if self.xctype != 'LDA':
+            for i in (1, 2, 3):
+                b += mix(i, i)
+                e_i = mix(i, 0)
+                if self.xctype == 'MGGA':
+                    e_i += 0.5 * mix(4, i)
+                lean.append(e_i)
+        # pyscf's deriv=2 AO rows of d_x d_i: xx xy xz yy yz zz from row 4
+        hessian_rows = ((4, 5, 6), (5, 7, 8), (6, 8, 9))
+        by_ao = np.zeros((3, mol.nao_nr()))
+        by_point = np.zeros((3, len(weight)))
+        for x in range(3):
+            q = ao[1 + x] * b
+            for i, e_i in enumerate(lean):
+                q += ao[hessian_rows[x][i]] * e_i
+            by_ao[x] = q.sum(axis=0)
+            by_point[x] = q.sum(axis=1)
+        out -= 2.0 * functions_to_atoms(by_ao, mol)
+        # grad_r f = -sum_B d_B f at a point: the point term is +2 sum_m q_x
+        np.add.at(out, owner, 2.0 * by_point.T)
+        return out + becke_weight_response(mol, self.coords, owner, weight * f,
+                                           self.adjust)
+
+
+class _XCGridPass:
+    """The addends of the xc grid skeleton's tiles, a run of them at a time.
+
+    `tile(t)` starts tile t (`_XCTile`). `several(tiles)` is their (natm, 3)
+    addends: the steps that call pyscf one tile after another on this thread,
+    the NumPy steps dealt over the process's threads (`row_map`), the
+    contraction with BLAS at one thread where `blas_single_threaded` holds it
+    there (a smaller pool, or a simulated rank, keeps its count). A tile goes
+    through one sequence of operations whatever the run, so its addend is
+    `self(t)`'s. An exception in a thread reaches the
+    caller once every thread is done, the first tile's if there are several.
+
+    width: the tiles of a run, the same on every rank; they are all held at
+    once (`xc_run_width`).
+    """
+
+    def __init__(self, tile, width):
+        self.tile, self.width = tile, width
+
+    def __call__(self, t):
+        return self.several([t])[0]
+
+    def several(self, tiles):
+        held = [self.tile(t) for t in tiles]
+        self._over_threads(lambda h: h.densities(), held)
+        for h in held:
+            h.kernel()
+        with blas_single_threaded():
+            return self._over_threads(lambda h: h.addend(), held)
+
+    @staticmethod
+    def _over_threads(step, held):
+        raised = []
+
+        def run(p, q):
+            try:
+                return [step(h) for h in held[p:q]]
+            except Exception as error:
+                raised.append((p, error))
+                return []
+
+        # no worker may still run when the caller moves the BLAS pool again:
+        # finding the libraries while a second thread computes can deadlock
+        parts = row_map(run, len(held), openmp_threads())
+        if raised:
+            raise min(raised, key=lambda r: r[0])[1]
+        return [x for part in parts for x in part]
+
+
+def xc_tile_bytes(mol, xctype, npoints, energy=False):
+    """Bytes one tile of `npoints` points holds at its peak: the AO values and
+    their products with the densities (one for the energy's own derivative,
+    else two), six more arrays of their size in the contraction, and the cell
+    functions' arrays, about 24 natm a point."""
+    ao, c = (4, 1) if xctype == 'LDA' else (10, 4)
+    per_point = ((ao + c * (1 if energy else 2) + 6) * mol.nao_nr()
+                 + 24 * mol.natm)
+    return 8 * per_point * npoints
+
+
+def xc_run_width(mol, xctype, tiles, max_memory, energy=False, comm=None):
+    """Tiles a rank takes at a time, the same number on every rank: one per
+    thread, no more than an even share of them, and no more than fit what
+    this process has not spent yet of max_memory (MB), the least over the
+    ranks. At least one: a process at or over its max_memory goes tile after
+    tile, so a max_memory left at pyscf's default of 4000 MB can leave threads
+    idle. It moves no bits."""
+    size = 1 if comm is None else comm.Get_size()
+    if not tiles:
+        return 1
+    width = fits(left_mb(max_memory) / MB_PER_GB,
+                 xc_tile_bytes(mol, xctype, tiles[0][1] - tiles[0][0], energy),
+                 cap=min(openmp_threads(), -(-len(tiles) // size)))
+    return width if size == 1 else min(comm.allgather(width))
 
 
 def xc_grid_skeleton(mol, grids, ni, xc_code, g_ao, dm, comm=None,
-                     tile=None):
+                     tile=None, max_memory=None):
     """(natm, 3) of d/dR Tr[g_ao v_xc^DFT[dm]] with both AO matrices held and
     the Becke grid `grids` moving with the atoms, rank 0's on every rank
     (module docstring). Restricted densities; the functional part of
-    `xc_code` only (exact exchange and a VV10 kernel are not here)."""
-    return _xc_moving_grid(mol, grids, ni, xc_code, g_ao, dm, comm, tile)
+    `xc_code` only (exact exchange and a VV10 kernel are not here).
+    max_memory: as `xc_grid_pass`'s."""
+    return _xc_moving_grid(mol, grids, ni, xc_code, g_ao, dm, comm, tile,
+                           max_memory)
 
 
 def xc_energy_grid_skeleton(mol, grids, ni, xc_code, dm, comm=None,
-                            tile=None):
+                            tile=None, max_memory=None):
     """(natm, 3) of d/dR E_xc^DFT[dm] = d/dR sum_k w_k e_xc(r_k) with dm held
     and the Becke grid `grids` moving with the atoms, rank 0's on every rank:
     `xc_grid_skeleton`'s three terms with f = e_xc (module docstring)."""
-    return _xc_moving_grid(mol, grids, ni, xc_code, None, dm, comm, tile)
+    return _xc_moving_grid(mol, grids, ni, xc_code, None, dm, comm, tile,
+                           max_memory)
 
 
-def _xc_moving_grid(mol, grids, ni, xc_code, g_ao, dm, comm, tile):
+def _xc_moving_grid(mol, grids, ni, xc_code, g_ao, dm, comm, tile,
+                    max_memory):
     """The grid tiles, their addends and the verbatim gather of both xc
     skeletons; g_ao None is the energy's."""
     comm = current_comm() if comm is None else comm
-    passed = xc_grid_pass(mol, grids, ni, xc_code, g_ao, dm, comm, tile)
+    passed = xc_grid_pass(mol, grids, ni, xc_code, g_ao, dm, comm, tile,
+                          max_memory)
     if passed is None:
         return np.zeros((mol.natm, 3))
     addend, ntiles, _ = passed
     return tile_sum(addend, ntiles, mol.natm, comm)
 
 
-def xc_grid_pass(mol, grids, ni, xc_code, g_ao, dm, comm=None, tile=None):
+def xc_grid_pass(mol, grids, ni, xc_code, g_ao, dm, comm=None, tile=None,
+                 max_memory=None):
     """(addend, ntiles, None) of the xc grid skeleton's pass (g_ao None:
     the energy's), for `tile_sum` or one pool of several passes
-    (`tile_sums`), its tiles in tile order; None for a functional without
-    a grid part. Collective over `comm` (the densities and grid locksteped
-    to rank 0's), so every rank's addend of a tile is the same bits."""
+    (`tile_sums`), its tiles in tile order and evaluated in runs over the
+    threads (`_XCGridPass`); None for a functional without a grid part.
+    Collective over `comm` (the densities and grid locksteped
+    to rank 0's), so every rank's addend of a tile is the same bits.
+    max_memory: the process's budget (MB, pyscf's convention; default
+    mol.max_memory). The tiles held at once fit what is left of it, and one
+    is held where nothing is left (`xc_run_width`)."""
     comm = current_comm() if comm is None else comm
     size = 1 if comm is None else comm.Get_size()
     natm = mol.natm
@@ -989,13 +1115,30 @@ def xc_grid_pass(mol, grids, ni, xc_code, g_ao, dm, comm=None, tile=None):
     adjust = becke_adjustment(mol, grids)
     tiles = xc_grid_tiles(len(weights), tile)
 
-    def addend(t):
+    def start(t):
         p0, p1 = tiles[t]
-        return _xc_tile_addend(
+        return _XCTile(
             mol, ni, xc_code, xctype, coords[p0:p1], weights[p0:p1],
             owner[p0:p1], g_ao, dm, adjust, grids.cutoff)
 
-    return addend, len(tiles), None
+    width = xc_run_width(mol, xctype, tiles,
+                         mol.max_memory if max_memory is None else max_memory,
+                         g_ao is None, comm)
+    return _XCGridPass(start, width), len(tiles), None
+
+
+def _run_width(addend):
+    """Tiles `addend` evaluates at a time: `_XCGridPass.width`, 1 for a
+    function of one tile."""
+    return addend.width if isinstance(addend, _XCGridPass) else 1
+
+
+def _fill(addends, addend, tiles):
+    """Row t of `addends` = tile t's addend, for every t of the run `tiles`."""
+    rows = (addend.several(tiles) if isinstance(addend, _XCGridPass)
+            else [addend(t) for t in tiles])
+    for t, row in zip(tiles, rows):
+        addends[t] = row.ravel()
 
 
 def tile_sum(addend, ntiles, natm, comm=None, claims=None):
@@ -1003,7 +1146,8 @@ def tile_sum(addend, ntiles, natm, comm=None, claims=None):
     or with `claims` (an order of the tiles) whichever rank claims it first
     (`mpi_grid.claimed`): the addends are gathered verbatim and summed in
     tile order on every rank, so the same bits at every rank count and for
-    any owners, ranks owning no tile included."""
+    any owners, ranks owning no tile included. An `_XCGridPass` without
+    `claims` takes this rank's tiles in runs of its width."""
     comm = current_comm() if comm is None else comm
     rank, size = ((0, 1) if comm is None
                   else (comm.Get_rank(), comm.Get_size()))
@@ -1011,8 +1155,9 @@ def tile_sum(addend, ntiles, natm, comm=None, claims=None):
     if claims is None or size == 1:
         mine = [t for t in range(ntiles) if t % size == rank]
         held = [[t for t in range(ntiles) if t % size == r] for r in range(size)]
-        for t in mine:
-            addends[t] = addend(int(t)).ravel()
+        width = _run_width(addend)
+        for k in range(0, len(mine), width):
+            _fill(addends, addend, mine[k:k + width])
     else:
         mine = []
         for t in claimed(claims, comm):
@@ -1035,17 +1180,24 @@ def tile_sums(passes, natm, comm=None):
     tiles of one pass goes on with the next pass's instead of waiting for
     the others. Each pass's addends are gathered verbatim and summed in its
     tile order on every rank: every sum is `tile_sum`'s bits (an addend's
-    bits do not depend on the rank that runs it)."""
+    bits do not depend on the rank that runs it). A pass that evaluates runs
+    of tiles (`_XCGridPass`, without `claims`) is claimed by runs, each named
+    by its first tile; the claim itself is this thread's alone."""
     comm = current_comm() if comm is None else comm
     size = 1 if comm is None else comm.Get_size()
     passes = list(passes)
     addends = [np.zeros((ntiles, natm * 3)) for _, ntiles, _ in passes]
+    widths = [_run_width(addend) if claims is None else 1
+              for addend, _, claims in passes]
     order = [(p, int(t)) for p, (_, ntiles, claims) in enumerate(passes)
-             for t in (range(ntiles) if claims is None else claims)]
+             for t in (range(0, ntiles, widths[p]) if claims is None
+                       else claims)]
     mine = []
     for p, t in (order if size == 1 else claimed(order, comm)):
-        addends[p][t] = passes[p][0](t).ravel()
-        mine.append((p, t))
+        addend, ntiles, _ = passes[p]
+        tiles = list(range(t, min(t + widths[p], ntiles)))
+        _fill(addends[p], addend, tiles)
+        mine += [(p, k) for k in tiles]
     owned = [mine] if size == 1 else comm.allgather(mine)
     out = []
     for p, rows in enumerate(addends):

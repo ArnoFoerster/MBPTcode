@@ -187,8 +187,11 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def __init__(self, mol0, make_field, make_state, label='solvated state',
                  make_ground=None, final_grad_max=None, noneq=False,
-                 start_charges=None, checkpoint=None, **loop_kw):
+                 start_charges=None, checkpoint=None, rebuild=None, **loop_kw):
         self.mol0 = mol0
+        # () -> this surface as it was built, on state models of its own
+        # (`unevaluated_twin`)
+        self._rebuild = rebuild
         self._checkpoint = None if checkpoint is None else str(checkpoint)
         self.make_field, self.make_state = make_field, make_state
         self.make_ground = make_ground
@@ -267,6 +270,18 @@ class SolvatedSurface(PotentialEnergySurface):
         roots and gradient scale move on the twin alone."""
         twin = copy.copy(self)
         twin._untied = True
+        return twin
+
+    def unevaluated_twin(self):
+        """This surface as it was built, not yet evaluated, to take a record
+        in beside this one (`restore`); None where it was built without
+        `rebuild`. It has state models of its own: `make_state` keeps the first
+        model it built and moves it, so two surfaces on one `make_state` cannot
+        stand on two chains. It shares this surface's flags and loop log."""
+        if self._rebuild is None:
+            return None
+        twin = self._rebuild()
+        twin.flags, twin.loop_log = self.flags, self.loop_log
         return twin
 
     def _fraction(self, state):

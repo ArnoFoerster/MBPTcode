@@ -273,6 +273,11 @@ def qp_bookkeeping(surface, mol):
         # reference: the shift each carries and the pole strength found there
         record['own_shift'] = {int(p): {'shift_eV': s * HARTREE_TO_EV, 'z': z}
                                for p, (s, z) in sorted(own.items())}
+    continued = getattr(chain, 'qp_continued', None)
+    if continued is not None:
+        # the time grid the continued self-energy was built on
+        record['continued_grid'] = {'time_points': len(continued.tau),
+                                    'fit_error': continued.fit_error}
     if not cubic:
         record.update(outside_treatment='mean-field', n_scissor=0,
                       scissor_tiers=[], route=None, inside_scissor_eV={},

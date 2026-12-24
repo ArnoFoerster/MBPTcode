@@ -449,7 +449,8 @@ def test_points_tile_rank_zero_grid(monkeypatch, size, name, atom, basis, xc):
     density), broadcast, not rebuilt, so the weights the ranks integrate
     concatenate back to the array rank 0 holds. The blocks
     are whole multiples of ALIGNMENT_UNIT, which is what keeps every rank on
-    the sparse AO kernels the serial run uses. No other rank builds a grid of
+    the sparse AO kernels the serial run uses; where they are cut is gated in
+    `test_grid_cut_by_cost.py`. No other rank builds a grid of
     its own: its `initialize_grids` builds nothing while the handle is in,
     and after the SCF it holds rank 0's whole grid, bit for bit.
     """
@@ -463,10 +464,6 @@ def test_points_tile_rank_zero_grid(monkeypatch, size, name, atom, basis, xc):
     whole = out[0]['weights']
     blocks = [seen[r][0] for r in range(size)]
     weights = [seen[r][1] for r in range(size)]
-    assert blocks == [tuple(x * ALIGNMENT_UNIT for x in
-                            contiguous_block(whole.size // ALIGNMENT_UNIT,
-                                             r, size))
-                      for r in range(size)]
     assert blocks[0][0] == 0 and blocks[-1][1] == whole.size
     assert all(a[1] == b[0] for a, b in zip(blocks, blocks[1:]))
     assert sum(w.size for w in weights) == whole.size

@@ -307,7 +307,8 @@ def xc_skeleton(mf, gamma, weight=1.0, pending=None):
     if pending is not None and pending.open:
         pending.hold_skeleton(('xc', None), g_ao, D)
         return np.zeros((mf.mol.natm, 3))
-    return xc_grid_skeleton(mf.mol, mf.grids, mf._numint, mf.xc, g_ao, D)
+    return xc_grid_skeleton(mf.mol, mf.grids, mf._numint, mf.xc, g_ao, D,
+                            max_memory=mf.max_memory)
 
 
 def held_skeletons(mf, pending):
@@ -325,7 +326,7 @@ def held_skeletons(mf, pending):
             passed = exchange_skeleton_pass(mf.mol, g_ao, D, omega, 1.0)
         else:
             passed = xc_grid_pass(mf.mol, mf.grids, mf._numint, mf.xc, g_ao,
-                                  D)
+                                  D, max_memory=mf.max_memory)
         # a functional without a grid part holds a pass of no tiles
         parts.append(len(passes) if passed is not None else None)
         if passed is not None:

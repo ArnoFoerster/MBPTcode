@@ -38,7 +38,10 @@ from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import HARTREE_TO_EV, NUCLEAR_FD_STEP
 from src.Base.geometry.geometry import displaced
 from src.Base.utils.finite_difference import central_differences
-from src.Base.utils.parallel.mpi_grid import lockstep
+from src.Base.step_failed import StepFailed
+from src.Base.utils.parallel.mpi_grid import agreed, lockstep
+from src.SingleReference.GW.qp_states import CurveCrossesGap
+from src.SingleReference.GW.real_screening import ResidueRefused
 
 
 # ------------------------------------------------ the protocol vocabulary
@@ -141,7 +144,10 @@ def followed_root(surface, mol):
     its log (`follow_coords`) is read at its last entry.
     """
     entry = followed_entry(surface, mol)
-    return int(surface.state) if entry is None else int(entry['index'])
+    # a charged surface logs the orbital it followed; its `state` stays declared
+    if entry is None or 'index' not in entry:
+        return int(surface.state)
+    return int(entry['index'])
 
 
 def followed_entry(surface, mol):
@@ -161,10 +167,15 @@ def followed_entry(surface, mol):
 
 
 def tracking_text(entry):
-    """One root-following entry as a walk prints it: the root, its overlap
+    """One root-following entry as a walk prints it: the root (of a charged
+    surface, the orbital and its match with the declared one), its overlap
     with the last committed step and with the start state, the band's weight
     of the start state and the band, where the entry has them."""
-    parts = [f'root {int(entry["index"])}']
+    if 'index' in entry:
+        parts = [f'root {int(entry["index"])}']
+    else:
+        parts = [f'orbital {int(entry["orbital"])}',
+                 f'match {float(entry["similarity"]):.3f}']
     step = entry.get('step', entry.get('weight'))
     if step is not None:
         parts.append(f'step {float(step):.3f}')
@@ -644,6 +655,23 @@ def lockstep_geometry(mol):
     return mol
 
 
+#: The failures of one evaluation, or of a surface's rebuild, that belong to
+#: the geometry: a step that went too far (`StepFailed`), a singular solve, and
+#: the two refusals the geometry alone can bring on, an outside curve that
+#: crosses the gap (CurveCrossesGap) and a residue the backend cannot serve
+#: (ResidueRefused). A caller may answer them; anything else is a defect or a
+#: refused input. Under ranks each is one event on every rank
+#: (`mpi_grid.agreed`).
+NUMERICAL_FAILURES = (StepFailed, ArithmeticError, np.linalg.LinAlgError,
+                      CurveCrossesGap, ResidueRefused)
+
+
+def refrozen_at(surface, mol):
+    """`surface.refreeze(mol)`, a numerical failure of it on every rank alike
+    (`NUMERICAL_FAILURES`)."""
+    return agreed(surface.refreeze, mol, events=NUMERICAL_FAILURES)
+
+
 def evaluate(surface, mol, mf=None):
     """(dE/dR, E, diagnostics) of `surface` at `mol`: rank 0's on every rank.
 
@@ -654,14 +682,17 @@ def evaluate(surface, mol, mf=None):
     of two chains -- carry each node's last bits, and an optimizer stepping on
     those would take a different step on every node. One `lockstep` of the
     result makes the walk that follows one walk. Serially both are no-ops and
-    this is `surface.total_gradient(mol, mf)`.
+    this is `surface.total_gradient(mol, mf)`. A numerical failure
+    (`NUMERICAL_FAILURES`) is raised on every rank or on none, as
+    `RanksDisagree` where the ranks did not raise the same.
 
     `mf` is handed through untouched: a chain locks a given mean field to rank
     0's orbitals itself (`FactorChain.mean_field`), and whatever a surface
     forms from one it did not lock is covered by the lockstep of the result.
     """
     lockstep_geometry(mol)
-    g, e, d = lockstep(surface.total_gradient(mol, mf))
+    g, e, d = lockstep(agreed(surface.total_gradient, mol, mf,
+                              events=NUMERICAL_FAILURES))
     if isinstance(d, dict) and _scalar(d.get('omega')):
         # an excited state below its ground state is warned about here, for
         # every surface and kernel; a walk ends on it (`walk_evaluate`)

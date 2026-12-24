@@ -54,7 +54,8 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          BSE_SOLVERS, CD_NTAU,
                                          DAVIDSON_GUESS_FACTOR,
                                          DEFAULT_BROADENING_ETA,
-                                         DEFAULT_NPADE, DEFAULT_TAU_TARGET,
+                                         CONTINUED_TAU_TARGET, DEFAULT_NPADE,
+                                         DEFAULT_TAU_TARGET,
                                          DOWNFOLDING_CONTINUATION_MARGIN,
                                          DOWNFOLDING_POLE_MARGIN, DOWNFOLDING_SRG_S,
                                          EVGW_DAMPING, EVGW_DIIS_SIZE, EVGW_DIIS_START,
@@ -405,9 +406,9 @@ class ScfNumerics:
     XC_GRID_LEVEL), and its convergence; and
     the orbital-response (Z-vector) solve of every relaxed density and every
     gradient (`src.Base.pyscf.cphf.solve`, which `src.gradients.multipliers`
-    wraps): its lgmres tolerance (multiplier_tol), iteration ceiling
-    (multiplier_max_iter) and the true residual it must reach
-    (multiplier_residual_tol), each relative to max(1, |rhs|). On the
+    wraps): its lgmres tolerance (multiplier_tol) and the true residual it
+    must reach (multiplier_residual_tol), each relative to max(1, |rhs|), and
+    the most operator applications it may take (multiplier_max_iter). On the
     ISDF-K route, its own fit apart from the factors': test_set (None, the
     level's tabulated fit; or one of ISDF_TEST_SETS) and pivot_points (the
     AO-product fit's points pivoted from the grid_level's parent; a count
@@ -490,13 +491,14 @@ def qp_scheme_name(qp):
     if qp.places_offdiagonal and qp.offdiagonal_at == QP_MODE_A_RESUMED:
         return qp_scheme_name(replace(qp, offdiagonal_at=QP_OFFDIAGONAL_AT)) + \
             ', off-diagonal elements at the roots (mode A, resumed from its record)'
-    if qp.continued_points is not None:
+    if qp.replaces_pole_model:
         return (('D (diagonal)' if not qp.hamiltonian else
                  'A_sw' if qp.offdiagonal is None else
                  f'the off-diagonal window of {qp.offdiagonal:g} Ha (of every '
                  f'orbital where the set is every orbital)')
-                + f' on the self-energy continued from '
-                  f'{qp.continued_points} points')
+                + (' on the exact poles of the RPA' if qp.exact_poles else
+                   f' on the self-energy continued from '
+                   f'{qp.continued_points} points'))
     if qp.offdiagonal is not None:
         return (f'the off-diagonal window of {qp.offdiagonal:g} Ha'
                 + (' with the groups' if qp.hamiltonian else ''))
@@ -506,6 +508,14 @@ def qp_scheme_name(qp):
     if qp.hamiltonian:
         return 'A (the groups, no switched pairs)'
     return 'D (diagonal)'
+
+
+def continued_tau_target(quadrature):
+    """The minimax target the time grid of a continued self-energy
+    (`QPNumerics.continued_points`) is sized at: the `tau_target` of a
+    `QuadratureNumerics`, at most CONTINUED_TAU_TARGET. The grid is built to
+    this number and the identity of such a calculation holds it."""
+    return min(quadrature.tau_target, CONTINUED_TAU_TARGET)
 
 
 def solvated_window_refusal(qp):
@@ -521,6 +531,20 @@ def solvated_window_refusal(qp):
             'Take the switched pairs (qp.switch, the default A_sw), the '
             'diagonal scheme (qp.hamiltonian False), the pole model '
             '(continued_points None) or the gas phase')
+
+
+def refuse_surface_self_energy(numerics, who, instead):
+    """Refuse a `Numerics` (or None) whose quasiparticle self-energy stands in
+    for the pole model (`QPNumerics.replaces_pole_model`) in the entry `who`,
+    which solves quasiparticles on a route of its own and would return those
+    without a word; `instead` names what the entry offers."""
+    if numerics is None or not numerics.qp.replaces_pole_model:
+        return
+    name = 'exact_poles' if numerics.qp.exact_poles else 'continued_points'
+    raise ValueError(
+        f'{who} does not read numerics.qp {name}, which names the self-energy '
+        f'of the GW-BSE surfaces (potential_energy_surface). Leave it at its '
+        f'default here; {instead}')
 
 
 #: QPNumerics.curve_core omitted: decided from outside_scissor at construction
@@ -641,8 +665,14 @@ class QPNumerics:
         imaginary axis (`gwbse/qp_continued`); None, the pole model. A root
         is accepted with a pole strength up to `CONTINUED_Z_MAX` = 2, since
         the weights of a continuation are not all positive; each above 1 is
-        flagged 'z_outside'. In a continuum the switched pairs and the
+        flagged 'z_outside'. Its time grid is sized at `continued_tau_target`,
+        tighter than the other routes'. In a continuum the switched pairs and the
         diagonal scheme run; the off-diagonal window (offdiagonal) is refused.
+    exact_poles: the same schemes with the self-energy on every pole of the
+        direct RPA, no fit and no quadrature (`gwbse/qp_exact_poles`): the
+        reference for the explicit set and the outside curve on a small
+        molecule. Density-fitted factors, one rank, gas phase; its cost grows
+        with the fifth to sixth power of the size. False, the pole model.
 
     The quasiparticle problem of `calc_qp_energy` on a window, on every route
     (both 'none' is the route's own diagonal equation):
@@ -680,10 +710,17 @@ class QPNumerics:
     sop_stride: Optional[int] = None
     sop_refit_z_min: float = SOP_QP_REFIT_Z_MIN
     continued_points: Optional[int] = None
+    exact_poles: bool = False
     f_ov: str = 'none'
     static_update: str = 'none'
     matrix_levels: int = FOV_WINDOW_LEVELS
     matrix_valence: float = FOV_VALENCE_WINDOW_HA
+
+    @property
+    def replaces_pole_model(self):
+        """Whether another self-energy stands in for the pole model
+        (`continued_points`, `exact_poles`)."""
+        return self.continued_points is not None or self.exact_poles
 
     @property
     def places_offdiagonal(self):
@@ -786,18 +823,27 @@ class QPNumerics:
                                  f'below zero, or None; got '
                                  f'{self.curve_core!r}')
             object.__setattr__(self, 'curve_core', float(self.curve_core))
-        if self.continued_points is not None:
+        if not isinstance(self.exact_poles, bool):
+            raise ValueError(f'qp exact_poles is True or False; got '
+                             f'{self.exact_poles!r}')
+        if self.exact_poles and self.continued_points is not None:
+            raise ValueError('qp exact_poles and continued_points each replace '
+                             'the pole model: name one')
+        if self.replaces_pole_model:
             if (self.residue_route != 'sop'
                     or self.hamiltonian != ((self.switch is None)
                                             != (self.offdiagonal is None))
                     or (self.switch is not None
                         and self.offdiagonal is not None)
                     or self.offdiagonal_at != QP_OFFDIAGONAL_AT):
-                raise ValueError('qp continued_points replaces the pole model '
+                name = ('exact_poles' if self.exact_poles
+                        else 'continued_points')
+                raise ValueError(f'qp {name} replaces the pole model '
                                  'of the scheme A_sw, of the diagonal scheme '
                                  'or of the off-diagonal window under the '
                                  'quasiparticle Hamiltonian, and of no '
                                  'other')
+        if self.continued_points is not None:
             if not int(self.continued_points) > 1:
                 raise ValueError('qp continued_points is a number of points '
                                  'above one')
@@ -845,7 +891,8 @@ class QuadratureNumerics:
     ('auto': sized from the spectrum), `npade` Pade points on the
     Gauss-Legendre grid of scale `w0_gl`; every 'auto' tau grid -- the
     self-energy's, the static W's (`ntau_w` None, `isdf_bse_factors`) -- is
-    sized at the one minimax target `tau_target`."""
+    sized at the one minimax target `tau_target`, a continued self-energy's
+    at `continued_tau_target` of it."""
     ntau_gw: int = CD_NTAU
     ntau_w: Optional[int] = None
     nfreq_cd: Optional[int] = None
@@ -2049,6 +2096,12 @@ class Numerics:
         if not self.qp.places_offdiagonal:
             values['qp'].pop('offdiagonal_at', None)
             values['qp'].pop('ks_block', None)
+        # the accuracy the continued self-energy's time grid is sized at is no
+        # field: written where that route runs, so another accuracy is another
+        # identity, and on no other route
+        if self.qp.continued_points is not None:
+            values['qp']['continued_tau_target'] = continued_tau_target(
+                self.quadrature)
         for section, name in IDENTITY_AT_DEFAULT_OMITTED:
             default = getattr(SECTIONS[section](), name)
             if is_dataclass(default):

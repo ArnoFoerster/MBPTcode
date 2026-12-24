@@ -6,6 +6,11 @@ factor and the G1 separable factors.
 
   * the continued fraction through the values of a two-pole function returns
     that function, and its adjoint is the derivative on the values and on mu;
+  * its time grid is sized at its own, tighter accuracy unless a size is
+    given, and the sixteen values it fits are those of the largest tabulated
+    grid within SAMPLE_BAR;
+  * that accuracy is part of the settings' identity on this route and of no
+    other route's;
   * the adjoints of the roots and of a mid-gap element (orbital energies and
     factors) are directional finite differences, on both factorizations;
   * 2 and 3 simulated ranks give the same roots as each other, and the roots
@@ -14,6 +19,7 @@ factor and the G1 separable factors.
     once for the energy and once in the reverse pass, for every scheme, the
     explicit set and all orbitals, the reference with the choice of its set
     included;
+  * so are the forces of two excited states at one geometry together;
   * the total force of the three schemes, with the explicit set and with every
     orbital, is the central difference of the total energy;
   * so is the force of S1 in toluene in its own reaction field, for the
@@ -21,27 +27,40 @@ factor and the G1 separable factors.
     refused there, and in a run's declaration, before any quasiparticle is
     solved;
   * a declared set with a member the pole model does not reach is solved,
-    and its force is the central difference;
+    and its force is the central difference; two such members close to each
+    other are coupled as in the set of every orbital;
+  * a surface read back from its record holds its grids and its energy, and
+    a solvated surface rebuilt at a refreeze, in its loop or from the loop's
+    checkpoint keeps its time points;
   * a single quasiparticle level and the analytic Hessian are refused, and so
     is the setting on `calc_qp_energy`, which does not read it.
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 from src.Base.declaration import Excitation, GroundState, QPStates
-from src.Base.numerics.constants import BOHR_TO_ANGSTROM, QP_SWITCH
+from src.Base.numerics import numerics as settings_module
+from src.Base.numerics.constants import (BOHR_TO_ANGSTROM,
+                                         CONTINUED_TAU_TARGET,
+                                         DEFAULT_TAU_TARGET, QP_SWITCH)
 from src.Base.numerics.numerics import Numerics
 from src.Base.utils.parallel.mpi_grid import distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.environments.reaction_field import ContinuumField
 from src.SingleReference.GW import imaginary_time as it
 from src.SingleReference.GW.qp_energy import calc_qp_energy
-from src.gradients.gwbse import qp_factors
+from src.SingleReference.GW.sum_over_poles import compressible
+from src.gradients.gwbse import qp_continued, qp_elements, qp_factors
+from src.gradients.gwbse.conventions import ConventionsLost
+from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.qp_continued import (CONTINUED_Z_MAX,
                                               ContinuedElement, ContinuedGrid,
-                                              ElementAdjoint,
-                                              continued_set_gradient)
+                                              mid_gap_vector)
+from src.gradients.gwbse.qp_elements import (ElementAdjoint,
+                                             element_set_gradient)
 from src.gradients.gwbse.surface_factory import potential_energy_surface
 from src.gradients.solvated_surface import SolvatedSurface
 from src.gradients.surface import driven_chain
@@ -56,6 +75,9 @@ from tests.test_df_factorization import STEP, molecule
 from tests.test_qp_zero_frequency import case, four_point, on_factor
 
 POINTS = 16
+#: Angstrom: a hydrogen bond along x, the O-O distance 2.9
+WATER_DIMER = '''O 0 0 0; H 0.96 0 0; H -0.24 0.93 0;
+                 O 2.9 0 0; H 3.2 0.45 0.79; H 3.2 0.45 -0.79'''
 RULE = Numerics().qp.ks_block
 SCHEMES = {
     'diagonal': {'hamiltonian': False, 'switch': None},
@@ -65,6 +87,8 @@ SETS = {'explicit': 'admitted', 'every': 'all'}
 #: Ha/Bohr: the continuation carries the rounding of its values into the
 #: energy, so its differences are noisier than the pole model's
 GRADIENT_BAR = 5e-6
+#: Ha: the values the fraction goes through, against the largest grid
+SAMPLE_BAR = 1e-8
 
 
 def test_the_continued_fraction_and_its_adjoint():
@@ -106,11 +130,9 @@ def solved(x, d, eps, nocc, grid, weights, seed, comm=None, block=None):
     states, out = near_gap(nocc), {}
     a, b = (int(p) for p in states[:2])
     pair = ElementAdjoint(a, b)
-    v = np.zeros(2 * len(grid.omega) + 1)
-    v[0] = seed
-    pair.add(0, v)
-    roots, e, xb, db = continued_set_gradient(
-        x, d, eps, nocc, states, weights, grid=grid, rule=RULE,
+    pair.add(0, mid_gap_vector(len(grid.omega), seed))
+    roots, e, xb, db = element_set_gradient(
+        x, d, eps, nocc, states, weights, source=grid, rule=RULE,
         xc_correction=0.0, route_out=out, pairs=[(0, 1, pair)], comm=comm,
         rows_block=block)
     value = float(weights @ roots) + seed * float(out['tape'].middle[a, b])
@@ -118,6 +140,52 @@ def solved(x, d, eps, nocc, grid, weights, seed, comm=None, block=None):
 
 
 WEIGHTS = np.array([0.3, -0.8, 1.1, 0.4])
+
+
+def test_the_time_grid_has_its_own_accuracy():
+    handle, d, eps, nocc, _ = case(WATER, 'df')
+    asked = Numerics().quadrature
+
+    def points(target):
+        return it.minimax_points_for_gw(eps, nocc, target=target)[0]
+    grid = ContinuedGrid.build(eps, nocc, asked, POINTS)
+    assert len(grid.tau) == points(CONTINUED_TAU_TARGET) \
+        > points(DEFAULT_TAU_TARGET)
+    assert grid.fit_error <= CONTINUED_TAU_TARGET
+    finer = 0.01 * CONTINUED_TAU_TARGET
+    assert len(ContinuedGrid.build(eps, nocc, replace(
+        asked, tau_target=finer), POINTS).tau) == points(finer)
+    given = ContinuedGrid.build(eps, nocc, replace(asked, ntau_st=12), POINTS)
+    assert len(given.tau) == 12 and given.fit_error is None
+
+    def values(g):
+        out = {}
+        element_set_gradient(handle, d, eps, nocc, near_gap(nocc), WEIGHTS,
+                             source=g, rule=RULE, xc_correction=0.0,
+                             route_out=out)
+        return out['tape'].block
+    largest = values(ContinuedGrid.build(eps, nocc, replace(
+        asked, ntau_st=34), POINTS))
+    usual = values(ContinuedGrid.build(eps, nocc, replace(
+        asked, ntau_st=points(DEFAULT_TAU_TARGET)), POINTS))
+    off = np.abs(values(grid) - largest).max()
+    print(f'\n{len(grid.tau)} time points: {off:.1e} Ha off the largest grid; '
+          f'{points(DEFAULT_TAU_TARGET)}: {np.abs(usual - largest).max():.1e}')
+    assert off < SAMPLE_BAR
+
+
+def test_the_accuracy_is_in_the_identity_of_this_route_alone(monkeypatch):
+    settings = [{}, {'qp': SCHEMES['diagonal']}, {'qp': SCHEMES['full']},
+                {'quadrature': {'tau_target': 1e-9}}]
+    continued = [dict(s, qp=dict(s.get('qp', {}), continued_points=POINTS))
+                 for s in settings]
+
+    def identities(cases):
+        return [Numerics(**s).identity() for s in cases]
+    plain, own = identities(settings), identities(continued)
+    monkeypatch.setattr(settings_module, 'CONTINUED_TAU_TARGET', 1e-11)
+    assert identities(settings) == plain
+    assert not set(identities(continued)) & set(own)
 
 
 @pytest.mark.parametrize('kind', ['df', 'isdf'])
@@ -179,8 +247,8 @@ def test_ranks_agree():
     assert np.array_equal(roots[2], roots[3])
 
 
-def surface(scheme, states, factorization, points=POINTS):
-    mol = molecule(WATER)
+def surface(scheme, states, factorization, points=POINTS, atom=WATER):
+    mol = molecule(atom)
     settings = {'qp': dict(SCHEMES[scheme], continued_points=points)}
     if factorization == 'isdf':
         settings['isdf'] = {'counts': g1(mol)}
@@ -224,6 +292,27 @@ def test_one_self_energy_build_an_evaluation(monkeypatch, scheme, states,
         assert reverse == 1
 
 
+@pytest.mark.parametrize('states', SETS)
+def test_two_forces_at_one_geometry_share_the_build(monkeypatch, states):
+    mol, s = surface('switched', states, 'df')
+    s.total_energy(mol)
+    chain = driven_chain(s)
+    mf = chain.mean_field(mol, None)[1]
+
+    def forces(*roots):
+        chain.evaluations.clear()       # the energy's forward is held
+        shared, solution = chain.follower.forward(mol, mf)
+        try:
+            return [chain.reverse.root_gradient(
+                shared, solution, n, release_tape=False)[0] for n in roots]
+        finally:
+            shared.release()
+    (_, second), built, reverse = counted(monkeypatch, lambda: forces(0, 1))
+    assert sorted(built) == list(range(len(chain.qp_continued.tau)))
+    assert reverse == 2
+    assert np.abs(second - forces(1)[0]).max() < 1e-10
+
+
 @pytest.mark.parametrize('scheme,states,factorization', [
     (scheme, states, factorization) for scheme in SCHEMES for states in SETS
     for factorization in ('df', 'isdf')
@@ -242,16 +331,65 @@ def test_a_declared_set_beyond_the_pole_model(scheme):
     mol, s = surface(scheme, 'valence', 'df')
     check_total_gradient(mol, s)
     chain = driven_chain(s)
-    assert 1 in chain.resolved.qp_set
+    assert chain.qp_diagnostics['routes'][1] == 'sop'
     assert 0.5 < chain.qp_diagnostics['z'][1] <= CONTINUED_Z_MAX
+    grid = qp_bookkeeping(chain, mol)['continued_grid']
+    assert grid['time_points'] == len(chain.qp_continued.tau)
+    assert grid['fit_error'] <= CONTINUED_TAU_TARGET
 
 
-def check_total_gradient(mol, s):
+def test_a_deep_level_without_a_quasiparticle_keeps_a_frozen_shift(monkeypatch):
+    """O 2s of water counted as none, by a bound above its Z."""
+    monkeypatch.setattr(
+        qp_elements, 'quasiparticle_weight',
+        lambda z, z_max=1.0: 0.99 < z <= z_max)
+    mol, s = surface('switched', 'valence', 'df')
+    check_total_gradient(mol, s)
+    chain = driven_chain(s)
+    assert chain.qp_diagnostics['routes'][1] == 'scissor'
+    assert 1 in chain.resolved.scissor_map
+
+
+def test_two_close_deep_levels_of_a_declared_set_are_coupled():
+    """The O 2s levels of a hydrogen-bonded water dimer, orbitals 2 and 3,
+    lie about 1 eV apart and more than a gap below the HOMO."""
+    links, elements = {}, {}
+    for states in ('valence', 'every'):
+        mol, s = surface('switched', states, 'df', atom=WATER_DIMER)
+        if states == 'valence':
+            check_total_gradient(mol, s, WATER_DIMER, ((0, 2), (3, 0)))
+        s.total_energy(mol)
+        chain = driven_chain(s)
+        eps = chain.mf0.mo_energy
+        assert not any(compressible(float(eps[p]), eps, chain.nocc)[0]
+                       for p in (2, 3))
+        links[states] = {(*a, *b): link['s'] for link in chain.qp_switch_links
+                         for a, b in [link['units']]}
+        shared, _ = chain.follower.forward(mol, chain.mean_field(mol, None)[1])
+        # the sign is the orbitals'
+        elements[states] = abs(shared.qp_h.h[2, 3])
+        shared.release()
+    assert links['valence'][2, 3] > 0.0
+    assert abs(links['valence'][2, 3] - links['every'][2, 3]) < 1e-6
+    assert elements['valence'] > 1e-5
+    assert abs(elements['valence'] - elements['every']) < 1e-7
+
+
+def test_the_surface_reads_back_from_its_record():
+    mol, s = surface('switched', 'explicit', 'df')
+    e0 = s.total_energy(mol)
+    back = type(s).from_record(s.to_record(), mol, factory)
+    assert np.array_equal(driven_chain(back).qp_continued.tau,
+                          driven_chain(s).qp_continued.tau)
+    assert abs(back.total_energy(mol) - e0) < 1e-8
+
+
+def check_total_gradient(mol, s, atom=WATER, along=((0, 2), (1, 1), (1, 2))):
     grad, energy, _ = s.total_gradient(mol)
     worst = 0.0
-    for ia, x in ((0, 2), (1, 1), (1, 2)):
-        plus = s.total_energy(molecule(WATER, (ia, x, STEP)))
-        minus = s.total_energy(molecule(WATER, (ia, x, -STEP)))
+    for ia, x in along:
+        plus = s.total_energy(molecule(atom, (ia, x, STEP)))
+        minus = s.total_energy(molecule(atom, (ia, x, -STEP)))
         fd = (plus - minus) / (2.0 * STEP / BOHR_TO_ANGSTROM)
         worst = max(worst, abs(grad[ia, x] - fd))
     print(f'\nE {energy:.10f}; max |analytic - FD| {worst:.2e}, '
@@ -260,12 +398,9 @@ def check_total_gradient(mol, s):
     assert np.abs(grad.sum(axis=0)).max() <= 1e-6
 
 
-@pytest.mark.parametrize('scheme', ['diagonal', 'switched'])
-def test_the_solvated_force_is_its_central_difference(scheme):
-    """S1 of water in toluene in its own reaction field (`SolvatedSurface`),
-    one random direction; every displaced energy is a converged loop on its
-    own cavity. The charges reach the continued self-energy through the mean
-    field alone, which screens the bare interaction."""
+def solvated_surface(scheme):
+    """(mol, S1 of water in toluene in its own reaction field, the list that
+    holds the model of its first geometry once one was evaluated)."""
     mol, reference = solvated.molecule(), []
     numerics = solvated.with_qp(solvated.numerics(mol), {
         'residue_route': 'sop', **SCHEMES[scheme], 'continued_points': POINTS})
@@ -277,19 +412,56 @@ def test_the_solvated_force_is_its_central_difference(scheme):
             return reference[0]
         return reference[0].at(m, solvated.make_scf,
                                field.transition_environment())
-    s = SolvatedSurface(
+    return mol, SolvatedSurface(
         mol, lambda m: ContinuumField.from_environment(solvated.screening(m)),
         make_state, label='S1 toluene', numerics=numerics,
         make_ground=lambda m, f: solvated.setup(m, 'ground', field=f,
-                                                num=numerics)[1])
+                                                num=numerics)[1]), reference
+
+
+@pytest.mark.parametrize('scheme', ['diagonal', 'switched'])
+def test_the_solvated_force_is_its_central_difference(scheme):
+    """One random direction; every displaced energy is a converged loop on its
+    own cavity. The charges reach the continued self-energy through the mean
+    field alone, which screens the bare interaction."""
+    mol, s, reference = solvated_surface(scheme)
     grad = s.total_gradient(mol)[0]
-    assert reference[0].chain.qp_continued is not None
+    assert reference[0].chain.sigma_source is not None
     d = np.random.default_rng(23).standard_normal((mol.natm, 3))
     d /= np.linalg.norm(d)
     fd = central(lambda t: s.total_energy(solvated.molecule(t * d)),
                  FD_STEP_SOLVATION)
     print(f'\n{scheme}: {np.sum(grad * d):.9f} against {fd:.9f}')
     assert abs(fd - np.sum(grad * d)) <= GRADIENT_BAR
+
+
+def test_a_solvated_surface_keeps_its_time_points(monkeypatch):
+    """Rebuilt at a walk's refreeze, inside a loop, and from the checkpoint of
+    such a loop, where the spectrum alone would ask for fewer."""
+    mol, s, reference = solvated_surface('switched')
+    s.total_energy(mol)
+    model = reference[0]
+    count = len(model.chain.qp_continued.tau)
+    # a looser accuracy stands for a spectrum that asks for fewer points
+    monkeypatch.setattr(qp_continued, 'continued_tau_target', lambda q: 1e-6)
+    asked = ContinuedGrid.build(model.chain.mf0.mo_energy, model.chain.nocc,
+                                model.numerics.quadrature, POINTS)
+    assert len(asked.tau) < count
+    moved = solvated.molecule(solvated._offset(31))
+    rebuilt = s.refreeze(moved)
+    rebuilt.total_energy(moved)
+    chain = rebuilt.last['state'].chain
+    assert chain is not model.chain
+    assert len(chain.qp_continued.tau) == count
+    h, e = model._first
+    assert model.refreeze_here(ConventionsLost(
+        'planted', conventions=model.chain.conventions))['refrozen']
+    model(h, e)
+    assert len(model.chain.qp_continued.tau) == count
+    field = ContinuumField.from_environment(solvated.screening(mol))
+    resumed = solvated.setup(mol, 'singlet', field=field, num=model.numerics)[1]
+    resumed.restore(model.checkpoint())
+    assert len(resumed.chain.qp_continued.tau) == count
 
 
 def test_the_solvated_window_is_refused():

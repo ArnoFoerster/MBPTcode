@@ -35,6 +35,12 @@ def log(msg, t0=None):
     stamped(msg + ('' if t0 is None else f'   [{time.time() - t0:.1f} s]'))
 
 
+def shown(value, spec):
+    """`value` formatted by `spec`, 'none' for None: a walk whose start did not
+    evaluate has no energy and no residual."""
+    return 'none' if value is None else format(value, spec)
+
+
 def stamped(msg):
     """`msg` printed as a time-stamped line, on whichever rank calls it
     (`log` is the rank-0 one)."""

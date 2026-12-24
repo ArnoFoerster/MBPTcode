@@ -176,5 +176,20 @@ def test_nuclear_gradient(inputs):
         assert abs(g[atom, xyz] - fd) < 1e-8, (atom, xyz, g[atom, xyz], fd)
 
 
+@pytest.mark.parametrize('setting', [{'continued_points': 16},
+                                     {'exact_poles': True}],
+                         ids=lambda s: next(iter(s)))
+@pytest.mark.parametrize('surface', [sa.STEOMSurface, spa.STEOMProjectedSurface])
+def test_a_self_energy_of_the_gw_bse_surfaces_is_refused(surface, setting):
+    """Before any mean field: the factory is never called."""
+    def scf_factory(mol):
+        raise AssertionError('a mean field was asked for')
+
+    mol = gto.M(atom=WATER, basis='sto-3g', verbose=0)
+    with pytest.raises(ValueError, match=f'{surface.__name__} does not read.*'
+                                         f'{next(iter(setting))}'):
+        surface(mol, scf=scf_factory, numerics=Numerics(qp=setting))
+
+
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-q']))

@@ -526,7 +526,7 @@ class GridTileRows:
                 broadcast_rows(view, t % self.size, self.comm, reused=True)
             yield t, view
 
-    def sweep(self, items, start, step, finish, item_bytes):
+    def sweep(self, items, start, step, finish, item_bytes, passing=None):
         """Run this rank's `items`, [(key, p)] with p a tile, against every
         tile q of the grid, q ascending: the (p, q) block sweep of an M^2
         kernel whose p rows a rank holds while the q rows stream past.
@@ -537,7 +537,10 @@ class GridTileRows:
         (`fetch`) and streams the grid once (`stream`). For each item,
         state = start(key, p, rows of p), then step(state, q, rows of q) for
         every q in order, then finish(key, p, rows of p, state), items in
-        their order. Every tile is the same rows at every rank count and each
+        their order. passing: a step that reads the q rows in another form
+        (contiguous copies of their column blocks) gets passing(rows of q)
+        in their place, formed once per passing tile for all the items of a
+        pass. Every tile is the same rows at every rank count and each
         item runs the same calls on them, so an item's result does not depend
         on the rank count or on the pass it fell into. A collective: every
         rank runs the most passes any rank needs, with an empty pass where it
@@ -563,6 +566,8 @@ class GridTileRows:
                     + _array_bytes(states)
                     + self.block * self.rows.shape[1] * 8)
             for q, rows_q in self.stream():
+                if passing is not None and states:
+                    rows_q = passing(rows_q)
                 for state in states:
                     step(state, q, rows_q)
             for (key, p), state in zip(work, states):

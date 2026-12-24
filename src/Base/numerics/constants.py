@@ -498,6 +498,14 @@ ISDF_TILE_GB = 4.0
 # 2048 rows at M = 15000 is 0.25 GB.
 ISDF_SQUARE_TILE_ROWS = 2048
 
+# Grid rows of one work item of the static polarizability's sweep
+# (`space_time.static_chi0`), a run of rows of one grid tile. The sweep has no
+# time axis to deal over the ranks, and a grid of 9000 points has five tiles of
+# ISDF_SQUARE_TILE_ROWS: in runs of 256 rows it has 36 items. Fixed, never
+# derived from the rank count, as the tiles are: chi0(0) is the same calls,
+# added in the same order, at every rank count.
+STATIC_CHI0_ROWS = 256
+
 # Grid points per tile of the row-distributed ISDF fit (`fit_rows`): the Gram
 # tiles, the Cholesky panels and diagonal blocks, the substitution blocks, the
 # three-centre contraction and the projections all run on tiles of this edge,
@@ -514,6 +522,26 @@ FIT_CHOLESKY_BLOCK = 256
 # projection and its adjoint (`ao_product_fit.fit_shell_runs`); the rest holds
 # the half-transformed tiles formed from it.
 AO_PRODUCT_BLOCK_SHARE = 0.25
+
+# A shell counts on a tile of fit points where one of its functions reaches this
+# share of a point's row norm |X_g| there, or where a point lies within
+# AO_LIVE_NEAR bohr of its atom (a shell can vanish by symmetry at a nucleus, and
+# its gradient does not). The AO-product fit and its adjoint leave the other
+# shells of the tile out (`ao_product_fit.live_functions`). The floor is a
+# hundredth of the rounding of the sums they would enter, so it is no accuracy
+# setting: nothing is gained by raising it, since the reach of a Gaussian grows
+# with the root of the floor's logarithm only.
+AO_LIVE_FLOOR = 1e-18
+AO_LIVE_NEAR = 1.0
+
+# Where more than this share of a run's pairs is live on a tile, the pass
+# multiplies all of them: gathering the live ones would cost what they save.
+AO_LIVE_SHARE = 0.9
+
+# Auxiliary functions of an accumulated (mn|P)_bar brought into the derivative
+# integrals' memory order at once (`ao_product_fit_adjoint._run_force`): eight
+# cache lines of a row, so each thread holds a small copy of its share.
+AO_PRODUCT_TRANSPOSED_AUX = 64
 
 # How an ISDF fit is realized: 'replicated', the whole fit on every rank
 # (`fit_M_streaming`), or 'rows', `separable_ri.fit_rows` by the grid-row tiles
@@ -1096,9 +1124,11 @@ VIB_DQ_RICHARDSON_MAX = 1e-2
 # lgmres runs to an absolute residual of this times max(1, |rhs|).
 ORBITAL_MULTIPLIER_TOL = 1e-11
 
-# Iteration ceiling of that lgmres solve (`ScfNumerics.multiplier_max_iter`).
-# Reaching it is a numerical event: the last iterate is returned, warned about
-# and flagged 'orbital_response_not_converged'.
+# The most operator applications of that lgmres solve, each a Coulomb and an
+# exchange build (`ScfNumerics.multiplier_max_iter`), read at every restart, of
+# up to 31 applications. Reaching it is a numerical event: the iterate of the
+# lowest residual is returned, warned about and flagged
+# 'orbital_response_not_converged'.
 ORBITAL_MULTIPLIER_MAX_ITER = 3000
 
 # Two orbital energies closer than this make a degenerate pair, whose rotation
@@ -1159,6 +1189,18 @@ ORBITAL_MULTIPLIER_STALL_RATIO = 0.1
 # counts only up to ORBITAL_MULTIPLIER_STALL_RATIO times the acceptance
 # threshold.
 ORBITAL_MULTIPLIER_FLOOR_SHARE = 0.5
+
+# A multiplier solve whose round-off floor lies above
+# ORBITAL_MULTIPLIER_RESIDUAL_TOL ends after this many restarts in a row that
+# find no residual below the lowest so far, each residual by the share above
+# the operator's round-off; the iterate of the lowest residual is returned,
+# warned about and flagged. Measured on an acridine-type emitter (984
+# orbitals, BHLYP, aug-cc-pVDZ, ISDF, the relaxed density of the dRPA
+# energy): 2.6e-7 at the first restart, then 1.5e-7 to 6.5e-7 without a trend
+# over thirteen more, the share 1.0 at each, the dipole of the density the same
+# to 4e-8 e bohr. On such a floor a residual falls below the threshold by
+# chance, after one restart or after forty.
+ORBITAL_MULTIPLIER_FLOOR_RESTARTS = 3
 
 # A block solve of many orbital-response equations (`cphf.solve_many`) drops
 # the new search directions whose image lies in the span of the others within
@@ -2188,6 +2230,28 @@ DIIS_RELATIVE_LINDEP = 1e-14
 # rank's partial, does not depend on the free memory.
 XC_BLOCK_MAX_MB = 1000
 
+# What one SCF call and one f_xc response of an XC quadrature cost together at
+# a grid point, for the estimate that divides the grid over ranks
+# (`distributed_df._screening_costs`), in the time of one screened product of
+# two AOs. Per pair of AOs the screening keeps: the f_xc call's density and both
+# potential matrices. Per AO it keeps: values and gradients contracted into a
+# density and scaled by a potential. The last two are charged for every AO of
+# the molecule at every point: the values and gradients of one AO, and one term
+# of the product of the values with the occupied orbitals (BLAS does it faster
+# than the screened loops). pyscf skips absent shells in both, so blocks at the
+# edge are priced too high; in the clocked parts of GGA quadratures that gave
+# the two numbers (902 and 1818 functions, 4 ranks x 8 threads) both were nearly
+# equal over the ranks. All steer the load balance only, never a result beyond
+# the order of the sum over points.
+XC_COST_PAIR_PRODUCTS = 3
+XC_COST_KEPT_AO = 12
+XC_COST_AO_VALUES = 40
+XC_COST_ORBITAL_PRODUCT = 0.4
+
+# pyscf's quadrature (`numint.nr_rks`, `nr_rks_fxc`) screens pairs of AOs at
+# this multiple of the grid's own AO cutoff.
+XC_PAIR_CUTOFF_FACTOR = 1e2
+
 # The digest `mpi_grid.agreement` compares across ranks: an array's C-ordered
 # bytes as 64-bit words u_i, summed mod 2^64 against W[i mod L] c[i div L],
 # with W and c odd words of one PCG64 stream drawn from this seed and L the
@@ -2287,6 +2351,25 @@ MPI_STAGE_DOUBLES = 2 ** 24
 # computing rank has the node's cores. A latency knob only: the wait ends at
 # most this long after the computation.
 NODE_IDLE_POLL_S = 0.01
+
+# Seconds a rank whose part of a shared step raised waits for the other ranks
+# to end theirs (`mpi_grid.agreed`). They may sit in a reduction this rank
+# never enters, which only the end of the job resolves; or they still compute,
+# at most the stretch between two reductions, whose length on the largest forces
+# is not measured. Too short ends a job that could have stopped with its
+# record, too long idles the nodes. Ranks that raised nothing wait without a
+# limit.
+RANK_FAILURE_WAIT_S = 1800.0
+# ... or this share of the time that rank had worked since the ranks last
+# compared, where that is longer: a force of hours may end hours apart where the
+# work is uneven, and the wait then costs at most this share of what an abort
+# would throw away.
+RANK_FAILURE_WAIT_SHARE = 0.25
+# Seconds after which a rank still waiting prints its error: the job's wall clock
+# may come before the end of the wait.
+RANK_FAILURE_REPORT_S = 10.0
+# the same for the threads of a simulated group
+SIMULATED_FAILURE_WAIT_S = 120.0
 
 # Relative Coulomb-energy error above which the ISDF-K mean field
 # (`Base.factorization.isdf_jk.ISDFJK.check`) warns that its grid is weak, on the first density the SCF
@@ -3538,6 +3621,14 @@ CONVENTION_SPAN_MIN = 0.75
 # has no second default of its own); the molecular and periodic space-time
 # routes read it through `utils.time_frequency`.
 DEFAULT_TAU_TARGET = 1e-10
+
+# The loosest residual the time grid of a self-energy continued from the
+# imaginary axis is sized at (`continued_tau_target`). Two grids that both meet
+# DEFAULT_TAU_TARGET differ by 1e-8 to 7e-7 Ha in the 16 values the fraction
+# is fitted to, and the fraction can turn that into tens of meV on the real
+# axis; about four more points bring 100 small molecules within 1.2 meV of the
+# exact poles, against 26 meV.
+CONTINUED_TAU_TARGET = 1e-12
 
 # The space-time self-energy's Pade continuation: its points on the
 # Gauss-Legendre frequency grid of scale GL_FREQUENCY_SCALE (Ha), which the

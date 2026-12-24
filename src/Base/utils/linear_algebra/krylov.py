@@ -28,9 +28,22 @@ outer cycle ends with either sign of the floor (`Stall`):
     norm is the residual's own: in the preconditioned one, the error on a
     single small denominator hides residuals that still fall;
   * the cycle lowered the residual by less than a given ratio.
+
+A floor above that bar shows in the same departure. There the residual of a
+restart is the operator's round-off on the new iterate: it moves up and down
+from one restart to the next, and a lower one is chance. The solve ends after
+`restarts` of them in a row that find no residual below the lowest so far and
+whose residual is, by the same share, that departure, and returns the iterate
+of the lowest residual. A solve that still finds a lower residual at least
+once in so many restarts is not ended, nor one whose residual is unfinished
+work of the solver (a small share), however slowly it falls.
+
+The number of operator applications is bounded by a ceiling, read at every
+restart; there too the iterate of the lowest residual is returned.
+
 The true residual is the one lgmres itself forms at the start of every outer
 cycle, and the combined product the one it keeps for its next cycle, so the
-check costs no operator application and leaves every iterate unchanged to the
+checks cost no operator application and leave every iterate unchanged to the
 bit.
 """
 from typing import NamedTuple
@@ -38,16 +51,21 @@ from typing import NamedTuple
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, lgmres
 
+from src.Base.step_failed import StepFailed
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed,
                                               replicate)
 
 
 def lgmres_root_driven(matvec, rhs, precond, atol, maxiter, comm=None,
-                       stall=None):
+                       stall=None, report=None):
     """(x, info) of scipy's lgmres on matvec x = rhs, preconditioned by
     `precond`, with `rtol=0` and `atol`; rank 0's on every rank.
 
+    maxiter: the most operator applications, read at every restart, so that
+        the last outer cycle may pass it; info is then their number.
     stall: None, or the `Stall` by which the solve also ends, with info 0.
+    report: None, or called on rank 0 at every restart with its number, the
+        operator applications so far and the true residual.
 
     Serially, and on a world of one, this is scipy's call. What rank 0
     raises is raised on every rank, with rank 0's reason attached.
@@ -56,7 +74,7 @@ def lgmres_root_driven(matvec, rhs, precond, atol, maxiter, comm=None,
     n = int(np.size(rhs))
     precond_op = LinearOperator((n, n), matvec=precond)
     if comm is None or comm.Get_size() == 1:
-        return _lgmres(matvec, rhs, precond_op, atol, maxiter, stall)
+        return _lgmres(matvec, rhs, precond_op, atol, maxiter, stall, report)
     if comm.Get_rank() != 0:
         return _follow_root(matvec, n, comm)
 
@@ -67,10 +85,11 @@ def lgmres_root_driven(matvec, rhs, precond, atol, maxiter, comm=None,
         return matvec(v)
 
     try:
-        x, info = _lgmres(announced, rhs, precond_op, atol, maxiter, stall)
+        x, info = _lgmres(announced, rhs, precond_op, atol, maxiter, stall,
+                          report)
     except Exception as exc:
         broadcast(None, comm)
-        broadcast(('error', f'{type(exc).__name__}: {exc}'), comm)
+        broadcast(('error', _error_payload(exc)), comm)
         raise
     broadcast(None, comm)
     broadcast(('ok', int(info)), comm)
@@ -89,22 +108,26 @@ class Stall(NamedTuple):
     tolerance, at most `bar`, and either above `ratio` times the previous
     cycle's or, where it is at most `ratio` times `bar`, made up to at least
     `share` of the operator's departure from the Krylov vectors
-    (`floor_share`; module docstring).
+    (`floor_share`; module docstring). It also ends, on the iterate of its
+    lowest residual, after `restarts` outer cycles in a row whose residual is
+    above `bar`, not below the lowest so far, and by `share` that departure.
 
-    denominators: what the preconditioner divides by; None leaves the test on
-    the departure out."""
+    denominators: what the preconditioner divides by; None leaves the tests
+        on the departure out.
+    restarts: None leaves the end above `bar` out."""
     bar: float
     ratio: float
     share: float = np.inf
     denominators: np.ndarray = None
+    restarts: int = None
 
 
-class _Stalled(Exception):
-    """An outer cycle that ends on the operator's floor, with its iterate."""
+class _Stopped(Exception):
+    """The solve ends at a restart, on the iterate `x` with `info`."""
 
-    def __init__(self, x):
-        super().__init__('stalled')
-        self.x = x
+    def __init__(self, x, info=0):
+        super().__init__('stopped')
+        self.x, self.info = np.array(x), info
 
 
 def floor_share(steps, dx, adx, residual, denominators):
@@ -128,47 +151,67 @@ def floor_share(steps, dx, adx, residual, denominators):
     return float(np.linalg.norm(departure) / np.linalg.norm(residual))
 
 
-def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall):
-    """scipy's lgmres with `rtol=0`, ended early by `stall` (module
-    docstring): lgmres forms the true residual from matvec(x) just before it
-    calls back with x, so the callback reads that residual off the last
-    application instead of applying the operator again; the last entry of
-    `outer_v` is the cycle's step dx and the preconditioned A dx combined from
-    the Krylov vectors, both over |dx|."""
+def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall, report=None):
+    """scipy's lgmres with `rtol=0`, ended early by `stall` or by the ceiling
+    `maxiter` on the operator applications (module docstring): lgmres forms
+    the true residual from matvec(x) just before it calls back with x, so the
+    callback reads that residual off the last application instead of applying
+    the operator again; the last entry of `outer_v` is the cycle's step dx and
+    the preconditioned A dx combined from the Krylov vectors, both over
+    |dx|."""
     n = int(np.size(rhs))
-    if stall is None:
-        return lgmres(LinearOperator((n, n), matvec=matvec), rhs,
-                      M=precond_op, rtol=0.0, atol=atol, maxiter=maxiter)
-    last, previous, steps = [None, None], [None], []
+    last, steps, applied = [None, None], [], 0
+    before, lowest, idle, restart = None, (np.inf, None), 0, 0
 
     def recorded(v):
+        nonlocal applied
+        applied += 1
         out = matvec(v)
         last[0], last[1] = np.array(v, dtype=float).ravel(), out
         return out
 
     def check(xk):
-        xk = np.ravel(xk)
-        if last[0] is None or not np.array_equal(last[0], xk):
+        nonlocal before, lowest, idle, restart
+        if last[0] is None or not np.array_equal(last[0], np.ravel(xk)):
             return
-        ax = np.array(last[1], dtype=float).ravel()
+        x, ax = last[0], np.array(last[1], dtype=float).ravel()
         r = float(np.linalg.norm(ax - rhs))
-        if atol < r <= stall.bar and previous[0] is not None:
-            r_before, x_before, ax_before = previous[0]
-            if r > stall.ratio * r_before or (
-                    r <= stall.ratio * stall.bar
-                    and stall.denominators is not None
-                    and floor_share(steps, last[0] - x_before, ax - ax_before,
-                                    ax - rhs, stall.denominators)
-                    >= stall.share):
-                raise _Stalled(last[0].copy())
-        previous[0] = r, last[0], ax
+        first = before is None
+        lower = r < lowest[0]
+        if lower:
+            lowest, idle = (r, x), 0
+        if not first:
+            restart += 1
+            if report is not None:
+                report(restart, applied, r)
+        if not first and r > atol:
+            r_before, x_before, ax_before = before
 
+            def departs():
+                return (stall.denominators is not None
+                        and floor_share(steps, x - x_before, ax - ax_before,
+                                        ax - rhs, stall.denominators)
+                        >= stall.share)
+            if stall is not None and r <= stall.bar:
+                if r > stall.ratio * r_before or (
+                        r <= stall.ratio * stall.bar and departs()):
+                    raise _Stopped(x)
+            elif (stall is not None and stall.restarts is not None
+                  and not lower):
+                idle = idle + 1 if departs() else 0
+                if idle >= stall.restarts:
+                    raise _Stopped(lowest[1])
+            if applied >= maxiter:
+                raise _Stopped(lowest[1], applied)
+        before = r, x, ax
+
+    # without a dtype scipy finds it by one more application
+    op = LinearOperator((n, n), matvec=recorded, dtype=float)
     try:
-        return lgmres(LinearOperator((n, n), matvec=recorded), rhs,
-                      M=precond_op, rtol=0.0, atol=atol, maxiter=maxiter,
-                      callback=check, outer_v=steps)
-    except _Stalled as stop:
-        return stop.x, 0
+        return lgmres(op, rhs, M=precond_op, rtol=0.0, atol=atol,
+                      maxiter=maxiter, callback=check, outer_v=steps)
+    except _Stopped as stop:
+        return stop.x, stop.info
 
 
 def root_driven_solve(solve, apply=None, rows=0, comm=None):
@@ -213,8 +256,8 @@ def root_driven_solve(solve, apply=None, rows=0, comm=None):
             apply(x)
         status, payload = broadcast(None, comm)
         if status != 'ok':
-            raise RuntimeError('rank 0 raised inside a root-driven solve, so '
-                               f'this rank has no result: {payload}')
+            raise _root_error(payload, 'rank 0 raised inside a root-driven '
+                              'solve, so this rank has no result')
         return payload
 
     outer = current_comm()
@@ -230,11 +273,30 @@ def root_driven_solve(solve, apply=None, rows=0, comm=None):
             result = solve(None if apply is None else act)
     except Exception as exc:
         broadcast(None, comm)
-        broadcast(('error', f'{type(exc).__name__}: {exc}'), comm)
+        broadcast(('error', _error_payload(exc)), comm)
         raise
     broadcast(None, comm)
     broadcast(('ok', result), comm)
     return result
+
+
+#: The errors of rank 0 a caller may answer (a walk shortens its step or ends
+#: with its record): the other ranks raise the same class, so that it is one
+#: event on all of them (`mpi_grid.agreed`).
+_ROOT_ERRORS = {'StepFailed': StepFailed, 'LinAlgError': np.linalg.LinAlgError,
+                'ArithmeticError': ArithmeticError}
+
+
+def _error_payload(exc):
+    """(the name in _ROOT_ERRORS or None, the text) of rank 0's error."""
+    kind = next((k for k, c in _ROOT_ERRORS.items() if isinstance(exc, c)), None)
+    return kind, f'{type(exc).__name__}: {exc}'
+
+
+def _root_error(payload, what):
+    """The error of a rank that followed rank 0 into its failure."""
+    kind, text = payload
+    return _ROOT_ERRORS.get(kind, RuntimeError)(f'{what}: {text}')
 
 
 def _follow_root(matvec, n, comm):
@@ -246,8 +308,8 @@ def _follow_root(matvec, n, comm):
         matvec(v)
     status, payload = broadcast(None, comm)
     if status != 'ok':
-        raise RuntimeError(f'rank 0 raised inside the root-driven lgmres, so '
-                           f'this rank has no solution: {payload}')
+        raise _root_error(payload, 'rank 0 raised inside the root-driven '
+                          'lgmres, so this rank has no solution')
     x = np.empty(n)
     replicate(x, comm=comm)
     return x, payload

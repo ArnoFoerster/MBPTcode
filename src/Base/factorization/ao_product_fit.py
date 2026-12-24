@@ -85,14 +85,23 @@ nk-indexed array, whole:
   Cholesky `separable_ri.cholesky_tiles` and `backward_tiles`, the row
            fit's right-looking sweep, M^T_i = d_i (G^-1 d F^T)_i.
 
-Every call has a shape fixed by the tile and run indices, and no partial is
-summed across ranks, so the rows are the same bits at every rank count, one
+LIVE FUNCTIONS. The points come atom by atom, so a tile covers a few atoms and
+most functions of a large molecule vanish on it. `product_gram_tiles` notes the
+functions that do not (`live_functions`), and the pass multiplies a tile with
+the pairs of a run whose functions are both live there (`live_pairs`) alone.
+What it leaves out is a hundredth of the sums' rounding (AO_LIVE_FLOOR). A run
+with nearly every pair live on a tile is multiplied whole, so a molecule
+smaller than its functions' reach takes the calls of the pass over every pair.
+
+Every call has a shape fixed by the tile, its live functions and the run, and
+no partial is summed across ranks, so the rows are the same bits at every rank count, one
 rank included: another realization of the replicated fit's estimator, within
 its rounding (the balanced Gram matrix's conditioning), not its bits.
 """
 import threading
 import time
 from collections import OrderedDict
+from typing import NamedTuple
 
 import numpy as np
 import scipy.linalg
@@ -102,7 +111,9 @@ from src.Base.numerical_flags import flag
 from src.Base.basis.ri_fallback import element_basis_name
 from src.Base.geometry.body_frame import is_linear
 from src.Base.geometry.geometry import grid_key
-from src.Base.numerics.constants import (AO_PRODUCT_BLOCK_SHARE, BYTES_PER_GB,
+from src.Base.numerics.constants import (AO_LIVE_FLOOR, AO_LIVE_NEAR,
+                                         AO_LIVE_SHARE,
+                                         AO_PRODUCT_BLOCK_SHARE, BYTES_PER_GB,
                                          FIT_CHOLESKY_BLOCK,
                                          ISDF_GRID_PIVOTS_PER_ATOM,
                                          ISDF_CORE_SHELLS, ISDF_HEAVY_PIVOT_WEIGHT,
@@ -128,6 +139,7 @@ from src.Base.factorization.separable_ri import (Held, RowFit,
                                                  tile_edge, total_bytes)
 from src.Base.factorization.shell_runs import shell_ranges
 from src.Base.utils.parallel.memory import fits
+from src.Base.utils.threaded_copies import take_threaded
 from src.Base.utils.parallel.mpi_grid import (allgather_blocks,
                                               allgather_ranges,
                                               contiguous_block,
@@ -138,10 +150,13 @@ from src.Base.utils.parallel.mpi_grid import (allgather_blocks,
 
 #: Pivots and fits already made, by content: the ISDF-K mean field and the
 #: post-SCF factors of one geometry ask for the same ones where they stand on
-#: the same parent, count and settings, and pay for them once. Keyed on the
-#: rank's place in its communicator; whether a lookup hits is agreed over the
-#: ranks (`_made`), since one rank's entry can be dropped while another's is
-#: kept (simulated ranks share this table).
+#: the same parent, count and settings, and pay for them once; factors on a
+#: threshold read their points off a mean field's count run made before them
+#: (`held_prefix`).
+#: A count run is kept as (pivots, residual at each), a threshold run as its
+#: pivots. Keyed on the rank's place in its communicator; whether a lookup
+#: hits is agreed over the ranks (`_made`), since one rank's entry can be
+#: dropped while another's is kept (simulated ranks share this table).
 _MADE = OrderedDict()
 _MADE_LOCK = threading.Lock()
 #: Entries kept: a pivot and a fit for each of two geometries.
@@ -434,15 +449,16 @@ def inverse_row_norms(X):
 
 
 def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
-                       hold):
-    """(S, d, X, X_ext) of the row fit: the balanced, regularized Gram tiles
-    S_ik = (X_i X_k^T)^2 o d_i d_k^T (i >= k) of the row tiles `rank` owns,
+                       hold, comm=None):
+    """(S, d, X, X_ext, live) of the row fit: the balanced, regularized Gram
+    tiles S_ik = (X_i X_k^T)^2 o d_i d_k^T (i >= k) of the row tiles `rank` owns,
     the fit's regularization (`fit_settings`) on the diagonal, as
     `separable_ri.cholesky_tiles` reads them (row tile i holds columns
     [0, end of tile i)); d over every point; the
-    collocation of this rank's tiles; and the rows [ext) of X. The column
-    tiles are streamed, each evaluated once by every rank, the tile's one
-    call (`tile_collocation`)."""
+    collocation of this rank's tiles; the rows [ext) of X; and every tile's
+    `live_functions`, rank 0's on every rank of `comm`. The column tiles are
+    streamed, each evaluated once by every rank, the tile's one call
+    (`tile_collocation`)."""
     regularization, = fit_settings(numerics, 'regularization')
     nao, nk = mol.nao_nr(), len(coords)
     mine = owners[rank]
@@ -453,6 +469,7 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
     hold('X_ext', X_ext.nbytes)
     d = np.empty(nk)
     S = {i: np.empty((tiles[i][1] - tiles[i][0], tiles[i][1])) for i in mine}
+    counted = np.zeros((len(tiles), nao), dtype=bool)
     for k, (k0, k1) in enumerate(tiles):
         if k in X_own:
             X_k = X_own[k]
@@ -460,6 +477,7 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
             X_k = tile_collocation(mol, coords[k0:k1])
             hold('stream_tile', X_k.nbytes)
         d[k0:k1] = inverse_row_norms(X_k)
+        counted[k, live_functions(mol, coords[k0:k1], X_k)] = True
         if k0 < e1 and k1 > e0:
             X_ext[k0 - e0:k1 - e0] = X_k
         for i in mine:
@@ -474,7 +492,65 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
         S[i] *= d[None, :i1]
         S[i][:, i0:i1][np.diag_indices(i1 - i0)] += regularization
     hold('S_rows', total_bytes(S.values()))
-    return S, d, X_own, X_ext
+    live = [np.flatnonzero(row) for row in lockstep(counted, comm, check=True)]
+    return S, d, X_own, X_ext, live
+
+
+def live_functions(mol, coords, X):
+    """The AOs that count on the tile of points `coords` with collocation `X`,
+    whole shells, ascending: those of a shell with a value of at least
+    AO_LIVE_FLOOR of its point's row norm |X_g| on the tile, or whose atom has
+    a point of the tile within AO_LIVE_NEAR bohr. Farther out a shell is small
+    only by its reach (its angular parts do not vanish together), so its
+    gradient is small with it, and an adjoint may leave it out as well."""
+    loc = mol.ao_loc_nr()
+    floor = AO_LIVE_FLOOR * np.sqrt(np.einsum('gm,gm->g', X, X))
+    reach = (np.abs(X) > floor[:, None]).any(axis=0)
+    away = np.linalg.norm(coords[:, None] - mol.atom_coords()[None], axis=2)
+    near = away.min(axis=0) < AO_LIVE_NEAR
+    atoms = [mol.bas_atom(ib) for ib in range(mol.nbas)]
+    shells = np.logical_or.reduceat(reach, loc[:-1]) | near[atoms]
+    return np.flatnonzero(np.repeat(shells, np.diff(loc)))
+
+
+class LivePairs(NamedTuple):
+    """The pairs of one shell run a tile multiplies (`live_pairs`): the run's
+    functions `m`, their partners `n`, and whether that is every pair."""
+    m: np.ndarray
+    n: np.ndarray
+    whole: bool
+
+    def rows(self, a0, width, m_fastest=False):
+        """The pairs' positions among (m, n) with m from a0 on and `width`
+        partners, n fastest; m_fastest: among (n, m) with `width` functions
+        in the run, m fastest."""
+        if m_fastest:
+            return (self.n[:, None] * width + (self.m - a0)).ravel()
+        return ((self.m - a0)[:, None] * width + self.n).ravel()
+
+
+def live_pairs(live, a0, a1, end=None):
+    """`LivePairs` of the run of AOs a0:a1 with partners below `end` (None: the
+    run's end a1) on a tile with the `live_functions` `live`; every pair where
+    `live` is None or more than AO_LIVE_SHARE of them are live, and no m where
+    no function of the run is live. A function of the tile and the run alone,
+    so every rank finds the same."""
+    end = a1 if end is None else end
+    every = LivePairs(np.arange(a0, a1), np.arange(end), True)
+    if live is None:
+        return every
+    i0, i1, j1 = np.searchsorted(live, (a0, a1, end))
+    if (i1 - i0) * j1 > AO_LIVE_SHARE * (a1 - a0) * end:
+        return every
+    return LivePairs(live[i0:i1], live[:j1], False)
+
+
+def live_on(part, live, a0, a1):
+    """The tiles of `part`, [(tile, collocation)], on which the run a0:a1 has a
+    live function, as [(tile, collocation, its live functions)]; every tile
+    where `live` is None."""
+    return [(t, X_t, None if live is None else live[t]) for t, X_t in part
+            if live is None or len(live_pairs(live[t], a0, a1).m)]
 
 
 def lower_block(mol, auxmol, run):
@@ -488,29 +564,50 @@ def lower_block(mol, auxmol, run):
     return block.reshape((a1 - a0) * a1, auxmol.nao_nr())
 
 
-def pair_order(runs):
-    """The shell runs' indices, most pairs with nu up to the run's end
-    first (`lower_block`): the order the symmetric passes take them in."""
-    cost = [(a1 - a0) * a1 for _, _, a0, a1 in runs]
+def pair_order(runs, live=None, lower=True):
+    """The shell runs' indices, most pairs first: the order a pass takes them
+    in. The partners n of a run go up to its end (`lower_block`), or over
+    every function where not `lower`; with every tile's `live_functions` the
+    pairs are those live on each tile, summed over the tiles."""
+    a0 = np.array([run[2] for run in runs])
+    a1 = np.array([run[3] for run in runs])
+    if live is None:
+        cost = (a1 - a0) * (a1 if lower else 1)
+    else:
+        cost = np.zeros(len(runs), dtype=np.int64)
+        for part in live:
+            i0, i1 = np.searchsorted(part, a0), np.searchsorted(part, a1)
+            cost += (i1 - i0) * (i1 if lower else len(part))
     return sorted(range(len(runs)), key=lambda ib: (-cost[ib], ib))
 
 
-def pair_products(X, a0, a1, m_fastest=False):
-    """K[g, (m, n)] = w_n X_gm X_gn for m in a0:a1 and n < a1, w_n = 2 below
-    a0 and 1 inside the run: with `lower_block`, sum over the runs of
-    K B = sum_mn (P|mn) X_gm X_gn, each pair m != n of two runs taken once
-    for both orders (exactly: the weight is a power of two). m_fastest: the
-    pairs as K[g, (n, m)], the order of an integral block's own memory
-    (`three_centre_block`)."""
-    W = X[:, :a1].copy()
-    W[:, :a0] *= 2.0
+def pair_products(X, a0, pairs, m_fastest=False):
+    """K[g, (m, n)] = w_n X_gm X_gn over the `LivePairs` `pairs` of the run
+    that starts at a0, w_n = 2 below a0 and 1 inside the run: with
+    `lower_block`, sum over the runs of K B = sum_mn (P|mn) X_gm X_gn, each
+    pair m != n of two runs taken once for both orders (exactly: the weight
+    is a power of two). m_fastest: the pairs as K[g, (n, m)], the order of
+    an integral block's own memory (`three_centre_block`)."""
+    M, W = np.take(X, pairs.m, axis=1), np.take(X, pairs.n, axis=1)
+    W[:, :np.searchsorted(pairs.n, a0)] *= 2.0
     if m_fastest:
-        return (W[:, :, None] * X[:, None, a0:a1]).reshape(len(X), -1)
-    return (X[:, a0:a1, None] * W[:, None, :]).reshape(len(X), -1)
+        return (W[:, :, None] * M[:, None, :]).reshape(len(X), -1)
+    return (M[:, :, None] * W[:, None, :]).reshape(len(X), -1)
+
+
+def run_product(X_t, live_t, a0, a1, own, hold=None):
+    """One run's rows of E^T on one tile, (points, naux): K B over the pairs
+    live there, B the rows of the run's block `own` (`lower_block`)."""
+    pairs = live_pairs(live_t, a0, a1)
+    K = pair_products(X_t, a0, pairs)
+    B = own if pairs.whole else take_threaded(own, pairs.rows(a0, a1), axis=0)
+    if hold is not None:
+        hold('pair_products', K.nbytes + (0 if pairs.whole else B.nbytes))
+    return K @ B
 
 
 def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
-                    node=None):
+                    node=None, live=None):
     """{t: E^T_t}, E[P, g] = sum_mn (P|mn) X_gm X_gn on this rank's tiles
     (X_own, {tile: collocation}), one pass over the shell runs
     (`fit_shell_runs`), largest first.
@@ -520,7 +617,9 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
     integral block crosses a node. Each tile adds the runs in the one fixed
     order whoever evaluated them, the same calls on the same shapes: the same
     bits at every rank and node count. node: the ranks that share the block
-    (`node_comm` of `comm` when None; a test hands smaller groups).
+    (`node_comm` of `comm` when None; a test hands smaller groups). live:
+    every tile's `live_functions`, or None to multiply every pair on every
+    tile.
 
     The pass reads the pairs once, by the symmetry (P|mn) = (P|nm): a run of
     AOs m takes nu up to its end (`lower_block`) and adds E^T += K B, one
@@ -540,7 +639,7 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
                                                 node.Get_size())
     naux = auxmol.nao_nr()
     runs = fit_shell_runs(mol, auxmol, numerics)
-    order = pair_order(runs)
+    order = pair_order(runs, live)
     Et = {t: np.zeros((len(x), naux)) for t, x in X_own.items()}
     if hold is not None:
         hold('E_rows', total_bytes(Et.values()))
@@ -561,15 +660,11 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
                 hold('run_block', own.nbytes)
             if node_tiles is not None:
                 _owner_products(own, runs, batch, node_tiles, X_own, Et,
-                                naux, node, hold)
+                                naux, node, hold, live)
                 continue
             _, _, a0, a1 = runs[batch[0]]
-            for t, X_t in X_own.items():
-                K = pair_products(X_t, a0, a1)
-                if hold is not None:
-                    hold('pair_products', K.nbytes)
-                Et[t] += K @ own
-                del K
+            for t, X_t, live_t in live_on(X_own.items(), live, a0, a1):
+                Et[t] += run_product(X_t, live_t, a0, a1, own, hold)
     finally:
         if split and node is not None and node is not comm:
             node.Free()
@@ -577,12 +672,13 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
 
 
 def _owner_products(own, runs, batch, node_tiles, X_own, Et, naux, node,
-                    hold):
+                    hold, live):
     """One round of `projection_rows`' lower pass on a node: this rank's run
     block `own` (None past the round's runs) times K of every tile of the
-    node (`pair_products`, one product a tile, the call a tile's owner would
-    make), each owner's products sent to it in one exchange, and every tile
-    of this rank adding the round's products in run order."""
+    node the run is live on (`run_product`, one product a tile, the call a
+    tile's owner would make), each owner's products sent to it in one
+    exchange, and every tile of this rank adding the round's products in run
+    order. Sender and receiver leave out the same tiles (`live_on`)."""
     rank, nranks = node.Get_rank(), node.Get_size()
     empty = np.empty((0, naux))
     send = [empty] * nranks
@@ -590,30 +686,29 @@ def _owner_products(own, runs, batch, node_tiles, X_own, Et, naux, node,
         a0, a1 = runs[batch[rank]][2], runs[batch[rank]][3]
         made = 0
         for peer, part in enumerate(node_tiles):
+            part = live_on(part, live, a0, a1)
             if not part:
                 continue
-            buf = np.empty((sum(len(X_t) for _, X_t in part), naux))
+            buf = np.empty((sum(len(X_t) for _, X_t, _ in part), naux))
             r = 0
-            for _, X_t in part:
-                K = pair_products(X_t, a0, a1)
-                if hold is not None:
-                    hold('pair_products', K.nbytes)
-                buf[r:r + len(X_t)] = K @ own
+            for _, X_t, live_t in part:
+                buf[r:r + len(X_t)] = run_product(X_t, live_t, a0, a1, own,
+                                                  hold)
                 r += len(X_t)
-                del K
             send[peer] = buf
             made += buf.nbytes
         if hold is not None:
             hold('run_products', made)
-    rows = sum(len(X_t) for X_t in X_own.values())
-    recv = [(rows if pos < len(batch) else 0, naux) for pos in range(nranks)]
+    mine = [live_on(sorted(X_own.items()), live, *runs[ib][2:]) for ib in batch]
+    recv = [(sum(len(X_t) for _, X_t, _ in mine[pos])
+             if pos < len(batch) else 0, naux) for pos in range(nranks)]
     got = exchange_blocks(send, recv, node)
     send = None
     if hold is not None:
         hold('run_received', sum(g.nbytes for g in got))
-    for pos in range(len(batch)):
+    for pos, part in enumerate(mine):
         r = 0
-        for t, X_t in sorted(X_own.items()):
+        for t, X_t, _ in part:
             Et[t] += got[pos][r:r + len(X_t)]
             r += len(X_t)
 
@@ -663,12 +758,12 @@ def ao_product_fit_rows(mol, auxmol, coords, numerics=None, comm=None,
         # one metric, rank 0's, for every tile's solve
         lu = lockstep(lu, comm, check=True)
     hold('metric_lu', lu[0].nbytes)
-    S, d, X_own, X_ext = product_gram_tiles(mol, coords, grid, owners, rank,
-                                            numerics, (e0, e1), hold)
+    S, d, X_own, X_ext, live = product_gram_tiles(
+        mol, coords, grid, owners, rank, numerics, (e0, e1), hold, comm)
     if timings is not None:
         timings['fit_gram'] = time.time() - _t
     _t = time.time()
-    R = projection_rows(mol, auxmol, X_own, numerics, comm, hold)
+    R = projection_rows(mol, auxmol, X_own, numerics, comm, hold, live=live)
     del X_own
     for i in mine:
         # F^T = E^T V^-1 (V symmetric), balanced
@@ -754,8 +849,8 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
     past it. None is the plain pivot, bit for bit.
 
     scores: a list, or None; given, each pivot's residual diagonal when it
-    was taken is appended in pivot order (for a report of where two
-    selections part; nothing reads it back).
+    was taken is appended in pivot order, the number the threshold is
+    compared with (`held_prefix` reads the threshold's points off it).
     """
     regularization, = fit_settings(numerics, 'regularization')
     comm = current_comm() if comm is None else comm
@@ -867,7 +962,7 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
             res = value.copy()
             room = min(nc, count - j0)
             Lb = np.zeros((room, nc))
-            chosen, roots = [], []
+            chosen, roots, tops = [], [], []
             for s in range(room):
                 top = float(res.max())
                 k = int(pts[res == top].min())
@@ -888,6 +983,7 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
                     break
                 col = R[:, k] - Lb[:s].T @ Lb[:s, k] if s else R[:, k].copy()
                 roots.append(np.sqrt(top))
+                tops.append(top)
                 Lb[s] = col / roots[-1]
                 res -= Lb[s] * Lb[s]
                 res[k] = -np.inf
@@ -898,7 +994,7 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
             res = value.copy()
             room = min(nc, held - j0)
             Lb = np.zeros((room, nc))
-            chosen, roots, forced = [], [], []
+            chosen, roots, tops, forced = [], [], [], []
             where = {int(p): i for i, p in enumerate(pts)}
             while len(chosen) < room:
                 s = len(chosen)
@@ -933,6 +1029,7 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
                               and res[where[int(q)]] > -np.inf]
                 col = R[:, k] - Lb[:s].T @ Lb[:s, k] if s else R[:, k].copy()
                 roots.append(np.sqrt(top))
+                tops.append(top)
                 Lb[s] = col / roots[-1]
                 res -= Lb[s] * Lb[s]
                 res[k] = -np.inf
@@ -967,7 +1064,7 @@ def column_pivots(mol, coords, count, numerics=None, comm=None,
             r[t][p_pts[inside] - t0] = -np.inf
         order.extend(int(p) for p in p_pts)
         if scores is not None:
-            scores.extend(float(v) ** 2 for v in roots)
+            scores.extend(tops)
         blocks += 1
         clock['pivot_update'] += time.time() - _t
     if timings is not None:
@@ -1167,6 +1264,36 @@ def pivot_key(mol, coords, count, numerics, comm, stop_fraction=None, minimum=0,
     return key + (PIVOT_ORBIT_GROUP,) if orbits else key
 
 
+def held_prefix(key, stop_fraction, minimum, comm=None):
+    """The pivots of the threshold run `key` (`pivot_key`) read off a count
+    run on the same parent and regularization that `_made` still holds, or
+    None where there is none or it ended above the threshold. A threshold
+    run's pivots are the first ones of the count run (`column_pivots`): those
+    before the first, past `minimum`, whose residual is at most
+    `stop_fraction` of the largest diagonal, the first pivot's residual. One
+    pivot then serves a mean field on a count and the factors on a threshold
+    where the mean field is built first; in the other order each runs its
+    own. A run in orbits (`pivot_orbits`, its key names the group) is never
+    read: an image is taken whatever its residual, so the first residual
+    below the threshold need not be where the threshold run ends. Under ranks
+    (`comm`) it is read only where every rank holds it, as in `_made`."""
+    with _MADE_LOCK:
+        runs = [value for k, value in _MADE.items()
+                if k[:4] == key[:4] and k[5:] == key[5:6]]
+    found = None
+    if runs:
+        order, residual = max(runs, key=lambda run: len(run[0]))
+        below = np.flatnonzero(
+            residual[minimum:] <= float(stop_fraction) * residual[0])
+        if below.size:
+            found = order[:minimum + int(below[0])]
+    if comm is not None and comm.Get_size() > 1:
+        counts = comm.allgather(-1 if found is None else len(found))
+        if min(counts) < 0 or len(set(counts)) > 1:
+            return None
+    return found
+
+
 #: The group a linear molecule's pivots are closed under (`pivot_orbits`).
 PIVOT_ORBIT_GROUP = 'C4'
 
@@ -1223,13 +1350,17 @@ def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
                 f'above ISDF_PIVOT_MAX_GB = {ISDF_PIVOT_MAX_GB:g} GB; run it '
                 'over more ranks or give a larger threshold')
         coords = placed(mol, pts_local, frames)
-        keep = np.sort(_made(
-            pivot_key(mol, coords, n_parent, numerics, comm, stop_fraction,
-                      minimum, orbits is not None),
-            lambda: column_pivots(mol, coords, int(n_parent), numerics, comm,
-                                  stop_fraction=stop_fraction, minimum=minimum,
-                                  orbits=orbits),
-            comm))
+        key = pivot_key(mol, coords, n_parent, numerics, comm, stop_fraction,
+                        minimum, orbits is not None)
+
+        def threshold_run():
+            held = held_prefix(key, stop_fraction, minimum, comm)
+            if held is not None:
+                return held
+            return column_pivots(mol, coords, int(n_parent), numerics, comm,
+                                 stop_fraction=stop_fraction, minimum=minimum,
+                                 orbits=orbits)
+        keep = np.sort(_made(key, threshold_run, comm))
         return _kept_points(mol, pts_local, owner, keep, n_parent)
     if count is None:
         count = min(n_parent, max(pivot_count(pivot_atoms(mol), n_parent, per_atom),
@@ -1246,12 +1377,15 @@ def pivoted_points(mol, element_radii, origins, frames, count, numerics=None,
             f'ISDF_PIVOT_MAX_GB = {ISDF_PIVOT_MAX_GB:g} GB; run it over more '
             'ranks or ask for fewer points')
     coords = placed(mol, pts_local, frames)
-    keep = np.sort(_made(pivot_key(mol, coords, count, numerics, comm,
-                                   orbits=orbits is not None),
-                         lambda: column_pivots(mol, coords, int(count),
-                                               numerics, comm, orbits=orbits),
-                         comm))
-    return _kept_points(mol, pts_local, owner, keep, n_parent)
+
+    def count_run():
+        residual = []
+        order = column_pivots(mol, coords, int(count), numerics, comm,
+                              orbits=orbits, scores=residual)
+        return order, np.array(residual)
+    order, _ = _made(pivot_key(mol, coords, count, numerics, comm,
+                               orbits=orbits is not None), count_run, comm)
+    return _kept_points(mol, pts_local, owner, np.sort(order), n_parent)
 
 
 def _kept_points(mol, pts_local, owner, keep, n_parent):

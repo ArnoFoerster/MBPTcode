@@ -285,10 +285,11 @@ class ReversePass:
                 x_mo, st.d_sigma, eps, mu, st.xc, self.root_seeds(st),
                 tape=qp_tape, rows_block=st.block, pairs=st.pairs)
         # read once: its proj(tau) rows and slices are not held through
-        # the rest of the reverse pass unless another reverse follows
-        held = (qp_tape,) if release_tape else ()
-        for tape in held + (st.qp_out.pop('tape', None),):
-            if tape is not None:
+        # the rest of the reverse pass unless another reverse follows; the
+        # solve may hand back the forward's own tape (the continued
+        # self-energy), which then stays for that reverse
+        for tape in (qp_tape, st.qp_out.pop('tape', None)):
+            if tape is not None and (release_tape or tape is not qp_tape):
                 tape.release()
         st.eps_bar += e_qp
         # Outside the set eps^QP_p is eps_p, or eps_p plus a FROZEN
@@ -387,7 +388,7 @@ class ReversePass:
                 if lam is not None and st.h_bar is not None:
                     # the quasiparticle Hamiltonian's <p|Sigma^env|q>, added
                     # to the solved H, at the seed H_bar itself (zero without
-                    # one); its chi0 seeds ride on Eq. (18)'s two sweeps
+                    # one); its chi0 seeds ride on Eq. (18)'s sweep
                     terms, (dressed, bare) = offdiagonal_reaction_field_seeds(
                         [2.0 * st.h_bar[p, q] for _, _, p, q in qp_h.pairs],
                         [(p, q) for _, _, p, q in qp_h.pairs], x_mo, d_w,

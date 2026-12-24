@@ -113,7 +113,10 @@ s1_pade = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'p
                                                      qp={'continued_points': 16}))
 ```
 
-A staged run takes `--qp-continued-points 16`. Three things to know. The fit
+A staged run takes `--qp-continued-points 16`. The fit magnifies small errors
+of the values it goes through, so this route takes a few more time points than
+the pole model does; a surface rebuilt along a walk never takes fewer than the
+one before it. Three things to know. The fit
 does not converge steadily with the number of points: more points can be worse,
 so compare two numbers before trusting a last meV. The weights of the fit are
 not all positive, so a good quasiparticle can have a pole strength Z slightly
@@ -121,13 +124,41 @@ above 1; a root is accepted up to Z = 2, and each above 1 is flagged
 `z_outside`. An orbital for which the fit finds no quasiparticle leaves the
 explicit set, as it does with the pole model.
 
+To see what the explicit set itself costs, take the self-energy on the exact
+poles of the direct RPA, where nothing is fitted:
+
+```python
+s1_exact = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pbe0'),
+                                    excitation=Excitation('singlet'),
+                                    factorization='df',
+                                    numerics=Numerics(qp={'exact_poles': True}))
+```
+
+A staged run takes `--qp-exact-poles --realization df_tau`. Run it a second
+time with `qp_states=QPStates('all')`: the difference of the two is the error
+of the explicit set and its outside curve. For A_sw it also holds the pairs
+that couple with an orbital outside the set, and for the off-diagonal window
+the pairs beyond the window, which has no cut when every orbital is explicit.
+An orbital without a quasiparticle (pole strength 0.5 or less) then keeps a
+fixed shift. The method diagonalizes a matrix over all pairs of an
+occupied and a virtual orbital, so it is for small molecules: density-fitted
+factors, one process, gas phase.
+
 The energy of one quasiparticle level (`ChargedExcitation`) and the analytic
-Hessian need the pole model and are refused here.
+Hessian need the pole model and are refused on both. The entries that solve
+quasiparticles of their own (`calc_qp_energy`, `evgw_eigenvalues`,
+`qsgw_eigenvalues`, `solve_bse`, `run_low_level(..., qp=True)` of the
+downfolding, `solve_qp_diagonal_space_time`, `solve_qp_energy_contour`,
+`solve_qp_energy_imaginary_axis`, `solve_qp_energy_scgw` and
+`steom_unrestricted`) refuse both settings too. `solve_qp_energy_space_time`
+ignores them: a surface calls it with its own settings to choose the explicit
+orbitals and to place the outside curve, so on both settings these two still
+come from the ordinary Pade continuation.
 
 Some residue routes cannot carry part of A_sw: the switched coupling needs
-the pole model or `continued_points`, and the quasiparticle Hamiltonian cannot
-run with `residues='pade'`. Such a choice is refused until that part is switched off by
-name. Use `qp={'switch': None}` (`--no-qp-switch`) to keep the groups alone,
+the pole model, `continued_points` or `exact_poles`, and the quasiparticle Hamiltonian cannot
+run with `residues='pade'`. Such a choice is refused until that part is switched
+off by name. Use `qp={'switch': None}` (`--no-qp-switch`) to keep the groups alone,
 or `QP_SCHEME_D` (`--no-qp-hamiltonian`) for neither.
 
 A photophysics run that walks an excited state (`src.photophysics`, any stage
@@ -393,6 +424,9 @@ surface = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=numerics,
 gradient, omega, diagnostics = surface.excitation_gradient()
 print(omega, abs(gradient).max())
 ```
+
+`qp.continued_points` and `qp.exact_poles` belong to the GW-BSE surfaces;
+both STEOM surfaces refuse them.
 
 Not offered: an analytic Hessian of a STEOM root (`hessian` raises
 `NotImplementedError`). The surface is a Python-level surface; the staged

@@ -5,7 +5,8 @@ static environment self-energy at those energies (sigma_energies='qp').
 every orbital of every spin on the run's own W; the numbers are those of
 `calc_qp_energy(mf, selfenergy='GW', polarizability='RPA')` on the same mean
 field and route (casida at its default broadening). An orbital without a QP
-root is NaN and not converged, flagged once on the run ('qp_no_root').
+root is NaN and not converged, flagged once on the run ('qp_no_root'). The
+self-energy settings of the GW-BSE surfaces are refused beside qp=True.
 """
 import warnings
 
@@ -14,6 +15,7 @@ import pytest
 from pyscf import gto, scf
 
 from src.Base.numerics.constants import HARTREE_TO_EV
+from src.Base.numerics.numerics import Numerics
 from src.EffectiveHamiltonian.Downfolding import run_low_level
 from src.EffectiveHamiltonian.Downfolding.methods import rpa
 from src.SingleReference.GW.qp_energy import calc_qp_energy
@@ -98,6 +100,25 @@ def test_unconverged_orbital_is_flagged_not_fatal(monkeypatch):
     assert np.isnan(low.qp.z[0][2])
     assert low.qp.converged[0][3]
     assert 'qp_no_root' in [f['flag'] for f in low.numerical_flags]
+
+
+@pytest.mark.parametrize('setting', [{'continued_points': 16},
+                                     {'exact_poles': True}],
+                         ids=lambda s: next(iter(s)))
+@pytest.mark.parametrize('mode', ['casida', 'imagfrequency', 'space-time'])
+@pytest.mark.parametrize('open_shell', [False, True])
+def test_a_self_energy_of_the_surfaces_is_refused(open_shell, mode, setting):
+    """Every mode solves its own quasiparticles, and space-time returned the
+    ordinary continuation under this setting; without qp=True none is solved
+    and the setting passes."""
+    mf = unrestricted(OH, 1) if open_shell else water()
+    numerics = Numerics(qp=setting)
+    name = next(iter(setting))
+    with pytest.raises(ValueError, match=f'does not read.*{name}'):
+        run_low_level(mf, method='rpa', mode=mode, qp=True, numerics=numerics)
+    if mode == 'casida':
+        assert run_low_level(mf, method='rpa', mode=mode,
+                             numerics=numerics).qp is None
 
 
 def test_hf_refuses_qp():

@@ -416,8 +416,12 @@ class STEOMProjectedSurface(PotentialEnergySurface):
     def __init__(self, mol, spin='singlet', root=0, scf=None, numerics=None,
                  points_file=None, window=None, follow='index'):
         from src.gradients.gwbse.dense_surfaces import tight_rhf
-        from src.Base.numerics.numerics import required_numerics
+        from src.Base.numerics.numerics import (refuse_surface_self_energy,
+                                                required_numerics)
         self.numerics = required_numerics(numerics, 'STEOMProjectedSurface')
+        refuse_surface_self_energy(
+            numerics, 'STEOMProjectedSurface',
+            'the STEOM lines come from the RPA poles of the grid subspace.')
         self.mol0, self.spin = mol, spin
         if follow not in ('index', 'overlap'):
             raise ValueError(f"follow must be 'index' or 'overlap', not {follow!r}")

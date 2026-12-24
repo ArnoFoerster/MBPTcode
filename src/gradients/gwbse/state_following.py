@@ -38,7 +38,8 @@ from src.SingleReference.LinearResponse.linear_response import (
 from src.gradients.gwbse.bse_isdf import (bse_backward, bse_blocks, bse_cache,
                                           bse_solve, interstate_backward)
 from src.gradients.evaluation import Evaluation
-from src.gradients.gwbse.reaction_field_adjoint import static_screening
+from src.gradients.gwbse.reaction_field_adjoint import (static_screening,
+                                                        static_screenings)
 from src.gradients.gwbse.bse_df import (df_bse_backward, df_bse_blocks,
                                         df_interstate_backward,
                                         df_static_screening)
@@ -427,19 +428,22 @@ class StateFollower:
         # ONE STATIC SCREENING. The BSE kernel's W and the dressed half of
         # Eq. (18) are the same [1 - chi0(0)]^-1 on the same axis; the orbital
         # densities are Eq. (18)'s alone.
+        pair = None
         with self.chain.phase('t_screening'):
             if is_density_fitted(x_mo):
                 # the gas phase: no orbital densities for Eq. (18)
                 dressed = (None, df_static_screening(
                     x_mo.B, eps, self.chain.nocc, self.chain.static_grid))
-            else:
+            elif d_bare is None:
                 dressed = static_screening(x_mo, d_w, eps, self.chain.nocc,
-                                           self.chain.w_grid,
-                                           densities=d_bare is not None)
+                                           self.chain.w_grid, densities=False)
+            else:
+                # both gauges off the one grid polarizability
+                pair = tuple(static_screenings(x_mo, (d_w, d_bare), eps,
+                                               self.chain.nocc,
+                                               self.chain.w_grid))
+                dressed = pair[0]
             w_aux = dressed[1]
-            pair = (None if d_bare is None else
-                    (dressed, static_screening(x_mo, d_bare, eps, self.chain.nocc,
-                                               self.chain.w_grid)))
         if split is not None:
             split.w = w_aux
             w_aux = split.t @ w_aux @ split.t.T

@@ -250,7 +250,8 @@ def fixed_density_force(mf, auxmol, channels, numerics=None):
                                          channels=channels, numerics=numerics)
     if hasattr(mf, 'xc'):
         grad = grad + xc_energy_grid_skeleton(
-            mol, mf.grids, mf._numint, base_functional(mf.xc), dm)
+            mol, mf.grids, mf._numint, base_functional(mf.xc), dm,
+            max_memory=mf.max_memory)
         if mf.do_nlc():
             grad = grad + _nlc_gradient(mf, dm)
     grad = grad + dispersion_gradient(mf)

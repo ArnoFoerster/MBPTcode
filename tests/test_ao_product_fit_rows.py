@@ -309,7 +309,7 @@ def test_the_adjoint_contractions_do_not_depend_on_the_threads(monkeypatch):
     X, u = rng.standard_normal((g, nao)), rng.standard_normal((naux, g))
     d1, d2 = (np.asfortranarray(rng.standard_normal((nb, a1, naux, 3)))
               .transpose(3, 0, 1, 2) for _ in range(2))
-    G = rng.standard_normal((naux, a1, nb))
+    G = rng.standard_normal((a1, nb, naux))
 
     def both(threads):
         monkeypatch.setattr(adjoint, 'openmp_threads', lambda: threads)

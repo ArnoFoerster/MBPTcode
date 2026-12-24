@@ -21,7 +21,7 @@ import pytest
 
 from src.Solvers.qp_equation import (SampledEquation, _rank, find_qp_root,
                                      quasiparticle_weight, select_qp_root)
-from src.gradients.gwbse.qp_continued import CONTINUED_Z_MAX
+from src.gradients.gwbse.qp_continued import CONTINUED_Z_MAX, ContinuedGrid
 from src.gradients.gwbse.qp_set import QuasiparticleSet
 
 A = 0.0
@@ -94,14 +94,18 @@ def test_the_order_of_the_weights():
     assert not quasiparticle_weight(1.01)
 
 
-@pytest.mark.parametrize('every, continued, bound, apart', [
-    (True, object(), CONTINUED_Z_MAX, {4}), (True, None, 1.0, {3, 4}),
-    (False, object(), CONTINUED_Z_MAX, set()), (False, None, 1.0, set())])
+#: a source of the self-energy as the set reads its bound
+CONTINUED = SimpleNamespace(z_max=ContinuedGrid.z_max)
+
+
+@pytest.mark.parametrize('every, source, bound, apart', [
+    (True, CONTINUED, CONTINUED_Z_MAX, {4}), (True, None, 1.0, {3, 4}),
+    (False, CONTINUED, CONTINUED_Z_MAX, set()), (False, None, 1.0, set())])
 def test_only_the_continued_self_energy_raises_the_bound(
-        every, continued, bound, apart):
+        every, source, bound, apart):
     qp_set = QuasiparticleSet.__new__(QuasiparticleSet)
     qp_set.chain = SimpleNamespace(
-        qp_continued=continued, conventions=SimpleNamespace(
+        sigma_source=source, conventions=SimpleNamespace(
             qp_every=every, qp_z_outside={3: {'z': 1.02}, 4: {'z': 2.5}}))
     assert qp_set.z_max() == bound
     assert qp_set.uncoupled() == apart

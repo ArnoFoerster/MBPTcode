@@ -17,17 +17,21 @@ orbital rotations along every nuclear coordinate).
 The solver is scipy's lgmres on the operator, preconditioned by the energy
 denominators (diag, or `precond` where given), to an absolute residual of
 `multiplier_tol` times max(1, |rhs|) with at most `multiplier_max_iter`
-iterations. Under ranks it is root-driven (`krylov.lgmres_root_driven`):
-rank 0 iterates, every rank applies the operator with it (a collective
-coupling stays one) and ends on rank 0's x. A solve whose true residual is
-already below the acceptance bar ends at the first outer cycle that shows
-the operator's round-off floor above `multiplier_tol`, on which lgmres would
-restart to its ceiling (`krylov.Stall`).
+applications of the operator, counted at every restart. Under ranks it is
+root-driven (`krylov.lgmres_root_driven`): rank 0 iterates, every rank applies
+the operator with it (a collective coupling stays one) and ends on rank 0's x.
+A solve whose true residual is already below the acceptance bar ends at the
+first outer cycle that shows the operator's round-off floor above
+`multiplier_tol`, on which lgmres would restart to its ceiling. Where the
+floor lies above the bar itself, the solve ends after
+ORBITAL_MULTIPLIER_FLOOR_RESTARTS restarts in a row on that floor without a
+lower residual, on the iterate of the lowest one (`krylov.Stall`). A solve of
+minutes reports every restart (`progress`, the stage 'orbital response').
 
 The true residual |rhs - A x| is recomputed from the solution, since lgmres
 reports success on stagnation too, and checked against
 `multiplier_residual_tol` times max(1, |rhs|). A solve that ends above it is
-a numerical event (refuse inputs, warn numerics): its last x is returned,
+a numerical event (refuse inputs, warn numerics): its best x is returned,
 CphfNotConverged is warned and the flag 'orbital_response_not_converged' is
 raised (`numerical_flags.flag`: inside `numerical_flags.collecting(flags)`
 it reaches that list, and `flags` where the caller hands one), which a state
@@ -47,7 +51,9 @@ import contextlib
 import numpy as np
 from pyscf import lib, scf
 
+from src.Base import progress
 from src.Base.numerics.constants import (BLOCK_SOLVE_DEPENDENCE_TOL,
+                                         ORBITAL_MULTIPLIER_FLOOR_RESTARTS,
                                          ORBITAL_MULTIPLIER_FLOOR_SHARE,
                                          ORBITAL_MULTIPLIER_STALL_RATIO,
                                          SCF_KERNEL_AUX_BLOCK,
@@ -61,7 +67,7 @@ from src.Base.utils.parallel.mpi_grid import lockstep, ordered_sum
 
 class CphfNotConverged(RuntimeWarning):
     """An orbital-response solve that ended above its true-residual tolerance
-    (its last iterate returned)."""
+    (its best iterate returned)."""
 
 
 def without_repeats(apply):
@@ -90,18 +96,26 @@ def solve_operator(apply, rhs, denominators, numerics, flags=None):
     s = required_numerics(numerics, 'cphf.solve_operator').scf
     m = np.asarray(denominators, float)
     scale = max(1.0, np.linalg.norm(rhs))
+    bar = s.multiplier_residual_tol * scale
     apply = without_repeats(apply)
-    x, info = lgmres_root_driven(
-        apply, rhs, lambda v: v / m, atol=s.multiplier_tol * scale,
-        maxiter=s.multiplier_max_iter,
-        stall=Stall(s.multiplier_residual_tol * scale,
-                    ORBITAL_MULTIPLIER_STALL_RATIO,
-                    ORBITAL_MULTIPLIER_FLOOR_SHARE, denominators=m))
-    res = lockstep(np.linalg.norm(apply(x) - rhs))
-    if info != 0 or res > s.multiplier_residual_tol * scale:
-        not_converged(f'orbital-response solve not converged: info={info}, '
+    with progress.stage('orbital response') as stage:
+        x, info = lgmres_root_driven(
+            apply, rhs, lambda v: v / m, atol=s.multiplier_tol * scale,
+            maxiter=s.multiplier_max_iter,
+            stall=Stall(bar, ORBITAL_MULTIPLIER_STALL_RATIO,
+                        ORBITAL_MULTIPLIER_FLOOR_SHARE, denominators=m,
+                        restarts=ORBITAL_MULTIPLIER_FLOOR_RESTARTS),
+            report=lambda restart, applied, residual: stage.report(
+                restart, f'{applied} applications, residual {residual:.1e}, '
+                         f'accepted below {bar:.1e}'))
+        res = lockstep(np.linalg.norm(apply(x) - rhs))
+    if info != 0 or res > bar:
+        ended = (f'info={info}' if info else
+                 f'info=0, {ORBITAL_MULTIPLIER_FLOOR_RESTARTS} restarts on the '
+                 f"operator's round-off without a lower residual")
+        not_converged(f'orbital-response solve not converged: {ended}, '
                       f'true residual {res:.3e} (tol '
-                      f'{s.multiplier_residual_tol:.0e} relative); its last '
+                      f'{s.multiplier_residual_tol:.0e} relative); its best '
                       f'iterate is returned', flags)
     return x, res, info
 

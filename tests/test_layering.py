@@ -55,6 +55,8 @@ PACKAGES = ('src/gradients', 'src/properties')
 KERNEL_MODULES = frozenset({'src/gradients/gwbse/qp_space_time.py',
                             'src/gradients/gwbse/qp_zero_frequency.py',
                             'src/gradients/gwbse/qp_continued.py',
+                            'src/gradients/gwbse/qp_elements.py',
+                            'src/gradients/gwbse/qp_exact_poles.py',
                             'src/gradients/gwbse/qp_factors.py',
                             'src/gradients/rpa/space_time_adjoint.py',
                             'src/gradients/gwbse/reaction_field_adjoint.py'})
@@ -82,7 +84,7 @@ MPI_GRID = 'src.Base.utils.parallel.mpi_grid'
 
 #: What the physics layer may take from it.
 ALLOWED_MPI_GRID = frozenset({'lockstep', 'lockstep_mean_field',
-                              'current_comm'})
+                              'current_comm', 'agreed'})
 
 MODULES = sorted(path for package in PACKAGES
                  for path in (REPO / package).rglob('*.py'))

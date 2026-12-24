@@ -77,10 +77,9 @@ from src.gradients.gwbse.qp_space_time import (carried_analytically, gram_route,
                                                qp_set_gradient,
                                                require_working_set_fits,
                                                WindowColumns, window_cut)
-from src.gradients.gwbse.qp_continued import (CONTINUED_Z_MAX,
-                                              ContinuedCoupling,
-                                              continued_ks_pairs,
-                                              continued_set_gradient)
+from src.gradients.gwbse.qp_elements import (ElementCoupling,
+                                             element_ks_pairs,
+                                             element_set_gradient)
 from src.gradients.gwbse.qp_frozen_blend import FrozenShiftBlend
 from src.gradients.gwbse.qp_ks_block import (DiagonalModel, KSBlock,
                                               KSBlockPair, OffModel,
@@ -1088,7 +1087,7 @@ class QuasiparticleSet:
         (`initial_poles`), decided once
         here, warned about and flagged 'sop_qp_root_refit'. The same on
         every rank: it reads the gathered roots and eps alone."""
-        if getattr(self.chain, 'qp_continued', None) is not None:
+        if getattr(self.chain, 'sigma_source', None) is not None:
             return {}                   # no fit to have lost it
         z_min = float(getattr(self.chain, 'sop_refit_z_min', 0.0))
         fitted = route_out.get('sop_poles') or {}
@@ -1362,11 +1361,11 @@ class QuasiparticleSet:
         absorbed at a tie (`tied`) alone, under the Kohn-Sham pair rule
         (`qp_ks_block`), whose range decides which of them are solved
         (`_solved_tied`)."""
-        if (getattr(self.chain, 'qp_continued', None) is not None
+        if (getattr(self.chain, 'sigma_source', None) is not None
                 and self.chain.resolved.tied):
             flag('qp_tied_pair_diagonal',
                  f'tied pairs {sorted(tuple(t) for t in self.chain.resolved.tied)}'
-                 f' keep their own roots on the continued self-energy, which '
+                 f' keep their own roots on {self.chain.sigma_source.name}, which '
                  f'solves no group', RuntimeWarning, stacklevel=2)
             return False
         if self.chain.qp_groups:
@@ -1780,13 +1779,15 @@ class QuasiparticleSet:
         pos = {int(p): i for i, p in enumerate(key + passive)}
         own = route_out.get('sop_poles') or {}
         inside = set(key)
-        if getattr(self.chain, 'qp_continued', None) is not None:
+        source = getattr(self.chain, 'sigma_source', None)
+        if source is not None:
             if qp_h is not None:
-                raise ValueError('the continued self-energy solves no group')
+                raise ValueError(f'{source.name} solves no group')
             if continuum is not None:
                 raise NotImplementedError(
-                    solvated_window_refusal(self.chain.settings.qp))
-            return self._continued_window(mf, eps, ws, route_out, pos, key)
+                    solvated_window_refusal(self.chain.settings.qp)
+                    or f'{source.name} takes no continuum')
+            return self._element_window(mf, eps, ws, route_out, pos, key)
         shift = None if continuum is None else np.asarray(continuum[4], float)
 
         def energy(p):
@@ -1855,10 +1856,10 @@ class QuasiparticleSet:
                              + coupling.pairs, groups, window=coupling,
                              ks_block=block)
 
-    def _continued_window(self, mf, eps, ws, route_out, pos, key):
-        """`window_hamiltonian` on the continued self-energy: the elements at
-        mid-gap are values on its axis, for every orbital alike, so no poles
-        are fitted. The members are frozen as there, |eps - mu| <
+    def _element_window(self, mf, eps, ws, route_out, pos, key):
+        """`window_hamiltonian` on a self-energy of its own (`sigma_source`):
+        the elements at mid-gap are its tape's, for every orbital alike, so no
+        poles are fitted. The members are frozen as there, |eps - mu| <
         qp.offdiagonal at the reference; of an every-orbital set, every
         orbital that takes couplings (`uncoupled`), with no cut, as on the
         dense quasi-boson surfaces."""
@@ -1884,7 +1885,7 @@ class QuasiparticleSet:
         if not pairs:
             return None
         tape = route_out['tape']
-        coupling = ContinuedCoupling.build(
+        coupling = ElementCoupling.build(
             members, [(pos[a], pos[b], a, b) for a, b in pairs], tape)
         static = np.zeros((len(eps), len(eps)))
         if self.chain.is_ks:
@@ -2017,10 +2018,11 @@ class QuasiparticleSet:
                         for a in units[i][0] for b in units[j][0]})
         tape = route_out['tape']
         at = [(pos[a], pos[b]) for a, b in pairs]
-        if getattr(self.chain, 'qp_continued', None) is not None:
+        if getattr(self.chain, 'sigma_source', None) is not None:
             if groups:
-                raise ValueError('the continued self-energy solves no group')
-            coupling = ContinuedCoupling.build(
+                raise ValueError(f'{self.chain.sigma_source.name} solves no '
+                                 f'group')
+            coupling = ElementCoupling.build(
                 members, [(pos[a], pos[b], a, b) for a, b in pairs], tape)
         else:
             w_units = build_units(members, groups, poles_of, roots, eps, nocc,
@@ -2117,10 +2119,10 @@ class QuasiparticleSet:
         lone = {u.orbitals[0]: u for u in coupling.units
                 if u.group is None and len(u.orbitals) == 1}
         states = [int(x) for x in np.asarray(tape.states)]
-        continued = getattr(self.chain, 'qp_continued', None) is not None
-        pairs = (continued_ks_pairs(rule, coupling, eps, roots, full, pos,
-                                    scale) if continued else [])
-        for _, _, a, b in (() if continued else coupling.pairs):
+        elements = getattr(self.chain, 'sigma_source', None) is not None
+        pairs = (element_ks_pairs(rule, coupling, eps, roots, full, pos,
+                                  scale) if elements else [])
+        for _, _, a, b in (() if elements else coupling.pairs):
             p, q = min(a, b), max(a, b)
             if not all(x in roots and x in lone and x in pos and x in states
                        for x in (p, q)):
@@ -2845,11 +2847,11 @@ class QuasiparticleSet:
             if not (settling and self.demote_low_weight(route_out, eps)):
                 break
             settling = False
-            if getattr(self.chain, 'qp_continued', None) is None:
+            if getattr(self.chain, 'sigma_source', None) is None:
                 if tape is not None:
                     tape.release()
                 tape = None
-            # (the continued self-energy holds the smaller set too: one build)
+            # (a source's tape holds the smaller set too: one build)
             # the set shrank: the static term of the orbitals kept
             pos = {int(p): i for i, p in enumerate(states)}
             keep = [pos[int(p)] for p in self.chain.resolved.qp_set]
@@ -2882,11 +2884,11 @@ class QuasiparticleSet:
             progress.tick('gw/qp', solves, f'{len(states)} states')
             route_out = {}
             grid = self.chain.conventions
-            continued = getattr(self.chain, 'qp_continued', None)
+            source = getattr(self.chain, 'sigma_source', None)
             kw = self.qp_kw()
-            out = continued_set_gradient(
+            out = element_set_gradient(
                 x_mo, d_sigma, eps, self.chain.nocc, states, weights,
-                grid=continued,
+                source=source,
                 # the diagonal scheme has no pair rule of its own; its
                 # mid-gap energy still moves smoothly at a frontier tie
                 rule=(self.chain.qp_ks_block if self.chain.qp_hamiltonian
@@ -2897,7 +2899,7 @@ class QuasiparticleSet:
                 held=self.chain.resolved.qp_set, rows_block=rows_block,
                 numerics=self.chain.settings, seeds=kw['w0'], **{
                     k: kw[k] for k in ('scissor', 'z0', 'follow', 'sop_poles')}
-            ) if continued is not None else qp_set_gradient(
+            ) if source is not None else qp_set_gradient(
                 x_mo, d_sigma, eps, self.chain.nocc, grid.gw_grid, grid.nu,
                 grid.wt, states, weights, mu=mu,
                 xc_correction=xc_correction, route_out=route_out,
@@ -2971,9 +2973,9 @@ class QuasiparticleSet:
 
     def z_max(self):
         """The largest Z a quasiparticle root is accepted with: 1, or
-        CONTINUED_Z_MAX on the continued self-energy."""
-        return (1.0 if getattr(self.chain, 'qp_continued', None) is None
-                else CONTINUED_Z_MAX)
+        what the self-energy's own source accepts."""
+        source = getattr(self.chain, 'sigma_source', None)
+        return 1.0 if source is None else source.z_max
 
     def demote_beyond_reach(self, eps):
         """Before the reference's first solve of the whole set, with

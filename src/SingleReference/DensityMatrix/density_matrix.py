@@ -126,9 +126,9 @@ def solve_cphf_relaxation_uhf(mf_hess, nocc_a, nocc_b, dgamma_oo_a, dgamma_ov_a,
 
     The solve is src.Base.pyscf.cphf.solve on `numerics`, the run's, required
     (lgmres to its scf section's multiplier_tol relative to max(1, |rhs|), at
-    most multiplier_max_iter iterations), checked on its true residual; a
-    solve ending above the bar warns (CphfNotConverged) and returns its last
-    iterate (pyscf's lib.krylov alone stops on its
+    most multiplier_max_iter applications of the operator), checked on its true
+    residual; a solve ending above the bar warns (CphfNotConverged) and returns
+    its best iterate (pyscf's lib.krylov alone stops on its
     linear-dependence test on strongly spin-contaminated references).
     level_shift floors only the PRECONDITIONER's denominators (sign-
     preserving, |e_ia| >= level_shift); the operator keeps the exact e_ia, so

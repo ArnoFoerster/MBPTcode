@@ -14,6 +14,8 @@ Gated:
     no tile included);
   * the tile-major sweep is the same to a few ulp at 1/2/3/5/8 simulated ranks, on
     whole and on sliced factors, projbar whole or `ProjRows`;
+  * a passing tile is split into its branches once a pass for all own tiles,
+    with the bits of a split for each own tile;
   * against the tau-split sweep it lies within the worst-case rounding of
     the two evaluation orders, (M + 2 naux + nmo + 8) ulp of the same sweep
     on the absolute values, with no safety factor; projbar moved by 1e-10
@@ -156,6 +158,83 @@ def test_tile_major_sweep_is_the_same_bits_at_every_rank_count(sliced,
                                                 proj_rows), size)
         for r, got in enumerate(out):
             assert close(got, one), f'rank {r} of {size}'
+
+
+@pytest.mark.parametrize('one_item_a_pass', [False, True])
+@pytest.mark.parametrize('size', [1, 3, 8])
+def test_passing_forms_each_column_tile_once_a_pass(size, one_item_a_pass):
+    """`GridTileRows.sweep(passing=)` calls it once for every passing tile of
+    a pass that has items, never on a rank without any, and an item's result
+    is the one of a step that forms the columns itself."""
+    whole = np.random.default_rng(3).standard_normal((M, 11))
+
+    def split(rows):
+        return (np.ascontiguousarray(rows[:, :4]),
+                np.ascontiguousarray(rows[:, 4:]))
+
+    def rank(comm):
+        tiles = GridTileRows.from_whole(whole, BLOCK, comm if size > 1 else None)
+        if one_item_a_pass:
+            tiles.pass_gb = 0.0
+        calls, out = [], []
+
+        def counted(rows):
+            calls.append(rows.shape[0])
+            return split(rows)
+
+        def add(state, q, column):
+            state += (state[:, :1] + q) * (column[0].sum() - column[1][-1, 0])
+
+        def run(step, passing):
+            got = {}
+            tiles.sweep([(t, t) for t in tiles.mine],
+                        lambda t, p, rows: np.array(rows), step,
+                        lambda t, p, rows, state: got.update({t: state}),
+                        lambda p: 1.0, passing=passing)
+            return [got[t] for t in tiles.mine]
+        out.append(run(add, counted))
+        out.append(run(lambda state, q, rows: add(state, q, split(rows)), None))
+        return len(tiles.mine), len(calls), out
+
+    for own, calls, (once, each) in run_simulated(rank, size):
+        assert same(once, each) and len(once) == own
+        assert calls == 5 * (own if one_item_a_pass else min(own, 1))
+
+
+@pytest.mark.parametrize('size', [2, 3, 8])
+def test_the_sliced_sweep_splits_a_passing_tile_once(size, monkeypatch):
+    """Both reverse sweeps on sliced factors, against the same sweeps with a
+    passing tile split again for each own tile: the same bits, from one split
+    a passing tile where a rank has tiles, at every tau point in the general
+    sweep and once in the static screening's."""
+    case, plain = random_case(), GridTileRows.sweep
+    calls = {'once': [0] * size, 'each': [0] * size}
+
+    def counted(tiles, passing, kind):
+        def split(rows):
+            calls[kind][tiles.rank] += 1
+            return passing(rows)
+        return split
+
+    def once(self, items, start, step, finish, item_bytes, passing=None):
+        plain(self, items, start, step, finish, item_bytes,
+              passing=counted(self, passing, 'once'))
+
+    def each(self, items, start, step, finish, item_bytes, passing=None):
+        split = counted(self, passing, 'each')
+        plain(self, items, start,
+              lambda state, q, rows: step(state, q, split(rows)),
+              finish, item_bytes)
+
+    got = {}
+    for sweep in (once, each):
+        monkeypatch.setattr(GridTileRows, 'sweep', sweep)
+        got[sweep] = run_simulated(lambda comm: sweeps(comm, case, True, True),
+                                   size)
+    assert all(same(a, b) for a, b in zip(got[once], got[each]))
+    own = [len(range(r, 5, size)) for r in range(size)]
+    assert calls['each'] == [(NTAU + 1) * 5 * n for n in own]
+    assert calls['once'] == [(NTAU + 1) * 5 * min(n, 1) for n in own]
 
 
 def absolute_bound(fn, X, D, eps, grid, bar):

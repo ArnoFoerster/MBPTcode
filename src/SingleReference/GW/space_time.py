@@ -41,7 +41,8 @@ from src.Base.factorization.test_sets import is_ao_products, replicated_fit, row
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.numerics.constants import (FIT_CHOLESKY_BLOCK, ISDF_DEFAULT_TEST_SET,
                                          ISDF_DUCHEMIN_BLASE, ISDF_TILE_GB)
-from src.Base.numerics.numerics import numerics_or_default, requested
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy, requested)
 from src.Base.environment_seam import environment_of
 from pyscf import scf as pyscf_scf
 
@@ -769,7 +770,11 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                  working-set budget of the chi0 sweep's grid-row tiles and of
                  the self-energy's block pairs, GB (ISDF_TILE_GB where None;
                  memory and the summation order only); the fit's choices of
-                 the factors built here.
+                 the factors built here. `qp.continued_points` and
+                 `qp.exact_poles` are not acted on: this driver always
+                 continues its own Sigma by Pade, also on a surface that runs
+                 with one of them and takes from here the choice of the
+                 explicit orbitals and the knots of the outside curve.
     counts, grid_accuracy, radii: the interpolation grid of the factors
                  built here when `factors` is not given; one is required.
     factors:     pre-built (X_mo, D), to reuse the factorization across calls,
@@ -1309,7 +1314,12 @@ def solve_qp_diagonal_space_time(mf, mol, nocc, states=None, **kwargs):
     one extra (M, M) x (M, n) product.
 
     states: which orbitals, default all. Returns (qp_energies, states), Hartree.
+    kwargs: those of `solve_qp_energy_space_time`; a `numerics` with
+    `qp.continued_points` or `qp.exact_poles` is refused.
     """
+    refuse_surface_self_energy(
+        kwargs.get('numerics'), 'solve_qp_diagonal_space_time',
+        'this route continues its own self-energy by Pade.')
     require_closed_shell_or_unrestricted(mf, 'solve_qp_diagonal_space_time',
                                          mol=mol)
     eps = get_orbital_energies(mf, representation='spatial')

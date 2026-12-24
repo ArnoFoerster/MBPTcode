@@ -10,12 +10,12 @@ tile budget small enough that the grid is cut into tens of tiles:
     from every rank's contiguous block, in the grid's order or a permuted
     one, arrive verbatim, the same as tiles cut from the whole array;
   * W(0) (`static_screening_matrix`): the one-rank bits at every rank count
-    (also with chains of several ranks a tau point, each rank sweeping the
-    grid once a window),
+    (also with more ranks than time points, each rank sweeping the grid once
+    a window),
     from whole factors and from `SlicedFactors` alike (beside their own D
     or a whole D in another gauge), and the old realization's to a few ulp;
-    a running sum moved as it is handed between ranks breaks the bits (the
-    planted defect);
+    an item moved as it is sent to the other ranks breaks the bits, as does
+    a running sum of proj(tau) handed between ranks (the planted defects);
   * the self-energy's one build per tau point (`self_energy_mo_tiles`),
     its diagonal branch sums: the same bits at every rank count, sliced or
     whole, with and without the far-field screen (which drops tile pairs on
@@ -174,16 +174,29 @@ def test_static_w_reads_a_whole_d_beside_sliced_factors(water):
         assert all(np.array_equal(W, one) for W in res), size
 
 
-def test_static_w_fails_a_moved_running_sum(water, monkeypatch):
-    """A running sum moved by a few thousand ulp as it is handed from one
-    rank to the next is no longer the one-rank W: the chain carries the sum
-    and nothing re-derives it. Two ranks more than tau points split every
-    point's tiles over the ranks, so hand-overs happen."""
+def test_an_ordered_sum_fails_a_moved_running_sum(water, monkeypatch):
+    """A running sum of proj(tau) moved by a few thousand ulp as it is handed
+    from one rank to the next is no longer the one-rank sum: the chain
+    carries the sum and nothing re-derives it. Two ranks more than tau points
+    split every point's tiles over the ranks, so hand-overs happen."""
     mol, mf, nocc, factors = water
     X, D = factors[:2]
-    one = space_time.static_screening_matrix(X, D, mf.mo_energy, nocc,
-                                             comm=None,
-                                             tile_memory_gb=TILE_GB)
+    tau = space_time.static_screening_grid(mf.mo_energy, nocc).tau_points
+
+    def rank(comm):
+        c = comm if comm.Get_size() > 1 else None
+        tiled = space_time.grid_factor_tiles(X, D, mf.mo_energy, nocc, None, c,
+                                             NUM)
+        return [rows.copy() for _, rows in space_time.polarizability_tile_rows(
+            tiled, tau, c, ordered=True)]
+
+    def whole(size):
+        res = run_simulated(rank, size)
+        return [np.concatenate([part[k] for part in res])
+                for k in range(len(tau))]
+
+    one, size = whole(1), len(tau) + 2
+    assert all(np.array_equal(a, b) for a, b in zip(whole(size), one))
     real, moved = space_time._hand_over_round, []
 
     def plant(chains, h, totals, rank, comm, naux):
@@ -194,44 +207,75 @@ def test_static_w_fails_a_moved_running_sum(water, monkeypatch):
         return got
 
     monkeypatch.setattr(space_time, '_hand_over_round', plant)
-    res = run_simulated(lambda comm: space_time.static_screening_matrix(
-        X, D, mf.mo_energy, nocc, tile_memory_gb=TILE_GB),
-        space_time.static_screening_grid(mf.mo_energy, nocc).ntau + 2)
+    out = whole(size)
     assert moved, 'no running sum was handed over'
-    assert not all(np.array_equal(W, one) for W in res)
+    assert not all(np.array_equal(a, b) for a, b in zip(out, one))
 
 
-def test_static_w_sweeps_the_grid_once_a_window(water, monkeypatch):
-    """Ranks past the tau points split each point's tiles into chains of
-    several ranks; every rank still sweeps the grid once a window (not once
-    a hand-over round, which streamed the grid chain-length times while one
-    member of each chain worked), and W(0) stays the one-rank bits."""
+def test_static_w_fails_a_moved_item(water, monkeypatch):
+    """One element of an item moved by 1e-10 of itself as it is sent to the
+    other ranks: W(0) is no longer the one-rank W."""
     mol, mf, nocc, factors = water
     X, D = factors[:2]
     one = space_time.static_screening_matrix(X, D, mf.mo_energy, nocc,
                                              comm=None,
                                              tile_memory_gb=TILE_GB)
+    real = space_time.broadcast_rows
+
+    def plant(a, root, comm, reused=False):
+        real(a, root, comm, reused)
+        if comm.Get_rank() != root:
+            a.flat[np.argmax(np.abs(a))] *= 1 + 1e-10
+        return a
+
+    monkeypatch.setattr(space_time, 'broadcast_rows', plant)
+    res = run_simulated(lambda comm: space_time.static_screening_matrix(
+        X, D, mf.mo_energy, nocc, tile_memory_gb=TILE_GB), 3)
+    assert not all(np.array_equal(W, one) for W in res)
+
+
+def test_static_w_streams_the_grid_once_a_window(water, monkeypatch):
+    """With a budget of three items a rank, every rank streams the grid once
+    for each window of three items a rank and not once for each item, also
+    with more ranks than time points, and W(0) stays the one-rank bits."""
+    mol, mf, nocc, factors = water
+    X, D = factors[:2]
+    ncol, naux = X.shape[1] + D.shape[1], D.shape[1]
+    rows = space_time.grid_tile_rows(len(X), ncol, NUM)
+    # a tile here is one item: three of each, the streamed tile and the
+    # arrays of the block in work
+    assert rows <= space_time.STATIC_CHI0_ROWS
+    budget = 8 * rows * (4 * ncol + 3 * (X.shape[1] + 2 * naux)
+                         + 3 * rows + naux)
+    ntiles = -(-len(X) // rows)
     ntau = space_time.static_screening_grid(mf.mo_energy, nocc).ntau
-    real, calls = GridTileRows.sweep, []
+    real, calls = GridTileRows.stream, []
 
-    def count(self, *args, **kwargs):
+    def count(self):
         calls.append(threading.get_ident())
-        return real(self, *args, **kwargs)
+        return real(self)
 
-    monkeypatch.setattr(GridTileRows, 'sweep', count)
+    monkeypatch.setattr(GridTileRows, 'stream', count)
 
     def rank(comm):
+        c = comm if comm.Get_size() > 1 else None
+        f = sliced(factors, comm) if c is not None else X
+        tiles = space_time.grid_factor_tiles(
+            f, D if c is None else None, mf.mo_energy, nocc, comm=c,
+            numerics=NUM)
+        tiles.tiles.pass_gb = 1.001 * budget / 1e9
         W = space_time.static_screening_matrix(
-            sliced(factors, comm), None, mf.mo_energy, nocc,
-            tile_memory_gb=TILE_GB)
+            f, None, mf.mo_energy, nocc, comm=c, tiles=tiles)
         return W, threading.get_ident()
 
-    for size in (ntau + 2, 2 * ntau + 1):
+    one = run_simulated(rank, 1)[0][0]
+    for size in (1, 2, 3, ntau + 2, 2 * ntau + 1):
         calls.clear()
         res = run_simulated(rank, size)
-        windows = len(space_time.sweep_waves(ntau, size))
         assert all(np.array_equal(W, one) for W, _ in res), size
-        assert [calls.count(t) for _, t in res] == [windows] * size, size
+        share = min(3, -(-ntiles // size))
+        want = -(-ntiles // (size * share))
+        assert {calls.count(t) for _, t in res} == {want}, size
 
 
 def sigma_sums(comm, factors, mf, nocc, Wt, tau, cut, slice_them):

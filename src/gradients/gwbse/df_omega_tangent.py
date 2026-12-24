@@ -272,9 +272,9 @@ class DFOmegaTarget:
         if chain.residue_route != 'sop':
             no(f'the residue route {chain.residue_route!r}; the second '
                "derivative is the sum-over-poles model's (residues='sop')")
-        if getattr(chain, 'qp_continued', None) is not None:
-            no('the self-energy continued from the imaginary axis '
-               '(qp continued_points)')
+        source = getattr(chain, 'sigma_source', None)
+        if source is not None:
+            no(source.name)
         qp_h = shared.qp_h
         if qp_h is not None and qp_h.groups:
             no('a group of quasiparticles solved to self-consistency')

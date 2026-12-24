@@ -18,7 +18,8 @@ from pyscf import scf
 
 from src.Base.numerics.constants import (DEFAULT_BROADENING_ETA, GW_DENSITY_W_FIT_HIGH,
                                          GW_DENSITY_W_FIT_LOW, GW_DENSITY_W_FIT_TIKHONOV)
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.Base.utils.grids.grids import gauss_legendre_grid, gap_scaled_w0, minimax_frequency_grid
 from src.Base.utils.grids.matsubara import (beta_from_mf, ir_continuation_order,
                                             self_energy_range, thermal_e_min)
@@ -256,6 +257,9 @@ def solve_qp_energy_imaginary_axis(mf, mol, nocc, p_state, numerics=None, w0=Non
     `analytic_continuation.pade_nodes` is the space-time route's node rule.
     """
 
+    refuse_surface_self_energy(
+        numerics, 'solve_qp_energy_imaginary_axis',
+        'this route continues its own self-energy by Pade.')
     require_closed_shell_or_unrestricted(mf, 'solve_qp_energy_imaginary_axis',
                                          mol=mol)
     nfreq = numerics_or_default(numerics).imagfreq.nfreq

@@ -40,7 +40,8 @@ import numpy as np
 from src.Base.stability_record import record_min_eig_amb
 from src.Base.numerics.constants import (
     BSE_SOLVERS, HARTREE_TO_EV, KAPPA, SEPARABLE_AUX_GAUGE)
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
                                             get_orbital_energies,
                                             get_two_electron_integrals_chemist,
@@ -125,6 +126,9 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
                 is the roots wanted, None the whole spectrum and dense-only;
                 the Davidson routes read its residual, cycle cap, guess
                 count and preconditioner (`davidson.bse_settings`).
+                `qp.continued_points` and `qp.exact_poles`, settings of the
+                GW-BSE surfaces, are refused where quasiparticles are solved
+                here, on every route.
     probe:      off (False) by default on every route. True or 'sign'
                 measures min eig(A - B) and refuses the solve while it is
                 negative, the mean-field instability regime where the Casida
@@ -281,6 +285,7 @@ def _bse_setup(mf, mol, nocc, integrals, qp, self_consistency, screen_at,
     # every GW stage reads the one object: the space-time route its grids,
     # the evGW loop its settings
     refuse_second_numerics(gw_kwargs)
+    refuse_unread_self_energy(qp, self_consistency, numerics, 'solve_bse')
     if integrals == 'isdf' and factors is None:
         factors = separable_factors(mf, mol, numerics=numerics, **fit_kwargs)
 
@@ -423,6 +428,15 @@ def refuse_second_numerics(gw_kwargs):
         raise TypeError('gw_kwargs holds a numerics of its own; pass the one '
                         "Numerics as the entry point's `numerics`, which its "
                         'GW stage reads too')
+
+
+def refuse_unread_self_energy(qp, self_consistency, numerics, who):
+    """`refuse_surface_self_energy` of a BSE entry that solves its own
+    quasiparticles (qp='G0W0' or the evGW loop); an energy array or the mean
+    field on the diagonal solves none, and any setting passes."""
+    if isinstance(qp, str) or str(self_consistency).lower() in ('evgw', 'ev'):
+        refuse_surface_self_energy(
+            numerics, who, 'energies solved on it are taken as the array qp.')
 
 
 def isdf_df_coefficients(X_mo, D):
@@ -742,6 +756,7 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     (`_QPStageTimings`, summed over evGW's `qp_cycles`).
     """
     require_closed_shell_or_unrestricted(mf, 'solve_bse_isdf', mol=mol)
+    refuse_unread_self_energy(qp, self_consistency, numerics, 'solve_bse_isdf')
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
         numerics, 'nroots', 'conv_tol', 'max_cycle', 'guess_factor',
         'preconditioner')
@@ -986,6 +1001,7 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     pairs.
     """
     require_closed_shell_or_unrestricted(mf, 'solve_bse_df', mol=mol)
+    refuse_unread_self_energy(qp, self_consistency, numerics, 'solve_bse_df')
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
         numerics, 'nroots', 'conv_tol', 'max_cycle', 'guess_factor',
         'preconditioner')

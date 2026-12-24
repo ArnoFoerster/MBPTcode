@@ -170,7 +170,8 @@ A model that rebuilt its surface in its loop (`refreeze_here`) holds what
 the chain in force was built from instead: the operator of the call that
 built it, the reference's warm start before that call, and what the rebuild
 carried (the root, the followed state handed over, the absorbed groups,
-ties and links, the pivot floor, the surface's frames, the rebuild count),
+ties and links, the pivot floor, the time points of a continued self-energy,
+the surface's frames, the rebuild count),
 so `restore` builds that chain again where the first one would have been
 built, and a resumed loop goes on on the surface the stopped one stood on.
 
@@ -352,6 +353,10 @@ class GWBSEState:
     #: solvent.loop_qp_branch 'carried' (`_carry_branch`): {'roots': (n,),
     #: 'mo': (nao, n) key orbitals}, or None.
     _carried = None
+    #: The time points the continued self-energy of the chain before stood on,
+    #: which the chain built next takes at least
+    #: (`ExcitedStateChain.keep_time_points`), or None.
+    _time_floor = None
 
     def __init__(self, mol, make_scf, spin=None, state=0, bse_tda=False,
                  lr_environment=None, numerics=None, chain=None,
@@ -485,6 +490,7 @@ class GWBSEState:
         fresh._absorbed = chain.conventions.absorbed_at_keys()
         # and the pivot count the walk grew to, or a refreeze asked for
         fresh._pivot_floor = carried_floor(chain)
+        fresh._time_floor = time_floor(chain)
         fresh._served_before = True
         fresh._tied = tied_at_keys(chain.conventions)
         fresh._links = links_at_keys(chain.conventions)
@@ -522,6 +528,7 @@ class GWBSEState:
             exc.mixing, getattr(exc, 'links', ())))
         chain = self.chain
         self._carried = self._carry_branch(chain)
+        self._time_floor = time_floor(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -553,6 +560,7 @@ class GWBSEState:
                 'whole parent grid')}
         chain = self.chain
         self._carried = self._carry_branch(chain)
+        self._time_floor = time_floor(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -581,6 +589,7 @@ class GWBSEState:
         chain = self.chain
         self._carried = self._carry_branch(
             chain, lost={int(e['orbital']) for e in exc.entries})
+        self._time_floor = time_floor(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -703,6 +712,8 @@ class GWBSEState:
                 numerics=self.numerics,
                 factorization=(None if floor is None else FrozenFactorization(
                     self.mol, self.numerics, pivot_floor=floor)))
+        if self._time_floor is not None:
+            self.chain.keep_time_points(self._time_floor)
         if self._handover is not None:
             # by overlap whoever built the chain: a builder is given the index
             self.chain.follower.hand_over(self._handover)
@@ -920,6 +931,7 @@ class GWBSEState:
             links=tuple(getattr(self, '_links', ())),
             pivot_floor=(None if self._pivot_floor is None
                          else int(self._pivot_floor)),
+            time_floor=self._time_floor,
             handover=(None if self._handover is None else
                       tuple(_held_record(held) for held in self._handover)),
             warm=self._rebuilt_warm,
@@ -939,6 +951,7 @@ class GWBSEState:
         self._tied = tuple(record['tied'])
         self._links = tuple(record['links'])
         self._pivot_floor = record['pivot_floor']
+        self._time_floor = record.get('time_floor')
         self._handover = (None if record['handover'] is None else
                           tuple(self._held_state(held)
                                 for held in record['handover']))
@@ -1003,3 +1016,10 @@ def carried_floor(chain):
     factorization of its own, or one that never grew."""
     factorization = getattr(chain, 'factorization', None)
     return None if factorization is None else factorization.carried_floor()
+
+
+def time_floor(chain):
+    """The time points the continued self-energy of `chain` stands on, which a
+    chain built after it takes at least; None on every other route."""
+    grid = getattr(chain, 'qp_continued', None)
+    return None if grid is None else len(grid.tau)

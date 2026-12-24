@@ -140,7 +140,7 @@ from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
 from src.gradients.gwbse.reaction_field_adjoint import (added_reaction_field_adjoint,
                                                         reaction_field_backward,
                                                         reaction_field_shift,
-                                                        static_screening)
+                                                        static_screenings)
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint
 from src.gradients.mean_field_response import relaxed_multiplier
 from src.gradients.gwbse.static_correction import (qp_xc_correction_Y,
@@ -157,6 +157,7 @@ from src.gradients.gwbse.reverse_fold import (HeldReverse, ReversePass,
                                               negated_adjoint, riding_sums)
 from src.gradients.gwbse.state_following import StateFollower
 from src.gradients.gwbse.qp_continued import ContinuedGrid
+from src.gradients.gwbse.qp_exact_poles import EXACT_POLES
 from src.gradients.gwbse.qp_zero_frequency import ZeroFrequencyGrid
 
 
@@ -501,9 +502,10 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             self.ntau_w, gap, e_max, [0.0], [1.0],
             with_sine=False, with_inverse=False)
         points = numerics.qp.continued_points
-        # the continued route's quadratures, on this reference spectrum
-        self.qp_continued = (None if points is None else ContinuedGrid.build(
-            eps, self.nocc, numerics.quadrature, points))
+        if points is not None:
+            # the continued route's quadratures, on this reference spectrum
+            self.conventions.set_up(qp_continued=ContinuedGrid.build(
+                eps, self.nocc, numerics.quadrature, points))
         zero_frequency = numerics.qp.residue_route in ZERO_FREQUENCY_ROUTES
         if zero_frequency:
             # one Hamiltonian of every orbital: no orbital is solved on its
@@ -517,7 +519,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                 else carried.window, numerics.qp.degeneracy_tol))
         self.conventions.set_up(
             window=tuple(int(p) for p in self.resolved.qp_set))
-        if (self.qp_continued is not None
+        if (self.sigma_source is not None
                 and len(self.resolved.qp_set) == len(eps)):
             self.conventions.set_up(qp_every=True)
         if carried.window is None and isinstance(numerics.qp.window, str) \
@@ -637,6 +639,29 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
     def ntau_w(self):
         """The static W's tau count, frozen in the conventions."""
         return self.conventions.ntau_w
+
+    @property
+    def qp_continued(self):
+        """The grids of the continued self-energy (`ContinuedGrid`), frozen in
+        the conventions; None on every other route."""
+        return self.conventions.qp_continued
+
+    @property
+    def sigma_source(self):
+        """The self-energy that stands in for the pole model
+        (`qp_elements`), None where the pole model is read."""
+        return (EXACT_POLES if self.settings.qp.exact_poles
+                else self.qp_continued)
+
+    def keep_time_points(self, count):
+        """Continue the self-energy on at least `count` time points, those
+        of the surface this one replaces: the energies of the two are
+        compared, and fewer points are another functional. Before the first
+        forward."""
+        if len(self.qp_continued.tau) < count:
+            self.conventions.set_up(qp_continued=ContinuedGrid.build(
+                self.mf0.mo_energy, self.nocc, self.settings.quadrature,
+                self.settings.qp.continued_points, ntau_floor=int(count)))
 
     @property
     def resolved(self):
@@ -790,6 +815,12 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                             record['factorization']) if factorization is None
                             else factorization))
         chain.__dict__.update(record['stamped'])
+        if (chain.qp_continued is not None
+                and 'qp_continued' not in record['conventions']):
+            raise ValueError(
+                'this record of a surface on the continued self-energy does '
+                'not hold its time grid, which was sized at another accuracy; '
+                'on the grid built now it is another surface: build it again')
         chain.conventions = FrozenConventions.from_record(
             dict(record['conventions'], ntau_w=record['ntau_w']), mol)
         chain.w_grid = record['w_grid']
@@ -942,9 +973,8 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         if d_bare is None:
             return None, None
         if screening is None:
-            screening = (
-                static_screening(x_mo, d, eps, self.nocc, self.w_grid),
-                static_screening(x_mo, d_bare, eps, self.nocc, self.w_grid))
+            screening = tuple(static_screenings(x_mo, (d, d_bare), eps,
+                                                self.nocc, self.w_grid))
         return (reaction_field_shift(x_mo, d, d_bare, eps, self.nocc,
                                      grid=self.w_grid, screening=screening),
                 screening)
@@ -1366,16 +1396,16 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             int(p) for p in members], qp_level_weights=[
             float(c * c) for c in v], qp_route='coupled_level')
 
-    def refuse_single_continued_level(self):
-        """Refuse one quasiparticle level, or its force, of a chain on the
-        continued self-energy: the single-state solve knows the pole model
-        and the explicit residues alone, and the poles frozen for such a chain
-        are the unfitted start of a fit."""
-        if self.qp_continued is not None:
+    def refuse_single_level_of_source(self):
+        """Refuse one quasiparticle level, or its force, of a chain on a
+        self-energy that stands in for the pole model: the single-state solve
+        knows the pole model and the explicit residues alone, and the poles
+        frozen for such a chain are the unfitted start of a fit."""
+        if self.sigma_source is not None:
             raise NotImplementedError(
-                'a single quasiparticle level is not implemented on the '
-                'continued self-energy (qp continued_points): it needs the '
-                'pole model, continued_points=None. Excitation energies and '
+                f'a single quasiparticle level is not implemented on '
+                f'{self.sigma_source.name}: it needs the pole '
+                f'model. Excitation energies and '
                 'their forces run on it.')
 
     def _slot_mean_field(self):
@@ -1471,7 +1501,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
     def quasiparticle(self, offset=0, mol=None, mf=None):
         """eps^QP for the orbital `offset` from the HOMO (0 = HOMO, +1 = LUMO)."""
-        self.refuse_single_continued_level()
+        self.refuse_single_level_of_source()
         mol, mf = self.mean_field(mol, mf)
         self._refuse_split_ion(mol)
         orb, shared, level = self._coupled_level(self.nocc - 1 + offset, mol,
@@ -1498,7 +1528,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         different physical quantity with a different chain: no BSE adjoint and
         no screening adjoint, one state rather than a whole set.
         """
-        self.refuse_single_continued_level()
+        self.refuse_single_level_of_source()
         self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
         self.require_scf_quality(mf, 'quasiparticle_gradient')
@@ -1571,7 +1601,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
         The optical (dressed) and the static partner's gauge each screen the
         one chi0 in their own metric; the bare screening is shared by both
-        Eq. (18) terms, so three chi0(0) sweeps serve the difference.
+        Eq. (18) terms, and one chi0(0) sweep serves the three gauges.
         """
         if self.laid_out_in_rows():
             raise ValueError(
@@ -1585,11 +1615,9 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                 'interaction; this chain screens in the gas phase')
         partner, d_static = self.static_factor(mol, auxmol, crd)
         with self.phase('t_screening'):
-            bare = static_screening(x_mo, d_bare, eps, self.nocc, self.w_grid)
-            optical = (static_screening(x_mo, d, eps, self.nocc, self.w_grid),
-                       bare)
-            relaxed = (static_screening(x_mo, d_static, eps, self.nocc,
-                                        self.w_grid), bare)
+            bare, dressed, dressed_static = static_screenings(
+                x_mo, (d_bare, d, d_static), eps, self.nocc, self.w_grid)
+            optical, relaxed = (dressed, bare), (dressed_static, bare)
         return (x_mo, d, d_static, d_bare, eps, auxmol, crd, partner, optical,
                 relaxed)
 
@@ -1794,6 +1822,8 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             chain.conventions.set_up(zero_frequency=ZeroFrequencyGrid.build(
                 chain.mf0.mo_energy, chain.nocc, self.settings.quadrature,
                 ntau_floor=len(self.conventions.zero_frequency.tau)))
+        if self.qp_continued is not None:
+            chain.keep_time_points(len(self.qp_continued.tau))
         # The shifts are not carried: this geometry calibrates its own, on its
         # own explicit roots. The old ones ride along only so the record can
         # say how far the frozen convention moved.

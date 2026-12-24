@@ -941,9 +941,12 @@ def _ground_state(args, rec, R, medium, mol0, make_field, make_state, loop_kw,
     """S0 minimum of one medium into R, unless the record holds it; its
     walk's progress in `store`."""
     if 'S0' not in R:
-        surf = SolvatedSurface(mol0, make_field, make_state('S0'),
-                               label=f'S0 {medium}', final_grad_max=WALK_GRAD_MAX,
-                               **loop_kw)
+        def surface():
+            return SolvatedSurface(mol0, make_field, make_state('S0'),
+                                   label=f'S0 {medium}',
+                                   final_grad_max=WALK_GRAD_MAX,
+                                   rebuild=surface, **loop_kw)
+        surf = surface()
         name = _progress_name(medium, 'S0')
         _store_minimum(rec, args.out, R, 'S0',
                        _minimum(args, surf, mol0, 0, 'S0', progress=(store, name))[1])
@@ -1030,11 +1033,15 @@ def _excited_minimum(args, rec, X, key, kind, medium, mS0, make_field, make_stat
             kept = None if loops is None else loops.start
             charges = None if loops is None else loops.q
         chosen = kept not in (None, 'default')
-        surf = SolvatedSurface(start, make_field, make_state(kind),
-                               label=f'{key} {medium}', final_grad_max=WALK_GRAD_MAX,
-                               make_ground=make_state('S0'),
-                               start_charges=(charges if chosen else None),
-                               **loop_kw)
+
+        def surface(start=start, kind=kind, key=key,
+                    charges=charges if chosen else None):
+            return SolvatedSurface(
+                start, make_field, make_state(kind), label=f'{key} {medium}',
+                final_grad_max=WALK_GRAD_MAX, make_ground=make_state('S0'),
+                start_charges=charges,
+                rebuild=lambda: surface(start, kind, key, charges), **loop_kw)
+        surf = surface()
         name = _progress_name(medium, key)
         entry = _minimum(args, surf, start, nudge, kind,
                          progress=(store, name))[1]

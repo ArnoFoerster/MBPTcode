@@ -36,8 +36,10 @@ broadcasts the coordinates and weights once, 32 bytes a point. Every rank then
 takes its block, rebuilds the screening mask for it (`make_mask` on its own
 points, since `non0tab` is indexed in blocks of the array it was made for) and
 runs pyscf's own `numint.nr_rks` on a `Grids` carrying nothing else. The blocks
-are cut in units of `ALIGNMENT_UNIT` points, because `NumInt.block_loop` turns
-the sparse AO kernels off on a grid whose length is not a multiple of it.
+have equal estimated cost where pyscf screens its AO products and equal length
+where it does not (`_point_range`). They are cut in units of `ALIGNMENT_UNIT`
+points, because `NumInt.block_loop` turns the sparse AO kernels off on a grid
+whose length is not a multiple of it.
 
 The long-range operator is a second tensor. A range-separated hybrid asks for
 the exchange of erf(omega r)/r beside the bare one (LRC-wPBEh: 0.2 of the bare
@@ -167,14 +169,16 @@ from pyscf.df import addons, df_jk, incore, outcore
 from pyscf.df.incore import LINEAR_DEP_THR, _eig_decompose
 from pyscf.df.outcore import _guess_shell_ranges
 from pyscf.dft import gen_grid, numint
-from pyscf.dft.gen_grid import ALIGNMENT_UNIT
+from pyscf.dft.gen_grid import ALIGNMENT_UNIT, BLKSIZE, NBINS
 from pyscf.lib import logger
 from pyscf.scf import hf
 
 from src.Base import progress
 from src.Base.numerics.constants import (BYTES_PER_GB, DF_EXCHANGE_TRANSIENT_FRACTION, DF_JK_BLOCK_GB,
                                          DF_JK_BLOCK_ROWS_MAX, SCF_CHKFILE_INTERVAL_S,
-                                         XC_BLOCK_MAX_MB)
+                                         XC_BLOCK_MAX_MB, XC_COST_AO_VALUES, XC_COST_KEPT_AO,
+                                         XC_COST_ORBITAL_PRODUCT, XC_COST_PAIR_PRODUCTS,
+                                         XC_PAIR_CUTOFF_FACTOR)
 from src.Base.numerics.numerics import required_numerics
 from src.Base.environment_seam import attach_cavity_comm, detach_cavity_comm
 from src.Base.factorization.df_distribution import (InstalledWithDF, add_count, add_seconds,
@@ -806,31 +810,130 @@ def _distributed_cderi(mol, auxmol, low, mode, blocks, comm, timings=None):
     return rows
 
 
-def _grid_slice(mol, coords, weights, cutoff, rank, size, make_mask):
-    """A `Grids` carrying this rank's points and its own screening mask.
+def _screening_costs(mol, coords, cutoff, make_mask):
+    """(estimated cost of each screening block of BLKSIZE points, int64;
+    number of (block, shell) pairs the screening keeps).
 
-    Cut in units of ALIGNMENT_UNIT points: `NumInt.block_loop` turns the
-    sparse AO kernels off on a grid whose length is not a multiple of it
-    (`pyscf/dft/numint.py:2816`), and pyscf's own grid is padded to that
-    multiple, so a rank's block should be too.
+    A point costs what one SCF call and one f_xc response together do there:
+    `XC_COST_PAIR_PRODUCTS` operations for every pair of functions whose
+    product the screening keeps (the density from D once, the potential matrix
+    twice), `XC_COST_KEPT_AO` for every function it keeps (values and
+    gradients contracted into a density and scaled by a potential), and a part
+    taken as the same at every point, the AO values and the SCF's density from
+    the occupied orbitals. pyscf skips the shells absent from a block in that
+    part too, so a block at the molecule's edge is priced above its time.
+
+    A pair counts where both screening indices are nonzero and their sum is at
+    least `nbins`, as in pyscf's `lib/dft/nr_numint_sparse.c`. pyscf also drops
+    the pairs of shells that overlap too little (its `pair_mask`), so this is
+    an upper bound. It takes the SCF's density from D as well, one product
+    more, once few enough pairs of shells overlap
+    (`NumInt._gen_rho_evaluator`; its GGA threshold is used here).
+    """
+    screen = make_mask(mol, coords)
+    width = np.diff(mol.ao_loc_nr())
+    levels = np.iinfo(screen.dtype).max + 1
+    # functions[b, s]: number of AOs of screening index s in block b
+    functions = np.array([np.bincount(row, weights=width, minlength=levels)
+                          for row in screen]).reshape(-1, levels)
+    functions = functions.astype(np.int64)
+    functions[:, 0] = 0
+    at_least = functions[:, ::-1].cumsum(axis=1)[:, ::-1]
+    pair_cutoff = cutoff * XC_PAIR_CUTOFF_FACTOR
+    nbins = NBINS * 2 - int(NBINS * np.log(pair_cutoff) / np.log(cutoff))
+    partner = np.clip(nbins - np.arange(levels), 1, levels - 1)
+    pairs = (functions * at_least[:, partner]).sum(axis=1)
+    points = np.full(len(screen), BLKSIZE, dtype=np.int64)
+    points[-1:] = len(coords) - BLKSIZE * (len(screen) - 1)
+    nao, nocc = mol.nao_nr(), (mol.nelectron + 1) // 2
+    overlapping = mol.get_overlap_cond() < -np.log(pair_cutoff)
+    products, flat = XC_COST_PAIR_PRODUCTS, 2 * XC_COST_AO_VALUES * nao
+    # a GGA density from the occupied orbitals: the value and three gradients
+    orbital_terms = 4 * nocc * nao
+    if width @ overlapping @ width < orbital_terms:
+        products += 1
+    else:
+        flat += int(XC_COST_ORBITAL_PRODUCT * orbital_terms)
+    costs = points * (products * pairs + XC_COST_KEPT_AO * at_least[:, 1]
+                      + flat)
+    return costs, np.count_nonzero(screen)
+
+
+def _equal_cost_edges(costs, size):
+    """The size + 1 edges that cut the blocks into `size` contiguous runs of
+    nearly equal cost: edge r is the block boundary nearest to r / size of the
+    total, so a run exceeds its share by at most one block's cost. Integer
+    arithmetic throughout; a run may be empty.
+
+    costs: positive int64, one per block.
+    """
+    spent = np.concatenate(([0], np.cumsum(costs, dtype=np.int64)))
+    total = int(spent[-1])
+    edges = [0]
+    for rank in range(1, size):
+        goal = total * rank // size
+        i = int(np.searchsorted(spent, goal))
+        if i > 0 and goal - int(spent[i - 1]) < int(spent[i]) - goal:
+            i -= 1
+        edges.append(i)
+    return edges + [len(costs)]
+
+
+def _point_range(mol, coords, cutoff, comm, make_mask):
+    """[start, stop) of the grid points this rank integrates. Collective.
+
+    Where pyscf's block loop takes its screened kernels (more AOs than
+    `numint.SWITCH_SIZE`, or fewer than half of the shells kept) the ranges
+    have equal estimated cost (`_screening_costs`) and end on screening
+    blocks. Elsewhere its products are dense, every point costs the same, and
+    the ranges have equal length in units of ALIGNMENT_UNIT points, which
+    keeps the sparse kernels on (`_grid_slice`).
+
+    Each rank estimates an equal share of the blocks and the integers are
+    summed, so all ranks cut the same costs even where their own screening
+    would round differently.
+    """
+    npoints, rank, size = len(coords), comm.Get_rank(), comm.Get_size()
+    nblocks = -(-npoints // BLKSIZE)
+    first, last = contiguous_block(nblocks, rank, size)
+    shared = np.zeros(nblocks + 1, dtype=np.int64)
+    shared[first:last], shared[-1] = _screening_costs(
+        mol, coords[first * BLKSIZE:last * BLKSIZE], cutoff, make_mask)
+    reduce_sum(shared, comm)
+    costs, kept = shared[:-1], int(shared[-1])
+    aligned = npoints % ALIGNMENT_UNIT == 0
+    if aligned and (mol.nao_nr() > numint.SWITCH_SIZE
+                    or 2 * kept < nblocks * mol.nbas):
+        edges = _equal_cost_edges(costs, size)
+        return tuple(min(edge * BLKSIZE, npoints)
+                     for edge in edges[rank:rank + 2])
+    unit = ALIGNMENT_UNIT if aligned else 1
+    start, stop = contiguous_block(npoints // unit, rank, size)
+    return start * unit, stop * unit
+
+
+def _grid_slice(mol, coords, weights, cutoff, make_mask):
+    """A `Grids` carrying these points and their own screening mask.
+
+    `NumInt.block_loop` turns the sparse AO kernels off on a grid whose length
+    is not a multiple of ALIGNMENT_UNIT (`pyscf/dft/numint.py:2816`), and
+    pyscf's own grid is padded to that multiple, so a rank's block should be
+    too (`_point_range`).
 
     `non0tab` is rebuilt rather than sliced: it is indexed in blocks of
-    BLKSIZE rows of the coordinate array it was made for, so rank r's block
-    starts at the wrong place in rank 0's mask. Nothing calls `build` on the
-    result (`block_loop` rebuilds a grid only when `coords is None`), and it
-    carries no `atm_idx` or `quadrature_weights`, which the quadrature does
-    not read and only a grid-response gradient would.
+    BLKSIZE rows of the coordinate array it was made for, so a block that
+    starts between two of them starts at the wrong place in rank 0's mask.
+    Nothing calls `build` on the result (`block_loop` rebuilds a grid only
+    when `coords is None`), and it carries no `atm_idx` or
+    `quadrature_weights`, which the quadrature does not read and only a
+    grid-response gradient would.
     """
-    n = weights.size
-    unit = ALIGNMENT_UNIT if n % ALIGNMENT_UNIT == 0 else 1
-    start, stop = contiguous_block(n // unit, rank, size)
-    start, stop = start * unit, stop * unit
     grids = gen_grid.Grids(mol)
-    grids.coords = np.ascontiguousarray(coords[start:stop])
-    grids.weights = np.ascontiguousarray(weights[start:stop])
+    grids.coords = np.ascontiguousarray(coords)
+    grids.weights = np.ascontiguousarray(weights)
     grids.cutoff = cutoff
     grids.non0tab = grids.screen_index = make_mask(mol, grids.coords)
-    return grids, (start, stop)
+    return grids
 
 
 def _builds_no_grid(mf):
@@ -1214,8 +1317,7 @@ class DistributedNumInt(numint.NumInt):
         if npoints == 0:
             # libxc on no points: the shapes from one zero-weight point
             grids_here = _grid_slice(mol, np.zeros((1, 3)), np.zeros(1),
-                                     self._grids.cutoff, 0, 1,
-                                     self.make_mask)[0]
+                                     self._grids.cutoff, self.make_mask)
         out = numint.cache_xc_kernel(self, mol, grids_here, xc_code, mo_coeff,
                                      mo_occ, spin, max_memory)
         return tuple(np.asarray(a)[..., :npoints] for a in out)
@@ -1252,7 +1354,7 @@ class DistributedNumInt(numint.NumInt):
     def _take_grid(self, mol, grids, npoints, cutoff):
         """This rank's points of rank 0's new grid, with a mask built for
         them; rank 0's whole grid itself where rank 0 owns every point."""
-        rank, size = self.comm.Get_rank(), self.comm.Get_size()
+        rank = self.comm.Get_rank()
         self._epoch += 1
         if rank == 0:
             self._source, self._source_coords = grids, grids.coords
@@ -1261,8 +1363,7 @@ class DistributedNumInt(numint.NumInt):
                 self._grids, self.point_slice = grids, (0, npoints)
             else:
                 empty = np.empty((0, 3)), np.empty(0)
-                self._grids = _grid_slice(mol, *empty, cutoff, 0, 1,
-                                          self.make_mask)[0]
+                self._grids = _grid_slice(mol, *empty, cutoff, self.make_mask)
                 self.point_slice = (npoints, npoints)
             return
         if rank == 0:
@@ -1271,8 +1372,10 @@ class DistributedNumInt(numint.NumInt):
         else:
             coords, weights = np.empty((npoints, 3)), np.empty(npoints)
         replicate(coords, weights, comm=self.comm)
-        self._grids, self.point_slice = _grid_slice(
-            mol, coords, weights, cutoff, rank, size, self.make_mask)
+        start, stop = self.point_slice = _point_range(
+            mol, coords, cutoff, self.comm, self.make_mask)
+        self._grids = _grid_slice(mol, coords[start:stop], weights[start:stop],
+                                  cutoff, self.make_mask)
 
     def partial_xc(self, method, mol, xc_code, dms, relativity=0, hermi=1,
                    max_memory=2000, verbose=None):

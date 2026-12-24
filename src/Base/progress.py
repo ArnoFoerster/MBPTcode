@@ -2,14 +2,15 @@
 hours never leaves its log silent.
 
 A stage (an SCF, the quasiparticle solve, the Casida step, a force) is
-entered with `stage(name)` and reports its cycle with `Stage.tick`. Nothing
-is printed while a stage is short: a heartbeat thread prints a line for the
-innermost stage once it has run PROGRESS_FIRST_SECONDS, then after
-PROGRESS_EVERY_SECONDS, each later line after PROGRESS_GROWTH times the wait
-before it (at most PROGRESS_LONGEST_SECONDS), for as long as the stage runs,
-and one line when such a stage ends. Each line names where the run is (the labels of
-the enclosing `where` blocks: the stage of the run, the refreeze pass, the
-loop cycle), the stage, its cycle and the wall time since it began:
+entered with `stage(name)` and reports its cycle with `Stage.tick`, or with
+`Stage.report`, which also prints a line. Nothing is printed while a stage is
+short: a heartbeat thread prints a line for the innermost stage once it has
+run PROGRESS_FIRST_SECONDS, then after PROGRESS_EVERY_SECONDS, each later line
+after PROGRESS_GROWTH times the wait before it (at most
+PROGRESS_LONGEST_SECONDS), for as long as the stage runs, and one line when
+such a stage ends. Each line names where the run is (the labels of the
+enclosing `where` blocks: the stage of the run, the refreeze pass, the loop
+cycle), the stage, its cycle and the wall time since it began:
 
     [14:03:11] progress t1 / refreeze pass 1 / loop cycle 3: scf cycle 14,
                412 s (|g| 3.2e-06)
@@ -48,6 +49,16 @@ class Stage:
     def tick(self, cycle, text=''):
         """The stage reached `cycle`; `text` what it reports there."""
         self.cycle, self.text = cycle, text
+
+    def report(self, cycle, text=''):
+        """`tick`, and a line at once where the stage has run
+        PROGRESS_FIRST_SECONDS: for the few long cycles of a stage that each
+        deserve one. The next heartbeat line waits from there."""
+        self.tick(cycle, text)
+        sink, now = _STATE['sink'], time.perf_counter()
+        if sink is not None and now - self.start >= PROGRESS_FIRST_SECONDS:
+            sink(self.line(now))
+            self.lines, self.last = max(1, self.lines), now
 
     def line(self, now, end=False):
         where = ' / '.join(text for _, text in _WHERE)
