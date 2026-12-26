@@ -54,10 +54,11 @@ E_bar^T = d W V^-1 and Z = G^-1 d F^T (M^T = d Z):
                                                        E_bar streamed by tile,
                                                        the pairs n <= m's run
 
-Both passes over the integrals multiply a tile with the pairs of its live
-functions alone, as the fit does (`ao_product_fit.live_functions`). X_bar stays
-zero for a function that is not live on a tile: it is read against the
-function's gradient there, which vanishes with it.
+Both passes over the integrals multiply a tile with its live pairs alone, as
+the fit does (`ao_product_fit.live_pairs`). X_bar[g, m] then lacks the partners n
+with X_gm X_gn below the floor on the tile, though X_gn alone may be large:
+X_bar is read against m's gradient there, which is small with X_gm. It is zero
+for a function that no pair of its run brings in.
 
 The seeds are `isdf_fit_adjoint.AdjointSeeds` and the result its
 `RowFitAdjoint`, so a force pools the exchange skeletons' seeds into one call
@@ -69,6 +70,7 @@ import scipy.linalg
 
 from src.Base.factorization.ao_product_fit import (ao_product_projection,
                                                    balanced_gram,
+                                                   every_pair,
                                                    fit_shell_runs,
                                                    half_transform_operand,
                                                    half_transformed,
@@ -514,11 +516,8 @@ def _window_pieces(tiles, live, a0, a1, sizes):
     [(tile, collocation)]: what `_run_contractions` makes and its receiver
     unpacks, tile by tile, (rows, points) each. sizes: (nao, naux, targets)."""
     nao, naux, ntargets = sizes
-    out = []
-    for t, X_t, live_t in live_on(tiles, live, a0, a1):
-        pairs = live_pairs(live_t, a0, a1, nao)
-        out.append((t, X_t, pairs, naux + ntargets * len(pairs.m)))
-    return out
+    return [(t, X_t, pairs, naux + ntargets * len(pairs.m))
+            for t, X_t, pairs in live_on(tiles, live, a0, a1, nao)]
 
 
 def projection_with_collocation(mol, auxmol, X_own, Ub, numerics=None,
@@ -539,8 +538,8 @@ def projection_with_collocation(mol, auxmol, X_own, Ub, numerics=None,
     every rank and node count. The tiles are exchanged in windows
     (`tile_windows`). For this every rank reads the node's collocations and
     E_bar rows; the latter are in one array per node (`NodeShared`).
-    node, live: as in `projection_rows`; m and n both run over a tile's live
-    functions, and X_bar is zero for the others.
+    node, live: as in `projection_rows`, with n over every function; X_bar is
+    exact only against the gradient of its function (module docstring).
     """
     comm = current_comm() if comm is None else comm
     hold = Held() if hold is None else hold
@@ -680,39 +679,44 @@ def _node_e_bar(parts, Ub, naux, rank, comm, node):
 def _run_contractions(operand, X_t, bars, a0, a1, hold, pairs=None, out=None):
     """One run's rows for one tile, (naux + targets * (functions m), points):
     sum_m T[P, m, g] X[g, m], then per target 2 sum_P T[P, m, g] E_bar[P, g],
-    with T = operand X^T the half-transformed run. pairs: the `LivePairs` of
-    the run and the tile over every partner, whose m and n alone are read, or
-    None for every pair. out: the array the rows are written into, or None
-    for a new one. The contractions are cut over threads along an index
-    they do not sum, so each element is the same additions in the same order
-    at every thread count."""
-    nb, g, naux = a1 - a0, len(X_t), len(operand) // (a1 - a0)
-    if pairs is None or pairs.whole:
-        T = (operand @ X_t.T).reshape(naux, nb, g)
-        x = np.ascontiguousarray(X_t[:, a0:a1].T)
-    else:
-        nao, nb = operand.shape[1], len(pairs.m)
-        part = take_threaded(operand.reshape(naux, -1), pairs.rows(a0, nao),
-                             axis=1).reshape(naux * nb, -1)
-        T = (part @ np.take(X_t, pairs.n, axis=1).T).reshape(naux, nb, g)
-        x = np.ascontiguousarray(X_t[:, pairs.m].T)
-        del part
-    hold('half_transform', T.nbytes)
-    out = np.empty((naux + len(bars) * nb, g)) if out is None else out
+    with T = operand X^T the half-transformed run, made block by block of the
+    `LivePairs` `pairs` of the run and the tile over every partner (None: every
+    pair). out: the array the rows are written into, or None for a new one. The
+    contractions are cut over threads along an index they do not sum, so each
+    element is the same additions in the same order at every thread count."""
+    g, naux, nao = len(X_t), len(operand) // (a1 - a0), operand.shape[1]
+    pairs = every_pair(a0, a1, nao) if pairs is None else pairs
+    nm = len(pairs.m)
+    out = np.empty((naux + len(bars) * nm, g)) if out is None else out
     threads = openmp_threads()
+    for block in pairs.blocks:
+        nb = len(block.m)
+        if pairs.whole:
+            T = (operand @ X_t.T).reshape(naux, nb, g)
+        else:
+            part = take_threaded(operand.reshape(naux, -1), block.rows(a0, nao),
+                                 axis=1).reshape(naux * nb, -1)
+            T = (part @ np.take(X_t, block.n, axis=1).T).reshape(naux, nb, g)
+            del part
+        x = np.ascontiguousarray(X_t[:, block.m].T)
+        hold('half_transform', T.nbytes)
 
-    def e_rows(p0, p1):
-        np.einsum('Pmg,mg->Pg', T[p0:p1], x, out=out[p0:p1])
+        def e_rows(p0, p1):
+            if block.at.start == 0:
+                np.einsum('Pmg,mg->Pg', T[p0:p1], x, out=out[p0:p1])
+            else:
+                out[p0:p1] += np.einsum('Pmg,mg->Pg', T[p0:p1], x)
 
-    row_map(e_rows, naux, threads)
-    for k, u in enumerate(bars):
-        x_rows = out[naux + k * nb:naux + (k + 1) * nb]
+        row_map(e_rows, naux, threads)
+        for k, u in enumerate(bars):
+            x_rows = out[naux + k * nm:naux + (k + 1) * nm][block.at]
 
-        def x_bar_rows(m0, m1):
-            np.einsum('Pmg,Pg->mg', T[:, m0:m1], u, out=x_rows[m0:m1])
+            def x_bar_rows(m0, m1):
+                np.einsum('Pmg,Pg->mg', T[:, m0:m1], u, out=x_rows[m0:m1])
 
-        row_map(x_bar_rows, nb, threads)
-        x_rows *= 2.0
+            row_map(x_bar_rows, nb, threads)
+            x_rows *= 2.0
+        del T, x
     return out
 
 
@@ -737,7 +741,7 @@ def _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles, owners,
     derivative components) go most pairs first, run order[c] to rank
     c % size. Its owner accumulates every target's weighted (mn|P)_bar over
     E_bar streamed in windows of tiles (`tile_windows`), one matrix product a
-    tile over the pairs live there (live: every tile's `live_functions`, None
+    tile over the pairs live there (live: every tile's `LiveShells`, None
     for every pair), in batches of consecutive rounds whose accumulators stay
     within `budget` bytes on every rank, then evaluates the run's int3c2e_ip1
     and _ip2 once and contracts them with each target's sum (`_run_force`).
@@ -787,21 +791,20 @@ def _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles, owners,
                 for ib in own:
                     _, _, a0, a1 = runs[ib]
                     chosen = live_pairs(live_t, a0, a1)
-                    if not len(chosen.m):
-                        continue
-                    K = pair_products(X_t, a0, chosen, m_fastest=True)
-                    hold('pair_products', K.nbytes)
-                    for a, u_t in zip(acc, U[t]):
-                        if chosen.whole:
-                            add_product(a[ib], K, u_t)
-                            continue
-                        part = K.T @ u_t
-                        hold('pair_products', K.nbytes + part.nbytes)
-                        add_rows_threaded(
-                            a[ib], chosen.rows(a0, a1 - a0, m_fastest=True),
-                            part)
-                        del part
-                    del K
+                    for block in chosen.blocks:
+                        K = pair_products(X_t, a0, block, m_fastest=True)
+                        hold('pair_products', K.nbytes)
+                        for a, u_t in zip(acc, U[t]):
+                            if chosen.whole:
+                                add_product(a[ib], K, u_t)
+                                continue
+                            part = K.T @ u_t
+                            hold('pair_products', K.nbytes + part.nbytes)
+                            add_rows_threaded(
+                                a[ib],
+                                block.rows(a0, a1 - a0, m_fastest=True), part)
+                            del part
+                        del K
                 del X_t
             del U
         for ib in own:

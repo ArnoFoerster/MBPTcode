@@ -6,7 +6,8 @@ only when asked:
 
   * by default min_eig_amb is None and no 'probe' stage is timed;
   * `probe=True` still measures it, positive on stable water/cc-pVDZ, and the
-    roots do not move;
+    roots do not move; the two Davidson drivers measure min eig(A + B) with
+    it, whose sign an imaginary root is told by;
   * without the probe a Davidson whose projected (A - B) breaks down on an
     unstable reference still refuses it by name, from the minimum the
     breakdown measured.
@@ -18,6 +19,7 @@ from pyscf import dft, gto
 from src.Base.numerics.numerics import Numerics
 from src.SingleReference.BSE import solve as bse_solve
 from src.SingleReference.BSE.solve import solve_bse
+from src.SingleReference.LinearResponse import davidson
 from src.SingleReference.LinearResponse.davidson import CasidaBreakdown
 from src.SingleReference.BSE.solve import solve_bse_df, solve_bse_isdf
 from tests.isdf_test_grid import g1, g1_kw
@@ -30,6 +32,8 @@ NROOTS = 3
 ROOT_TOL = 1e-12
 #: Ha. The negative min eig(A - B) a stubbed breakdown reports.
 UNSTABLE_AMB = -0.05
+#: Ha. The negative min eig(A + B) planted on the second measurement.
+IMAGINARY_APB = -0.002
 
 
 @pytest.fixture(scope='module')
@@ -63,6 +67,8 @@ def test_the_probe_runs_only_when_asked(water, route):
     assert 'probe' not in info_off['timings']
     om_on, _, _, info_on = run(probe=True)
     assert info_on['min_eig_amb'] is not None and info_on['min_eig_amb'] > 0.0
+    if route != 'dense':
+        assert info_on['stats']['probe_apb'] > 0.0
     assert np.abs(np.sort(om_on) - np.sort(om_off)).max() < ROOT_TOL
 
 
@@ -90,3 +96,28 @@ def test_a_breakdown_names_the_reference_without_the_probe(water, monkeypatch,
                        match=r'min eig\(A-B\) = -0\.050000 Ha <= 0') as exc:
         call()
     assert not isinstance(exc.value, CasidaBreakdown)
+
+
+@pytest.mark.parametrize('route', ['df', 'isdf'])
+def test_the_probe_refuses_an_imaginary_root(water, monkeypatch, route):
+    """min eig(A + B) <= 0 with (A - B) positive is refused by either driver
+    when it is asked to probe: the measured minimum of (A + B), the second of
+    the probe's two, is planted negative."""
+    mol, mf, nocc = water
+    real, calls = davidson.lowest_amb_from_action, []
+
+    def planted(*args, **kwargs):
+        calls.append(1)
+        out = real(*args, **kwargs)
+        return out if len(calls) == 1 else np.array([IMAGINARY_APB])
+    monkeypatch.setattr(davidson, 'lowest_amb_from_action', planted)
+    numerics = Numerics(bse={'nroots': NROOTS})
+    with pytest.raises(davidson.ImaginaryRoot, match='imaginary root'):
+        if route == 'df':
+            solve_bse_df(mf, mol, nocc, numerics=numerics, qp=False,
+                         progress=False, probe=True)
+        else:
+            solve_bse_isdf(mf, mol, nocc, numerics=numerics, qp=False,
+                           auxbasis=AUXBASIS, progress=False, probe=True,
+                           counts=g1(mol))
+    assert len(calls) == 2

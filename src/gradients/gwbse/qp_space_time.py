@@ -114,8 +114,7 @@ from src.gradients.rpa.space_time_adjoint import (
     factor_tiles, polarizability_backward, polarizability_backward_rows,
     three_index_ov_backward, three_index_ov_backward_tiles,
     three_index_slice_backward, three_index_slice_backward_rows)
-from src.Base.factorization.factor_storage import (audit_view, is_sliced,
-                                                   whole_shape)
+from src.Base.factorization.factor_storage import is_sliced, whole_shape
 
 # The routes whose Sigma is analytic in omega: the pole model and the frozen
 # scissor integrate nothing on the contour-deformation quadrature.
@@ -1767,17 +1766,6 @@ def _lap(timer, key, t0):
     if timer is not None:
         timer[key] = timer.get(key, 0.0) + now - t0
     return now
-
-
-def _audited(factor):
-    """What an audited run digests of a factor: the array, or the grid
-    points of `SlicedFactors` (their rows are this rank's alone)."""
-    return audit_view(factor)
-
-
-def _grid_shape(factor, name):
-    """The whole shape of a factor, (M, ncol), without gathering it."""
-    return whole_shape(factor, name)
 
 
 def pair_contractions(tape, grid, pairs, tile_gb=None, comm=None):

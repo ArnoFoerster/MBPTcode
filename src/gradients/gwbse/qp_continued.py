@@ -43,7 +43,10 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from src.Base.numerics.constants import QP_ROOT_MAX_ITER, QP_ROOT_TOL
+from src.Base.numerical_flags import flag
+from src.Base.numerics.constants import (QP_ROOT_MAX_ITER, QP_ROOT_TOL,
+                                         QP_WEAK_POLE_REACH,
+                                         QP_WEAK_POLE_SLOPE, QP_WEAK_POLE_WEAK)
 from src.Base.numerics.numerics import continued_tau_target
 from src.Base.utils.grids.analytic_continuation import (pade_fit_elementwise,
                                                         pade_nodes)
@@ -158,6 +161,31 @@ class ContinuedElement:
     def curvature(self, w):
         return float(np.real(self.at(w)[2]))
 
+    def poles(self):
+        """(places, strengths): the poles of P on the axis of w and their
+        residues, complex, from the recurrence of D as a polynomial; the
+        places are refined on the recurrence itself."""
+        none = np.zeros(0, complex)
+        if self.zero:
+            return none, none
+        poly = np.polynomial.polynomial
+        s = np.abs(self.z).max()
+        low = high = np.ones(1, complex)
+        for n in range(1, len(self.a)):
+            step = poly.polymul([-self.zo[n - 1] / s, 1.0], low)
+            low, high = high, poly.polyadd(high, self.a[n] * s * step)
+        if not np.isfinite(high).all():
+            return none, none
+        x = s * poly.polyroots(high)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            for _ in range(3):
+                d = denominator(x, self.zo, self.a)
+                x = x - d[0] / d[1]
+            r = (numerator(x, self.zo, self.a)[0]
+                 / denominator(x, self.zo, self.a)[1])
+        keep = np.isfinite(x) & np.isfinite(r)
+        return x[keep] + self.mu, r[keep]
+
     def weights(self, w):
         """(c_k, dc_k/dw): the derivatives of P and P' at w on the values."""
         x = complex(w - self.mu)
@@ -192,6 +220,62 @@ class ContinuedElement:
             out[self.n + 1:2 * self.n] -= c.imag
             out[-1] -= g * self.slope(w) + h * self.curvature(w)
         return out
+
+
+def weak_pole(element, w):
+    """(distance, strength), both complex in Ha, of the pole of the fraction
+    that adds most to its slope at the energy w among those weaker than
+    QP_WEAK_POLE_WEAK and within QP_WEAK_POLE_REACH of it, where that is more
+    than QP_WEAK_POLE_SLOPE; None without one."""
+    place, strength = element.poles()
+    distance = place - w
+    size = np.abs(distance)
+    weight = np.abs(strength)
+    near = np.where((size < QP_WEAK_POLE_REACH) & (weight < QP_WEAK_POLE_WEAK)
+                    & (weight > QP_WEAK_POLE_SLOPE * size ** 2))[0]
+    if not len(near):
+        return None
+    k = max(near, key=lambda i: weight[i] / max(size[i], 1e-12) ** 2)
+    return complex(distance[k]), complex(strength[k])
+
+
+def flag_weak_poles(reads):
+    """Warn of the elements read next to a weak pole (`weak_pole`), in one
+    flag. reads: [(p, q, w, element)], the energy w an element is read at."""
+    found = []
+    for p, q, w, element in reads:
+        hit = weak_pole(element, float(w))
+        if hit is not None:
+            (d, r), name = hit, (f'orbital {p}' if p == q
+                                 else f'orbitals {p} and {q}')
+            found.append(f'{name}, read at {w:.6f} Ha: a pole of strength '
+                         f'{abs(r):.1e} Ha at {d.real:+.4f}{d.imag:+.4f}i Ha '
+                         f'from there ({abs(r) / abs(d) ** 2:.1e})')
+    if found:
+        flag('qp_weak_pole',
+             'the self-energy continued from the imaginary axis is read next '
+             f'to a weak pole of the continuation: {"; ".join(found)}. In '
+             'brackets strength over distance squared, what the pole adds to '
+             'the slope. The energy is little affected; the force and the '
+             'density can be wrong here, and right again a small step away',
+             RuntimeWarning, stacklevel=3)
+    return found
+
+
+def block_reads(block):
+    """[(p, q, w, element)] of a `KSBlock` on continued elements: each at the
+    energy its cluster, or its pair alone, takes it at."""
+    reads = []
+    for c in block.clusters:
+        reads += [(x, x, c.ebar[c.at[x]], m.element)
+                  for x, m in c.model.items()]
+        reads += [(pr.p, pr.q, w, pr.off.element)
+                  for pr, w in zip(c.pairs, c.eps)]
+    for pr in block.lone:
+        reads += [(pr.p, pr.p, pr.ebar, pr.diag[0].element),
+                  (pr.q, pr.q, pr.ebar, pr.diag[1].element),
+                  (pr.p, pr.q, pr.ebar, pr.off.element)]
+    return reads
 
 
 @dataclass(eq=False)
@@ -262,7 +346,9 @@ class ContinuedTape:
     middle: Re Sigma_c(mu) of every orbital pair, (norb, norb) symmetric;
     block: Sigma_c at every point between the orbitals `held`, (npoints,
         nheld, nheld), whose elements can be continued (`element`);
-    largest: the largest diagonal element of any orbital at any point."""
+    largest: the largest diagonal element of any orbital at any point.
+
+    levels_read: `flag_levels` has been through this tape's levels."""
 
     factors: object
     eps: np.ndarray
@@ -278,6 +364,7 @@ class ContinuedTape:
     screened: dict
     w_tau: object
     comm: object = None
+    levels_read: bool = False
 
     @classmethod
     def build(cls, factors, eps, nocc, rule, grid, states, held=None,
@@ -329,6 +416,16 @@ class ContinuedTape:
                 is factors.key[0] and self.grid is grid
                 and all(int(p) in self.held for p in states)
                 and np.array_equal(self.eps, eps))
+
+    def flag_levels(self, roots, routes):
+        """`flag_weak_poles` of the levels {orbital: root} that are solved
+        ('sop' in `routes`), once a tape."""
+        if self.levels_read:
+            return
+        self.levels_read = True
+        flag_weak_poles([(p, p, w, self.element(p, p))
+                         for p, w in sorted(roots.items())
+                         if routes[p] == 'sop' and np.isfinite(w)])
 
     def element(self, p, q):
         return ContinuedElement(

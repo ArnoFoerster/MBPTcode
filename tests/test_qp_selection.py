@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from src.Base.numerics.constants import (ADAPTIVE_HOLE_MAX_EV, HARTREE_TO_EV,
-                                         HARTREE_TO_MEV)
+                                         HARTREE_TO_MEV, QP_WINDOW_Z_MIN)
 from src.Base.declaration import QPStates
 from src.SingleReference.GW.qp_selection import (AdaptivePartition,
                                                  ac_unjudgeable,
@@ -147,10 +147,12 @@ def test_unjudgeable_ac_forces_explicit():
     a[2] = 5.0 * EV                           # beyond the shift ceiling
     z = {p: 0.9 for p in cand}
     z[6] = 1.3                                # not a quasiparticle
+    z[3] = 0.3                                # a satellite of small shift
+    z[8] = QP_WINDOW_Z_MIN                    # the bound itself is judged
     bad = ac_unjudgeable(a, z, shift_max_ev=3.0)
-    assert set(bad) == {2, 6, 7}
+    assert set(bad) == {2, 3, 6, 7} and 'satellite' in bad[3]
     why = mandatory_members(eps, nocc, cand, DEG, unjudgeable=bad)
-    assert {why[p] for p in (2, 6, 7)} == {'ac_unjudgeable'}
+    assert {why[p] for p in (2, 3, 6, 7)} == {'ac_unjudgeable'}
 
 
 def degenerate_case():
@@ -207,6 +209,31 @@ def test_calibration_removes_a_uniform_offset():
     assert one.a_tilde[2] == pytest.approx(a[2] - ((1 - t) * r0 + t * r4),
                                            abs=1e-15)
     assert one.u[2] == pytest.approx(0.5 * abs(r4 - r0), abs=1e-15)
+
+
+def test_an_unjudgeable_state_calibrates_no_hole():
+    """Orbital 2, solved because its continued root is a satellite 2 eV off:
+    its neighbours keep the calibration of the judged states around it, and
+    the set does not grow on its account; its residual stays on record."""
+    eps, nocc, cand, a, w = synthetic()
+    judged = {q: a[q] for q in (0, 4, 5, 9)}
+    satellite = {**judged, 2: a[2] - 2.0 * EV}
+    want = calibrate_ac(eps, nocc, a, judged, cand)
+    got = calibrate_ac(eps, nocc, a, satellite, cand, unjudgeable={2: 'why'})
+    assert got.residual[2] == pytest.approx(2.0 * EV, abs=1e-14)
+    assert got.a_tilde[2] == satellite[2]
+    for p in (1, 3, 6, 7, 8):
+        assert got.a_tilde[p] == want.a_tilde[p] and got.u[p] == want.u[p]
+    # calibrated on it, the holes beside it are 0.5 eV and more uncertain
+    spoiled = calibrate_ac(eps, nocc, a, satellite, cand)
+    assert min(spoiled.u[1], spoiled.u[3]) > 0.5 * EV
+    kw = dict(degeneracy_tol=DEG, gate_ev=0.1, hole_max_ev=0.6)
+    held, _ = calibrated_selection(eps, nocc, cand, a, satellite, w, 1e9,
+                                   unjudgeable=(2,), **kw)
+    grown, _ = calibrated_selection(eps, nocc, cand, a, satellite, w, 1e9,
+                                    **kw)
+    assert set(held.explicit) < set(grown.explicit)
+    assert {1, 3} <= set(grown.explicit) - set(held.explicit)
 
 
 def test_calibration_gate_falls_back_to_the_window():

@@ -188,6 +188,7 @@ from src.Base.numerics.numerics import numerics_of
 from src.environments.split_equilibrium import LinearResponseOnly
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.gradients.mean_field_surface import mean_field_force
+from src.gradients.reference_mean_field import held_scf_fit
 from src.gradients.state_models import HFState, StateResult, SurfaceFrames
 from src.Base.step_failed import QuasiparticleModelLost
 from src.gradients.gwbse.conventions import ConventionsLost
@@ -437,6 +438,19 @@ class GWBSEState:
         if self.spin is None:
             return self.ground_chain
         return self.chain
+
+    @property
+    def ground_half(self):
+        """The dRPA ground chain an excited state stands on beside its
+        `surface_key`; None for the reference, on E_ref, and before the
+        first call."""
+        return None if self.spin is None else self.ground_chain
+
+    @property
+    def lacks_ground_chain(self):
+        """True for a model on the dRPA ground state that has no ground
+        chain yet: its next call freezes one."""
+        return self.ground == 'rpa' and self.ground_chain is None
 
     def at(self, mol, make_scf, lr_environment=None):
         """This state on the same surface at the nuclei of `mol`: a fresh
@@ -758,20 +772,20 @@ class GWBSEState:
             r.energy, np.array(r.dm_eff), dict(r.info)))
         return r
 
-    def _ground_chain(self, mf):
+    def _ground_chain(self, mol, mf):
         """The dRPA ground chain (module docstring, The ground state): built
-        on the first call's mean field, by the chain builder where it builds
-        one (`build_ground`, a declared ground row), else on the excited
-        chain's factorization where there is one."""
+        on the first call's mean field `mf` at `mol`, by the chain builder
+        where it builds one (`build_ground`, a declared ground row), else on
+        the excited chain's factorization where there is one."""
         if self.ground_chain is None:
             build = getattr(self.build_chain, 'build_ground', None)
             if build is not None:
-                self.ground_chain = build(self.mol, mf)
+                self.ground_chain = build(mol, mf)
             else:
                 factorization = (None if self.chain is None else
                                  getattr(self.chain, 'factorization', None))
                 self.ground_chain = RPAGroundStateChain(
-                    self.mol, self._no_factory, numerics=self.numerics, mf=mf,
+                    mol, self._no_factory, numerics=self.numerics, mf=mf,
                     factorization=factorization)
         return self.ground_chain
 
@@ -783,7 +797,7 @@ class GWBSEState:
         if self.ground == 'dft':
             return r.energy, r.dm_eff, info
         mf = self.mf
-        chain = self._ground_chain(mf)
+        chain = self._ground_chain(self.mol, mf)
         d_c, e_c = chain.correlation_density(self.mol, mf)
         e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf,
                                  self.mol, e_corr=e_c)
@@ -902,11 +916,39 @@ class GWBSEState:
             out['chain'] = builder()
         return out
 
-    def adopt_chain(self, chain):
+    def adopt_chain(self, chain, ground=None):
         """Take `chain`, one rebuilt from a record, as the chain every later
-        geometry moves. This model does not own it: it builds no chain of its
-        own and discards none."""
+        geometry moves (`surface_key`: the reference's is its ground chain),
+        and `ground` as the dRPA ground chain beside it (`ground_half`). This
+        model does not own them: it builds no chain of its own and discards
+        none."""
+        if self.spin is None:
+            self.ground_chain, self._owns_ground = chain, False
+            return
         self.chain, self._owns_chain = chain, False
+        if ground is not None:
+            self.ground_chain, self._owns_ground = ground, False
+
+    def rebuild_ground_half(self):
+        """The dRPA ground chain beside an adopted chain whose record does
+        not hold it: built again where the first call built it, at the
+        chain's reference geometry, on its mean field and that one's fit,
+        and its factors taken there once, since a default pivot count grows
+        at the reference alone (`FrozenFactorization.refused`)."""
+        chain = self.chain
+        with held_scf_fit(chain.scf_frames, chain.scf_layout()):
+            self._ground_chain(chain.mol0, chain.mf0).factors_at(
+                chain.mol0, chain.mf0)
+        self._owns_ground = False
+
+    def ground_chain_frozen_at(self, mol, h, e):
+        """The ground chain a reference on this one's SCF frames freezes on
+        a first call in (h, e) at the nuclei of `mol`."""
+        first = GWBSEState(mol, self.make_scf, numerics=self.numerics,
+                           build_chain=self.build_chain,
+                           scf_frames=self.scf_frames, ground=self.ground)
+        first(h, e)
+        return first.ground_chain
 
     def checkpoint(self):
         """The arrays `restore` needs (module docstring)."""

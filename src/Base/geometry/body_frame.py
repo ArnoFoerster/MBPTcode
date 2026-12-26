@@ -423,14 +423,6 @@ def axis_rotation(u0, u):
     return _axis_map(u0, u).T
 
 
-def axis_rotation_adjoint(u0, coords, q_bar):
-    """(natm, 3) gradient of sum_ab q_bar[a, b] Q[a, b], Q =
-    axis_rotation(u0, principal_axis(coords, toward=u0))."""
-    u = principal_axis(coords, toward=u0)
-    return _principal_axis_adjoint(
-        coords, u0, _axis_u_bar(u0, u, np.asarray(q_bar, float), np.zeros(3)))
-
-
 def _axis_u_bar(u0, u, q_bar, u_bar):
     """`u_bar` plus the bar of u under Q = axis_rotation(u0, u) and q_bar."""
     m_bar = q_bar.T                              # sum q_bar . Q = sum m_bar . M

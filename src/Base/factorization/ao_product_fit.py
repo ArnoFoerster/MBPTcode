@@ -85,15 +85,19 @@ nk-indexed array, whole:
   Cholesky `separable_ri.cholesky_tiles` and `backward_tiles`, the row
            fit's right-looking sweep, M^T_i = d_i (G^-1 d F^T)_i.
 
-LIVE FUNCTIONS. The points come atom by atom, so a tile covers a few atoms and
-most functions of a large molecule vanish on it. `product_gram_tiles` notes the
-functions that do not (`live_functions`), and the pass multiplies a tile with
-the pairs of a run whose functions are both live there (`live_pairs`) alone.
-What it leaves out is a hundredth of the sums' rounding (AO_LIVE_FLOOR). A run
-with nearly every pair live on a tile is multiplied whole, so a molecule
-smaller than its functions' reach takes the calls of the pass over every pair.
+LIVE PAIRS. The points come atom by atom, so a tile covers a few atoms and most
+products of two functions of a large molecule vanish on it: each function on its
+own, or the two together, one small there and the other small as well.
+`product_gram_tiles` notes how large every shell gets on the tile
+(`shell_heights`), and the pass multiplies the tile with the pairs of a run
+whose product counts there (`live_pairs`) alone, in blocks of neighbouring
+shells with the same partners. What it leaves out is below the rounding of the
+sums (AO_LIVE_FLOOR), so the list may change with the geometry: a pair that
+enters or leaves it moves the result by rounding. A run with nearly every pair
+live on a tile is multiplied whole, so a molecule smaller than its functions'
+reach takes the calls of the pass over every pair.
 
-Every call has a shape fixed by the tile, its live functions and the run, and
+Every call has a shape fixed by the tile, its live pairs and the run, and
 no partial is summed across ranks, so the rows are the same bits at every rank count, one
 rank included: another realization of the replicated fit's estimator, within
 its rounding (the balanced Gram matrix's conditioning), not its bits.
@@ -111,8 +115,8 @@ from src.Base.numerical_flags import flag
 from src.Base.basis.ri_fallback import element_basis_name
 from src.Base.geometry.body_frame import is_linear
 from src.Base.geometry.geometry import grid_key
-from src.Base.numerics.constants import (AO_LIVE_FLOOR, AO_LIVE_NEAR,
-                                         AO_LIVE_SHARE,
+from src.Base.numerics.constants import (AO_LIVE_FLOOR, AO_LIVE_GROUPS,
+                                         AO_LIVE_NEAR, AO_LIVE_SHARE,
                                          AO_PRODUCT_BLOCK_SHARE, BYTES_PER_GB,
                                          FIT_CHOLESKY_BLOCK,
                                          ISDF_GRID_PIVOTS_PER_ATOM,
@@ -456,7 +460,7 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
     `separable_ri.cholesky_tiles` reads them (row tile i holds columns
     [0, end of tile i)); d over every point; the
     collocation of this rank's tiles; the rows [ext) of X; and every tile's
-    `live_functions`, rank 0's on every rank of `comm`. The column tiles are
+    `LiveShells`, rank 0's on every rank of `comm`. The column tiles are
     streamed, each evaluated once by every rank, the tile's one call
     (`tile_collocation`)."""
     regularization, = fit_settings(numerics, 'regularization')
@@ -469,7 +473,7 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
     hold('X_ext', X_ext.nbytes)
     d = np.empty(nk)
     S = {i: np.empty((tiles[i][1] - tiles[i][0], tiles[i][1])) for i in mine}
-    counted = np.zeros((len(tiles), nao), dtype=bool)
+    heights = np.empty((len(tiles), AO_LIVE_GROUPS, mol.nbas), dtype=np.int8)
     for k, (k0, k1) in enumerate(tiles):
         if k in X_own:
             X_k = X_own[k]
@@ -477,7 +481,7 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
             X_k = tile_collocation(mol, coords[k0:k1])
             hold('stream_tile', X_k.nbytes)
         d[k0:k1] = inverse_row_norms(X_k)
-        counted[k, live_functions(mol, coords[k0:k1], X_k)] = True
+        heights[k] = shell_heights(mol, coords[k0:k1], X_k)
         if k0 < e1 and k1 > e0:
             X_ext[k0 - e0:k1 - e0] = X_k
         for i in mine:
@@ -492,33 +496,63 @@ def product_gram_tiles(mol, coords, tiles, owners, rank, numerics, ext,
         S[i] *= d[None, :i1]
         S[i][:, i0:i1][np.diag_indices(i1 - i0)] += regularization
     hold('S_rows', total_bytes(S.values()))
-    live = [np.flatnonzero(row) for row in lockstep(counted, comm, check=True)]
+    loc = mol.ao_loc_nr()
+    live = [LiveShells(h, loc) for h in lockstep(heights, comm, check=True)]
     return S, d, X_own, X_ext, live
 
 
-def live_functions(mol, coords, X):
-    """The AOs that count on the tile of points `coords` with collocation `X`,
-    whole shells, ascending: those of a shell with a value of at least
-    AO_LIVE_FLOOR of its point's row norm |X_g| on the tile, or whose atom has
-    a point of the tile within AO_LIVE_NEAR bohr. Farther out a shell is small
-    only by its reach (its angular parts do not vanish together), so its
-    gradient is small with it, and an adjoint may leave it out as well."""
-    loc = mol.ao_loc_nr()
-    floor = AO_LIVE_FLOOR * np.sqrt(np.einsum('gm,gm->g', X, X))
-    reach = (np.abs(X) > floor[:, None]).any(axis=0)
+#: The height of a shell that is zero on a group of points, or in a group
+#: without points: no partner makes a pair with it live.
+_NO_HEIGHT = -128
+#: 2 to this power is at most AO_LIVE_FLOOR: a pair of shells whose heights add
+#: up to more is live.
+_LIVE_EXPONENT = int(np.floor(np.log2(AO_LIVE_FLOOR)))
+
+
+def point_groups(mol, coords):
+    """The group, below AO_LIVE_GROUPS, of every point of a tile: the octant
+    it lies in about its nearest atom, eight groups an atom, the atoms of the
+    tile in ascending order and past the fourth over the first four again."""
+    away = coords[:, None] - mol.atom_coords()[None]
+    atom = np.einsum('gax,gax->ga', away, away).argmin(axis=1)
+    side = away[np.arange(len(coords)), atom] > 0.0
+    place = np.unique(atom, return_inverse=True)[1].ravel()
+    return 8 * (place % (AO_LIVE_GROUPS // 8)) + side @ np.array([1, 2, 4])
+
+
+def shell_heights(mol, coords, X):
+    """(AO_LIVE_GROUPS, nbas) int8: for every group of the tile's points
+    `coords` (`point_groups`) and every shell M the least power of two above
+    |X_gM| / |X_g| at the group's points, |X_gM| the length of the shell's
+    values at g and |X_g| that of the whole row, `X` the collocation.
+
+    Two heights of one group add up to a bound on the product of the two shells
+    there. A shell whose atom has a point of the group within AO_LIVE_NEAR
+    bohr takes height 0 at least. Farther out a shell is small only by its
+    reach (its angular parts do not vanish together), so its gradient is small
+    with it, and an adjoint may leave the same pairs out."""
+    loc, atoms = mol.ao_loc_nr(), [mol.bas_atom(ib) for ib in range(mol.nbas)]
+    square = np.add.reduceat(X * X, loc[:-1], axis=1)
+    norm = np.sqrt(np.einsum('gm,gm->g', X, X))
+    norm[norm == 0.0] = 1.0
+    size = np.sqrt(square) / norm[:, None]
+    exponent = np.where(size > 0.0, np.frexp(size)[1], _NO_HEIGHT)
     away = np.linalg.norm(coords[:, None] - mol.atom_coords()[None], axis=2)
-    near = away.min(axis=0) < AO_LIVE_NEAR
-    atoms = [mol.bas_atom(ib) for ib in range(mol.nbas)]
-    shells = np.logical_or.reduceat(reach, loc[:-1]) | near[atoms]
-    return np.flatnonzero(np.repeat(shells, np.diff(loc)))
+    near = away[:, atoms] < AO_LIVE_NEAR
+    exponent[near] = np.maximum(exponent[near], 0)
+    out = np.full((AO_LIVE_GROUPS, mol.nbas), _NO_HEIGHT, dtype=np.int8)
+    group = point_groups(mol, coords)
+    for c in np.unique(group):
+        out[c] = np.maximum(exponent[group == c].max(axis=0), _NO_HEIGHT)
+    return out
 
 
-class LivePairs(NamedTuple):
-    """The pairs of one shell run a tile multiplies (`live_pairs`): the run's
-    functions `m`, their partners `n`, and whether that is every pair."""
+class PairBlock(NamedTuple):
+    """Every pair of the functions `m` of one shell run with the functions `n`,
+    both ascending; `at` the place of `m` in the run's `LivePairs.m`."""
+    at: slice
     m: np.ndarray
     n: np.ndarray
-    whole: bool
 
     def rows(self, a0, width, m_fastest=False):
         """The pairs' positions among (m, n) with m from a0 on and `width`
@@ -529,28 +563,119 @@ class LivePairs(NamedTuple):
         return ((self.m - a0)[:, None] * width + self.n).ravel()
 
 
+class LivePairs(NamedTuple):
+    """The pairs of one shell run a tile multiplies (`live_pairs`): the run's
+    functions `m` with a live partner, the blocks the pairs are made in, and
+    whether that is one block of every pair."""
+    m: np.ndarray
+    blocks: tuple
+    whole: bool
+
+
+def every_pair(a0, a1, end):
+    """`LivePairs` of the AOs a0:a1 with every partner below `end`."""
+    m = np.arange(a0, a1)
+    return LivePairs(m, (PairBlock(slice(0, len(m)), m, np.arange(end)),), True)
+
+
+class LiveShells:
+    """The shells that count on one tile of points and the pairs they make:
+    `heights` the tile's `shell_heights`, `loc` the first AO of every shell and
+    the number of AOs. A pair of shells is live where their heights in one
+    group add up to more than the floor's exponent. Every rank that reads the
+    same heights finds the same pairs."""
+
+    def __init__(self, heights, loc):
+        self.loc = np.asarray(loc)
+        # no height is above 1, that of a shell that is the whole row
+        self.shells = np.flatnonzero(heights.max(axis=0) >= _LIVE_EXPONENT)
+        filled = (heights > _NO_HEIGHT).any(axis=1)
+        self.height = heights[filled][:, self.shells].astype(np.int16)
+        self.width = np.diff(self.loc)[self.shells]
+        self.first = np.concatenate([[0], np.cumsum(self.width)])
+        self.ao = np.flatnonzero(np.isin(
+            np.repeat(np.arange(len(self.loc) - 1), np.diff(self.loc)),
+            self.shells))
+
+    def below(self, ao):
+        """How many of `shells` lie before the AO(s) `ao`, a shell's first."""
+        return np.searchsorted(self.shells, np.searchsorted(self.loc, ao))
+
+    def partners(self, k0, k1, k2):
+        """(k1 - k0, k2) booleans: the live pairs of shells[k0:k1] with
+        shells[:k2]."""
+        out = np.empty((k1 - k0, k2), dtype=bool)
+        for i in range(k0, k1, 16):
+            rows = self.height[:, i:min(i + 16, k1), None]
+            out[i - k0:i - k0 + rows.shape[1]] = (
+                rows + self.height[:, None, :k2] > _LIVE_EXPONENT).any(axis=0)
+        return out
+
+    def functions(self, chosen):
+        """The AOs of the shells `chosen`, booleans over the first of
+        `shells`."""
+        k = len(chosen)
+        return self.ao[:self.first[k]][np.repeat(chosen, self.width[:k])]
+
+    def pair_counts(self, a0, a1, lower):
+        """The live pairs of every run of AOs a0[i]:a1[i] with the AOs up to
+        its end (lower), or with every AO."""
+        n = len(self.shells)
+        cost = np.zeros((n + 1, n + 1), dtype=np.int64)
+        cost[1:, 1:] = self.partners(0, n, n) * np.outer(self.width, self.width)
+        np.cumsum(cost, axis=0, out=cost)
+        np.cumsum(cost, axis=1, out=cost)
+        k0, k1 = self.below(a0), self.below(a1)
+        end = k1 if lower else n
+        return cost[k1, end] - cost[k0, end]
+
+
 def live_pairs(live, a0, a1, end=None):
-    """`LivePairs` of the run of AOs a0:a1 with partners below `end` (None: the
-    run's end a1) on a tile with the `live_functions` `live`; every pair where
-    `live` is None or more than AO_LIVE_SHARE of them are live, and no m where
-    no function of the run is live. A function of the tile and the run alone,
-    so every rank finds the same."""
+    """`LivePairs` of the run of AOs a0:a1, whole shells, with partners below
+    `end` (None: the run's end a1) on a tile with the `LiveShells` `live`; every
+    pair where `live` is None or more than AO_LIVE_SHARE of them are live.
+    Neighbouring shells of the run share a block, every one with the partners
+    of all, as long as that share of the block is live. A function of the tile
+    and the run alone, so every rank finds the same."""
     end = a1 if end is None else end
-    every = LivePairs(np.arange(a0, a1), np.arange(end), True)
     if live is None:
-        return every
-    i0, i1, j1 = np.searchsorted(live, (a0, a1, end))
-    if (i1 - i0) * j1 > AO_LIVE_SHARE * (a1 - a0) * end:
-        return every
-    return LivePairs(live[i0:i1], live[:j1], False)
+        return every_pair(a0, a1, end)
+    k0, k1, k2 = live.below(a0), live.below(a1), live.below(end)
+    partners = live.partners(k0, k1, k2)
+    wide, width = live.width[k0:k1], live.width[:k2]
+    pairs = wide * (partners @ width)
+    if pairs.sum() > AO_LIVE_SHARE * (a1 - a0) * end:
+        return every_pair(a0, a1, end)
+    kept, groups = np.zeros(k1 - k0, dtype=bool), []
+    for i in np.flatnonzero(pairs):
+        kept[i] = True
+        if groups:
+            shells, joined, count = groups[-1]
+            both, taken = joined | partners[i], count + pairs[i]
+            size = (wide[shells].sum() + wide[i]) * (both @ width)
+            if taken >= AO_LIVE_SHARE * size:
+                groups[-1] = shells + [i], both, taken
+                continue
+        groups.append(([i], partners[i], pairs[i]))
+    blocks, at = [], 0
+    for shells, joined, _ in groups:
+        mine = np.zeros(k1, dtype=bool)
+        mine[[k0 + i for i in shells]] = True
+        m = live.functions(mine)
+        blocks.append(PairBlock(slice(at, at + len(m)), m,
+                                live.functions(joined)))
+        at += len(m)
+    return LivePairs(live.functions(np.concatenate(
+        [np.zeros(k0, dtype=bool), kept])), tuple(blocks), False)
 
 
-def live_on(part, live, a0, a1):
+def live_on(part, live, a0, a1, end=None):
     """The tiles of `part`, [(tile, collocation)], on which the run a0:a1 has a
-    live function, as [(tile, collocation, its live functions)]; every tile
-    where `live` is None."""
-    return [(t, X_t, None if live is None else live[t]) for t, X_t in part
-            if live is None or len(live_pairs(live[t], a0, a1).m)]
+    live pair with a partner below `end` (None: the run's end), as
+    [(tile, collocation, `LivePairs`)]; every tile where `live` is None."""
+    out = [(t, X_t, live_pairs(None if live is None else live[t], a0, a1, end))
+           for t, X_t in part]
+    return [piece for piece in out if len(piece[2].m)]
 
 
 def lower_block(mol, auxmol, run):
@@ -567,7 +692,7 @@ def lower_block(mol, auxmol, run):
 def pair_order(runs, live=None, lower=True):
     """The shell runs' indices, most pairs first: the order a pass takes them
     in. The partners n of a run go up to its end (`lower_block`), or over
-    every function where not `lower`; with every tile's `live_functions` the
+    every function where not `lower`; with every tile's `LiveShells` the
     pairs are those live on each tile, summed over the tiles."""
     a0 = np.array([run[2] for run in runs])
     a1 = np.array([run[3] for run in runs])
@@ -575,14 +700,13 @@ def pair_order(runs, live=None, lower=True):
         cost = (a1 - a0) * (a1 if lower else 1)
     else:
         cost = np.zeros(len(runs), dtype=np.int64)
-        for part in live:
-            i0, i1 = np.searchsorted(part, a0), np.searchsorted(part, a1)
-            cost += (i1 - i0) * (i1 if lower else len(part))
+        for tile in live:
+            cost += tile.pair_counts(a0, a1, lower)
     return sorted(range(len(runs)), key=lambda ib: (-cost[ib], ib))
 
 
 def pair_products(X, a0, pairs, m_fastest=False):
-    """K[g, (m, n)] = w_n X_gm X_gn over the `LivePairs` `pairs` of the run
+    """K[g, (m, n)] = w_n X_gm X_gn over the `PairBlock` `pairs` of the run
     that starts at a0, w_n = 2 below a0 and 1 inside the run: with
     `lower_block`, sum over the runs of K B = sum_mn (P|mn) X_gm X_gn, each
     pair m != n of two runs taken once for both orders (exactly: the weight
@@ -595,15 +719,23 @@ def pair_products(X, a0, pairs, m_fastest=False):
     return (M[:, :, None] * W[:, None, :]).reshape(len(X), -1)
 
 
-def run_product(X_t, live_t, a0, a1, own, hold=None):
-    """One run's rows of E^T on one tile, (points, naux): K B over the pairs
-    live there, B the rows of the run's block `own` (`lower_block`)."""
-    pairs = live_pairs(live_t, a0, a1)
-    K = pair_products(X_t, a0, pairs)
-    B = own if pairs.whole else take_threaded(own, pairs.rows(a0, a1), axis=0)
-    if hold is not None:
-        hold('pair_products', K.nbytes + (0 if pairs.whole else B.nbytes))
-    return K @ B
+def run_product(X_t, pairs, a0, a1, own, hold=None):
+    """One run's rows of E^T on one tile, (points, naux): K B over the
+    `LivePairs` `pairs`, B the rows of the run's block `own` (`lower_block`),
+    the pairs' blocks one after the other."""
+    out = None
+    for block in pairs.blocks:
+        K = pair_products(X_t, a0, block)
+        B = own if pairs.whole else take_threaded(own, block.rows(a0, a1),
+                                                  axis=0)
+        if hold is not None:
+            hold('pair_products', K.nbytes + (0 if pairs.whole else B.nbytes))
+        if out is None:
+            out = K @ B
+        else:
+            out += K @ B
+        del K, B
+    return out
 
 
 def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
@@ -618,7 +750,7 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
     order whoever evaluated them, the same calls on the same shapes: the same
     bits at every rank and node count. node: the ranks that share the block
     (`node_comm` of `comm` when None; a test hands smaller groups). live:
-    every tile's `live_functions`, or None to multiply every pair on every
+    every tile's `LiveShells`, or None to multiply every pair on every
     tile.
 
     The pass reads the pairs once, by the symmetry (P|mn) = (P|nm): a run of
@@ -663,8 +795,8 @@ def projection_rows(mol, auxmol, X_own, numerics=None, comm=None, hold=None,
                                 naux, node, hold, live)
                 continue
             _, _, a0, a1 = runs[batch[0]]
-            for t, X_t, live_t in live_on(X_own.items(), live, a0, a1):
-                Et[t] += run_product(X_t, live_t, a0, a1, own, hold)
+            for t, X_t, pairs in live_on(X_own.items(), live, a0, a1):
+                Et[t] += run_product(X_t, pairs, a0, a1, own, hold)
     finally:
         if split and node is not None and node is not comm:
             node.Free()
@@ -691,8 +823,8 @@ def _owner_products(own, runs, batch, node_tiles, X_own, Et, naux, node,
                 continue
             buf = np.empty((sum(len(X_t) for _, X_t, _ in part), naux))
             r = 0
-            for _, X_t, live_t in part:
-                buf[r:r + len(X_t)] = run_product(X_t, live_t, a0, a1, own,
+            for _, X_t, pairs in part:
+                buf[r:r + len(X_t)] = run_product(X_t, pairs, a0, a1, own,
                                                   hold)
                 r += len(X_t)
             send[peer] = buf

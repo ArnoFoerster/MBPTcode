@@ -77,12 +77,14 @@ from src.gradients.gwbse.qp_space_time import (carried_analytically, gram_route,
                                                qp_set_gradient,
                                                require_working_set_fits,
                                                WindowColumns, window_cut)
+from src.gradients.gwbse.qp_continued import block_reads, flag_weak_poles
 from src.gradients.gwbse.qp_elements import (ElementCoupling,
                                              element_ks_pairs,
                                              element_set_gradient)
 from src.gradients.gwbse.qp_frozen_blend import FrozenShiftBlend
-from src.gradients.gwbse.qp_ks_block import (DiagonalModel, KSBlock,
-                                              KSBlockPair, OffModel,
+from src.gradients.gwbse.qp_ks_block import (DiagonalModel, GroupElement,
+                                              KSBlock, KSBlockPair,
+                                              KSGroupPair, OffModel,
                                               ks_gap_weight)
 from src.gradients.gwbse.qp_window import (WindowCoupling, allocate_amplitudes,
                                            attach_amplitudes, fill_amplitudes,
@@ -93,7 +95,7 @@ from src.gradients.gwbse.qp_window import (WindowCoupling, allocate_amplitudes,
                                            window_working_set_gb)
 from src.gradients.gwbse.qp_switch import (SwitchedCoupling, chained,
                                            ks_energy_blend, scissor_blend,
-                                           unit_links)
+                                           unit_energy_blend, unit_links)
 from src.Solvers.qp_equation import quasiparticle_weight
 from src.Base.factorization.factor_storage import is_sliced
 
@@ -1851,7 +1853,7 @@ class QuasiparticleSet:
                 h[b, a] += e
         block = self.ks_block(
             h, coupling, eps, {p: energy(p) for p in members if p in inside},
-            {(a, b): float(h[a, b]) for a, b in pairs}, tape)
+            {(a, b): float(h[a, b]) for a, b in pairs}, tape, groups=groups)
         return QPHamiltonian(h, ([] if qp_h is None else list(qp_h.pairs))
                              + coupling.pairs, groups, window=coupling,
                              ks_block=block)
@@ -1959,11 +1961,20 @@ class QuasiparticleSet:
         # one energy, so its couplings rotate with it (`KSEnergyBlend`)
         rule = (None if self.chain.qp_offdiagonal_at == QP_MODE_A_RESUMED
                 else self.chain.qp_ks_block)
-        energy_blend = ks_energy_blend(
-            [p for p in lone if routes.get(p) != 'shift'], eps, nocc, rule)
+        rooted = [p for p in lone if routes.get(p) != 'shift']
+        first = len(groups)
+        # a coupled group with such an orbital outside it shares its energies
+        unit_blend = (None if not groups else unit_energy_blend(
+            units, [k for k, (o, _) in enumerate(units[:first + len(lone)])
+                    if k < first or o[0] in rooted], eps, nocc, rule))
+        own_energies = [e for _, e in units]
+        energy_blend = (None if unit_blend is not None else
+                        ks_energy_blend(rooted, eps, nocc, rule))
         unit_roots = None
+        if unit_blend is not None:
+            units = [(o, e) for (o, _), e in zip(
+                units, unit_blend.apply(own_energies))]
         if energy_blend is not None:
-            first = len(groups)
             unit_roots = {units[k][0][0]: float(units[k][1][0])
                           for k in range(first, first + len(lone))}
             tilde = energy_blend.apply(unit_roots)
@@ -1971,7 +1982,7 @@ class QuasiparticleSet:
                 p = units[k][0][0]
                 if p in tilde:
                     units[k] = ((p,), np.array([tilde[p]]))
-        every = unit_links(units, nocc, d1, d2)
+        every = unit_links(units, nocc, d1, d2, unit_blend)
         self.chain.conventions.hold_switched(self.chain.resolved,
                                              chained(units, every))
         links = [l for l in every if l[1] < coupled_units]
@@ -1997,7 +2008,8 @@ class QuasiparticleSet:
             switched = SwitchedCoupling(units, vectors, blend_links,
                                         blend_full, blend,
                                         tuple(sorted(blend_full)),
-                                        energy_blend, unit_roots)
+                                        energy_blend, unit_roots, unit_blend,
+                                        own_energies)
             h = np.array(base.h, float)
             for (a, b), s_ab in switched.scale().items():
                 h[a, b] = h[b, a] = s_ab * blend_full[(a, b)]
@@ -2068,35 +2080,43 @@ class QuasiparticleSet:
         full.update(blend_full)
         switched = SwitchedCoupling(units, vectors, links + blend_links, full,
                                     blend, tuple(sorted(blend_full)),
-                                    energy_blend, unit_roots)
+                                    energy_blend, unit_roots, unit_blend,
+                                    own_energies)
         h = (np.zeros((len(eps), len(eps))) if qp_h is None
              else np.array(qp_h.h, float))
         for (a, b), s_ab in switched.scale().items():
             h[a, b] = h[b, a] = s_ab * full[(a, b)]
-        # the lone units' switches, for the Kohn-Sham pairs' blend
+        # the units' switches, for the Kohn-Sham pairs' blend: the slopes on
+        # a lone orbital's energy, on a group's an array
         scale = {}
         for i, j, s_ij, gi, gj in links:
-            if len(units[i][0]) == 1 and len(units[j][0]) == 1:
-                p, q = units[i][0][0], units[j][0][0]
-                scale[(min(p, q), max(p, q))] = (
-                    float(s_ij), *((float(gi[0]), float(gj[0])) if p < q
-                                   else (float(gj[0]), float(gi[0]))))
+            gi, gj = (float(g[0]) if len(units[k][0]) == 1 else
+                      np.asarray(g, float) for k, g in ((i, gi), (j, gj)))
+            for p in units[i][0]:
+                for q in units[j][0]:
+                    scale[(min(p, q), max(p, q))] = (
+                        float(s_ij), *((gi, gj) if p < q else (gj, gi)))
         # an orbital on its own shift has no root for the pair rule
         roots = {p: w for p, w in roots.items() if routes.get(p) != 'shift'}
-        block = self.ks_block(h, coupling, eps, roots, full, tape, scale)
+        block = self.ks_block(h, coupling, eps, roots, full, tape, scale,
+                              groups=groups)
         return QPHamiltonian(h, ([] if qp_h is None else list(qp_h.pairs))
                              + coupling.pairs + blend_pairs, groups,
                              window=coupling, switch=switched,
                              ks_block=block)
 
-    def ks_block(self, h, coupling, eps, roots, full, tape, scale=None):
+    def ks_block(self, h, coupling, eps, roots, full, tape, scale=None,
+                 groups=()):
         """The Kohn-Sham near-degenerate pairs of mode B (`qp_ks_block`),
         their corrections added into h in place, or None: every cross pair
-        of `coupling` between two lone set members (roots {orbital: root
-        without the reaction field}) whose Kohn-Sham gap is below the
+        of `coupling` between two set members in different units (a lone one
+        with its root in roots {orbital: root without the reaction field}, or
+        a member of one of the solved `groups`, which joins the block whole)
+        whose Kohn-Sham gap is below the
         rule's Delta2 (`QPNumerics.ks_block`). full {(a, b): the mode B
         element, unscaled}; scale {(p, q): (s, ds/dw_p, ds/dw_q)} of the
-        switched pairs, None in the window (s = 1). Recorded each forward
+        switched pairs (a group's slope an array over its energies), None in
+        the window (s = 1). Recorded each forward
         (`qp_ks_block_pairs`)."""
         rule = self.chain.qp_ks_block
         if rule is None or coupling.mu is None:
@@ -2104,28 +2124,31 @@ class QuasiparticleSet:
             return None
         start = time.perf_counter()
         block = self._ks_block(rule, h, coupling, eps, roots, full, tape,
-                               scale)
+                               scale, groups)
         # the rule's forward seconds, summed over the forwards
         self.chain.qp_ks_block_seconds = (
             getattr(self.chain, 'qp_ks_block_seconds', 0.0)
             + time.perf_counter() - start)
         return block
 
-    def _ks_block(self, rule, h, coupling, eps, roots, full, tape, scale):
+    def _ks_block(self, rule, h, coupling, eps, roots, full, tape, scale,
+                  groups=()):
         d1, d2 = rule
         nocc, nu = self.chain.nocc, self.chain.conventions.nu
         key = [int(p) for p in self.chain.resolved.qp_set]
         pos = {p: i for i, p in enumerate(key)}
         lone = {u.orbitals[0]: u for u in coupling.units
                 if u.group is None and len(u.orbitals) == 1}
+        grouped = {int(x): (u, i) for u in coupling.units
+                   if u.group is not None for i, x in enumerate(u.orbitals)}
         states = [int(x) for x in np.asarray(tape.states)]
         elements = getattr(self.chain, 'sigma_source', None) is not None
         pairs = (element_ks_pairs(rule, coupling, eps, roots, full, pos,
                                   scale) if elements else [])
         for _, _, a, b in (() if elements else coupling.pairs):
             p, q = min(a, b), max(a, b)
-            if not all(x in roots and x in lone and x in pos and x in states
-                       for x in (p, q)):
+            if not all(x in grouped or x in roots and x in lone and x in pos
+                       and x in states for x in (p, q)):
                 continue
             gap = float(eps[q] - eps[p])
             b_w, db = ks_gap_weight(gap, d1, d2)
@@ -2137,6 +2160,12 @@ class QuasiparticleSet:
                 s, gp, gq = scale[(p, q)]
                 dsdw, switched = (gp, gq), True
             else:
+                continue
+            if p in grouped or q in grouped:
+                pairs.append(self._ks_group_pair(
+                    p, q, lone, grouped, groups, pos, roots, eps, tape, states,
+                    s, dsdw, b_w, db, gap, float(full[(p, q)]),
+                    float(coupling.mu), switched))
                 continue
             if q not in lone[p].partners or p not in lone[q].partners:
                 continue
@@ -2160,7 +2189,34 @@ class QuasiparticleSet:
         block.apply(h)
         # pairs chaining three or more orbitals, taken as one block
         self.chain.qp_ks_block_clusters = [c.record() for c in block.clusters]
+        if getattr(self.chain, 'qp_continued', None) is not None:
+            flag_weak_poles(block_reads(block))
         return block
+
+    def _ks_group_pair(self, p, q, lone, grouped, groups, pos, roots, eps,
+                       tape, states, s, dsdw, b, db, gap, full, mu, switched):
+        """The `KSGroupPair` of p < q, one or both of them a member of a
+        solved group."""
+        nocc, nu = self.chain.nocc, self.chain.conventions.nu
+        sides, diag, e, held = [], [], [], []
+        for x, partner in ((p, q), (q, p)):
+            unit, i = grouped.get(x, (lone.get(x), 0))
+            sides.append((unit, i, unit.partners.index(partner)))
+            if x in grouped:
+                group = groups[unit.group]
+                held.append((unit.group, group))
+                diag.append(GroupElement(group, unit.group, i, i))
+                e.append(float(group.h[i, i]))
+            else:
+                held.append(None)
+                diag.append(DiagonalModel.build(
+                    unit.support, tape.wcs[states.index(x)], nu, eps, nocc))
+                e.append(roots[x])
+        pair = KSGroupPair(p, q, pos[p], pos[q], np.array(e, float), s, dsdw,
+                           b, db, gap, full, mu, tuple(diag), OffModel(sides),
+                           switched, groups=tuple(held))
+        pair.forward()
+        return pair
 
     def _note_switch_read(self, key, pairs, at, held):
         """Record the switched pairs this forward reads (orbitals) for the
@@ -2743,8 +2799,16 @@ class QuasiparticleSet:
             np.fill_diagonal(seed, eqp_bar[idx])
             if k in extra:
                 seed = seed + extra[k]
+            block = None if ks_adj is None else ks_adj.groups.get(k)
+            if block is not None:
+                # the Kohn-Sham block's reads of the group (`KSCluster`)
+                seed = seed + block.h
             e0_bar, amp_bar, d_bar = subspace_hamiltonian_backward(
                 g.h, g.amp, g.d, seed)
+            if block is not None:
+                e0_bar = e0_bar + block.e0
+                amp_bar = amp_bar + block.amp
+                d_bar = np.asarray(d_bar, float).ravel() + block.d
             lam[np.ix_(idx, idx)] += e0_bar
             eps_bar[idx] += np.diag(e0_bar)
             eps_bar += d_bar.reshape(len(eps), -1).sum(axis=1)
@@ -2860,6 +2924,9 @@ class QuasiparticleSet:
             weights = np.asarray(weights, float)[keep]
         if whole_set:
             self.chain.conventions.settle_qp_set()
+            if getattr(self.chain, 'qp_continued', None) is not None:
+                # of the set as it settled, without the orbitals that left it
+                tape.flag_levels(route_out['roots'], route_out['routes'])
         if route_out.get('tape') is not None:
             route_out['tape'].drop_residues()
         route_out['xc_correction'] = xc_correction

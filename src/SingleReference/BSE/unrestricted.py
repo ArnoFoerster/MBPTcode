@@ -59,11 +59,13 @@ from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
                                             get_orbital_energies, noccs_of)
 from src.Base.factorization.sliced_factors import unpack_factors
 from src.SingleReference.LinearResponse.casida import CasidaSolver
-from src.SingleReference.LinearResponse.davidson import bse_settings, run_davidson
+from src.SingleReference.LinearResponse.davidson import (bse_settings,
+                                                         davidson_flags,
+                                                         run_davidson)
 from src.SingleReference.LinearResponse.davidson_shared import check_preconditioner
 from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
 from src.SingleReference.LinearResponse.space_time import (
-    static_screening_matrix_unrestricted)
+    static_screening_grid, static_screening_matrix_unrestricted)
 
 SPIN_CHANNELS = ('conserving', 'flip_up', 'flip_down')
 UNRESTRICTED_INTEGRALS = ('df', 'isdf')
@@ -79,8 +81,8 @@ def qp_diagonal_unrestricted(mf, mol, integrals, qp, factors=None,
     """(eps (2, n), eps_mf (2, n), extras): the BSE diagonal of both spins.
 
     qp='G0W0': every orbital of each spin by the route's own GW (space-time on
-    `factors` for 'isdf', its W(0) left in extras['w_static']; the Casida GW
-    route on the mean field's DF for 'df'); an array of shape (2, n) as given;
+    `factors` for 'isdf', both spins off one screened interaction, its W(0)
+    left in extras['w_static']; the Casida GW route on the mean field's DF for 'df'); an array of shape (2, n) as given;
     None/False the mean field."""
     eps_mf = np.asarray(get_orbital_energies(mf, representation='spatial'), float)
     extras = {}
@@ -96,23 +98,21 @@ def qp_diagonal_unrestricted(mf, mol, integrals, qp, factors=None,
         raise ValueError(f"qp='{qp}'; choose 'G0W0', an energy array, or False.")
     gw_kwargs = dict(gw_kwargs or {})
     nocc = noccs_of(mf)
+    if integrals == 'isdf':
+        from src.SingleReference.GW.space_time import solve_qp_diagonal_space_time
+        eps, _ = solve_qp_diagonal_space_time(
+            mf, mol, nocc, factors=factors, spin_channel='both', extras=extras,
+            numerics=numerics, **gw_kwargs)
+        return np.asarray(eps, float), eps_mf, extras
+    from src.SingleReference.GW.qp_energy import calc_qp_energy
     n = eps_mf.shape[1]
     eps = np.empty_like(eps_mf)
     for s, channel in enumerate(('alpha', 'beta')):
-        if integrals == 'isdf':
-            from src.SingleReference.GW.space_time import solve_qp_diagonal_space_time
-            e, _ = solve_qp_diagonal_space_time(
-                mf, mol, nocc, factors=factors, spin_channel=channel,
-                extras=(extras if s == 0 else None), numerics=numerics,
-                **gw_kwargs)
-            eps[s] = np.asarray(e, float)
-        else:
-            from src.SingleReference.GW.qp_energy import calc_qp_energy
-            out = calc_qp_energy(mf, selfenergy='GW', polarizability='RPA',
-                                 mode='casida', df=True, state=list(range(n)),
-                                 spin_channel=channel, numerics=numerics,
-                                 **gw_kwargs)
-            eps[s] = np.array([out[p]['GW'] for p in range(n)]) / HARTREE_TO_EV
+        out = calc_qp_energy(mf, selfenergy='GW', polarizability='RPA',
+                             mode='casida', df=True, state=list(range(n)),
+                             spin_channel=channel, numerics=numerics,
+                             **gw_kwargs)
+        eps[s] = np.array([out[p]['GW'] for p in range(n)]) / HARTREE_TO_EV
     return eps, eps_mf, extras
 
 
@@ -136,9 +136,11 @@ def spin_factors(mf, mol, integrals, factors=None, numerics=None):
     return tuple(isdf_df_coefficients(X_ao @ c, D) for c in mf.mo_coeff), factors
 
 
-def static_screening_unrestricted(mf, integrals, B, nocc, factors=None):
+def static_screening_unrestricted(mf, integrals, B, nocc, factors=None,
+                                  numerics=None):
     """W_aux = [1 - v chi0(0)]^-1 in the factors' auxiliary gauge, chi0 the sum
-    of both spins at the mean-field spectrum."""
+    of both spins at the mean-field spectrum; on 'isdf' over the time grid of
+    `numerics` (`ntau_w`, `tau_target`), the GW stage's own."""
     eps_mf = get_orbital_energies(mf, representation='spatial')
     if integrals == 'df':
         lr = LinearResponseSolver((eps_mf[0], eps_mf[1]), coeff_df=B,
@@ -146,8 +148,12 @@ def static_screening_unrestricted(mf, integrals, B, nocc, factors=None):
         return lr.static_screening_aux(nocc)
     _, D, X_ao = unpack_factors(factors)[:3]
     X_mos = [X_ao @ c for c in mf.mo_coeff]
+    spectra = tuple(np.asarray(e, float) for e in eps_mf)
+    q = numerics_or_default(numerics).quadrature
     return static_screening_matrix_unrestricted(
-        X_mos, D, tuple(np.asarray(e, float) for e in eps_mf), tuple(nocc))
+        X_mos, D, spectra, tuple(nocc),
+        static_screening_grid(spectra, tuple(nocc), ntau=q.ntau_w,
+                              tau_target=q.tau_target))
 
 
 # ---------------------------------------------------------- pair spaces
@@ -203,8 +209,10 @@ class UnrestrictedBlockAction:
     """The Casida block action z -> (A z, B z) on a `PairSpace`, from the
     three-index factors of both spins and W_aux (None: the bare exchange).
 
-    Cost per trial vector: n_aux o v (o + v) for each screened term and
-    n_aux^2 o v for the W products, as the restricted DF action."""
+    W_aux dresses the occupied-occupied and the occupied-virtual factors once,
+    when a term first reads them, as the restricted DF action does: a trial
+    vector then costs n_aux o v (o + v) for each screened term and no product
+    with W_aux. The dressed factors are as large as the bare ones."""
 
     def __init__(self, space, eps, B, W_aux, nocc, tda=False):
         self.space, self.tda, self.nocc = space, tda, tuple(int(n) for n in nocc)
@@ -213,6 +221,7 @@ class UnrestrictedBlockAction:
         self.B = B
         self.naux = B[0].shape[0]
         self._f = {}
+        self._dressed = {}
 
     def _block(self, spin, kind):
         """B^spin restricted to oo / ov / vv of that spin's own occupations."""
@@ -225,27 +234,35 @@ class UnrestrictedBlockAction:
             self._f[key] = np.ascontiguousarray(b[:, sl[0], sl[1]])
         return self._f[key]
 
-    def _w(self, M):
-        """W_aux applied on the auxiliary axis of M (n_aux, ...)."""
+    def _screened(self, spin, kind):
+        """W_aux^T B^spin on the block of `_block`, formed once: the left factor
+        of (pq|W|rs) = B_pq . W_aux . B_rs with W_aux on it; the block itself
+        where the exchange is bare."""
         if self.W is None:
-            return M
-        return (self.W @ M.reshape(self.naux, -1)).reshape(M.shape)
+            return self._block(spin, kind)
+        key = (spin, kind)
+        if key not in self._dressed:
+            b = self._block(spin, kind)
+            self._dressed[key] = (self.W.T @ b.reshape(self.naux, -1)
+                                  ).reshape(b.shape)
+            if kind == 'oo':
+                # read dressed alone; the Hartree term reads 'ov' bare too
+                del self._f[key]
+        return self._dressed[key]
 
     def direct(self, so, sv, x):
         """sum_jb (ij|W|ab) x_jb, i, j of spin so and a, b of spin sv;
         x (k, o, v)."""
-        boo, bvv = self._block(so, 'oo'), self._block(sv, 'vv')
+        boo, bvv = self._screened(so, 'oo'), self._block(sv, 'vv')
         Y = np.einsum('Lab,kjb->Lkja', bvv, x, optimize=True)
-        Y = self._w(Y)
         return np.einsum('Kij,Kkja->kia', boo, Y, optimize=True)
 
     def swap(self, left, right, x):
         """sum_(u v) (x_ v|W|u y) z_uv: out_(i a) = sum_(j b) (ib|W|ja) z_jb
         with (i, b) the occupied-virtual pair of spin `left` and (j, a) that of
         spin `right`; z (k, o_right, v_left)."""
-        bl, br = self._block(left, 'ov'), self._block(right, 'ov')
+        bl, br = self._screened(left, 'ov'), self._block(right, 'ov')
         P = np.einsum('Lja,kjb->Lkba', br, x, optimize=True)
-        P = self._w(P)
         return np.einsum('Kib,Kkba->kia', bl, P, optimize=True)
 
     def hartree(self, xs):
@@ -286,9 +303,9 @@ class UnrestrictedBlockAction:
         """d - (ii|W|aa) on every block, (1, n_pair)."""
         out = []
         for so, sv, _, _ in self.space.blocks:
-            bii = np.einsum('Kii->Ki', self._block(so, 'oo'))
+            bii = np.einsum('Kii->Ki', self._screened(so, 'oo'))
             baa = np.einsum('Kaa->Ka', self._block(sv, 'vv'))
-            out.append((bii.T @ self._w(baa)).ravel())
+            out.append((bii.T @ baa).ravel())
         return (self.d - np.concatenate(out))[None, :]
 
 
@@ -386,7 +403,10 @@ def unrestricted_bse(mf, mol=None, numerics=None, solver='davidson',
     info: eps (2, n), eps_mf, W_aux, spin, pair_blocks ((occ spin, vir spin,
     nocc, nvir) each), s2 (<S^2> per root), oscillator_strength and
     transition_dipole ('conserving' only, None for the flips), channel_weight
-    (the X weight on the requested flip block, full flip only), timings.
+    (the X weight on the requested flip block, full flip only), timings (the
+    Davidson's breakdown among them) and davidson_flags, what a root returned
+    unconverged is marked with (`davidson_flags`; empty where all converged
+    and on the dense solver).
     """
     mol = mf.mol if mol is None else mol
     t = {}
@@ -421,7 +441,8 @@ def unrestricted_bse(mf, mol=None, numerics=None, solver='davidson',
         W_aux = extras.get('w_static')
         if W_aux is None:
             W_aux = static_screening_unrestricted(mf, integrals, B, nocc,
-                                                  factors=factors)
+                                                  factors=factors,
+                                                  numerics=numerics)
     t['W'] = time.time() - t0
 
     space = PairSpace(spin, nocc, norb)
@@ -431,7 +452,7 @@ def unrestricted_bse(mf, mol=None, numerics=None, solver='davidson',
                                            numerics)
     else:
         omega, X, Y, weight = _solve_davidson(space, eps, B, W_aux, nocc, tda,
-                                              numerics)
+                                              numerics, t)
     t['solve'] = time.time() - t0
 
     blocks = space.blocks if spin == 'conserving' else [space.blocks[space.target]]
@@ -446,6 +467,7 @@ def unrestricted_bse(mf, mol=None, numerics=None, solver='davidson',
                 channel_weight=weight, timings=t, solver=solver,
                 integrals=integrals, factors=factors if integrals == 'isdf' else None,
                 coeff_df=B if integrals == 'df' else None, nocc=nocc,
+                davidson_flags=davidson_flags(t),
                 numerics_identity=num.identity())
     return omega, X, Y, info
 
@@ -509,7 +531,7 @@ def _flip_nonhermitian(space, A, Bm, numerics):
     return w[order], X, Y, weight
 
 
-def _solve_davidson(space, eps, B, W_aux, nocc, tda, numerics):
+def _solve_davidson(space, eps, B, W_aux, nocc, tda, numerics, timings=None):
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
         numerics, 'nroots', 'conv_tol', 'max_cycle', 'guess_factor',
         'preconditioner')
@@ -527,6 +549,7 @@ def _solve_davidson(space, eps, B, W_aux, nocc, tda, numerics):
     action = UnrestrictedBlockAction(work, eps, B, W_aux, nocc, tda=tda)
     omega, X, Y = run_davidson(action, action.d[None, :], min(nroots, work.size),
                                conv_tol, max_cycle, None, guess_factor,
+                               timings=timings,
                                preconditioner=preconditioner, tda=tda)
     return omega, X, Y, None
 

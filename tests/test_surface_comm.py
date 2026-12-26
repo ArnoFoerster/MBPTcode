@@ -126,7 +126,10 @@ PINS_BLAS = recorded_blas(REPO / 'tests' / 'one_fit_pins.json')
 #: RPABSESurface[singlet] and RPAQPSurface gradient pins are recorded again
 #: after the dRPA E_0 + Omega force became one Lagrangian and the T1 walk
 #: gained its far start, which reorder the force's sums: 4.4e-13 and
-#: 1.7e-13 Ha/Bohr; their energies within the few-ulp bar (7e-14 Ha).
+#: 1.7e-13 Ha/Bohr; their energies within the few-ulp bar (7e-14 Ha). The
+#: same two are recorded again after the polarizability, the static response
+#: and the Fock skeleton took their sums in another order: 3.3e-13 and
+#: 5.7e-14 Ha/Bohr, the energies unchanged.
 #: How far (a)'s record may sit from the pins: energy (Ha), gradient (Ha/Bohr).
 #: The record is on an earlier ISDF grid: its energies differ from the pins by
 #: 4.0e-5 and 7.5e-5 and its gradients by 1.4e-4 and 2.6e-4.

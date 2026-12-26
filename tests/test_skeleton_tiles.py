@@ -10,6 +10,9 @@ references, at 1, 2, 3 and 8 simulated ranks:
     Cholesky factor tile by tile where the whole form solves against the
     metric at once (an ill-conditioned metric:
     tests/test_fitted_exchange_conditioning.py);
+  * the Coulomb half alone, contracted with its two factors, is the whole
+    contraction too, and the Coulomb energy's skeleton it makes beside itself
+    on request is `fitted_energy_skeleton`'s, at 1 and 3 ranks;
   * over the ranks every rank holds the serial skeleton to a few ulp: every
     tile's (natm, 3) addend added in tile order (`ordered_sum`);
   * planted: a rank dropping one of its tiles, a rank counting one twice --
@@ -18,6 +21,8 @@ references, at 1, 2, 3 and 8 simulated ranks:
     ulp at every rank count, one rank included, for the mean-field force, the
     folded Fock partial and the Sigma_x - v_xc channels; planted, a rank
     skipping one streamed column tile moves it;
+  * one sweep over several of them, some added up and some apart, makes the
+    seeds each makes in a sweep of its own, added;
   * on water, where the pair screen keeps every pair, the row realization
     is the replicated one to the floor; on ethylene, where it drops 70, both
     are the derivative of the ISDF-K SCF energy, since both realize the
@@ -64,9 +69,13 @@ from src.gradients.isdf_mean_field import isdf_jk_with_force  # noqa: E402
 from src.Base.numerics.numerics import Numerics
 from src.Base.factorization.separable_ri import RowFit, screened_layout  # noqa: E402
 from src.gradients.isdf_fit_adjoint import RowFitAdjoint  # noqa: E402
-from src.gradients.skeleton_tiles import (FittedFockSkeleton,  # noqa: E402
+from src.gradients.skeleton_tiles import (ExchangeRequest,  # noqa: E402
+                                          FittedFockSkeleton,
+                                          fitted_energy_skeleton,
                                           fitted_fock_skeleton,
-                                          isdf_exchange_rows)
+                                          isdf_exchange_rows,
+                                          isdf_exchange_seeds,
+                                          isdf_exchange_sweep)
 from src.Base.utils.parallel.mpi_grid import current_comm, distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.isdf_derivatives import (isdf_exchange_skeleton, isdf_scf_handle,
@@ -271,6 +280,32 @@ def test_fitted_skeleton_is_the_whole_contraction(case):
         assert d <= isdf_gradient_bar(), (label, d)
 
 
+@pytest.mark.parametrize('size', (1, 3))
+def test_the_coulomb_half_and_the_coulomb_energy_from_one_pass(size):
+    """The Coulomb half alone is the whole-tensor contraction. Asked for the
+    Coulomb energy's skeleton as well, the pass returns the same half, and
+    beside it the skeleton `fitted_energy_skeleton` makes in a pass of its
+    own; without a Coulomb half the energy's is refused."""
+    def rank(comm):
+        mf = mean_field('ethylene', 'pbe0', 'df')
+        mol, aux, D = mf.mol, auxmol_of(mf), np.asarray(mf.make_rdm1())
+        g = mf.mo_coeff @ partial_of(mf) @ mf.mo_coeff.T
+        return (fitted_fock_skeleton(mol, aux, g, D),
+                *fitted_fock_skeleton(mol, aux, g, D, coulomb_energy=True),
+                fitted_energy_skeleton(mol, aux, D))
+
+    mf = mean_field('ethylene', 'pbe0', 'df')
+    whole = whole_fitted_skeleton(mf, auxmol_of(mf), partial_of(mf), ())
+    for alone, half, energy, own in run_simulated(rank, size):
+        assert np.abs(own).max() > 1e-3 and np.abs(alone).max() > 1e-3
+        assert np.abs(alone - whole).max() <= isdf_gradient_bar()
+        assert_same(half, alone, quantity='gradient', label='Coulomb half')
+        assert_same(energy, own, quantity='gradient', label='Coulomb energy')
+    with pytest.raises(ValueError, match='rides the Coulomb half'):
+        FittedFockSkeleton(mf.mol, auxmol_of(mf), np.eye(1), np.eye(1),
+                           coulomb=False, coulomb_energy=True)
+
+
 @pytest.mark.parametrize('size', SIZES)
 def test_fitted_skeleton_over_ranks(size):
     for case in CASES:
@@ -335,6 +370,64 @@ def test_row_exchange_skeleton_is_bitwise_over_ranks(size):
                                  quantity='gradient') for r in res)
                 assert ok, (f'{size} ranks {name} {xc} {k}: not the one-rank '
                             'numbers to a few ulp')
+
+
+@pytest.mark.parametrize('size', (1, 3))
+@pytest.mark.parametrize('xc', XCS)
+def test_one_sweep_makes_every_requests_own_seeds(xc, size):
+    """One sweep of three targets -- the two skeletons of an excitation force
+    added, the mean field's apart, and a target of two requests that share
+    neither density nor prefactor -- against each request swept alone and
+    added: the seeds and the attenuated metrics' forces to 1e-11 of the
+    largest element. The products per tile pair it plans for the first two
+    targets are counted, those with X and those with M^T: five and three for
+    a global hybrid, seven and five for two operators, where the three sweeps
+    make ten and six."""
+    def requests(mf):
+        asked = {k: ExchangeRequest(*v) for k, v in row_densities(mf).items()}
+        fock, static = asked['fock partial'], asked['sigma_x - v_xc']
+        return [[static, fock], [asked['mean field']],
+                [ExchangeRequest(fock.dm, static.dm, -4.0, ((0.0, 1.0),)),
+                 asked['mean field']]]
+
+    def rank(comm):
+        mf = mean_field('water', xc, 'isdf')
+        wd = mf.with_df
+        if not wd._built:
+            wd.build()
+        args = (mf.mol, auxmol_of(mf), wd.coords,
+                screened_layout(mf.mol, wd.coords, block=ROW_BLOCK))
+        targets = requests(mf)
+        swept, _ = isdf_exchange_sweep(*args, targets, block=ROW_BLOCK)
+        gaps = []
+        for target, (seeds, centre) in zip(targets, swept):
+            alone = [isdf_exchange_seeds(*args, *r, block=ROW_BLOCK)
+                     for r in target]
+            pairs = [(centre, sum(c for _, c, _ in alone))]
+            for t in seeds.mt_bar:
+                pairs += [(seeds.mt_bar[t], sum(s.mt_bar[t] for s, _, _ in alone)),
+                          (seeds.x_bar_ao[t],
+                           sum(s.x_bar_ao[t] for s, _, _ in alone))]
+            if comm is None or comm.Get_rank() == 0:
+                pairs.append((seeds.metric_bar,
+                              sum(s.metric_bar for s, _, _ in alone)))
+            else:
+                assert seeds.metric_bar is None
+            gaps.append(max(float(np.abs(a - b).max()
+                                  / max(np.abs(b).max(), 1e-3))
+                            for a, b in pairs))
+        return gaps
+
+    for gaps in run_simulated(rank, size):
+        print(f'{xc}, {size} ranks: one sweep against each alone {gaps}')
+        assert max(gaps) <= 1e-11, gaps
+    plan = skeleton_tiles._SweepPlan(requests(mean_field('water', xc, 'isdf'))[:2])
+    operators = len(channels_of(mean_field('water', xc, 'isdf'))[0])
+    # X: one W per density, one product per density and target it meets;
+    # M^T: one Z per interaction, one product per interaction of a target
+    on_x = len(plan.densities) + sum(len(s) for s in plan.sides)
+    on_m = len(plan.interactions) + sum(len(p) for p in plan.products)
+    assert (on_x, on_m) == {1: (5, 3), 2: (7, 5)}[operators]
 
 
 def test_row_exchange_skeleton_planted_tile_fails():

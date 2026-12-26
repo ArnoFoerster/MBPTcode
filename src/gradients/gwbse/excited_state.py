@@ -122,13 +122,11 @@ from src.environments.environment import (dresses_interaction,
 from src.Base.environment_seam import attached_environment
 from src.Base.utils.record_io import record_hash
 from src.Base.geometry.geometry import molecule_at
-from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid,
-                                                 minimax_points_for_accuracy)
-from src.SingleReference.GW.imaginary_time import DEFAULT_TAU_TARGET
 from src.SingleReference.GW.qp_selection import contiguous_range, merged_blocks
 from src.SingleReference.LinearResponse.casida import solver_choice
 from src.SingleReference.LinearResponse.davidson import DavidsonWarmStart
 from src.SingleReference.LinearResponse.rpa_energy import declared_ground_state
+from src.SingleReference.LinearResponse.space_time import static_screening_grid
 from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.gradients.evaluation import Evaluation, GeometryCache, geometry_hash
@@ -488,19 +486,14 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
         eps = np.asarray(self.mf0.mo_energy, float)
         occ, virt = get_occ_virt_indices(eps, self.nocc)
-        gap = eps[virt].min() - eps[occ].max()
-        e_max = eps[virt].max() - eps[occ].min()
-        self.gap = gap
+        self.gap = eps[virt].min() - eps[occ].max()
         self.quasiparticles.build_cd_grid(self.conventions.nfreq_cd, eps)
         ntau_w = (numerics.quadrature.ntau_w if carried.ntau_w is None
                   else carried.ntau_w)
-        self.conventions.set_up(ntau_w=(
-            minimax_points_for_accuracy(gap, e_max,
-                                        target=DEFAULT_TAU_TARGET)[0]
-            if ntau_w is None else int(ntau_w)))
-        self.w_grid = TimeFrequencyGrid.minimax_split(
-            self.ntau_w, gap, e_max, [0.0], [1.0],
-            with_sine=False, with_inverse=False)
+        self.w_grid = static_screening_grid(
+            eps, self.nocc, ntau=None if ntau_w is None else int(ntau_w),
+            tau_target=numerics.quadrature.tau_target)
+        self.conventions.set_up(ntau_w=self.w_grid.ntau)
         points = numerics.qp.continued_points
         if points is not None:
             # the continued route's quadratures, on this reference spectrum

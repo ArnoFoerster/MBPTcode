@@ -76,7 +76,7 @@ from src.Base.utils.parallel.mpi_grid import (
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.Solvers.davidson import solve_symmetric
 from src.SingleReference.LinearResponse.block_actions import (
-    ACTION_PIECES, COMM_KINDS, block_action, bse_pair_diagonal)
+    ACTION_PIECES, COMM_KINDS, block_action, bse_pair_diagonal, trial_pair)
 from src.SingleReference.LinearResponse.casida import (CasidaInstability,
                                                        casida_eigensolve)
 from src.SingleReference.LinearResponse.davidson_shared import (
@@ -284,7 +284,7 @@ def solve_casida_davidson(lr_solver, nocc, numerics=None,
                            refuse_unconverged=False, max_memory=None,
                            read_roots=None, read_tol=None, guess=None,
                            tda=False, one_body=None, tracked=None,
-                           probe=False):
+                           probe=False, kernel=None):
     """Matrix-free Davidson solver for the `nroots` lowest Casida excitation energies (never forms dense A/B).
 
     For a handful of low-lying states; vertex-correction sums still need the
@@ -349,6 +349,9 @@ def solve_casida_davidson(lr_solver, nocc, numerics=None,
     probe `solve_bse_isdf` runs) and refuses the roots (`UnstableReference`)
     where it is not positive; `stats` then also carries `min_eig_amb`.
     Skipped under `tda`, which makes no omega^2 reduction.
+    kernel: a `block_actions.ScreenedKernel` holding the ISDF action's
+    screened grid kernel for the caller's next solve on the same factors and
+    W_aux (the other spin); None forms it for this solve alone.
     Returns (omega, X, Y) normalized <X|X>-<Y|Y>=1.
     """
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
@@ -361,7 +364,8 @@ def solve_casida_davidson(lr_solver, nocc, numerics=None,
     comm = current_comm() if comm is None else comm
     apply_AB, diag_d = casida_action(lr_solver, nocc, polarizability, W_aux,
                                       isdf_factors, conv_tol, spin=spin,
-                                      comm=comm, timings=timings, tda=tda)
+                                      comm=comm, timings=timings, tda=tda,
+                                      kernel=kernel)
     apply_AB = with_one_body(apply_AB, one_body, comm)
     occ, virt = get_occ_virt_indices(lr_solver.eps, nocc)
     omega, X, Y = run_davidson(apply_AB, diag_d, nroots, conv_tol, max_cycle,
@@ -438,19 +442,19 @@ def probe_after_solve(apply_AB, diag_d, omega, X, Y, probe, stats=None,
 
 def casida_action(lr_solver, nocc, polarizability, W_aux, isdf_factors,
                    conv_tol, spin='singlet', comm=None, timings=None,
-                   tda=False):
+                   tda=False, kernel=None):
     """(apply_AB, diag_d): the Davidson's block action, built once the
     residual floor admits `conv_tol`, its build timed as `davidson_setup`.
 
     The same action serves the (A-B) probe after the Davidson
     (`solve_bse_isdf`), so Zt and the whole arrays a sliced action gathers are
-    built once for both.
+    built once for both. kernel: `block_action`'s, Zt held across actions.
     """
     check_residual_floor(conv_tol, bse_pair_diagonal(lr_solver.eps, nocc))
     t0 = time.time()
     apply_AB, diag_d = block_action(lr_solver, nocc, polarizability, W_aux,
                                      isdf_factors, spin=spin, comm=comm,
-                                     tda=tda)
+                                     tda=tda, kernel=kernel)
     setup_s = time.time() - t0
     if timings is not None:
         timings['davidson_setup'] = setup_s
@@ -483,18 +487,33 @@ def with_one_body(apply_AB, one_body, comm=None):
         return apply_AB
     (o, h_oo), (v, h_vv) = one_body
 
-    def coupled(z):
-        Az, Bz = apply_AB(z)
-        z3 = np.asarray(z, float).reshape(Az.shape)
-        term = np.zeros_like(Az)
+    def added(z, shape):
+        """The term on the trial vectors z."""
+        z3 = np.asarray(z, float).reshape(shape)
+        term = np.zeros(shape)
         if len(v):
             term[:, :, v] += z3[:, :, v] @ h_vv
         if len(o):
             term[:, o, :] -= np.einsum('ij,kja->kia', h_oo, z3[:, o, :])
-        Az += lockstep(term, comm, check=True)
+        return term
+
+    def coupled(z):
+        Az, Bz = apply_AB(z)
+        Az += lockstep(added(z, Az.shape), comm, check=True)
         return Az, Bz
 
+    def coupled_pair(x, y):
+        # the term is A's alone: on x in A x + B y, on y in B x + A y
+        U1, U2 = apply_AB.pair(x, y)
+        on_x, on_y = lockstep((added(x, U1.shape), added(y, U2.shape)), comm,
+                              check=True)
+        U1 += on_x
+        U2 += on_y
+        return U1, U2
+
     coupled.__dict__.update(apply_AB.__dict__)
+    if hasattr(apply_AB, 'pair'):
+        coupled.pair = coupled_pair
     return coupled
 
 
@@ -1153,12 +1172,8 @@ def _davidson_root(apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym,
         nvec[0] += 2 * n                     # a block action per X and per Y
         batch_max[0] = max(batch_max[0], n)
         t0 = time.time()
-        Ax, Bx = apply_AB(xys[:, 0])
-        Ay, By = apply_AB(xys[:, 1])
+        U1, U2 = trial_pair(apply_AB, xys[:, 0], xys[:, 1], slice(*rows.rows))
         t_action[0] += time.time() - t0
-        p0, p1 = rows.rows
-        U1 = Ax.reshape(n, -1)[:, p0:p1] + By.reshape(n, -1)[:, p0:p1]
-        U2 = Bx.reshape(n, -1)[:, p0:p1] + Ay.reshape(n, -1)[:, p0:p1]
         t_total[0] += time.time() - t_enter
         return U1, U2
 

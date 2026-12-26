@@ -317,9 +317,13 @@ def test_the_solvated_surface_has_no_step_over_the_stencil(water):
     (`cd_integral_weights`). The 64-point second differences fall
     monotonically from 0.3978 to 0.3938 Ha/Bohr^2 across the scan, 0.2 % over
     the stencil: the third derivative and nothing else.
+
+    On the explicit residues, whose cancellation this is: the pole model takes
+    none.
     """
     env = SolventScreening(water, eps=1.78, eps_static=78.39)
-    s = RPABSESurface(water, ks_factory, environment=env, numerics=g1_numerics(water))
+    s = RPABSESurface(water, ks_factory, environment=env,
+                      numerics=g1_numerics_d(water))
     x0 = water.atom_coords()
 
     def energy_at(dx):
@@ -333,6 +337,8 @@ def test_the_solvated_surface_has_no_step_over_the_stencil(water):
     h, span, reach = 1e-3, 10, 5            # the stencil's second differences need |k| <= 5
     # every point answers: a refusal here is the crossing's step come back
     e = {k: energy_at(k * h) for k in range(-span, span + 1)}
+    homo = water.nelectron // 2 - 1
+    assert s.excited.qp_diagnostics['routes'][homo] == 'explicit'
     centres = list(range(-span + 1, span))
     d2 = np.array([(e[k + 1] - 2 * e[k] + e[k - 1]) / h ** 2 for k in centres])
     med = np.median(d2)

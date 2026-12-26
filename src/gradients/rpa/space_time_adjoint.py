@@ -410,7 +410,8 @@ def chi0_backward_rows(chi0_bar, X, D, eps, nocc, grid, mu=None, block=None,
          for k in range(grid.ntau)), X, D, eps, nocc, grid, mu, block, comm)
 
 
-def _static_sweep_rows(chi0_bars, X, Ds, eps, nocc, grid, mu, block, comm):
+def _static_sweep_rows(chi0_bars, X, Ds, eps, nocc, grid, mu, block,
+                       comm=None):
     """`_sweep_backward_rows` for the adjoint on chi0 at ONE frequency: with
     projbar_k = c_k pb, c_k = cosft_wt[0, k] and pb the symmetric part of
     chi0_bar, for each own tile t and each column tile q,
@@ -434,7 +435,8 @@ def _static_sweep_rows(chi0_bars, X, Ds, eps, nocc, grid, mu, block, comm):
 
     X and each D as `_sweep_backward_rows` takes them: all `SlicedFactors`,
     read by tiles and whole on no rank, or X whole or gathered as its two
-    branches beside whole Ds."""
+    branches beside whole Ds. comm: None is `current_comm()`."""
+    comm = current_comm() if comm is None else comm
     by_tiles = is_sliced(X) and all(is_sliced(D) or D is None for D in Ds)
     occ, virt = get_occ_virt_indices(np.asarray(eps, float), nocc)
     if by_tiles:

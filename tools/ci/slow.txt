@@ -221,6 +221,7 @@ pytest test_sigma_u4_laplace.py
 # GW-BSE state model in the solvation loop: 11 min on 2 threads, slow by the 60 s rule
 pytest test_gwbse_solvation_loop.py
 pytest test_scheme_b_drpa_ground.py
+pytest test_scheme_b_resume_drpa_ground.py  # S0 and S1 on the dRPA ground state restored from a record, ISDF-K and density-fitted mean fields
 # any medium on a non-default cavity: the GW-BSE gas limit and FD forces of both families (slow by the 60 s rule)
 pytest test_host_medium_loops.py
 # SCS-ADC(2) in the solvation loop: finite field, stationarity, FD forces, gas limit (about 70 s on the workstation, slow by the 60 s rule)
@@ -260,6 +261,7 @@ pytest test_b_vertical_at_input.py
 pytest test_qp_switch.py
 pytest test_qp_switched_pair_tie.py
 pytest test_qp_tied_pair_mode_b.py
+pytest test_qp_tied_pair_third_orbital.py
 pytest test_df_factorization.py
 pytest test_df_space_time.py
 pytest test_df_quasiparticle.py

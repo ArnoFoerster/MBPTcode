@@ -523,19 +523,28 @@ FIT_CHOLESKY_BLOCK = 256
 # the half-transformed tiles formed from it.
 AO_PRODUCT_BLOCK_SHARE = 0.25
 
-# A shell counts on a tile of fit points where one of its functions reaches this
-# share of a point's row norm |X_g| there, or where a point lies within
-# AO_LIVE_NEAR bohr of its atom (a shell can vanish by symmetry at a nucleus, and
-# its gradient does not). The AO-product fit and its adjoint leave the other
-# shells of the tile out (`ao_product_fit.live_functions`). The floor is a
-# hundredth of the rounding of the sums they would enter, so it is no accuracy
-# setting: nothing is gained by raising it, since the reach of a Gaussian grows
-# with the root of the floor's logarithm only.
-AO_LIVE_FLOOR = 1e-18
+# A pair of shells counts on a tile of fit points where the product of their
+# lengths |X_gM| |X_gN| reaches this share of |X_g|^2, the square of the row's
+# norm, at a point g of the tile. A shell counts as large within AO_LIVE_NEAR
+# bohr of its atom (it can vanish by symmetry at a nucleus, and its gradient does
+# not). The AO-product fit and its adjoint leave the other pairs of the tile out
+# (`ao_product_fit.shell_heights`, `live_pairs`). The floor is no accuracy
+# setting: the pairs just below it number up to 1e5 on a tile of a large
+# molecule, and even with one sign they add up to no more than the rounding of
+# the sums they would enter. Nothing is gained by raising it, since the reach of
+# a Gaussian grows with the root of the floor's logarithm only.
+AO_LIVE_FLOOR = 1e-20
 AO_LIVE_NEAR = 1.0
 
-# Where more than this share of a run's pairs is live on a tile, the pass
-# multiplies all of them: gathering the live ones would cost what they save.
+# Groups of a tile's points a shell's height is kept for (`shell_heights`): eight
+# directions about each of up to four atoms. Two shells on opposite sides of a
+# tile are both large on it and nowhere at the same point, which one height a
+# tile could not tell; more groups than these would tell little more.
+AO_LIVE_GROUPS = 32
+
+# Where more than this share of the pairs of a run is live on a tile, the pass
+# multiplies all of them: gathering the live ones would cost what they save. The
+# shells of a run share one block of partners by the same rule.
 AO_LIVE_SHARE = 0.9
 
 # Auxiliary functions of an accumulated (mn|P)_bar brought into the derivative
@@ -1860,6 +1869,13 @@ BODY_FRAME_NEAR_DEGENERATE = 10.0
 REFREEZE_TOL_MEV = 3.0
 REFREEZE_MAX_PASSES = 4
 
+# Ha. A walk resumed on a surface part of which its record did not keep
+# (`photophysics.stages.Run.scheme_b_restored`) is evaluated once at its last
+# accepted geometry: an energy further than this from the recorded one is
+# warned about and flagged. geomeTRIC's own energy criterion; a solvent loop
+# tied to the gradient leaves about 1e-7 (LOOP_TIED_Q_FLOOR).
+RESUMED_ENERGY_TOL = 1e-6
+
 # The start of every excited-state walk (`optimize.start_nudge`). A surface
 # invariant to rigid motion keeps the point group of the geometry a walk
 # starts at, so a walk from a symmetric geometry stops at the symmetric
@@ -2726,6 +2742,12 @@ INTEGER_OCCUPATION_TOL = 1e-8
 # carries every overlap S^k onto S^{Sk} to this; Si gth-dzvp meets it at 4e-11,
 # the precision of the lattice sums.
 KMESH_SYMMETRY_TOL = 1e-8
+# An operation that a crystal has only nearly may miss the overlap by this (1/bohr) times the distance by which it misses
+# the crystal: a wide bound on the slope of the Bloch overlaps, about 1/bohr for Si gth-szv. A wrong AO rotation is far above it.
+KMESH_OVERLAP_SLOPE = 100.0
+# A Cartesian rotation orthogonal to this is used as it is, and pyscf's matrix of a p shell has to equal it to this: pyscf's
+# Euler angles take a cosine within 1e-12 of 1 as 1
+KMESH_ROTATION_TOL = 1e-13
 
 # A walk step whose evaluation raises `StepFailed` is retried from the last
 # accepted geometry with the radius times WALK_STEP_SHRINK, by the Cartesian
@@ -3629,6 +3651,25 @@ DEFAULT_TAU_TARGET = 1e-10
 # axis; about four more points bring 100 small molecules within 1.2 meV of the
 # exact poles, against 26 meV.
 CONTINUED_TAU_TARGET = 1e-12
+
+# A continued self-energy is read next to a weak pole of its fraction where one
+# of strength below WEAK (Ha) lies within REACH (Ha, in the complex plane) of
+# the energy it is read at and its strength over the distance squared, what it
+# adds to the slope there, is above SLOPE (`qp_continued.weak_pole`). Such a
+# pole is an artefact of the continuation. It moves fast with the nuclei, so
+# the force and the density are wrong where the energy hardly is: benzoquinone
+# 1B1g, BHLYP, def2-TZVPP, 16 points, where two occupied orbitals cross, a pole
+# of 7e-7 Ha at 0.022 Ha (1.5e-3) gives a largest force of 0.196 Ha/Bohr in
+# place of 0.010. The bars are not drawn between that point and its neighbours:
+# the point before it, 0.0014 Bohr away, is named too (1.05e-3), and its slope
+# along the line is 0.0015 Ha off. On the 116 geometries of 12 states tried
+# (30000 elements) six elements in two states are named, of strength 7e-7 to
+# 6e-6. The satellites of a smooth self-energy that close have 3e-4 and more;
+# Z and the pole gate of the near-degenerate pairs speak for those. Weaker
+# poles at 0.1 Ha and more add up to 5e-3 and move slowly.
+QP_WEAK_POLE_WEAK = 1e-4
+QP_WEAK_POLE_REACH = 0.05
+QP_WEAK_POLE_SLOPE = 1e-3
 
 # The space-time self-energy's Pade continuation: its points on the
 # Gauss-Legendre frequency grid of scale GL_FREQUENCY_SCALE (Ha), which the

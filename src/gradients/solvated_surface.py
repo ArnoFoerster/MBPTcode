@@ -82,7 +82,8 @@ geometry's, at the loop's full tolerances), then X's loop in S0's slow
 charges (`solvation_loop.slow_charges`), started at a surface's first
 geometry from S0's equilibrium charges; the force is
 `solvation_loop.force_neq`, which carries the response of S0's loop. The
-ground state's model freezes nothing; a refreeze rebuilds X's model only.
+ground state's model freezes nothing, or on the dRPA ground state its ground
+chain at its first geometry; a refreeze rebuilds X's model only.
 
 A loop tied to the gradient. With `numerics.solvent.loop_force_fraction`
 set (f, 1/3 in production) a geometry's loop stops at the first cycle whose
@@ -138,8 +139,11 @@ the result does (`stages.Run.drop_loop_checkpoints`).
 
 A checkpoint. A walk's checkpoint keeps this surface's record (`to_record`):
 the frozen chain of the model it moves (`ExcitedStateChain.to_record`), the
-orbitals of the mean field that chain was built on, the fit frames and pair
-layout of the models' SCFs (`SurfaceFrames`), and what the loop carries from
+orbitals of the mean field that chain was built on, the dRPA ground chain an
+excited state stands on beside it (`ground_half`, frozen on the same mean
+field), the ground chain of S0's own models with its orbitals where they
+freeze one (`ground_surface`), the fit frames and pair layout of the models'
+SCFs (`SurfaceFrames`), and what the loop carries from
 one geometry to the next (the start charges with their site keys, the gradient
 scale and kappa), the followed root and the roots' fold start of an ADC(2)
 model (`follow`).
@@ -154,7 +158,9 @@ the model's and the frozen chain's identities and of the medium
 (`model_hash`), which is what the surface's `identity` names: a force cache
 or a walk checkpoint tells the surface of one reference from another's by
 it, and a surface handed a record answers the record's before its first
-evaluation.
+evaluation. A record written before the ground chains were kept is read too:
+each missing one is built again at the reference it was frozen at and flagged
+('ground_chain_not_recorded').
 """
 import copy
 
@@ -162,6 +168,7 @@ import numpy as np
 
 from src.Base.factorization.isdf_jk import FrozenFrames
 from src.Base.geometry.geometry import molecule_at
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import LOOP_TIED_Q_FLOOR
 from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import record_class, record_hash
@@ -224,10 +231,16 @@ class SolvatedSurface(PotentialEnergySurface):
         self._stepping = False
         # a record handed by `restore`, taken in at the first evaluation
         self._restoring = None
-        # the SCF frames of the ground state's models (`_ground_model`), and
-        # those a restored record hands them before their first SCF
+        # the dRPA ground chain the state stands on beside `_surface_key`,
+        # and its models' SCF frames, which outlive a failed evaluation
+        self._ground_half = None
+        self._frames = None
+        # the SCF frames of the ground state's models (`_ground_model`), the
+        # chain they stand on (None where they freeze none), and what a
+        # restored record hands them before their first SCF
         self._ground_frames = None
-        self._ground_frames_held = None
+        self._ground_key = None
+        self._ground_held = None
         # the followed root and fold start a restored record hands the model
         self._follow_held = None
     def _carried(self, mol, field, fill):
@@ -333,6 +346,7 @@ class SolvatedSurface(PotentialEnergySurface):
         model = self._ground_model(mol, field)
         q0 = sl.carried(self._q_ground, self._q_ground_keys, field)
         g = sl.equilibrate(model, field, q0=q0, **kept(checkpoint), **self.loop_kw)
+        self._ground_key = getattr(model, 'surface_key', None)
         self._log_flags(mol, g.flags)
         self._q_ground, self._q_ground_keys = g.q, field.site_keys()
         self.last_ground = dict(state=model, result=g)
@@ -352,6 +366,7 @@ class SolvatedSurface(PotentialEnergySurface):
         state = self.make_state(mol, field)
         if self._restoring is not None:
             self._take_in(state)
+        self._frames = getattr(state, 'scf_frames', None)
         if self._follow_held is not None:
             self._carry_follow(state)
         key = getattr(state, 'surface_key', None)
@@ -381,8 +396,10 @@ class SolvatedSurface(PotentialEnergySurface):
                 or getattr(state, 'surface_key', None) is not None):
             # S0's equilibrium charges here (module docstring): the start, or
             # the start on the sites the cavity gained
-            seed = sl.equilibrate(self._ground_model(mol, field), field,
-                                  **kept(ground_path), **self.loop_kw)
+            model = self._ground_model(mol, field)
+            seed = sl.equilibrate(model, field, **kept(ground_path),
+                                  **self.loop_kw)
+            self._ground_key = getattr(model, 'surface_key', None)
             self._log_flags(mol, seed.flags)
             q0 = seed.q if q0 is None else self._carried(mol, field, seed.q)
         f = self._fraction(state)
@@ -418,6 +435,7 @@ class SolvatedSurface(PotentialEnergySurface):
             self.fold_start = state.fold_start
         if self._surface_key is None:
             self._surface_key = getattr(state, 'surface_key', None)
+            self._ground_half = getattr(state, 'ground_half', None)
         self.last = dict(mol=mol, field=field, state=state, result=r, tie=tie,
                          densities='not evaluated' if deferred else 'evaluated')
         return field, state, r
@@ -593,6 +611,9 @@ class SolvatedSurface(PotentialEnergySurface):
                               final_grad_max=self.final_grad_max,
                               noneq=self.noneq, **self.loop_kw)
         out.y_follow = self.y_follow
+        # a refreeze keeps S0's models, so a record of them not taken in yet
+        # goes with them
+        out._ground_held = self._ground_held
         # one flag and loop log for the walk and its refreezes (flags_at
         # reads both); kappa is measured again on the new surface
         out.flags = self.flags
@@ -609,17 +630,23 @@ class SolvatedSurface(PotentialEnergySurface):
         chain = self._surface_key
         chain = chain if hasattr(chain, 'to_record') else None
         state = None if self.last is None else self.last['state']
-        frames = _frames_record(getattr(state, 'scf_frames', None))
+        frames = _frames_record(self._frames)
         follow = self._follow_record()
         if chain is None and frames is None and follow is None and self._q is None \
                 and self._q_ground is None and self._scale is None \
                 and self._kappa is None:
             return None
+        # S0's models, or their record where none was built since a restore
+        ground = self._ground_held or {
+            'frames': _frames_record(self._ground_frames),
+            'surface': (_chain_record(self._ground_key)
+                        if hasattr(self._ground_key, 'to_record') else None)}
         record = {
             'class': f'{type(self).__module__}:{type(self).__qualname__}',
             'chain': None, 'chain_mean_field': None,
             'frames': frames,
-            'ground_frames': _frames_record(self._ground_frames),
+            'ground_frames': ground['frames'],
+            'ground_surface': ground['surface'],
             'loop': {'q': None if self._q is None else np.array(self._q, float),
                      'q_keys': _keys(self._q_keys),
                      'q_ground': (None if self._q_ground is None
@@ -635,13 +662,14 @@ class SolvatedSurface(PotentialEnergySurface):
         if model is not None:
             record['model_hash'] = model
         if chain is not None:
-            mf0 = chain.mf0
-            record['chain'] = chain.to_record()
-            record['chain_mean_field'] = {
-                'mo_coeff': np.array(mf0.mo_coeff, float),
-                'mo_energy': np.array(mf0.mo_energy, float),
-                'mo_occ': np.array(mf0.mo_occ, float),
-                'e_tot': float(mf0.e_tot)}
+            record.update(_chain_record(chain))
+            half = self._ground_half
+            if half is not None:
+                # frozen in the same call as the chain, on its mean field
+                record['ground_half'] = {
+                    'chain': half.to_record(),
+                    'on_chain_factors': (half.factorization
+                                         is chain.factorization)}
         return record
 
     def _follow_record(self):
@@ -675,20 +703,41 @@ class SolvatedSurface(PotentialEnergySurface):
         self._q_ground_keys = _keys(loop['q_ground_keys'])
         self._scale, self._kappa = loop['scale'], loop['kappa']
         self._follow_held = record.get('follow')
-        self._ground_frames_held = record.get('ground_frames')
+        ground = {'frames': record.get('ground_frames'),
+                  'surface': record.get('ground_surface')}
+        self._ground_held = (ground if any(v is not None
+                                           for v in ground.values()) else None)
         self._restoring = record
         return self
 
     def _ground_model(self, mol, field):
         """The ground state's model at `mol` (make_ground), its SCF on the
-        frames its surface captured (a restored record's before its first
-        SCF), kept for the record."""
+        frames its surface captured and on the chain it froze (a restored
+        record's before its first SCF), kept for the record."""
         model = self.make_ground(mol, field)
-        if self._ground_frames_held is not None:
-            _place_frames(model, self._ground_frames_held)
-            self._ground_frames_held = None
+        held, self._ground_held = self._ground_held, None
+        if held is not None:
+            _place_frames(model, held['frames'])
+            if getattr(model, 'lacks_ground_chain', False):
+                model.adopt_chain(self._held_ground_chain(model, held))
         self._ground_frames = getattr(model, 'scf_frames', None)
+        self._ground_key = getattr(model, 'surface_key', None)
         return model
+
+    def _held_ground_chain(self, model, held):
+        """The chain S0's models of a restored surface stand on: the
+        recorded one; for a record without it, the one a first call freezes
+        where theirs did, at the reference of the recorded frames in no
+        charges (here where the mean field has no frames), flagged."""
+        if held['surface'] is not None:
+            return _recorded_chain(held['surface'], model)
+        frames = held['frames']['frames']
+        mol = (model.mol if frames is None else
+               molecule_at(model.mol, _frozen_frames(frames).reference))
+        _flag_not_recorded(f'{self._label}: S0\'s', mol is not model.mol)
+        field = self.make_field(mol)
+        return model.ground_chain_frozen_at(
+            mol, *field.operator(np.zeros(field.nsites)))
 
     def _carry_follow(self, state):
         """At the first evaluation of a restored surface: the recorded
@@ -730,22 +779,24 @@ class SolvatedSurface(PotentialEnergySurface):
         if held is None:
             self._restoring = None
             return
-        orbitals = record['chain_mean_field']
-        mol0 = molecule_at(state.mol, held['mol0_coords'])
-        mf0 = state.make_scf(mol0)
-        mf0.mo_coeff = np.array(orbitals['mo_coeff'], float)
-        mf0.mo_energy = np.array(orbitals['mo_energy'], float)
-        mf0.mo_occ = np.array(orbitals['mo_occ'], float)
-        mf0.e_tot = float(orbitals['e_tot'])
-        mf0.converged = True
-        chain = record_class(held['class']).from_record(
-            held, state.mol, _no_scf, environment=state.environment, mf=mf0)
+        chain = _recorded_chain(record, state)
         # a record older than the flag takes the replaced chain's: whether
         # its set is an admitted one (`adopt_admitted`)
         adopt_admitted(chain, getattr(getattr(state, 'chain', None),
                                       'qp_low_weight_outside', None))
-        state.adopt_chain(chain)
+        half = record.get('ground_half')
+        if half is not None:
+            own = half['chain']
+            half = record_class(own['class']).from_record(
+                own, state.mol, _no_scf, mf=chain.mf0,
+                factorization=(chain.factorization if half['on_chain_factors']
+                               else None))
+        state.adopt_chain(chain, half)
+        if getattr(state, 'lacks_ground_chain', False):
+            _flag_not_recorded(f'{self._label}: the state\'s', True)
+            state.rebuild_ground_half()
         self._surface_key = chain
+        self._ground_half = getattr(state, 'ground_half', None)
         self._restoring = None
 
     def identity(self):
@@ -799,6 +850,48 @@ def _keys(keys):
 def _no_scf(mol):
     raise RuntimeError('a restored chain of a solvated surface is evaluated in '
                        'the mean fields its loop hands it')
+
+
+def _chain_record(chain):
+    """A frozen chain's record with the orbitals of the mean field it was
+    built on (`_recorded_chain`)."""
+    mf0 = chain.mf0
+    return {'chain': chain.to_record(),
+            'chain_mean_field': {
+                'mo_coeff': np.array(mf0.mo_coeff, float),
+                'mo_energy': np.array(mf0.mo_energy, float),
+                'mo_occ': np.array(mf0.mo_occ, float),
+                'e_tot': float(mf0.e_tot)}}
+
+
+def _recorded_chain(record, state):
+    """The chain a `_chain_record` holds, rebuilt in `state`'s environment
+    on the recorded orbitals: no SCF is converged."""
+    held, orbitals = record['chain'], record['chain_mean_field']
+    mf0 = state.make_scf(molecule_at(state.mol, held['mol0_coords']))
+    mf0.mo_coeff = np.array(orbitals['mo_coeff'], float)
+    mf0.mo_energy = np.array(orbitals['mo_energy'], float)
+    mf0.mo_occ = np.array(orbitals['mo_occ'], float)
+    mf0.e_tot = float(orbitals['e_tot'])
+    mf0.converged = True
+    return record_class(held['class']).from_record(
+        held, state.mol, _no_scf, environment=state.environment, mf=mf0)
+
+
+def _flag_not_recorded(whose, at_reference):
+    """Name a dRPA ground chain a record was written without, built again.
+    Whether the walk stood on it the record cannot say: one resumed before
+    from such a record on a density-fitted mean field stood on a chain built
+    where it resumed."""
+    flag('ground_chain_not_recorded',
+         f'{whose} dRPA ground chain is not in this record, written before '
+         'records kept it: it is built again '
+         + ('at the reference geometry it was first frozen at, up to '
+            'near-tied pivots across machines (a walk already resumed once '
+            'on a density-fitted mean field stood on another one)'
+            if at_reference else
+            'at this geometry, another surface than the recorded run\'s'),
+         RuntimeWarning, stacklevel=3)
 
 
 def _frames_record(frames):

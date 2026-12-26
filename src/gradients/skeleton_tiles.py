@@ -27,7 +27,11 @@ at weight w). The auxiliary index is cut into fixed tiles of consecutive
 shells (`SKELETON_AUX_TILE` functions), tile t rank t % size's, and inside a
 tile the first AO index into slabs whose derivative block stays under
 `THREE_CENTER_BLOCK_BYTES`: each (slab, tile) block of (mn|P), its two
-derivative integrals and S is made, contracted and dropped. Pass 1 gives a
+derivative integrals and S_x is made, contracted and dropped. S_c is never
+written out: a derivative block meets V^-1 a and V^-1 b, or g and D, in one
+product, and what is left has two indices. With g = D in place of g the same
+two products give the skeleton of the Coulomb energy Tr[D J[D]] / 2, so a
+force that needs both takes both from one pass (`coulomb_energy`). Pass 1 gives a
 tile's rows of a, b and L^P = J^P Cd; a and b are gathered verbatim and
 solved on every rank (locked to rank 0's); for the exchange, L moves in one
 exchange from the auxiliary tiles to fixed blocks of whole occupied orbitals
@@ -56,9 +60,12 @@ broadcasts [X_j | M^T_j | X_j dm | X_j dm_other] in tile order; every rank
 forms the (tile, tile) blocks of W1, W2 and Zs for its row tiles and
 accumulates A_i = sum_j H_ij M^T_j and X_bar_i; M H M^T = sum_i M^T_i^T A_i
 reaches rank 0 tile by tile in tile order. `isdf_fit_adjoint.fit_rows_adjoint`
-carries MT_bar and X_bar to the nuclei in the same tiles; `isdf_exchange_seeds`
+carries MT_bar and X_bar to the nuclei in the same tiles; `isdf_exchange_sweep`
 stops before it, so a force contracts every skeleton's seeds with its own in
-one `isdf_fit_adjoint.fit_rows_adjoints` call. Nothing is summed across ranks, so
+one `isdf_fit_adjoint.fit_rows_adjoints` call. The skeletons of one force
+share more than that call: all are bilinear in densities one of which is the
+SCF's, on few operators, so one sweep over the tile pairs makes the seeds of
+all of them (`_SweepPlan`), those reported apart kept apart. Nothing is summed across ranks, so
 the result is the same bits at every rank count, one rank included. The
 estimator is the row fit's, the one the distributed ISDF-K SCF minimized; its
 M^T and collocation tiles are reused when they are handed in. The AO-product
@@ -106,6 +113,7 @@ solved on the eigenvalue pseudo-inverse as pyscf's own gradient solves it
 (`fitted_energy_skeleton`).
 """
 import ctypes
+from typing import NamedTuple
 
 import numpy as np
 import scipy.linalg
@@ -150,6 +158,9 @@ class FittedFockSkeleton:
     occ: Cd with dm = Cd Cd^T, needed only for the exchange.
     coulomb: whether the Coulomb half is taken; exchange: the summed weight
     of the exchange channels of operator `omega` (0 for none).
+    coulomb_energy: whether an addend carries, beside its share of Tr[g F],
+    that of the Coulomb energy Tr[dm J[dm]] / 2, read off the same integrals:
+    (2, natm, 3) in place of (natm, 3). Needs `coulomb`.
     omega: the operator, 0 the bare Coulomb one and a nonzero value the
     erf(omega r)/r of a range-separated hybrid, on the three- and
     two-centre integrals alike (pyscf's `range_coulomb` fit).
@@ -167,7 +178,7 @@ class FittedFockSkeleton:
 
     def __init__(self, mol, auxmol, g_ao, dm, occ=None, coulomb=True,
                  exchange=0.0, tile=None, max_bytes=THREE_CENTER_BLOCK_BYTES,
-                 omega=0.0):
+                 omega=0.0, coulomb_energy=False):
         self.omega = float(omega)
         if self.omega:
             # private copies: the attenuation lives in the molecules' env
@@ -178,6 +189,10 @@ class FittedFockSkeleton:
         self.g = np.ascontiguousarray(g_ao, dtype=float)
         self.D = np.ascontiguousarray(dm, dtype=float)
         self.coulomb, self.w = bool(coulomb), float(exchange)
+        self.coulomb_energy = bool(coulomb_energy)
+        if self.coulomb_energy and not self.coulomb:
+            raise ValueError('the Coulomb energy\'s skeleton rides the Coulomb '
+                             'half: coulomb_energy needs coulomb')
         if self.w != 0.0 and occ is None:
             raise ValueError('the exchange half needs the occupied factor Cd '
                              'of the density, dm = Cd Cd^T')
@@ -403,26 +418,42 @@ class FittedFockSkeleton:
             total += recv[k * nrows[rank]:(k + 1) * nrows[rank]]
         return total
 
-    def _pair_adjoint(self, t, a0, a1):
-        """S[m, n, P] of tile t for m in [a0, a1), laid out [P, n, m]."""
-        p0, p1 = self.functions(t)
-        nao = self.mol.nao_nr()
-        ST = np.zeros((p1 - p0, nao, a1 - a0))
-        if self.coulomb:
-            ST += self.g[None, :, a0:a1] * (2.0 * self.Vb[p0:p1, None, None])
-            ST += self.D[None, :, a0:a1] * (2.0 * self.Va[p0:p1, None, None])
-        if self.w:
-            At = self.At[t]
-            x = np.matmul(At.transpose(0, 2, 1), self.Cdt[:, a0:a1])
-            x += np.matmul(self.Cdt.T, At[:, :, a0:a1])
-            x *= self.w
-            ST -= x
-            del x
-        self._hold('pair_adjoint', ST.nbytes)
+    def _exchange_adjoint(self, t, a0, a1):
+        """S_x[m, n, P] of tile t for m in [a0, a1), laid out [P, n, m]."""
+        At = self.At[t]
+        ST = np.matmul(At.transpose(0, 2, 1), self.Cdt[:, a0:a1])
+        ST += np.matmul(self.Cdt.T, At[:, :, a0:a1])
+        ST *= -self.w
+        self._hold('exchange_adjoint', ST.nbytes)
         return ST
 
+    def _coulomb_on_block(self, dT, t, a0, a1, on_ao):
+        """The Coulomb half's contraction of one derivative block dT[P, n, m]
+        of tile t, m in [a0, a1): per m (`on_ao`), sum_nP dT S_c, else per P,
+        sum_nm dT S_c; (k, a1 - a0) or (k, n_t), k = 0 for Tr[g F] and, with
+        `coulomb_energy`, k = 1 for the Coulomb energy. S_c[m, n, P] =
+        2 (g_mn Vb_P + D_mn Va_P), the energy's 2 D_mn Vb_P, so the block meets
+        two vectors and nothing of its size is made."""
+        p0, p1 = self.functions(t)
+        flat = dT.reshape(p1 - p0, -1)
+        gD = np.stack([self.g[:, a0:a1], self.D[:, a0:a1]])     # [., n, m]
+        Vb, Va = self.Vb[p0:p1], self.Va[p0:p1]
+        if on_ao:
+            on_b, on_a = (np.stack([Vb, Va]) @ flat).reshape(gD.shape)
+            out = [np.einsum('nm,nm->m', on_b, gD[0])
+                   + np.einsum('nm,nm->m', on_a, gD[1])]
+            if self.coulomb_energy:
+                out.append(np.einsum('nm,nm->m', on_b, gD[1]))
+        else:
+            of_g, of_D = (flat @ gD.reshape(2, -1).T).T
+            out = [of_g * Vb + of_D * Va]
+            if self.coulomb_energy:
+                out.append(of_D * Vb)
+        return 2.0 * np.stack(out)
+
     def _metric_rows(self, t):
-        """Tile t's rows of the symmetric two-centre adjoint Vbar."""
+        """Tile t's rows of the symmetric two-centre adjoint Vbar of
+        Tr[g F]; the Coulomb energy's is -(1/2) Vb Vb^T."""
         p0, p1 = self.functions(t)
         rows = np.zeros((p1 - p0, self.auxmol.nao_nr()))
         if self.coulomb:
@@ -433,30 +464,46 @@ class FittedFockSkeleton:
         return rows
 
     def addend(self, t):
-        """(natm, 3): tile t's share of the skeleton, pass 2."""
+        """(natm, 3): tile t's share of the skeleton, pass 2; with
+        `coulomb_energy` (2, natm, 3), the Coulomb energy's share second."""
         mol, auxmol = self.mol, self.auxmol
         nao = mol.nao_nr()
         p0, p1 = self.functions(t)
-        t_ao = np.zeros((3, nao))
-        t_aux = np.zeros((3, p1 - p0))
+        nsk = 2 if self.coulomb_energy else 1
+        t_ao = np.zeros((nsk, 3, nao))
+        t_aux = np.zeros((nsk, 3, p1 - p0))
         for s0, s1 in self.slabs(t, 3):
             a0, a1 = int(self.ao_loc[s0]), int(self.ao_loc[s1])
-            ST = self._pair_adjoint(t, a0, a1)
+            ST = self._exchange_adjoint(t, a0, a1) if self.w else None
             d = self._block('int3c2e_ip1', 3, s0, s1, t)
             for x in range(3):
                 # +(grad m n|P): the nuclear derivative carries the minus
-                t_ao[x, a0:a1] = -np.einsum('Pnm,Pnm->m',
-                                            d[x].transpose(2, 1, 0), ST)
-            del d
+                dT = d[x].transpose(2, 1, 0)
+                if self.coulomb:
+                    t_ao[:, x, a0:a1] -= self._coulomb_on_block(
+                        dT, t, a0, a1, on_ao=True)
+                if ST is not None:
+                    t_ao[0, x, a0:a1] -= np.einsum('Pnm,Pnm->m', dT, ST)
+            del d, dT
             d = self._block('int3c2e_ip2', 3, s0, s1, t)
             for x in range(3):
-                t_aux[x] -= 0.5 * np.einsum('Pnm,Pnm->P',
-                                            d[x].transpose(2, 1, 0), ST)
-            del d, ST
-        t_aux += two_centre_rows(auxmol, self._metric_rows(t), self.tiles[t])
-        out = functions_to_atoms(t_ao, mol)
-        np.add.at(out, self.aux_atom[p0:p1], t_aux.T)
-        return out
+                dT = d[x].transpose(2, 1, 0)
+                if self.coulomb:
+                    t_aux[:, x] -= 0.5 * self._coulomb_on_block(
+                        dT, t, a0, a1, on_ao=False)
+                if ST is not None:
+                    t_aux[0, x] -= 0.5 * np.einsum('Pnm,Pnm->P', dT, ST)
+            del d, dT, ST
+        t_aux[0] += two_centre_rows(auxmol, self._metric_rows(t), self.tiles[t])
+        if self.coulomb_energy:
+            t_aux[1] += two_centre_rows(
+                auxmol, -0.5 * np.outer(self.Vb[p0:p1], self.Vb), self.tiles[t])
+        out = []
+        for on_ao, on_aux in zip(t_ao, t_aux):
+            f = functions_to_atoms(on_ao, mol)
+            np.add.at(f, self.aux_atom[p0:p1], on_aux.T)
+            out.append(f)
+        return np.stack(out) if self.coulomb_energy else out[0]
 
 
 def occupied_column_blocks(nocc):
@@ -468,12 +515,15 @@ def occupied_column_blocks(nocc):
 
 
 def fitted_fock_skeleton(mol, auxmol, g_ao, dm, occ=None, coulomb=True,
-                         exchange=0.0, comm=None, tile=None, numerics=None):
+                         exchange=0.0, comm=None, tile=None, numerics=None,
+                         coulomb_energy=False):
     """(natm, 3) fitted skeleton of Tr[g F] (Coulomb half, full-range exchange
     at weight `exchange`), the same bits on every rank and at every rank
     count: a `FittedFockSkeleton` over this rank's tiles, its addends added
     in tile order (`ordered_sum`). numerics: the run's, which the metric's
-    factor is solved on (`FittedFockSkeleton.prepare`)."""
+    factor is solved on (`FittedFockSkeleton.prepare`). coulomb_energy: the
+    pair (that skeleton, the (natm, 3) skeleton of the Coulomb energy
+    Tr[dm J[dm]] / 2) instead, both from the one pass."""
     comm = current_comm() if comm is None else comm
     rank, size = ((0, 1) if comm is None
                   else (comm.Get_rank(), comm.Get_size()))
@@ -483,12 +533,14 @@ def fitted_fock_skeleton(mol, auxmol, g_ao, dm, occ=None, coulomb=True,
         g_ao, dm, occ = lockstep((g_ao, dm, occ), comm, check=True)
     skeleton = FittedFockSkeleton(mol, auxmol, g_ao, dm, occ=occ,
                                   coulomb=coulomb, exchange=exchange,
-                                  tile=tile)
+                                  tile=tile, coulomb_energy=coulomb_energy)
     mine = [int(t) for t in partition(len(skeleton.tiles), rank, size)]
     skeleton.prepare(mine, comm, numerics)
-    # every tile's (natm, 3) addend, added in tile order: the one-rank bits
-    return ordered_sum([(t, skeleton.addend(t)) for t in mine], comm,
-                       onto=np.zeros((mol.natm, 3)))
+    # every tile's addend, added in tile order: the one-rank bits
+    shape = (2, mol.natm, 3) if coulomb_energy else (mol.natm, 3)
+    out = ordered_sum([(t, skeleton.addend(t)) for t in mine], comm,
+                      onto=np.zeros(shape))
+    return tuple(out) if coulomb_energy else out
 
 
 def _derivative_exchange_screen(mol):
@@ -645,25 +697,160 @@ def isdf_exchange_rows(mol, auxmol, coords, layout, dm, dm_other=None,
     return centre, adjoint.fit_points + adjoint.coll_points, held
 
 
+class ExchangeRequest(NamedTuple):
+    """One interpolated exchange skeleton at fixed densities: d/dR of
+    E_K = -(prefactor/4) sum_w w sum_PQ Z^w_PQ (X dm X^T)_PQ (X o X^T)_PQ,
+    o = dm_other (dm when None), channels [(omega, w)]."""
+
+    dm: np.ndarray
+    dm_other: np.ndarray = None
+    prefactor: float = 1.0
+    channels: tuple = ((0.0, 1.0),)
+
+
 def isdf_exchange_seeds(mol, auxmol, coords, layout, dm, dm_other=None,
                         prefactor=1.0, channels=((0.0, 1.0),), mt=None,
                         X=None, block=None, numerics=None, comm=None,
                         test_set=ISDF_DUCHEMIN_BLASE):
     """(seeds, centre, held): what d/dR E_K^ISDF of `isdf_exchange_rows`
-    hands the row fit's adjoint -- `isdf_fit_adjoint.AdjointSeeds` with MT_bar
-    and X_bar on this rank's tiles and the bare metric's V_bar on rank 0 --
-    and the (natm, 3) of the attenuated metrics, which reach the nuclei
-    outside the fit. The fit adjoint is linear in the seeds, so a force
-    gathering several of these contracts their sum once
-    (`isdf_fit_adjoint.fit_rows_adjoints`). Without `mt` the row fit of
-    `test_set` is made here: `fit_rows` on `layout`, or the AO-product one
+    hands the row fit's adjoint, `isdf_exchange_sweep` of one target of one
+    request."""
+    ((seeds, centre),), held = isdf_exchange_sweep(
+        mol, auxmol, coords, layout,
+        [[ExchangeRequest(dm, dm_other, prefactor, channels)]], mt=mt, X=X,
+        block=block, numerics=numerics, comm=comm, test_set=test_set)
+    return seeds, centre, held
+
+
+def _operator_weights(channels):
+    """{omega: summed weight} of exchange channels, omega ascending, the
+    operators whose weights cancel left out."""
+    total = {}
+    for omega, weight in channels:
+        total[float(omega)] = total.get(float(omega), 0.0) + float(weight)
+    return {omega: total[omega] for omega in sorted(total) if total[omega]}
+
+
+class _SweepPlan:
+    """The products one sweep over the grid tile pairs makes for `targets`,
+    lists of `ExchangeRequest`s, each target the sum of its requests.
+
+    With Z = M^T V M and W_a = X P_a X^T a request is one scalar
+    f sum_PQ Z_PQ (W_a)_PQ (W_b)_PQ, linear in each density. Three things are
+    shared:
+      * an interaction V = sum_w w V_w serves every request whose summed
+        weights are proportional to its own, the ratio a factor of the
+        request (a global hybrid's K and its Sigma_x - v_xc are both the bare
+        operator);
+      * the requests of one target on one interaction and one second density
+        are one request, their first densities summed;
+      * a density is multiplied out once, whichever targets read it.
+
+    densities: the P_a; interactions: [(channels, {omega: w})], the first
+    request's; scales: each target's common prefactor; products: per target
+    {interaction: [(a, b, f)]}, the Hadamard products W_a o W_b its adjoint
+    on M^T reads; sides: per target {a: [(interaction, b, f)]}, the products
+    Z o W_b that meet X P_a in its adjoint on X (a density that stands on
+    both sides of its request counts twice). One request alone is computed
+    in the operations and the order written here, with every factor 1.
+    """
+
+    def __init__(self, targets):
+        self.densities, self.interactions, self._keys = [], [], []
+        self.scales, self.products, self.sides = [], [], []
+        for target in targets:
+            scale, terms = None, []
+            for dm, other, prefactor, channels in target:
+                i, ratio = self._interaction(channels)
+                factor = float(prefactor) * ratio
+                if scale is None:
+                    scale, f = factor, 1.0
+                else:
+                    f = factor / scale
+                for term in terms:
+                    if (other is not None and term[0] == i
+                            and term[2] is not None
+                            and np.array_equal(term[2], other)):
+                        # one more first density on this second one
+                        term[1] = term[1] + f * dm
+                        break
+                else:
+                    terms.append([i, dm if other is None or f == 1.0 else f * dm,
+                                  other, f if other is None else 1.0])
+            products, sides = {}, {}
+            for i, first, other, f in terms:
+                a = self._density(first)
+                b = a if other is None else self._density(other)
+                products.setdefault(i, []).append((a, b, f))
+                if a == b:
+                    sides.setdefault(a, []).append((i, a, 2.0 * f))
+                else:
+                    sides.setdefault(a, []).append((i, b, f))
+                    sides.setdefault(b, []).append((i, a, f))
+            self.scales.append(scale)
+            self.products.append(products)
+            self.sides.append(sides)
+
+    def _interaction(self, channels):
+        """(index, ratio): the interaction `channels` read and how many times
+        its weights are the first request's on it."""
+        weights = _operator_weights(channels)
+        first = next(iter(weights.values()), 1.0)
+        key = (tuple(weights), tuple(w / first for w in weights.values()))
+        if key not in self._keys:
+            self._keys.append(key)
+            self.interactions.append((list(channels), weights))
+            return len(self._keys) - 1, 1.0
+        i = self._keys.index(key)
+        return i, first / next(iter(self.interactions[i][1].values()), 1.0)
+
+    def _density(self, dm):
+        for a, known in enumerate(self.densities):
+            if known is dm or np.array_equal(known, dm):
+                return a
+        self.densities.append(dm)
+        return len(self.densities) - 1
+
+
+def _hadamard_sum(parts):
+    """sum f A o B over the (f, A, B) of `parts`, in their order."""
+    out = None
+    for f, a, b in parts:
+        term = a * b
+        if f != 1.0:
+            term *= f
+        if out is None:
+            out = term
+        else:
+            out += term
+    return out
+
+
+def isdf_exchange_sweep(mol, auxmol, coords, layout, targets, mt=None, X=None,
+                        block=None, numerics=None, comm=None,
+                        test_set=ISDF_DUCHEMIN_BLASE):
+    """([(seeds, centre)] of `targets`, held): what d/dR E_K^ISDF of each
+    target, a list of `ExchangeRequest`s that are added, hands the row fit's
+    adjoint -- `isdf_fit_adjoint.AdjointSeeds` with MT_bar and X_bar on this
+    rank's tiles and the bare metric's V_bar on rank 0 -- and the (natm, 3)
+    of the attenuated metrics, which reach the nuclei outside the fit. The
+    fit adjoint is linear in the seeds, so a force gathering several of these
+    contracts their sum once (`isdf_fit_adjoint.fit_rows_adjoints`).
+
+    One pass over the grid tile pairs serves every request (`_SweepPlan`
+    says which products are shared). mt, X, layout, test_set: as
+    `isdf_exchange_rows`'; without `mt` the row fit of `test_set` is made
+    here: `fit_rows` on `layout`, or the AO-product one
     (`ao_product_fit_rows`)."""
     comm = current_comm() if comm is None else comm
     rank, size = ((0, 1) if comm is None
                   else (comm.Get_rank(), comm.Get_size()))
     if size > 1:
-        coords, dm, dm_other = lockstep((coords, dm, dm_other), comm,
-                                        check=True)
+        coords, targets = lockstep((coords, [[list(r) for r in target]
+                                             for target in targets]), comm,
+                                   check=True)
+    # planned on rank 0's densities, so every rank makes the same products
+    plan = _SweepPlan(targets)
     block = tile_edge(block)
     nao, naux, natm = mol.nao_nr(), auxmol.nao_nr(), mol.natm
     nk = len(coords)
@@ -681,85 +868,90 @@ def isdf_exchange_seeds(mol, auxmol, coords, layout, dm, dm_other=None,
         X = {t: tile_collocation(mol, coords[slice(*tiles[t])])
              for t in mine}
     # one metric per operator, every channel sharing M
-    Vsum = np.zeros((naux, naux))
-    bare, attenuated, metrics = 0.0, [], {}
-    for omega, weight in channels:
-        if weight == 0.0:
-            continue
-        if omega not in metrics:
-            aux_w = auxmol
-            if omega != 0.0:
-                # a copy carries the operator, the caller's molecule none
-                aux_w = auxmol.copy()
-                aux_w.omega = omega
-            metrics[omega] = aux_w.intor('int2c2e', aosym='s1')
-        Vsum += weight * metrics[omega]
-        if omega == 0.0:
-            bare += weight
-        else:
-            attenuated.append((omega, weight))
+    metrics, V = {}, []
+    for channels, _ in plan.interactions:
+        Vsum = np.zeros((naux, naux))
+        for omega, weight in channels:
+            if weight == 0.0:
+                continue
+            if omega not in metrics:
+                aux_w = auxmol
+                if omega != 0.0:
+                    # a copy carries the operator, the caller's molecule none
+                    aux_w = auxmol.copy()
+                    aux_w.omega = omega
+                metrics[omega] = aux_w.intor('int2c2e', aosym='s1')
+            Vsum += weight * metrics[omega]
+        V.append(Vsum)
     del metrics
-    two_density = dm_other is not None
-    Y1 = {t: X[t] @ dm for t in mine}
-    Y2 = {t: X[t] @ dm_other for t in mine} if two_density else Y1
-    G = {t: mt[t] @ Vsum for t in mine}
-    A = {t: np.zeros((len(mt[t]), naux)) for t in mine}
-    Xb = {t: np.zeros((len(mt[t]), nao)) for t in mine}
-    hold('row_tiles', sum(a.nbytes for d in (X, mt, Y1, G, A, Xb)
-                          for a in d.values())
-         + (sum(a.nbytes for a in Y2.values()) if two_density else 0))
-    cols = [0, nao, nao + naux, 2 * nao + naux] + ([3 * nao + naux]
-                                                    if two_density else [])
+    ndm = len(plan.densities)
+    #: (target, interaction) of every adjoint on M^T
+    reads = [(k, i) for k, products in enumerate(plan.products)
+             for i in products]
+    Y = [{t: X[t] @ dm for t in mine} for dm in plan.densities]
+    G = [{t: mt[t] @ Vsum for t in mine} for Vsum in V]
+    A = {ki: {t: np.zeros((len(mt[t]), naux)) for t in mine} for ki in reads}
+    Xb = [{t: np.zeros((len(mt[t]), nao)) for t in mine} for _ in targets]
+    hold('row_tiles', sum(a.nbytes for d in (X, mt, *Y, *G, *A.values(), *Xb)
+                          for a in d.values()))
     for j, (j0, j1) in enumerate(tiles):
         owner = j % size
         if rank == owner:
-            buf = np.hstack([X[j], mt[j], Y1[j]] + ([Y2[j]] if two_density
-                                                    else []))
+            buf = np.hstack([X[j], mt[j]] + [y[j] for y in Y])
         else:
-            buf = np.empty((j1 - j0, cols[-1]))
+            buf = np.empty((j1 - j0, (1 + ndm) * nao + naux))
         broadcast_rows(buf, owner, comm)
         hold('column_tile', buf.nbytes)
         X_j, MT_j = buf[:, :nao], buf[:, nao:nao + naux]
-        Y1_j = buf[:, cols[2]:cols[3]]
-        Y2_j = buf[:, cols[3]:cols[4]] if two_density else Y1_j
-        for i in mine:
-            W1 = Y1[i] @ X_j.T
-            W2 = Y2[i] @ X_j.T if two_density else W1
-            Zs = G[i] @ MT_j.T
-            H = W1 * W2
-            A[i] += H @ MT_j
-            del H
-            Zs2 = Zs * W2
-            Xb[i] += Zs2 @ Y1_j
-            if two_density:
-                Zs *= W1
-                Xb[i] += Zs @ Y2_j
-            hold('tile_blocks', W1.nbytes * 4)
-            del W1, W2, Zs, Zs2
+        Y_j = [buf[:, nao + naux + a * nao:nao + naux + (a + 1) * nao]
+               for a in range(ndm)]
+        for t in mine:
+            W = [y[t] @ X_j.T for y in Y]
+            Z = [g[t] @ MT_j.T for g in G]
+            for k, i in reads:
+                A[k, i][t] += _hadamard_sum(
+                    (f, W[a], W[b]) for a, b, f in plan.products[k][i]) @ MT_j
+            for k, sides in enumerate(plan.sides):
+                for a, parts in sides.items():
+                    Xb[k][t] += _hadamard_sum(
+                        (f, Z[i], W[b]) for i, b, f in parts) @ Y_j[a]
+            # and two at most in a sum of Hadamard products
+            hold('tile_blocks', sum(b.nbytes for b in (*W, *Z)) + 2 * W[0].nbytes)
+            del W, Z
         del buf
-    del Y1, Y2, G
-    # one density enters twice: its two slots are the same product
-    x_scale = -0.5 * prefactor if two_density else -prefactor
-    MTb = {}
-    for t in mine:
-        MTb[t] = A[t] @ Vsum
-        MTb[t] *= -0.5 * prefactor
-        Xb[t] *= x_scale
-    C = np.zeros((naux, naux)) if rank == 0 else None
-    for t, got in tiles_at_root([mt, A], tiles, rank, size, comm, hold):
+    del Y, G
+    C = {ki: np.zeros((naux, naux)) if rank == 0 else None for ki in reads}
+    for t, got in tiles_at_root([mt] + [A[ki] for ki in reads], tiles, rank,
+                                size, comm, hold):
         if got is not None:
-            C += got[0].T @ got[1]
-    del A
-    two = np.zeros(natm * 3)
-    for omega, weight in attenuated:
-        Vb = None if rank != 0 else (-0.25 * prefactor * weight) * C
-        two += two_centre_rows_adjoint(auxmol, Vb, block, rank, size, comm,
-                                        hold, omega=omega)
-    metric_bar = (None if rank != 0 or bare == 0.0
-                  else (-0.25 * prefactor * bare) * C)
-    del C
-    seeds = AdjointSeeds(mt_bar=MTb, x_bar_ao=Xb, metric_bar=metric_bar)
-    return seeds, two.reshape(natm, 3), dict(held)
+            for ki, rows in zip(reads, got[1:]):
+                C[ki] += got[0].T @ rows
+    out = []
+    for k, scale in enumerate(plan.scales):
+        MTb = {}
+        for t in mine:
+            for i in plan.products[k]:
+                part = A[k, i].pop(t) @ V[i]
+                MTb[t] = part if t not in MTb else MTb[t] + part
+            MTb[t] *= -0.5 * scale
+            Xb[k][t] *= -0.5 * scale
+        # {omega: this target's adjoint on the operator's metric}
+        on_metric = {}
+        for i in plan.products[k]:
+            for omega, weight in plan.interactions[i][1].items():
+                part = (None if rank != 0
+                        else (-0.25 * scale * weight) * C[k, i])
+                on_metric[omega] = (part if on_metric.get(omega) is None
+                                    else on_metric[omega] + part)
+        metric_bar = on_metric.pop(0.0, None)
+        two = np.zeros(natm * 3)
+        for omega, V_bar in on_metric.items():
+            two += two_centre_rows_adjoint(auxmol, V_bar, block, rank, size,
+                                           comm, hold, omega=omega)
+        out.append((AdjointSeeds(mt_bar=MTb, x_bar_ao=Xb[k],
+                                 metric_bar=metric_bar),
+                    two.reshape(natm, 3)))
+    return out, dict(held)
 
 
 def xc_grid_tiles(npoints, tile=None):

@@ -784,3 +784,6 @@ pytest test_subspace_sketch_invariance.py
 pytest test_half_tile_pairs.py
 pytest test_xc_grid_threads.py
 pytest test_static_sweeps.py
+pytest test_screened_kernel_shared.py  # one screened grid kernel for the singlet and the triplet solve
+pytest test_tau_target_reaches_every_grid.py  # one accuracy for every time grid of a surface, and which rows read it
+pytest test_open_shell_screening.py  # one screened interaction for both spins of an unrestricted reference

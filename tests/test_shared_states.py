@@ -186,8 +186,8 @@ def watched(chain):
     seen = {'spectra': [], 'g0': []}
     casida, g0 = chain.follower.solve_casida, chain.mean_field_gradient
 
-    def kept_casida(shared, warm=True):
-        solution = casida(shared, warm=warm)
+    def kept_casida(shared, **kwargs):
+        solution = casida(shared, **kwargs)
         seen['spectra'].append((solution.omega, solution.x, solution.y))
         return solution
 

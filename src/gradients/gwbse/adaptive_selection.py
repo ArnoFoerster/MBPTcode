@@ -283,7 +283,8 @@ class QuasiparticleSelection:
         selection, calibration = calibrated_selection(
             eps, self.chain.nocc, cands, sel['ac_free'], s_free, weights,
             tol * ADAPTIVE_SELECT_MARGIN, degeneracy_tol=self.chain.degeneracy_tol,
-            gate_ev=ADAPTIVE_AC_CALIBRATION_MAX_EV)
+            gate_ev=ADAPTIVE_AC_CALIBRATION_MAX_EV,
+            unjudgeable=sel['unjudgeable'])
         if selection.fell_back == 'calibration':
             sel['fell_back'] = sel['fell_back'] or 'calibration'
         grown = [p for p in selection.explicit if p not in set(explicit)]
@@ -541,15 +542,16 @@ class QuasiparticleSelection:
         cands = np.asarray(part.candidates, int)
         x_mo, d, _, _, _, _, _, d_bare = self.chain.factors_for(mol, mf)
         d_sigma = d if d_bare is None else d_bare
-        a, z, _ = self.chain.quasiparticles.continuation_shifts(mol, mf, x_mo, d_sigma, cands, env,
+        a, z, failed = self.chain.quasiparticles.continuation_shifts(mol, mf, x_mo, d_sigma, cands, env,
                                   'qp_select.ac')
+        bad = ac_unjudgeable(a, z, ADAPTIVE_AC_SHIFT_MAX_EV, failed)
         explicit = [int(p) for p in self.chain.resolved.qp_set]
         # an explicit root carries its Eq. (18) term once, whole, added
         # after its solve
         s_free = self.env_free({q: float(eps_qp[q] - eps[q])
                                  for q in explicit}, env)
         cal = calibrate_ac(eps, self.chain.nocc, self.env_free(a, env), s_free,
-                           cands)
+                           cands, bad)
         gate = frontier_residual(cal, eps, self.chain.nocc, explicit,
                                  self.chain.degeneracy_tol) * HARTREE_TO_EV
         blocks = degenerate_blocks(eps, cands, self.chain.degeneracy_tol)

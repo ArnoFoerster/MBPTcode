@@ -170,6 +170,29 @@ def test_a_link_switching_off_splits_the_cluster_smoothly():
     assert np.max(np.abs(left - right)) < 1e-6
 
 
+def test_a_link_of_vanishing_weight_leaves_the_pair():
+    """The third orbital near the edges of the rule and of the switch at once:
+    its weight is below the rounding of 1, and the block is the pair's with
+    it just outside."""
+    g = np.zeros((NORB, NORB))
+    g[np.ix_([A, B, C], [A, B, C])] = 1.0
+    hm, grads = [], []
+    for edge in (-2e-6, 2e-6):
+        # B-C at the rule's edge and near the switch's, A-C beyond the rule
+        x = inputs(0.0005 + D2 + edge)
+        x['w'][2] = x['w'][1] + SW[1] - 5e-5
+        block, grad = analytic(x, g, True)
+        hm.append(build(x, True)[1])
+        grads.append(grad)
+        if edge < 0.0:
+            assert [c.members for c in block.clusters] == [[A, B, C]]
+            weight = min(pr.beta for pr in block.pairs)
+            assert 0.0 < weight and 1.0 - weight == 1.0
+    assert np.max(np.abs(hm[0] - hm[1])) < 1e-6
+    for name, v in grads[0].items():
+        assert np.max(np.abs(v - grads[1][name])) < 1e-3, name
+
+
 # a common operator: Sigma(w) = sum_k A_k / (w - d_k) and a static part V on
 # three orbitals, every element of every route read off the same matrices
 class _Diag:

@@ -40,7 +40,6 @@ from src.environments.environment import environment_label
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid,
                                                  minimax_points_for_accuracy)
-from src.SingleReference.GW.imaginary_time import DEFAULT_TAU_TARGET
 from src.Base.orbital_spaces import get_occ_virt_indices
 from src.SingleReference.LinearResponse.rpa_energy import (
     declared_ground_state, ground_state_energy)
@@ -135,8 +134,8 @@ class RPAGroundStateChain(ChainHessian, FactorChain, PotentialEnergySurface):
         self.gap = eps[virt].min() - eps[occ].max()
         e_max = eps[virt].max() - eps[occ].min()
         # the tau count follows the Laplace test error of the reference range
-        self.ntau = (minimax_points_for_accuracy(self.gap, e_max,
-                                                 target=DEFAULT_TAU_TARGET)[0]
+        self.ntau = (minimax_points_for_accuracy(
+            self.gap, e_max, target=self.settings.quadrature.tau_target)[0]
                      if ntau is None else int(ntau))
         # the frequency axis is the quadrature of the energy integral itself
         nu, wt = gauss_legendre_grid(nfreq, w0=gap_scaled_w0(eps, self.nocc))

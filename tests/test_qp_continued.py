@@ -6,6 +6,11 @@ factor and the G1 separable factors.
 
   * the continued fraction through the values of a two-pole function returns
     that function, and its adjoint is the derivative on the values and on mu;
+  * a weak pole planted beside the energy an element is read at is found and
+    flagged, a weaker or a farther one is not; the levels and the elements of
+    near-degenerate blocks are read so at every evaluation, of the set as it
+    settles, which moves neither energy nor force, and a walk's step names
+    the flag;
   * its time grid is sized at its own, tighter accuracy unless a size is
     given, and the sixteen values it fits are those of the largest tabulated
     grid within SAMPLE_BAR;
@@ -35,12 +40,14 @@ factor and the G1 separable factors.
   * a single quasiparticle level and the analytic Hessian are refused, and so
     is the setting on `calc_qp_energy`, which does not read it.
 """
+import warnings
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from src.Base.declaration import Excitation, GroundState, QPStates
+from src.Base.numerical_flags import collecting
 from src.Base.numerics import numerics as settings_module
 from src.Base.numerics.constants import (BOHR_TO_ANGSTROM,
                                          CONTINUED_TAU_TARGET,
@@ -52,19 +59,22 @@ from src.environments.reaction_field import ContinuumField
 from src.SingleReference.GW import imaginary_time as it
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.SingleReference.GW.sum_over_poles import compressible
-from src.gradients.gwbse import qp_continued, qp_elements, qp_factors
+from src.gradients.gwbse import (qp_continued, qp_elements, qp_factors,
+                                 qp_set)
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.gwbse.diagnostics import qp_bookkeeping
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.qp_continued import (CONTINUED_Z_MAX,
                                               ContinuedElement, ContinuedGrid,
-                                              mid_gap_vector)
+                                              flag_weak_poles, mid_gap_vector,
+                                              weak_pole)
 from src.gradients.gwbse.qp_elements import (ElementAdjoint,
                                              element_set_gradient)
 from src.gradients.gwbse.surface_factory import potential_energy_surface
 from src.gradients.solvated_surface import SolvatedSurface
 from src.gradients.surface import driven_chain
 from src.photophysics.declaration import DeclarationRefused
+from src.properties.optimize import walk_evaluate
 from tests import test_gwbse_solvation_loop as solvated
 from tests.adc_common import FD_STEP_SOLVATION, central
 from tests.isdf_test_grid import g1
@@ -78,6 +88,9 @@ POINTS = 16
 #: Angstrom: a hydrogen bond along x, the O-O distance 2.9
 WATER_DIMER = '''O 0 0 0; H 0.96 0 0; H -0.24 0.93 0;
                  O 2.9 0 0; H 3.2 0.45 0.79; H 3.2 0.45 -0.79'''
+#: the dimer off its mirror plane: its near-degenerate pair couples
+SKEWED_DIMER = '''O 0 0 0; H 0.96 0 0; H -0.24 0.93 0;
+                  O 2.9 0 0; H 3.2 0.46 0.80; H 3.2 0.44 -0.78'''
 RULE = Numerics().qp.ks_block
 SCHEMES = {
     'diagonal': {'hamiltonian': False, 'switch': None},
@@ -118,6 +131,44 @@ def test_the_continued_fraction_and_its_adjoint():
             assert abs(fd - v[at]) < 1e-5 * max(1.0, abs(v[at])), (k, part)
     fd = four_point(lambda t: value(f, mu + t), 1e-5)
     assert abs(fd - v[-1]) < 1e-6 * max(1.0, abs(v[-1]))
+
+
+@pytest.mark.parametrize('distance,strength,seen', [
+    (0.014 + 0.016j, 7e-7, True), (0.014 + 0.016j, 7e-8, False),
+    (0.12 + 0.05j, 7e-5, False), (0.03 + 0.03j, 4e-4, False)])
+def test_a_weak_pole_beside_the_energy_read(distance, strength, seen):
+    """A pole planted beside w is found with its distance and strength; one
+    ten times weaker, a stronger one at 0.13 Ha, or one of a satellite's
+    strength is not named."""
+    omega = np.concatenate([[0.0], np.geomspace(0.05, 20.0, POINTS)])
+    mu, w = -0.17, -0.39
+
+    def values(x):
+        smooth = sum(a / (x - b) for a, b in (
+            (0.02, 0.6), (0.03, 1.1), (0.05, 2.3), (0.02, -0.8), (0.06, -1.9)))
+        return smooth + strength / (x - (w - mu + distance))
+    element = ContinuedElement(omega, values(1j * omega), mu)
+    place, residue = element.poles()
+    x = 0.31
+    assert abs(np.sum(residue / (x - place)) - element.at(x)[0]) < 1e-9
+    found = weak_pole(element, w)
+    assert (found is not None) is seen
+    flags = []
+    with collecting(flags), warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        named = flag_weak_poles([(3, 4, w, element)])
+    assert [f['flag'] for f in flags] == ['qp_weak_pole'] * seen
+    if seen:
+        assert abs(found[0] - distance) < 1e-3
+        assert abs(found[1] - strength) < 1e-2 * strength
+        assert 'orbitals 3 and 4' in named[0]
+
+
+def open_the_bars(monkeypatch):
+    """Every pole of every element read counts as a weak one beside it."""
+    monkeypatch.setattr(qp_continued, 'QP_WEAK_POLE_WEAK', np.inf)
+    monkeypatch.setattr(qp_continued, 'QP_WEAK_POLE_REACH', np.inf)
+    monkeypatch.setattr(qp_continued, 'QP_WEAK_POLE_SLOPE', 0.0)
 
 
 def near_gap(nocc):
@@ -373,6 +424,77 @@ def test_two_close_deep_levels_of_a_declared_set_are_coupled():
     assert abs(links['valence'][2, 3] - links['every'][2, 3]) < 1e-6
     assert elements['valence'] > 1e-5
     assert abs(elements['valence'] - elements['every']) < 1e-7
+
+
+def test_the_weak_pole_warning_reads_levels_and_blocks(monkeypatch):
+    """With the bars open every element read is named once an evaluation: each
+    solved level and the elements of a near-degenerate block. The energy and
+    the force stay where they are, and the walk's step names the flag."""
+    def run():
+        mol, s = surface('switched', 'every', 'df', atom=SKEWED_DIMER)
+        flags = []
+        with collecting(flags), warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            g, e, d = walk_evaluate(s, mol)
+        return g, e, d, [f['message'] for f in flags
+                         if f['flag'] == 'qp_weak_pole'], driven_chain(s)
+    g, e, d, named, _ = run()
+    assert not named and 'step_flags' not in d
+    open_the_bars(monkeypatch)
+    g_open, e_open, d_open, named, chain = run()
+    # two solves of one surface: equal to rounding
+    assert abs(e_open - e) < 1e-10 and np.abs(g_open - g).max() < 1e-8
+    assert 'qp_weak_pole' in d_open['step_flags']
+    pairs = chain.qp_ks_block_pairs
+    assert pairs
+    assert any(f'orbital {chain.nocc}, read at' in m for m in named)
+    assert any('orbitals {} and {}, read at'.format(*r['pair']) in m
+               for r in pairs for m in named)
+
+
+def test_the_weak_pole_warning_names_the_set_as_it_settles(monkeypatch):
+    """An orbital that leaves the explicit set at the reference, for its low
+    pole strength, is outside and not named; the others are."""
+    def named():
+        mol, s = surface('switched', 'explicit', 'df')
+        flags = []
+        with collecting(flags), warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            s.total_energy(mol)
+        return driven_chain(s), ' '.join(
+            f['message'] for f in flags if f['flag'] == 'qp_weak_pole')
+    open_the_bars(monkeypatch)
+    chain, text = named()
+    z = chain.qp_diagnostics['z']
+    last = max(z)
+    assert last > chain.nocc and f'orbital {last}, read at' in text
+    monkeypatch.setattr(qp_set, 'low_weight', lambda v, bar=None:
+                        bar is None and abs(v - z[last]) < 1e-6)
+    chain, text = named()
+    assert last not in chain.qp_diagnostics['z']
+    assert f'orbital {last}, read at' not in text
+    assert f'orbital {chain.nocc}, read at' in text
+
+
+def test_a_joined_pair_is_solved_as_no_group():
+    """Two switched orbitals a walk joined on another route, or read back from
+    a record that holds them so: no group is solved for them here, flagged,
+    and the energy is that of the surface without them."""
+    mol, s = surface('switched', 'explicit', 'df')
+    e0 = s.total_energy(mol)
+    nocc = driven_chain(s).nocc
+    pair = nocc - 2, nocc - 1
+    assert set(pair) <= {int(p) for p in driven_chain(s).resolved.qp_set}
+    joined = surface('switched', 'explicit', 'df')[1]
+    chain = driven_chain(joined)
+    assert chain.conventions.solves_no_group
+    chain.absorb_groups([pair], tied=[pair])
+    flags = []
+    with collecting(flags):
+        e1 = joined.total_energy(mol)
+        assert not chain.quasiparticles.solves_groups()
+    assert 'qp_tied_pair_diagonal' in [f['flag'] for f in flags]
+    assert abs(e1 - e0) < 1e-8
 
 
 def test_the_surface_reads_back_from_its_record():

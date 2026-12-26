@@ -67,7 +67,6 @@ from src.SingleReference.LinearResponse.davidson_shared import check_preconditio
 from src.SingleReference.LinearResponse.exciton_descriptors import exciton_descriptors
 from src.SingleReference.LinearResponse.linear_response import (
     LinearResponseSolver, check_normalization)
-from src.SingleReference.LinearResponse.probe import lowest_amb_eigenvalue
 from src.SingleReference.LinearResponse.space_time import (
     static_screening_grid, static_screening_matrix)
 from src.Base.factorization.factor_storage import is_sliced, whole_shape
@@ -982,11 +981,13 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     the screened diagonal comes from the factor's own C_oo[:, i, i] and
     C_vv[:, a, a].
 
-    probe: off by default. True or 'sign' measures min eig(A-B) matrix-free
-    BEFORE the Davidson and refuses an unstable reference up front; on large
-    DF runs it can cost more than the solve. Without it an unstable reference
-    is still refused when the Davidson's projected (A-B) breaks down.
-    min_eig_amb is None when the probe did not run.
+    probe: off by default. True or 'sign' measures min eig(A-B) and min
+    eig(A+B) after the Davidson on its own block action (`probe_after_solve`,
+    the ISDF twin's) and refuses an unstable reference or an imaginary root;
+    on large DF runs it can cost more than the solve. Without it an unstable
+    reference is still refused when the Davidson's projected (A-B) breaks
+    down. min_eig_amb is None when the probe did not run. Its time is in
+    timings['davidson'], its matvecs in stats.
 
     tda: the Tamm-Dancoff BSE, A X = omega X with B = 0 and Y returned zero
     (`solve_casida_davidson`); `probe` is skipped, as on the dense route,
@@ -1045,25 +1046,14 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     _end('W', t0)
 
     lr = LinearResponseSolver(eps, coeff_df=coeff, spin_mode='restricted')
-    amb = None
-    # Opt-in: before the solve, refusing an unstable reference up front.
-    if probe and not tda:
-        t0 = _begin('probe')
-        amb = float(lowest_amb_eigenvalue(
-            lr, nocc, polarizability='BSE', W_aux=W_aux,
-            sign_only=(isinstance(probe, str) and probe.lower() == 'sign'),
-            stats=stats)[0])
-        _end('probe', t0)
-        if amb <= 0:
-            raise unstable_reference(amb, 'before the solve')
-
     t0 = _begin('davidson')
     try:
         omega, X, Y = solve_casida_davidson(
             lr, nocc, numerics=numerics, polarizability='BSE', W_aux=W_aux,
             stats=stats, spin=spin, timings=t,
             max_memory=_job_max_memory(mf),
-            tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged)
+            tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged,
+            probe=probe)
     except CasidaBreakdown as exc:
         # As on the ISDF twin: the breakdown's own measurement names an
         # unstable reference whether or not `probe` was asked for.
@@ -1073,7 +1063,8 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     _end('davidson', t0)
     f_osc, trans_dip = oscillator_strengths(mf, mol, nocc, omega, X, Y)
     info = dict(eps=eps, eps_mf=eps_mf, coeff_df=coeff, W_aux=W_aux,
-                min_eig_amb=amb, oscillator_strength=f_osc,
+                min_eig_amb=stats.get('min_eig_amb') if probe else None,
+                oscillator_strength=f_osc,
                 transition_dipole=trans_dip,
                 exciton_descriptors=exciton_descriptors(mf, mol, nocc, X, Y),
                 timings=t, stats=stats, evgw=evgw_info, tracked=tracked,

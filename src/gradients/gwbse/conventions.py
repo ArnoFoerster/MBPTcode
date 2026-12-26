@@ -1063,6 +1063,16 @@ class FrozenConventions:
         groups = [set(self.at_keys(g)) for g in held]
         return all(any(set(pq) <= g for g in groups) for pq in pairs)
 
+    @property
+    def solves_no_group(self):
+        """Whether these conventions belong to the self-energy continued from
+        the imaginary axis (`qp_continued`), which solves no
+        quasiparticle-Hamiltonian group: there a pair at a tie has none to
+        join (`_matched`). On the exact poles, which solve none either, a
+        walk still joins the pair, as slots matched by one span
+        (`QuasiparticleSet.solves_groups`)."""
+        return self.qp_continued is not None
+
     def tied_at_keys(self):
         """`tied` as orbital indices at the keys' geometry
         (`absorbed_at_keys`)."""
@@ -1185,10 +1195,19 @@ class FrozenConventions:
                             or _edge_to_outside(m[0], m[1], self))])
         if tied:
             pairs = [(p, q) for (p, q, _, _) in tied]
-            self._tie_pending = set(pairs)
             text = ', '.join(f'slots {p} and {q} (weights {a:.2f} and '
                              f'{b:.2f} of their own slots)'
                              for p, q, a, b in tied)
+            if self.solves_no_group:
+                # no rebuild would give the pair a group: it stays the
+                # switched pair it is, matched with its chain by the span
+                flag('qp_tied_pair_diagonal',
+                     f'switched pair coupling at a tie: {text}; this '
+                     f'self-energy solves no group for a pair to join, so '
+                     f'each orbital keeps its own root and the surface is '
+                     f'not rebuilt', RuntimeWarning, stacklevel=3)
+                return perm
+            self._tie_pending = set(pairs)
             if not convention_events_answered():
                 # no caller here rebuilds the surface on the event (a
                 # finite-difference Hessian, a bare evaluation): matched as
@@ -1241,7 +1260,8 @@ class FrozenConventions:
         difference on the diagonal roots at any s; a tied pair therefore
         joins one quasiparticle-Hamiltonian group on common poles
         (`_matched`, `absorb`), whose roots do not depend on how the two
-        rotate into each other. A slot mixed only with slots it already
+        rotate into each other, unless the route solves no group
+        (`solves_no_group`). A slot mixed only with slots it already
         shares a group with is warned about as before
         ('qp_switch_mixed')."""
         if self.qp_every or not self.qp_switched or not any(

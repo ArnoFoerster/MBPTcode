@@ -39,14 +39,8 @@
  "src/Base/factorization/separable_ri.py::cholesky_tiles": [
   "regularization"
  ],
- "src/Base/factorization/separable_ri.py::flat_from_radii": [
-  "radii"
- ],
  "src/Base/factorization/separable_ri.py::gram_tiles": [
   "regularization"
- ],
- "src/Base/factorization/separable_ri.py::radii_from_flat": [
-  "counts"
  ],
  "src/Base/factorization/separable_ri.py::_radii_settings": [
   "counts",
@@ -364,9 +358,6 @@
  ],
  "src/SingleReference/LinearResponse/space_time.py::static_screening_grid": [
   "ntau",
-  "tau_target"
- ],
- "src/SingleReference/LinearResponse/space_time.py::static_screening_matrix_unrestricted": [
   "tau_target"
  ],
  "src/SingleReference/LinearResponse/space_time.py::sweep_waves": [

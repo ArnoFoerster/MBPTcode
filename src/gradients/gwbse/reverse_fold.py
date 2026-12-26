@@ -156,7 +156,10 @@ class ReversePass:
             # the switched elements are s times the window's: their adjoint
             # is h_bar scaled, and s moves with the units' energies, a seed
             # on a lone root's eps^QP and on a group's H (`qp_switch`)
-            h_bar, m = switched.seeds(h_bar)
+            if switched.unit_blend is not None and ks_adj is None:
+                from src.gradients.gwbse.qp_ks_block import KSBlockAdjoint
+                ks_adj = KSBlockAdjoint(len(eqp_bar))
+            h_bar, m = switched.seeds(h_bar, w_seed, ks_adj)
             eqp_bar = np.asarray(eqp_bar, float) + np.diag(m)
             if switched.energy_blend is not None:
                 # a Kohn-Sham near-degenerate set's links read its blended

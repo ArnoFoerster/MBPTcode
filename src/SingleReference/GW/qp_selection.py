@@ -63,7 +63,8 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from src.Base.numerics.constants import (ADAPTIVE_HOLE_MAX_EV, HARTREE_TO_EV,
-                                         HARTREE_TO_MEV, QP_HAMILTONIAN_WINDOW)
+                                         HARTREE_TO_MEV, QP_HAMILTONIAN_WINDOW,
+                                         QP_WINDOW_Z_MIN)
 from src.Base.environment_seam import NoEnvironment, attached_environment
 from src.SingleReference.GW.qp_states import (continuation_failed,
                                              is_quasiparticle_root,
@@ -370,9 +371,10 @@ def ac_unjudgeable(ac_shift, z, shift_max_ev, failures=None):
     """{p: why} for the states the continuation cannot judge.
 
     A Pade or Newton that failed (a non-finite shift, with the exception
-    `failures` names for it), a pole strength outside (0, 1], or a shift
-    beyond `shift_max_ev`: such a state is never scissored on the
-    continuation's word.
+    `failures` names for it), a pole strength outside (0, 1], one below
+    QP_WINDOW_Z_MIN (a satellite's, the bound the outside curve drops a probe
+    at, `fit_outside_curve`), or a shift beyond `shift_max_ev`: such a state
+    is never scissored on the continuation's word.
     """
     out = {}
     for p, a in ac_shift.items():
@@ -381,6 +383,9 @@ def ac_unjudgeable(ac_shift, z, shift_max_ev, failures=None):
             out[int(p)] = continuation_failed(p, failures)
         elif zp is None or not is_quasiparticle_root(zp):
             out[int(p)] = f'Z_AC {zp} outside (0, 1]'
+        elif zp < QP_WINDOW_Z_MIN:
+            out[int(p)] = (f'a satellite: Z_AC {zp} below '
+                           f'QP_WINDOW_Z_MIN = {QP_WINDOW_Z_MIN}')
         elif abs(a) * HARTREE_TO_EV > shift_max_ev:
             out[int(p)] = (f'|a| {abs(a) * HARTREE_TO_EV:.3f} eV > '
                            f'{shift_max_ev} eV')
@@ -461,7 +466,8 @@ def mandatory_members(eps, nocc, candidates, degeneracy_tol, unjudgeable=()):
     return why
 
 
-def calibrate_ac(eps, nocc, ac_shift, explicit_shift, candidates):
+def calibrate_ac(eps, nocc, ac_shift, explicit_shift, candidates,
+                 unjudgeable=()):
     """The AC shifts calibrated on the explicit ones (`Calibration`).
 
     explicit_shift: {q: s_q = root_q - eps_q} on the explicit states.
@@ -469,15 +475,19 @@ def calibrate_ac(eps, nocc, ac_shift, explicit_shift, candidates):
     between the explicit states of its side that bracket it, and u, half the
     residual's spread over that bracket; beyond the outermost explicit state
     of its side, that state's residual and half the step to the next one.
+    unjudgeable: explicit states the continuation cannot judge
+    (`ac_unjudgeable`), whose residual is recorded and calibrates no hole.
     """
     eps = np.asarray(eps, float)
+    unjudgeable = set(int(p) for p in unjudgeable)
     residual = {int(q): float(ac_shift[q]) - float(s)
                 for q, s in explicit_shift.items()}
     a_tilde, u = {}, {}
     for side in (True, False):
         # an explicit state the continuation failed on calibrates nothing
         probes = sorted((q for q, r in residual.items()
-                         if (q < nocc) == side and np.isfinite(r)),
+                         if (q < nocc) == side and np.isfinite(r)
+                         and q not in unjudgeable),
                         key=lambda q: (eps[q], q))
         for p in (int(p) for p in candidates):
             if (p < nocc) != side:
@@ -703,7 +713,7 @@ def frontier_residual(calibration, eps, nocc, explicit, degeneracy_tol):
 
 def calibrated_selection(eps, nocc, candidates, ac_shift, explicit_shift,
                          weights, tol_meV, *, degeneracy_tol, gate_ev,
-                         start=(), barred=(),
+                         start=(), barred=(), unjudgeable=(),
                          hole_max_ev=ADAPTIVE_HOLE_MAX_EV):
     """(`Selection`, `Calibration`) once explicit roots exist.
 
@@ -711,11 +721,12 @@ def calibrated_selection(eps, nocc, candidates, ac_shift, explicit_shift,
     on the frontier exceeds gate_ev it is broken here and the whole window
     but its edge holes is solved (fell_back='calibration'). Otherwise the greedy rule runs on the
     calibrated shifts with u, from the explicit set and `start`, under the
-    same hole cap.
+    same hole cap. unjudgeable: `calibrate_ac`'s; the frontier gate reads
+    their residual too.
     """
     candidates = tuple(sorted(int(p) for p in candidates))
     calibration = calibrate_ac(eps, nocc, ac_shift, explicit_shift,
-                               candidates)
+                               candidates, unjudgeable)
     gate = frontier_residual(calibration, eps, nocc, sorted(explicit_shift),
                              degeneracy_tol)
     if not np.isfinite(gate) or gate * HARTREE_TO_EV > gate_ev:

@@ -62,7 +62,7 @@ per reference on the whole AO collocation.
 On a distributed ISDF-K SCF the mean field's handle holds this fit's M^T tiles
 wherever the frozen points are its grid (the reference geometry), and the rows
 are read from them (`separable_ri.FitTiles`). A force's row exchange skeletons
-hand their fit-adjoint seeds to the assembly (`one_fit_adjoint`), which
+leave their requests to the assembly (`one_fit_adjoint`), which
 contracts them with its own in one `fit_rows_adjoints` call. The chain's point
 adjoint closes on the frozen frames and the skeletons' on the SCF's turning
 frames, so the two share one pass but not one seed.
@@ -1584,10 +1584,10 @@ class FactorChain(ReferenceMeanField):
         ONE FIT ADJOINT. The assembly is a `one_fit_adjoint` window on `mf`
         (the caller's, where it opened one around the skeletons it hands in
         as g_extra): every row exchange skeleton inside it -- the relaxed
-        density's here, the caller's Sigma_x - v_xc -- leaves its seeds to
-        the row fit's adjoint the branches run, one `fit_rows_adjoints`
-        call per fit, and their share joins the orbital branch they belong
-        to.
+        density's here, the caller's Sigma_x - v_xc -- is left to the row
+        fit's adjoint the branches run, one sweep for the seeds of all and
+        one `fit_rows_adjoints` call per fit, and their share joins the
+        orbital branch they belong to.
         """
         with one_fit_adjoint(mf) as pending:
             if self.factorization.fit != 'rows':

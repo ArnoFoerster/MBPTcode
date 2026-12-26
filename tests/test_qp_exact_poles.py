@@ -28,11 +28,13 @@ import numpy as np
 import pytest
 
 from src.Base.declaration import Excitation, GroundState, QPStates
-from src.Base.numerics.constants import BOHR_TO_ANGSTROM, QP_SWITCH
+from src.Base.numerics.constants import (BOHR_TO_ANGSTROM, QP_SWITCH,
+                                         QP_WINDOW_Z_MIN)
 from src.Base.numerics.numerics import Numerics
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.environments.environment import PointCharges
 from src.SingleReference.GW.quasi_boson import QPqb
+from src.gradients.gwbse import qp_elements
 from src.gradients.gwbse.dense_surfaces import DenseBSESurface
 from src.SingleReference.GW.qp_energy import calc_qp_energy
 from src.gradients.gwbse.qp_elements import (ElementAdjoint,
@@ -172,15 +174,25 @@ def test_total_gradient_is_its_difference(scheme, states):
 
 
 @pytest.mark.parametrize('scheme', SCHEMES)
-def test_a_declared_set_beyond_the_pole_model_is_solved(scheme):
+def test_a_declared_set_beyond_the_pole_model(monkeypatch, scheme):
     """The valence set of water holds O 2s, more than a gap below the HOMO,
-    where the pole model is refused."""
+    where the pole model is refused. Its largest root on the exact poles
+    carries less than half of the weight, so it keeps a frozen shift; counted
+    as a quasiparticle, by a bound below its Z, it is solved."""
     mol, s = surface(scheme, 'valence')
     s.total_energy(mol)
     chain = driven_chain(s)
     assert 1 in chain.resolved.qp_set
+    assert chain.qp_diagnostics['routes'][1] == 'scissor'
+    assert 1 in chain.resolved.scissor_map
+
+    monkeypatch.setattr(qp_elements, 'quasiparticle_weight',
+                        lambda z, z_max=1.0: 0.1 < z <= z_max)
+    mol, s = surface(scheme, 'valence')
+    s.total_energy(mol)
+    chain = driven_chain(s)
     assert chain.qp_diagnostics['routes'][1] == 'sop'
-    assert 0.5 < chain.qp_diagnostics['z'][1] <= 1.0
+    assert 0.1 < chain.qp_diagnostics['z'][1] <= QP_WINDOW_Z_MIN
 
 
 @pytest.mark.parametrize('scheme', SCHEMES)

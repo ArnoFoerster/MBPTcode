@@ -271,7 +271,9 @@ def test_a_perturbed_rank_slice_moves_the_roots(cases, monkeypatch, size,
     of one rank makes the action non-symmetric, and the Davidson refuses such
     an action (`ActionNotSymmetric`) instead of returning moved roots, so the
     gathered piece is asserted to be refused. Scaling the reduced tail keeps
-    the projected action symmetric and must move the roots.
+    A symmetric and must move its roots: asked of the Tamm-Dancoff problem,
+    since in the full one the tail holds A x + B y in one sum, whose B half
+    the scaling makes non-symmetric.
     """
     c = cases['water']
     target = size - 1
@@ -282,7 +284,7 @@ def test_a_perturbed_rank_slice_moves_the_roots(cases, monkeypatch, size,
         om, _, _, _ = solve_bse_isdf(mf, c['mol'], c['nocc'], numerics=Numerics(bse={'nroots': NROOTS}),
                                      probe=False, progress=False, qp=False,
                                      factors=factors, distribute=True,
-                                     comm=comm)
+                                     comm=comm, tda=piece == 'reduced_tail')
         return om
 
     clean = run_simulated(one_rank, size)[0]
@@ -348,7 +350,12 @@ def test_a_perturbed_kernel_row_block_moves_the_roots(cases, monkeypatch,
                                                       size):
     """One rank's D_mine W, scaled before it meets D^T, moves the roots, so
     the roots are built from that intermediate. The last rank is perturbed,
-    and the patch is asserted to have run."""
+    and the patch is asserted to have run.
+
+    Asked of the Tamm-Dancoff problem, whose A is symmetric for any kernel
+    rows: a kernel scaled on one rank alone is not symmetric, and the full
+    problem's action, which reads A y and B y off the transposed kernel, is
+    then refused (`ActionNotSymmetric`)."""
     c = cases['water']
     target = size - 1
     fired = []
@@ -358,7 +365,7 @@ def test_a_perturbed_kernel_row_block_moves_the_roots(cases, monkeypatch,
         om, _, _, _ = solve_bse_isdf(mf, c['mol'], c['nocc'], numerics=Numerics(bse={'nroots': NROOTS}),
                                      probe=False, progress=False, qp=False,
                                      factors=factors, distribute=True,
-                                     comm=comm)
+                                     comm=comm, tda=True)
         return om
 
     clean = run_simulated(one_rank, size)[0]

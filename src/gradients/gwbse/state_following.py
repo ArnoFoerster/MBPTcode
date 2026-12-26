@@ -131,7 +131,8 @@ class StateFollower:
     def __init__(self, chain):
         self.chain = chain
 
-    def _casida(self, x_mo, d, eps_qp, w_aux, qp_h=None, at=None):
+    def _casida(self, x_mo, d, eps_qp, w_aux, qp_h=None, at=None,
+                kernel=None):
         """(Omega, X, Y, cache): every root densely, or the lowest `nroots`
         matrix-free on the SAME static W, sorted.
 
@@ -140,6 +141,9 @@ class StateFollower:
         into these orbitals through the MO overlap (`davidson_warm_start`, a
         `DavidsonWarmStart`; None: always cold), and offers its own roots for
         `commit` to hold. A single point, which commits nothing, is cold.
+
+        kernel: a `ScreenedKernel` the matrix-free grid route takes its
+        screened kernel from (`solve_casida`).
 
         The cache is what the explicit adjoint reads. The dense route's blocks
         are the ones its Casida matrices were built from and ride along on the
@@ -207,7 +211,7 @@ class StateFollower:
             stats=solve['stats'], timings=solve['timings'],
             refuse_unconverged=False, read_roots=read, read_tol=read_tol,
             tda=self.chain.bse_tda, one_body=one_body, probe=self.chain.probe,
-            guess=guess, tracked=tracked)
+            guess=guess, tracked=tracked, kernel=kernel)
         if warm:
             holder.offer(at[0], at[1].mo_coeff, self.chain.nocc, self.chain.spin,
                          tracked.get('X', xn), tracked.get('Y', yn))
@@ -343,8 +347,12 @@ class StateFollower:
             solved = solve(shared)
         return shared, solved
 
-    def solve_casida(self, shared, warm=True):
+    def solve_casida(self, shared, warm=True, kernel=None):
         """The `CasidaSolution` of this chain's spin on `shared`.
+
+        kernel: a `ScreenedKernel` the caller keeps while it solves both
+        spins on `shared`, whose screened grid kernel is one; None forms it
+        for this solve alone.
 
         warm: the matrix-free solve starts from the roots of the last
         geometry a walk committed (`_casida(at=)`); False solves cold, as a
@@ -355,7 +363,7 @@ class StateFollower:
             om, xn, yn, cache = self._casida(
                 shared.x_mo, shared.d, shared.eps_qp, shared.w_aux,
                 **coupled(shared.qp_h),
-                at=(shared.mol, shared.mf) if warm else None)
+                at=(shared.mol, shared.mf) if warm else None, kernel=kernel)
         return CasidaSolution(om, xn, yn, cache)
 
     def pair_action(self, shared):

@@ -3,7 +3,8 @@
 `df_block_action` contracts pyscf's three-index factor directly;
 `isdf_block_action` does Fock-like builds on the interpolation grid and divides
 the rows of the screened kernel over MPI ranks. Both return `(apply_AB, diag_d)`
-and carry the clocks and `screened_diagonal` the Davidson reads off them.
+and carry the clocks and `screened_diagonal` the Davidson reads off them; the
+ISDF one also `pair`, the two sums of a trial pair in one pass (`trial_pair`).
 `block_action` dispatches on the polarizability and the factorization.
 """
 import time
@@ -72,10 +73,36 @@ class _PieceClock:
         return t1
 
 
+class ScreenedKernel:
+    """This rank's rows of the screened grid kernel Zt = D W D^T, held by a
+    caller that solves several problems on one factor and one W: a singlet
+    and a triplet read the same Zt, their kernels differing in the Hartree
+    term alone. An `isdf_block_action` handed this object takes the rows from
+    it, forming them at the first (`rows`). They stay for as long as the
+    caller keeps the object: M^2 / nranks doubles, what one solve holds
+    anyway, so the peak of the solves is one solve's.
+    """
+
+    def __init__(self):
+        self._of, self._rows = None, None
+
+    def rows(self, D_mine, D, W_aux, comm):
+        """`_screened_rows` of these arguments: the held rows where the last
+        call had this very D and W_aux, else formed and held in their place.
+        Every rank of `comm` calls in the same order, so all form them or
+        none does."""
+        if self._of is None or self._of[0] is not D or self._of[1] is not W_aux:
+            self._of = self._rows = None        # freed before the new ones
+            self._rows = _screened_rows(D_mine, D, W_aux, comm)
+            self._of = (D, W_aux)
+        return self._rows
+
+
 def block_action(lr_solver, nocc, polarizability, W_aux, isdf_factors,
-                  spin='singlet', comm=None, tda=False):
+                  spin='singlet', comm=None, tda=False, kernel=None):
     """Mode dispatch shared by the solver and the (A-B) instability probe;
-    `tda` returns the A half alone (Bz None)."""
+    `tda` returns the A half alone (Bz None). kernel: a `ScreenedKernel` the
+    ISDF action takes its rows of Zt from; the DF one has none."""
     comm = current_comm() if comm is None else comm
     if spin not in KAPPA:
         raise ValueError(f"spin {spin!r}: one of {', '.join(sorted(KAPPA))}")
@@ -95,7 +122,22 @@ def block_action(lr_solver, nocc, polarizability, W_aux, isdf_factors,
         return df_block_action(lr_solver, nocc, lBSE, w, spin=spin, comm=comm,
                                tda=tda)
     return isdf_block_action(lr_solver, nocc, lBSE, w, isdf_factors, spin=spin,
-                             comm=comm, tda=tda)
+                             comm=comm, tda=tda, kernel=kernel)
+
+
+def trial_pair(apply_AB, x, y, pairs=slice(None)):
+    """(A x + B y, B x + A y) of a batch of trial pairs, (nvec, `pairs`)
+    each: the columns `pairs` of the pair space, occupied slow. From the
+    action's own `pair` where it carries one, else from A and B on x and on
+    y apart."""
+    n = len(x)
+    together = getattr(apply_AB, 'pair', None)
+    if together is not None:
+        return tuple(u.reshape(n, -1)[:, pairs] for u in together(x, y))
+    Ax, Bx = apply_AB(x)
+    Ay, By = apply_AB(y)
+    return (Ax.reshape(n, -1)[:, pairs] + By.reshape(n, -1)[:, pairs],
+            Bx.reshape(n, -1)[:, pairs] + Ay.reshape(n, -1)[:, pairs])
 
 
 def bse_pair_diagonal(eps, nocc):
@@ -386,12 +428,16 @@ def _owner_write(T_owned, owners, Tb, first, threads):
 
 def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
                       tile_memory_gb=ISDF_TILE_GB, spin='singlet', comm=None,
-                      tda=False):
+                      tda=False, kernel=None):
     """The same A/B action from a separable RI: Fock-like builds on the grid.
 
     tda: the A half alone, for the Tamm-Dancoff problem: Bz is None, and
     neither (Zt * P) X_o nor the B exchange slab is formed, one of the three
     M^2 n_occ GEMMs of a trial vector.
+
+    kernel: a `ScreenedKernel` to take this rank's rows of Zt from, for
+    several actions on one D and one W_aux; None forms them for this action
+    alone.
 
     Nothing here carries a (naux, nvirt, nvirt) array, and the only object that
     scales as M^2 is the screened kernel Zt, built once. Everything else is
@@ -476,7 +522,10 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
     formed only when a Davidson preconditions with it
     (`preconditioner_diagonal`): each rank adds its rows' tiles
     (DAVIDSON_DIAGONAL_TILE) and one reduction of (naux, n_occ + n_vir)
-    completes them; the remaining contractions are replicated.
+    completes them; the remaining contractions are replicated. Where B is
+    wanted it also carries `pair(x, y)` = (A x + B y, B x + A y), the two sums
+    of a Casida trial pair for the price of one vector and a GEMM
+    (`apply_pair`, read through `trial_pair`).
     """
     if lr_solver.spin_mode == 'unrestricted':
         raise NotImplementedError("The ISDF Davidson route is restricted-spin only.")
@@ -546,8 +595,8 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
                 raise ValueError(f"W_aux is not symmetric (max asymmetry "
                                  f"{asym:.2e}); the B block below relies on it.")
         # Sliced, D's rows reach this product one owner's block at a time.
-        Zt = _screened_rows(D_mine, isdf_factors if sliced else D, W_aux,
-                            comm)                       # (nmine, M)
+        Zt = (ScreenedKernel() if kernel is None else kernel).rows(
+            D_mine, isdf_factors if sliced else D, W_aux, comm)  # (nmine, M)
         rows = fits(tile_memory_gb, npts * 8, cap=max(nmine, 1))
         S = np.empty((rows, npts))            # one row block of Zt * P
         # X_o^T (Zt * P), accumulated; under a rank count in owner order, rank
@@ -563,6 +612,12 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
         Tb = np.empty((no, npts))
         # (Zt * P) X_o, this rank's rows; B's alone, so not under tda
         U = None if tda else np.empty((nmine, no))
+        # the factors of a trial pair's Q (`apply_pair`), this rank's rows of
+        # the left one and the right one whole, the X_o half of each filled
+        Q_left = Q_right = None
+        if not tda:
+            Q_left, Q_right = np.empty((nmine, 2 * no)), np.empty((npts, 2 * no))
+            Q_left[:, :no], Q_right[:, no:] = X_o_mine, X_o
 
     def add_slabs(Az, Bz, ex):
         """Az and Bz with the reduced slabs in, n_occ rows on `threads`
@@ -582,6 +637,79 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
 
         row_map(slab_rows, no, threads)
 
+    def hartree_term(p, t):
+        """(kappa X_o^T diag(D D^T p) X_v, the time now): the Hartree term of
+        a grid density `p` on this rank's rows, whole serially and this rank's
+        partial under a rank count. The bare Z = D D^T is never formed: two
+        (M, naux) products instead of an (M, M) one."""
+        pD = p @ D_mine
+        if nranks > 1:
+            piece_clock.lap('hartree', t)
+            _timed(comm_clock, 'reduce_pairs', reduce_sum, pD, comm)
+            t = time.time()
+        u = D_mine @ pD
+        out = factor * (X_o_mine.T @ (u[:, None] * X_v_mine))
+        return out, piece_clock.lap('hartree', t)
+
+    def exchange_terms(left, right, t):
+        """(X_o^T (Zt * P) X_v, ((Zt * P) X_o)^T X_v, the time now) for the
+        grid matrix P = left @ right, `left` this rank's rows and `right` the
+        whole (inner, M) factor: whole serially, this rank's partials under a
+        rank count; the second None under tda."""
+        if r1 == r0:
+            T.fill(0.0)                       # no row, no tile: a zero partial
+            t = piece_clock.lap('owner', t)
+        for p0 in range(r0, r1, rows):
+            p1 = min(p0 + rows, r1)
+            blk = S[:p1 - p0]
+            np.matmul(left[p0 - r0:p1 - r0], right, out=blk)  # P's rows
+            t = piece_clock.lap('gemm', t)
+            _hadamard_rows(blk, Zt[p0 - r0:p1 - r0], threads)
+            t = piece_clock.lap('hadamard', t)
+            np.matmul(X_o[p0:p1].T, blk, out=Tb)
+            t = piece_clock.lap('gemm', t)
+            _owner_write(T_owned, owners, Tb, p0 == r0, threads)
+            t = piece_clock.lap('owner', t)
+            if not tda:
+                np.matmul(blk, X_o, out=U[p0 - r0:p1 - r0])
+                t = piece_clock.lap('gemm', t)
+        # T is a partial over this rank's rows and whole in the column index,
+        # and this rank contracts only its own columns of the sum: those are
+        # all it receives.
+        if nranks > 1:
+            _timed(comm_clock, 'reduce_grid', reduce_scatter_rows, T, comm,
+                   out=T_mine)
+            t = time.time()
+            direct = T_cols @ X_v_mine
+        else:
+            direct = T[:, r0:r1] @ X_v_mine
+        # The swapped term wants Zt * P^T. Formed directly, that Hadamard
+        # product reads Zt against a transposed operand and costs as much as
+        # the rest of the step; with Zt symmetric (checked above) it is
+        # (Zt * P)^T, and (Zt * P)^T X_o is the U already built. Its
+        # contraction with X_v runs over the row index, so this rank's rows of
+        # U meet this rank's rows of X_v and the sum over ranks is exact.
+        swapped = None if tda else U.T @ X_v_mine
+        return direct, swapped, piece_clock.lap('gemm', t)
+
+    def with_reduced(Az, Bz, ex):
+        """(Az, Bz) with the batch's partial slabs reduced and added in."""
+        if n_reduced:
+            t = time.time()
+            if nranks > 1:
+                _timed(comm_clock, 'reduce_pairs', reduce_sum, ex, comm)
+                t = time.time()
+            add_slabs(Az, Bz, ex)
+            piece_clock.lap('batch', t)
+        return Az, Bz
+
+    def times_d(z):
+        """d z on `threads` threads, a new array."""
+        out = np.empty(z.shape)
+        row_map(lambda i0, i1: np.multiply(diag_d[i0:i1], z[:, i0:i1],
+                                           out=out[:, i0:i1]), no, threads)
+        return out
+
     def apply_AB(z):
         if nranks > 1:
             z = _timed(comm_clock, 'lockstep', lockstep, z, comm, check=True)
@@ -591,14 +719,11 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
             # kernels follow operand layout, and a view into the driver's
             # buffer moves water's roots 2e-13 Ha off the root-driven solve's.
             z = np.require(z, requirements='C')
-        Az = np.empty(z.shape)
+        Az = times_d(z)
         Bz = None if tda else np.zeros(z.shape)
-        row_map(lambda i0, i1: np.multiply(diag_d[i0:i1], z[:, i0:i1],
-                                           out=Az[:, i0:i1]), no, threads)
-        if n_reduced:
-            # the terms that are partial over this rank's rows, reduced once
-            # for the whole batch after the vector loop
-            ex = np.zeros((n_reduced,) + z.shape)
+        # the terms that are partial over this rank's rows, reduced once for
+        # the whole batch after the vector loop
+        ex = np.zeros((n_reduced,) + z.shape) if n_reduced else None
         t = piece_clock.lap('batch', t)
         for n, zn in enumerate(z):
             if nranks > 1:
@@ -614,73 +739,75 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
                 zXv = zn @ X_v.T                          # (n_occ, M)
                 t = piece_clock.lap('gemm', t)
             if factor:
-                # Hartree needs only P's diagonal, and the bare Z = D D^T is
-                # never formed either: two (M, naux) products instead of an
-                # (M, M) one. A triplet has kappa = 0 and skips the whole term.
-                # p is a per-grid-point quantity, so a rank builds its own rows
-                # of it and only p D, naux long, crosses between them.
+                # Hartree needs only P's diagonal. A triplet has kappa = 0
+                # and skips the whole term. p is a per-grid-point quantity, so
+                # a rank builds its own rows of it and only p D, naux long,
+                # crosses between them.
                 p = (np.einsum('kj,kj->k', X_o_mine, zXv_rows[r0:r1],
                                optimize=True) if nranks > 1 else
                      np.einsum('kj,jk->k', X_o, zXv, optimize=True))
-                pD = p @ D_mine
-                if nranks > 1:
-                    piece_clock.lap('hartree', t)
-                    _timed(comm_clock, 'reduce_pairs', reduce_sum, pD, comm)
-                    t = time.time()
-                u = D_mine @ pD
-                hartree = factor * (X_o_mine.T @ (u[:, None] * X_v_mine))
+                hartree, t = hartree_term(p, t)
                 if nranks > 1:
                     ex[i_hartree, n] = hartree
                 else:
                     Az[n] += hartree
                     if not tda:
                         Bz[n] = hartree
-                t = piece_clock.lap('hartree', t)
-            if not lBSE:
-                continue
-            if r1 == r0:
-                T.fill(0.0)                   # no row, no tile: a zero partial
-                t = piece_clock.lap('owner', t)
-            for p0 in range(r0, r1, rows):
-                p1 = min(p0 + rows, r1)
-                blk = S[:p1 - p0]
-                np.matmul(X_o[p0:p1], zXv, out=blk)       # P's rows
-                t = piece_clock.lap('gemm', t)
-                _hadamard_rows(blk, Zt[p0 - r0:p1 - r0], threads)
-                t = piece_clock.lap('hadamard', t)
-                np.matmul(X_o[p0:p1].T, blk, out=Tb)
-                t = piece_clock.lap('gemm', t)
-                _owner_write(T_owned, owners, Tb, p0 == r0, threads)
-                t = piece_clock.lap('owner', t)
+            if lBSE:
+                direct, swapped, t = exchange_terms(X_o_mine, zXv, t)
+                ex[0, n] = direct
                 if not tda:
-                    np.matmul(blk, X_o, out=U[p0 - r0:p1 - r0])
-                    t = piece_clock.lap('gemm', t)
-            # T is a partial over this rank's rows and whole in the column
-            # index, and this rank contracts only its own columns of the sum:
-            # those are all it receives.
-            if nranks > 1:
-                _timed(comm_clock, 'reduce_grid', reduce_scatter_rows, T, comm,
-                       out=T_mine)
-                t = time.time()
-                ex[0, n] = T_cols @ X_v_mine
-            else:
-                ex[0, n] = T[:, r0:r1] @ X_v_mine
-            # The B block wants Zt * P^T. Formed directly, that Hadamard product
-            # reads Zt against a transposed operand and costs as much as the
-            # rest of the step; with Zt symmetric (checked above) it is
-            # (Zt * P)^T, and (Zt * P)^T X_o is the U already built. Its
-            # contraction with X_v runs over the row index, so this rank's rows
-            # of U meet this rank's rows of X_v and the sum over ranks is exact.
-            if not tda:
-                ex[1, n] = U.T @ X_v_mine
-                t = piece_clock.lap('gemm', t)
-        if n_reduced:
-            if nranks > 1:
-                _timed(comm_clock, 'reduce_pairs', reduce_sum, ex, comm)
-                t = time.time()
-            add_slabs(Az, Bz, ex)
-            piece_clock.lap('batch', t)
-        return Az, Bz
+                    ex[1, n] = swapped
+        return with_reduced(Az, Bz, ex)
+
+    def apply_pair(x, y):
+        """(A x + B y, B x + A y), the two sums a Casida trial pair needs, on
+        batches (nvec, n_occ, n_vir) of x and of y.
+
+        Both exchange sums stand on the one grid matrix
+
+            Q = P_x + P_y^T = [X_o | (y X_v^T)^T] [x X_v^T ; X_o^T],
+
+        a single product of inner length 2 n_occ: with Zt symmetric they are
+        X_o^T (Zt * Q) X_v and X_o^T (Zt * Q)^T X_v. The Hartree term is the
+        same in both, that of x + y. So a pair costs one Hadamard product and
+        four M^2 n_occ GEMMs where A and B on x and on y cost two and six, and
+        under a rank count half of the collectives: P_y^T's rows read this
+        rank's rows of y X_v^T alone, which are not gathered.
+        """
+        if nranks > 1:
+            x, y = _timed(comm_clock, 'lockstep', lockstep, (x, y), comm,
+                          check=True)
+            x = np.require(x, requirements='C')
+            y = np.require(y, requirements='C')
+        t = time.time()
+        U1, U2 = times_d(x), times_d(y)
+        ex = np.zeros((n_reduced,) + x.shape) if n_reduced else None
+        t = piece_clock.lap('batch', t)
+        for n, (xn, yn) in enumerate(zip(x, y)):
+            # this rank's rows of x X_v^T and of y X_v^T, grid index first
+            xXv, yXv = X_v_mine @ xn.T, X_v_mine @ yn.T
+            t = piece_clock.lap('gemm', t)
+            if factor:
+                p = np.einsum('kj,kj->k', X_o_mine, xXv + yXv, optimize=True)
+                hartree, t = hartree_term(p, t)
+                if nranks > 1:
+                    ex[i_hartree, n] = hartree
+                else:
+                    U1[n] += hartree
+                    U2[n] += hartree
+            if lBSE:
+                if nranks > 1:
+                    zXv_rows[r0:r1] = xXv
+                    piece_clock.lap('gemm', t)
+                    _timed(comm_clock, 'gather', allgather_blocks, zXv_rows,
+                           comm)
+                    t = time.time()
+                    xXv = zXv_rows
+                Q_left[:, no:] = yXv
+                Q_right[:, :no] = xXv
+                ex[0, n], ex[1, n], t = exchange_terms(Q_left, Q_right.T, t)
+        return with_reduced(U1, U2, ex)
 
     def screened_diagonal():
         """d - (ii|W|aa) on every pair, (n_occ, n_vir), the one-rank bits on
@@ -710,12 +837,15 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
             dressed = lockstep(dressed, comm, check=True)
         return dressed
 
+    if not tda:
+        apply_AB.pair = apply_pair
     apply_AB.comm_clock = comm_clock
     apply_AB.piece_clock = piece_clock
     apply_AB.screened_diagonal = screened_diagonal
     # What the action allocates and keeps: this rank's rows of Zt, its tiles
     # and grid buffers, and the factor slices it copied or gathered.
-    held = [a for a in (Zt, S, T, Tb, U) if a is not None] if lBSE else []
+    held = ([a for a in (Zt, S, T, Tb, U, Q_left, Q_right) if a is not None]
+            if lBSE else [])
     if nranks > 1:
         held += [zXv_rows] + ([T_mine] if lBSE else [])
     held += ([X_v_mine] + ([X_o] if lBSE else [X_o_mine]) if sliced
@@ -729,10 +859,12 @@ def isdf_block_action(lr_solver, nocc, lBSE, W_aux, isdf_factors,
                                                + (nranks > 1)))
     # And once, for the vector in hand: two (n_occ, n_vir) products, the
     # Hartree term's (rows, n_vir) one, and serially z X_v^T with the
-    # Hartree contraction's operand of its (n_occ, M) size.
-    apply_AB.scratch_bytes = int(8 * (2 * no * nv
-                                      + (nmine * nv if factor else 0)
-                                      + (0 if nranks > 1 else 2 * no * npts)))
+    # Hartree contraction's operand of its (n_occ, M) size; for a trial pair
+    # three (n_occ, n_vir) ones and three of this rank's (rows, n_occ).
+    apply_AB.scratch_bytes = int(8 * (
+        2 * no * nv + (nmine * nv if factor else 0)
+        + max(0 if nranks > 1 else 2 * no * npts,
+              0 if tda else no * nv + 3 * nmine * no)))
     return apply_AB, diag_d
 
 

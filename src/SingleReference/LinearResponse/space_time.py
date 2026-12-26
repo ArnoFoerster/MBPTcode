@@ -1720,17 +1720,13 @@ def static_screening_matrices(X, Ds, eps, nocc, grid=None, mu=None, comm=None,
     return [dyson_screening(chi0s.pop(0)) for _ in Ds]
 
 
-def static_screening_matrix_unrestricted(X_mos, D, spectra, noccs,
-                                         tau_target=DEFAULT_TAU_TARGET):
+def static_screening_matrix_unrestricted(X_mos, D, spectra, noccs, grid=None):
     """`static_screening_matrix` of an unrestricted reference: one W from
     chi0_alpha + chi0_beta (`spin_summed`), each spin in its own collocation
-    X_mos[s] = X_ao C_s, on a grid spanning the transitions of both spins and
-    as many time points as the harder of the two needs."""
-    e_min, e_max = transition_range(spectra, noccs)
-    ntau = max(minimax_points_for_bse(e, n, tau_target=tau_target)[0]
-               for e, n in zip(spectra, noccs))
-    grid = TimeFrequencyGrid.minimax_split(ntau, e_min, e_max, [0.0], [1.0],
-                                           with_sine=False, with_inverse=False)
+    X_mos[s] = X_ao C_s, on `grid` (None: the `static_screening_grid` of both
+    spectra, which covers the transitions of either spin)."""
+    if grid is None:
+        grid = static_screening_grid(spectra, noccs)
     chi0 = spin_summed(chi0_imaginary_frequency, X_mos, D, spectra, noccs,
                        grid)[0]
     return dyson_screening(chi0)

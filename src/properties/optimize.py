@@ -421,6 +421,28 @@ def refreeze_round(e_before, e_after, rounds):
     return jump
 
 
+#: The flags that, raised anywhere in an evaluation a walk goes on with, its
+#: step's history entry names ('flags', `step_flags`): a solvation loop that
+#: did not converge (the state's, S0's or a response's; the second one names
+#: the force taken on it), switched orbitals at a tie that are left apart, and
+#: a continued self-energy read next to a weak pole of its continuation.
+#: 'qp_switched_pair_grouped_unavailable' may be raised once for a surface,
+#: where the pair is first left apart: later steps on it need not name it.
+STEP_FLAGS = frozenset({'solvation_loop_not_converged',
+                        'solvation_force_on_unconverged_loop',
+                        'loop_response_not_converged',
+                        'qp_tied_pair_diagonal',
+                        'qp_switched_pair_grouped_unavailable',
+                        'qp_weak_pole'})
+
+
+def step_flags(diags):
+    """{'flags': names} for the history entry of an evaluation whose
+    diagnostics name any of `STEP_FLAGS`, else {}."""
+    names = diags.get('step_flags')
+    return {'flags': list(names)} if names else {}
+
+
 def walk_evaluate(surface, mol, trial=True, stood=None):
     """`_walk_evaluate` with one outcome on every rank (`mpi_grid.agreed`):
     the convention events are read off each rank's own flags."""
@@ -446,13 +468,16 @@ def _walk_evaluate(surface, mol, trial=True, stood=None):
     the surface follows a triplet (`followed_spin`), whose evaluation is
     returned as it is for the walker to record (`TripletBelowReference`).
     In a walk held in a point group (`holding`) the force is its totally
-    symmetric part, so no step leaves the group."""
+    symmetric part, so no step leaves the group.
+    An evaluation taken with one of `STEP_FLAGS` raised names it in its
+    diagnostics ('step_flags')."""
     raised = []
     # a trial step answers a convention event by a refreeze
     # (`convention_refreeze`)
     with collecting(raised), convention_events_handled(trial):
         g, e, d = evaluate(surface, mol)
-    lost = [f['message'] for f in gathered(raised)
+    raised = gathered(raised)
+    lost = [f['message'] for f in raised
             if f['flag'] in ('qp_branch_lost_to_curve',
                              'qp_group_unconverged_demoted',
                              'qp_group_weak_demoted')]
@@ -460,7 +485,7 @@ def _walk_evaluate(surface, mol, trial=True, stood=None):
         recorded = protocol_member(surface, 'lose_qp_branches')(mol)
         if recorded:
             raise QPBranchLost(mol, lost, recorded)
-    switched = [f['message'] for f in gathered(raised)
+    switched = [f['message'] for f in raised
                 if f['flag'] == 'qp_root_switched']
     if switched and trial and stood is not None:
         entries = protocol_member(surface, 'qp_switches_at')(mol)
@@ -496,6 +521,9 @@ def _walk_evaluate(surface, mol, trial=True, stood=None):
     hold = held()
     if hold is not None:
         g = hold.project(g).reshape(np.shape(g))
+    named = sorted({f['flag'] for f in raised} & STEP_FLAGS)
+    if named and isinstance(d, dict):
+        d = dict(d, step_flags=named)
     return g, e, d
 
 
@@ -1453,7 +1481,8 @@ class CartesianWalk:
             self.x = np.asarray(resume['coords'], float).ravel().copy()
             self.g = np.asarray(resume['gradient'], float)
             self.e = resume['energy']
-            self.diags = {'omega': resume['omega']}
+            self.diags = {'omega': resume['omega'],
+                          'step_flags': resume.get('step_flags')}
             self.hess = resume['hessian'].copy()
             self.trust, self.rejected = resume['trust'], resume['rejected']
             self.history = list(resume['history'])
@@ -1519,7 +1548,8 @@ class CartesianWalk:
         self.history.append({'cycle': cycle, 'e': e, 'omega': omega,
                              'grad_max': self.gmax, 'grad_rms': self.grms,
                              'step_max': self.smax, 'trust': trust,
-                             'rejected': self.rejected})
+                             'rejected': self.rejected,
+                             **step_flags(self.diags)})
         if verbose:
             om_txt = ('' if omega is None
                       else f'  Om = {omega * HARTREE_TO_EV:8.4f} eV')
@@ -2075,7 +2105,7 @@ class GeometricWalk:
         trace.append({'e': float(e),
                       'omega': None if omega is None else float(omega),
                       'grad_max': float(np.abs(g).max()),
-                      'rejected': self.rejected})
+                      'rejected': self.rejected, **step_flags(d)})
         if verbose:
             om_txt = ('' if omega is None
                       else f'  Om = {omega * HARTREE_TO_EV:8.4f} eV')
@@ -2729,8 +2759,11 @@ def walk_state(surface, stage, engine, coords, energy, gradient, diags,
     history, the engine's own state (`extra`: the trust radius and the
     rejected count), the surface's record (`surface_record`) and the hash
     of what its forces are forces of (`surface_identity`), which a resume
-    checks the restored surface against."""
-    return dict(extra) | {
+    checks the restored surface against. The flags of the evaluation there
+    (`STEP_FLAGS`) are kept where it raised any: the Cartesian walk writes
+    its history entry in the cycle after."""
+    names = diags.get('step_flags')
+    return dict(extra) | ({'step_flags': list(names)} if names else {}) | {
         'pass': stage, 'engine': engine,
         'coords': np.array(coords, float).reshape(-1, 3),
         'energy': energy, 'gradient': np.array(gradient, float),

@@ -73,6 +73,7 @@ import dataclasses
 import numpy as np
 
 from src.Base.numerical_flags import flag
+from src.SingleReference.LinearResponse.block_actions import ScreenedKernel
 from src.SingleReference.LinearResponse.casida import CasidaInstability
 
 from src.gradients.orbital_coupling import coupling_degenerate_pairs
@@ -616,15 +617,18 @@ class StateManifold:
         """{spin: Omega} of every spin solved on `shared`, solved again on
         the quasiparticle energies `eps_qp` with the same W."""
         moved = dataclasses.replace(shared, eps_qp=eps_qp, qp_h=None)
-        return {spin: solver.follower.solve_casida(moved, warm=False).omega
+        kernel = ScreenedKernel()
+        return {spin: solver.follower.solve_casida(moved, warm=False,
+                                                   kernel=kernel).omega
                 for spin, solver in self._solvers.items()}
 
     def _solve_spins(self, shared, wanted, ev, required=None):
         """{spin: `CasidaSolution`}: one Casida solve per spin on `shared`.
         A spin outside `required` (None: every spin is) whose solve raises
         `CasidaInstability` is left out, its reason in ev.unstable[spin] and
-        flagged 'casida_unstable_other_spin'."""
-        solved = {}
+        flagged 'casida_unstable_other_spin'. The spins share the screened
+        grid kernel, let go when the last is solved."""
+        solved, kernel = {}, ScreenedKernel()
         for spin in dict.fromkeys(self._target(k)[0] for k in wanted):
             top = max(self._target(k)[1] for k in wanted
                       if self._target(k)[0] == spin)
@@ -633,7 +637,8 @@ class StateManifold:
                 solver = self._solvers[spin] = self.driven.spin_view(spin)
             solver.state, solver.timer = top, self.driven.timer
             try:
-                solved[spin] = solver.follower.solve_casida(shared)
+                solved[spin] = solver.follower.solve_casida(shared,
+                                                            kernel=kernel)
             except CasidaInstability as exc:
                 if required is None or spin in required:
                     raise

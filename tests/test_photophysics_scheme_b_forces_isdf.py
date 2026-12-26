@@ -2,7 +2,8 @@
 AO-product fit on 600 points from the G3 parent, frozen on the surface's
 first geometry): the arms of `ISDF_ARMS`, G_eq of S0, S1 and T1 and
 G_neq(S1 | S0), whose force holds the response of S0's loop on that mean
-field.
+field; and G_eq of S1 on a global hybrid, whose exchange skeletons are all on
+the bare operator (the arms' range-separated reference has two).
 
 The gate itself (`scheme_b_force_gate.force_gate`), in toluene with the
 AO-product fit, SCF to 1e-12 / 1e-12, loops to 1e-9 e / 1e-12 Ha, a loop at its
@@ -28,3 +29,10 @@ from tests.scheme_b_force_gate import ISDF_ARMS, force_gate
 @pytest.mark.parametrize('scheme, kernel, kind', ISDF_ARMS)
 def test_the_force_is_the_derivative_of_the_surface(tmp_path, scheme, kernel, kind):
     force_gate(tmp_path, 'water', 'isdf', scheme, kernel, kind)
+
+
+@pytest.mark.filterwarnings(
+    'error::src.environments.solvation_loop.SolvationNotConverged')
+def test_the_force_on_a_global_hybrid(tmp_path):
+    force_gate(tmp_path, 'water', 'isdf', 'scheme-b-eq', 'tda', 'singlet',
+               extra=('--reference', 'bhandhlyp'))

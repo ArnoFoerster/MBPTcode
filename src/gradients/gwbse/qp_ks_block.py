@@ -55,6 +55,12 @@ would move as two of its orbitals rotate into each other. The diagonal
 correction rides on H's diagonal (`QPHamiltonian.h`), beside each root on
 the BSE's.
 
+A coupled group of the quasiparticle Hamiltonian (two orbitals merged at a
+tie, `QuasiparticleSet._solved_tied`) that has a third orbital inside the
+rule's range joins that orbital's cluster whole (`KSGroupPair`, `GroupLink`):
+the group alone keeps the H it was solved to, and as the third orbital's gap
+closes the block of all of them goes over to one energy, like any cluster's.
+
 A diagonal scheme (D) has no coupling to take at one energy: a pair of its set
 inside the switch's range is where D is not invariant either; it is flagged
 ('qp_diagonal_ks_near_degenerate') and recorded with its gap.
@@ -252,6 +258,8 @@ class KSBlockPair:
     diag: tuple
     off: OffModel
     switched: bool
+    # (index, `QPGroup`) of p's and of q's coupled group (`KSGroupPair`)
+    groups: tuple = (None, None)
     g: float = 1.0
     dg: np.ndarray = None
     m_eig: np.ndarray = None
@@ -267,10 +275,10 @@ class KSBlockPair:
     def beta(self):
         return self.b * self.s * self.g
 
-    def forward(self):
-        """K of the pair (2, 2), or None where the pole gate g is 0; sets
-        the intermediates."""
-        e, eb = self.e, 0.5 * (self.e[0] + self.e[1])
+    def gated(self):
+        """1 - (1 - Sigma^c') at the pair's mean root (2, 2); sets the mean
+        root and the pole gate."""
+        eb = 0.5 * (self.e[0] + self.e[1])
         mp, mq = self.diag
         sig1 = np.array([[mp.slope(eb), self.off.slope(eb)],
                          [self.off.slope(eb), mq.slope(eb)]])
@@ -282,7 +290,19 @@ class KSBlockPair:
                  f'self-energy lies at the mean of its roots ({eb:.6f} Ha), '
                  f"1 - Sigma' there has eigenvalues {self.m_eig.tolist()}; "
                  f'its one-energy block is weighted by {self.g:.4g} and the '
-                 f'rest of the pair is mode B', RuntimeWarning, stacklevel=2)
+                 f'rest of the pair is mode B', RuntimeWarning, stacklevel=3)
+        return sig1
+
+    def raw_at(self, w):
+        """The coupling with its Sigma^c at w in place of mu."""
+        return self.full + self.off.value(w) - self.off.value(self.mu)
+
+    def forward(self):
+        """K of the pair (2, 2), or None where the pole gate g is 0; sets
+        the intermediates."""
+        sig1 = self.gated()
+        e, eb = self.e, self.ebar
+        mp, mq = self.diag
         if self.g == 0.0:
             self.k = None
             return None
@@ -327,11 +347,120 @@ class KSBlockPair:
                                * HARTREE_TO_EV).tolist())}
 
 
+@dataclass(eq=False)
+class GroupElement:
+    """Element (a, b) of a coupled group's Sigma^c on the group's common
+    poles, sum_x A_x,ab / (w - d_x) (`QPGroup`), read at one energy w; its
+    adjoint lands on the group's residues and denominators
+    (`KSBlockAdjoint.of_group`)."""
+
+    group: object
+    index: int          # of the group in `QPHamiltonian.groups`
+    a: int
+    b: int
+
+    def _t(self, w):
+        return w - np.asarray(self.group.d, float).ravel()
+
+    @property
+    def e0(self):
+        """The group's e0 = H - Sigma^c[H] here: F + Sigma_x - v_xc."""
+        return float(group_static(self.group)[self.a, self.b])
+
+    def value(self, w):
+        return float(np.sum(self.group.amp[:, self.a, self.b] / self._t(w)))
+
+    def slope(self, w):
+        return float(-np.sum(self.group.amp[:, self.a, self.b]
+                             / self._t(w) ** 2))
+
+    def backward_into(self, out, pos, w, e, alpha, gamma, beta):
+        """(w_bar, 0) of alpha Sigma(w) + beta Sigma'(w): there is no term at
+        the element's own root e (gamma), which the group has none of."""
+        t, amp = self._t(w), self.group.amp[:, self.a, self.b]
+        got = out.of_group(self.index, self.group)
+        amp_bar = 0.5 * (alpha / t - beta / t ** 2)
+        got.amp[:, self.a, self.b] += amp_bar
+        got.amp[:, self.b, self.a] += amp_bar
+        d_bar = amp * (alpha / t ** 2 - 2.0 * beta / t ** 3)
+        got.d += d_bar
+        return -float(np.sum(d_bar)), 0.0
+
+
+def group_static(group):
+    """e0 (n, n) of a solved group: H - Sigma^c[H], from its fixed point."""
+    e, u = np.linalg.eigh(np.asarray(group.h, float))
+    r = 1.0 / (e[None, :] - np.asarray(group.d, float).ravel()[:, None])
+    at = u.T @ group.amp @ u
+    s = 0.5 * (np.einsum('xkl,xk->kl', at, r) + np.einsum('xkl,xl->kl', at, r))
+    return np.asarray(group.h, float) - u @ s @ u.T
+
+
+@dataclass(eq=False)
+class KSGroupPair(KSBlockPair):
+    """A pair of the rule one or both of whose orbitals sit in a coupled
+    group. groups: ((index, `QPGroup`) or None) of p and of q; a grouped
+    orbital's root is the diagonal of its group's H, its model the group's
+    (`GroupElement`), and its entry of dsdw the slopes on the energies the
+    group shows the switch (an array). It has no block of its own: it always
+    chains three orbitals or more, so it is only read by its `KSCluster`."""
+
+    def forward(self):
+        self.gated()
+        self.k = None if self.g == 0.0 else ()
+        return self.k
+
+    def to_mode_b(self):
+        """Leave the pair's elements as they are."""
+        self.g, self.k = 0.0, None
+
+    def record(self):
+        k, self.k = self.k, None
+        out = super().record()
+        self.k = k
+        return dict(out, groups=[None if g is None else
+                                 [int(x) for x in g[1].orbitals]
+                                 for g in self.groups])
+
+
+@dataclass(eq=False)
+class GroupLink:
+    """Two orbitals of one coupled group inside a cluster. In the block they
+    are at one energy whatever the weights (beta = 1), so the block does not
+    depend on how the two rotate into each other; mix = omega_U
+    (`KSCluster`) is what of the block enters H, so the group is its solved
+    H where nothing is near. full: H's element, off: Sigma^c's
+    (`GroupElement`)."""
+
+    p: int
+    q: int
+    index: int
+    full: float
+    off: GroupElement
+    mix: float
+    beta: float = 1.0
+    s: float = 1.0
+    switched: bool = False
+
+    def raw_at(self, w):
+        return self.off.e0 + self.off.value(w)
+
+
+def seed_unit(w_seed, out, orbital, group, slope, c):
+    """c times a pair's slope of s on one unit's energies: on a lone
+    orbital's own (w_seed), or on a group's (`KSBlockAdjoint.units`)."""
+    if group is None:
+        w_seed[orbital] += c * slope
+    else:
+        k = group[0]
+        out.units[k] = out.units.get(k, 0.0) + c * np.asarray(slope, float)
+
+
 def linked_components(pairs):
     """The pairs grouped by the orbitals they chain (connected components of
-    the graph whose edges are the pairs with a weight beta > 0), each a list
-    in the order the pairs came, the groups in the order of their first
-    pair."""
+    the graph whose edges are the pairs with a weight beta > 0, a coupled
+    group being one node), each a list in the order the pairs came, the
+    groups in the order of their first pair."""
     linked = [pr for pr in pairs if pr.beta > 0.0]
     root = {}
 
@@ -340,10 +469,16 @@ def linked_components(pairs):
             x = root[x]
         return x
 
-    for pr in linked:
-        a, b = find(pr.p), find(pr.q)
+    def join(x, y):
+        a, b = find(x), find(y)
         if a != b:
             root[max(a, b)] = min(a, b)
+
+    for pr in linked:
+        join(pr.p, pr.q)
+        for g in pr.groups:
+            for x in (() if g is None else g[1].orbitals):
+                join(int(g[1].orbitals[0]), int(x))
     groups = {}
     for pr in linked:
         groups.setdefault(find(pr.p), []).append(pr)
@@ -379,13 +514,44 @@ class KSCluster:
     splits continuously into what is left (for two orbitals, the pair's own
     rule). The pairs' pole gates stay in their weights; where 1 - S is not
     positive the cluster is left to its pairs and flagged
-    ('qp_ks_cluster_indefinite')."""
+    ('qp_ks_cluster_indefinite').
+
+    A coupled group U with a pair to an orbital outside it is in the block
+    whole: its inner links have weight 1 in the block (`GroupLink`), E_x and
+    the links' mode B elements are its solved H's, and its elements at one
+    energy are e0 + Sigma^c(ebar) on its common poles, e0 = H - Sigma^c[H].
+    The block enters the group's own elements by one weight,
+
+        H_UU -> H_UU + omega_U (K_UU - H_UU),
+        omega_U = 1 - prod_l (1 - beta_l)
+
+    over the pairs l that tie U to orbitals outside it; with omega_U = 0 the
+    group is what it was solved to. Left to its pairs, such a
+    cluster keeps the group's H and its mode B couplings to the others."""
 
     pairs: list
     members: list = field(default=())
 
     def __post_init__(self):
         self.members = sorted({x for pr in self.pairs for x in (pr.p, pr.q)})
+        self.groups = {g[0]: g[1] for pr in self.pairs
+                       for g in pr.groups if g is not None}
+        self.group_at = {}
+        for k, g in self.groups.items():
+            for i, x in enumerate(g.orbitals):
+                self.group_at[int(x)] = (k, i)
+        self.members = sorted(set(self.members) | set(self.group_at))
+        self.inner, self.group_mix = [], {}
+        for k, g in self.groups.items():
+            weight = 1.0 - float(np.prod([1.0 - pr.beta
+                                          for pr in self.touching(k)]))
+            self.group_mix[k] = weight
+            self.inner += [
+                GroupLink(int(p), int(q), k, float(g.h[i, j]),
+                          GroupElement(g, k, i, j), weight)
+                for i, p in enumerate(g.orbitals)
+                for j, q in enumerate(g.orbitals) if i < j]
+        self.links = self.pairs + self.inner
         self.at = {x: i for i, x in enumerate(self.members)}
         self.model, self.root, self.pos = {}, {}, {}
         for pr in self.pairs:
@@ -394,9 +560,19 @@ class KSCluster:
                     self.model[x] = pr.diag[slot]
                     self.root[x] = float(pr.e[slot])
                     self.pos[x] = pr.ip if slot == 0 else pr.iq
+        for x, (k, i) in self.group_at.items():
+            g = self.groups[k]
+            self.model[x] = GroupElement(g, k, i, i)
+            self.root[x] = float(g.h[i, i])
+            self.pos[x] = int(g.positions[i])
+
+    def touching(self, k):
+        """The pairs that tie group k to an orbital outside it."""
+        return [pr for pr in self.pairs
+                if any(g is not None and g[0] == k for g in pr.groups)]
 
     def links_of(self, x):
-        return [pr for pr in self.pairs if x in (pr.p, pr.q)]
+        return [pr for pr in self.links if x in (pr.p, pr.q)]
 
     def forward(self):
         """K of the cluster, or None where 1 - S is not positive (then
@@ -406,8 +582,16 @@ class KSCluster:
         self.omega = np.array([1.0 - float(np.prod(
             [1.0 - pr.beta for pr in self.links_of(x)]))
             for x in self.members])
+        for i, x in enumerate(self.members):
+            if self.omega[i] == 0.0:
+                # weights so small that 1 - beta rounds to 1: their sum
+                self.omega[i] = sum(pr.beta for pr in self.links_of(x))
+        # how much of the block enters an orbital's diagonal
+        self.mix = np.array([
+            self.group_mix[self.group_at[x][0]] if x in self.group_at
+            else self.omega[at[x]] for x in self.members])
         num, den = e.copy(), np.ones(n)
-        for pr in self.pairs:
+        for pr in self.links:
             i, j = at[pr.p], at[pr.q]
             num[i] += pr.beta / self.omega[i] * e[j]
             den[i] += pr.beta / self.omega[i]
@@ -417,14 +601,17 @@ class KSCluster:
         a, sig1 = np.zeros((n, n)), np.zeros((n, n))
         for x in self.members:
             i, m = at[x], self.model[x]
-            a[i, i] = e[i] + m.value(ebar[i]) - m.value(e[i]) - ebar[i]
+            if x in self.group_at:
+                a[i, i] = m.e0 + m.value(ebar[i]) - ebar[i]
+            else:
+                a[i, i] = e[i] + m.value(ebar[i]) - m.value(e[i]) - ebar[i]
             sig1[i, i] = m.slope(ebar[i])
         self.chi, self.eps, self.raw, self.oslope = [], [], [], []
-        for pr in self.pairs:
+        for pr in self.links:
             i, j = at[pr.p], at[pr.q]
             chi = pr.beta ** 2 / (self.omega[i] * self.omega[j])
             w = 0.5 * (ebar[i] + ebar[j])
-            raw = pr.full + pr.off.value(w) - pr.off.value(pr.mu)
+            raw = pr.raw_at(w)
             slope = pr.off.slope(w)
             a[i, j] = a[j, i] = chi * raw
             sig1[i, j] = sig1[j, i] = chi * slope
@@ -455,9 +642,15 @@ class KSCluster:
         at, k = self.at, self.k
         for x in self.members:
             i = at[x]
-            hmat[x, x] += self.omega[i] * (k[i, i] - self.e[i])
-        for l, pr in enumerate(self.pairs):
+            hmat[x, x] += self.mix[i] * (k[i, i] - self.e[i])
+        for l, pr in enumerate(self.links):
             i, j = at[pr.p], at[pr.q]
+            if isinstance(pr, GroupLink):
+                # beside H's element and, in a continuum, the reaction field's
+                add = pr.mix * (k[i, j] - pr.full)
+                hmat[pr.p, pr.q] += add
+                hmat[pr.q, pr.p] += add
+                continue
             hmat[pr.p, pr.q] = hmat[pr.q, pr.p] = (
                 pr.s * pr.full
                 + pr.beta * (k[i, j] - self.chi[l] * pr.s * pr.full))
@@ -469,16 +662,27 @@ class KSCluster:
         e, ebar, omega, k = self.e, self.ebar, self.omega, self.k
         k_bar = np.zeros((n, n))
         e_bar, ebar_bar, omega_bar = np.zeros(n), np.zeros(n), np.zeros(n)
-        beta_bar = np.zeros(len(self.pairs))
+        beta_bar = np.zeros(len(self.links))
+        mix_bar = {k: 0.0 for k in self.groups}
         for x in self.members:
             i, g = at[x], g_diag[x]
-            k_bar[i, i] += omega[i] * g
-            omega_bar[i] += g * (k[i, i] - e[i])
-            e_bar[i] -= omega[i] * g
+            k_bar[i, i] += self.mix[i] * g
+            if x in self.group_at:
+                mix_bar[self.group_at[x][0]] += g * (k[i, i] - e[i])
+            else:
+                omega_bar[i] += g * (k[i, i] - e[i])
+            e_bar[i] -= self.mix[i] * g
         full_bar, chi_out = [], []
-        for l, pr in enumerate(self.pairs):
+        for l, pr in enumerate(self.links):
             i, j = at[pr.p], at[pr.q]
             g, chi = g_off[(pr.p, pr.q)], self.chi[l]
+            if isinstance(pr, GroupLink):
+                k_bar[i, j] += 0.5 * pr.mix * g
+                k_bar[j, i] += 0.5 * pr.mix * g
+                mix_bar[pr.index] += g * (k[i, j] - pr.full)
+                full_bar.append(0.0)
+                chi_out.append(0.0)
+                continue
             k_bar[i, j] += 0.5 * pr.beta * g
             k_bar[j, i] += 0.5 * pr.beta * g
             beta_bar[l] += g * (k[i, j] - chi * pr.s * pr.full)
@@ -493,22 +697,37 @@ class KSCluster:
         for x in self.members:
             i = at[x]
             hb = float(a_bar[i, i])
+            if x in self.group_at:
+                w_b, _ = self.model[x].backward_into(
+                    out, self.pos[x], ebar[i], e[i], hb, 0.0,
+                    float(sig1_bar[i, i]))
+                ebar_bar[i] += w_b - hb
+                self._e0_seed(out, self.model[x], hb)
+                continue
             w_b, e_b = self.model[x].backward_into(
                 out, self.pos[x], ebar[i], e[i], hb, hb, float(sig1_bar[i, i]))
             ebar_bar[i] += w_b - hb
             e_bar[i] += hb + e_b
-        nu_bar = {}
-        for l, pr in enumerate(self.pairs):
+        for l, pr in enumerate(self.links):
             i, j = at[pr.p], at[pr.q]
             chi = self.chi[l]
             off_a = float(a_bar[i, j] + a_bar[j, i])
             off_s = float(sig1_bar[i, j] + sig1_bar[j, i])
-            eps_bar, mu_bar = pr.off.backward_into(
-                out, (pr.p, pr.q), self.eps[l], pr.mu, chi * off_a,
-                -chi * off_a, chi * off_s)
+            inner = isinstance(pr, GroupLink)
+            if inner:
+                eps_bar, _ = pr.off.backward_into(
+                    out, None, self.eps[l], None, chi * off_a, 0.0,
+                    chi * off_s)
+                self._e0_seed(out, pr.off, chi * off_a)
+            else:
+                eps_bar, mu_bar = pr.off.backward_into(
+                    out, (pr.p, pr.q), self.eps[l], pr.mu, chi * off_a,
+                    -chi * off_a, chi * off_s)
             ebar_bar[i] += 0.5 * eps_bar
             ebar_bar[j] += 0.5 * eps_bar
-            if frontier is None:
+            if inner:
+                pass
+            elif frontier is None:
                 out.eps[nocc - 1] += 0.5 * mu_bar
                 out.eps[nocc] += 0.5 * mu_bar
             else:
@@ -520,21 +739,28 @@ class KSCluster:
             beta_bar[l] += chi_bar * 2.0 * pr.beta / (omega[i] * omega[j])
             omega_bar[i] -= chi_bar * chi / omega[i]
             omega_bar[j] -= chi_bar * chi / omega[j]
+            if inner:
+                # H's element inside the correction; its own seed stays in
+                # h_bar, where the group's backward reads it
+                h = out.of_group(pr.index, self.groups[pr.index]).h
+                part = -0.5 * g_off[(pr.p, pr.q)] * pr.mix
+                h[pr.off.a, pr.off.b] += part
+                h[pr.off.b, pr.off.a] += part
+                continue
             if pr.switched:
                 spurious = chi * off_a * pr.full / pr.s
-                gi, gj = pr.dsdw
-                w_seed[pr.p] -= spurious * gi
-                w_seed[pr.q] -= spurious * gj
+                for x, g, slope in zip((pr.p, pr.q), pr.groups, pr.dsdw):
+                    seed_unit(w_seed, out, x, g, slope, -spurious)
             # h_bar of the mode B element, as for a pair (`KSBlock.backward`)
             h_bar[pr.p, pr.q] = h_bar[pr.q, pr.p] = 0.5 * full_bar[l] / pr.s
         # ebar_x = (E_x + sum_y nu_xy E_y) / (1 + sum_y nu_xy)
         den = np.ones(n)
-        for pr in self.pairs:
+        for pr in self.links:
             i, j = at[pr.p], at[pr.q]
             den[i] += pr.beta / omega[i]
             den[j] += pr.beta / omega[j]
         e_bar += ebar_bar / den
-        for l, pr in enumerate(self.pairs):
+        for l, pr in enumerate(self.links):
             for i, j in ((at[pr.p], at[pr.q]), (at[pr.q], at[pr.p])):
                 nu = pr.beta / omega[i]
                 e_bar[j] += ebar_bar[i] * nu / den[i]
@@ -546,7 +772,14 @@ class KSCluster:
             i, links = at[x], self.links_of(x)
             for pr in links:
                 rest = float(np.prod([1.0 - o.beta for o in links if o is not pr]))
-                beta_bar[self.pairs.index(pr)] += omega_bar[i] * rest
+                beta_bar[self.links.index(pr)] += omega_bar[i] * rest
+        # a group's omega_U = 1 - prod (1 - beta_l)
+        for k, seed in mix_bar.items():
+            held = self.touching(k)
+            for pr in held:
+                rest = float(np.prod([1.0 - o.beta for o in held
+                                      if o is not pr]))
+                beta_bar[self.pairs.index(pr)] += seed * rest
         # beta = b s g, as for a pair
         for l, pr in enumerate(self.pairs):
             p, q, bb = pr.p, pr.q, beta_bar[l]
@@ -554,9 +787,8 @@ class KSCluster:
             out.eps[q] += bb * pr.s * pr.g * pr.db * sign
             out.eps[p] -= bb * pr.s * pr.g * pr.db * sign
             if pr.switched:
-                gi, gj = pr.dsdw
-                w_seed[p] += bb * pr.b * pr.g * gi
-                w_seed[q] += bb * pr.b * pr.g * gj
+                for x, g, slope in zip((p, q), pr.groups, pr.dsdw):
+                    seed_unit(w_seed, out, x, g, slope, bb * pr.b * pr.g)
             if pr.g < 1.0:
                 # g on the pair's own M = 1 - Sigma'(its mean root)
                 gbar = -bb * pr.b * pr.s * pr.dg
@@ -572,13 +804,27 @@ class KSCluster:
                 e_bar[at[p]] += 0.5 * eb
                 e_bar[at[q]] += 0.5 * eb
         for x in self.members:
+            if x in self.group_at:
+                k, i = self.group_at[x]
+                out.of_group(k, self.groups[k]).h[i, i] += float(e_bar[at[x]])
+                continue
             out.roots[x] = out.roots.get(x, 0.0) + float(e_bar[at[x]])
             out.pos[x] = self.pos[x]
+
+    def _e0_seed(self, out, element, seed):
+        """`seed` on an element of a group's e0, half on either order."""
+        e0 = out.of_group(element.index, element.group).e0
+        e0[element.a, element.b] += 0.5 * seed
+        e0[element.b, element.a] += 0.5 * seed
 
     def record(self):
         from src.Base.numerics.constants import HARTREE_TO_EV
         return {'members': list(self.members),
                 'pairs': [[pr.p, pr.q] for pr in self.pairs],
+                **({'mix': self.mix.tolist(),
+                    'groups': [[int(x) for x in g.orbitals]
+                               for g in self.groups.values()]}
+                   if self.groups else {}),
                 'omega': self.omega.tolist(),
                 'ebar_eV': (self.ebar * HARTREE_TO_EV).tolist(),
                 'm_eigenvalues': self.m_eig.tolist(),
@@ -625,12 +871,17 @@ class KSBlock:
         self.clusters = []
         for links in linked_components(
                 [pr for pr in self.pairs if pr.k is not None]):
-            members = {x for pr in links for x in (pr.p, pr.q)}
-            if len(members) < 3:
-                continue
             cluster = KSCluster(links)
+            if len(cluster.members) < 3:
+                continue
             if cluster.forward() is not None:
                 self.clusters.append(cluster)
+                continue
+            for pr in links:
+                if isinstance(pr, KSGroupPair):
+                    pr.to_mode_b()
+        self.members = tuple(sorted(set(self.members) | {
+            x for c in self.clusters for x in c.members}))
         held = {id(pr) for c in self.clusters for pr in c.pairs}
         # the pairs blended one by one, in the order they came
         self.lone = [pr for pr in self.pairs if id(pr) not in held]
@@ -676,7 +927,8 @@ class KSBlock:
         h_bar = np.array(h_bar, float)
         g_diag = {x: float(h_bar[x, x]) for x in self.members}
         g_off = {(pr.p, pr.q): float(h_bar[pr.p, pr.q] + h_bar[pr.q, pr.p])
-                 for pr in self.pairs}
+                 for pr in self.pairs + [l for c in self.clusters
+                                         for l in c.inner]}
         for x in self.members:
             h_bar[x, x] = 0.0
         w_seed = np.zeros(self.norb)
@@ -787,6 +1039,19 @@ class KSBlockAdjoint:
     diag: list = field(default_factory=list)
     wc: dict = field(default_factory=dict)
     route: dict = field(default_factory=dict)
+    # {group index: `GroupSeed`} and {group index: seeds on the energies the
+    # group shows the switch} of the coupled groups inside a cluster
+    groups: dict = field(default_factory=dict)
+    units: dict = field(default_factory=dict)
+
+    def of_group(self, k, group):
+        """The `GroupSeed` of group k, zeroed where it has none yet."""
+        if k not in self.groups:
+            n = len(group.orbitals)
+            self.groups[k] = GroupSeed(
+                np.zeros((n, n)), np.zeros((n, n)),
+                np.zeros(np.shape(group.amp)), np.zeros(np.size(group.d)))
+        return self.groups[k]
 
     def __post_init__(self):
         self.eps = np.zeros(self.norb)
@@ -794,6 +1059,17 @@ class KSBlockAdjoint:
 
     def add_pair(self, i, w):
         self.diag.append((int(i), int(i), np.asarray(w, float)))
+
+
+@dataclass(eq=False)
+class GroupSeed:
+    """A cluster's adjoint on one of its groups: on the solved H (without the
+    reaction field), on e0, on the residues and on the denominators."""
+
+    h: np.ndarray
+    e0: np.ndarray
+    amp: np.ndarray
+    d: np.ndarray
 
 
 def flag_diagonal_near_degenerate(eps, members, nocc, d2):

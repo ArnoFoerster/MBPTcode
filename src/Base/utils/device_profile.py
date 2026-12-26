@@ -43,10 +43,6 @@ class Recorder:
         return {k: dict(n=n, s=s, flop=f, tflops=(f / s / 1e12 if s > 0 and f > 0 else None))
                 for k, (n, s, f) in items}
 
-    def total_seconds(self):
-        with self._lock:
-            return sum(r[1] for r in self.rows.values())
-
 
 def active():
     """True while a profile is on."""

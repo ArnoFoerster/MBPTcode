@@ -50,11 +50,11 @@ def unstable(monkeypatch, spin):
     """`spin`'s Casida solve raises as an unstable reference does."""
     solve = StateFollower.solve_casida
 
-    def raising(self, shared, warm=True):
+    def raising(self, shared, **kwargs):
         if self.chain.spin == spin:
             raise ImaginaryRoot('forced: (A + B) not positive definite',
                                 -1e-2, 1e-1)
-        return solve(self, shared, warm)
+        return solve(self, shared, **kwargs)
     monkeypatch.setattr(StateFollower, 'solve_casida', raising)
 
 

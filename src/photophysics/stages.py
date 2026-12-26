@@ -248,6 +248,7 @@ mixes into the set is absorbed and flagged, and the set is never resolved
 again.
 """
 import functools
+import gc
 import hashlib
 import pathlib
 import shutil
@@ -264,7 +265,8 @@ from src.Base.step_failed import StepFailed
 from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR,
                                          HARTREE_TO_CM, HARTREE_TO_EV, HARTREE_TO_MEV,
-                                         HESSIAN_SCF_GRAD_TOL, MB_PER_GB, PURITY_FLOOR)
+                                         HESSIAN_SCF_GRAD_TOL, MB_PER_GB, PURITY_FLOOR,
+                                         RESUMED_ENERGY_TOL)
 from src.Base.declaration import Excitation
 from src.Base.numerics.numerics import SolventNumerics
 from src.environments.environment import equilibrium_environment
@@ -272,12 +274,13 @@ from src.Base.geometry.geometry import elements_of, molecule_at
 from src.Base.orbital_spaces import occupied_count
 from src.Base.pyscf.scf_convergence import (WarmStart, kept_in, restore_warm_start,
                                             warm_start_record)
-from src.Base.factorization.separable_ri import (frame_turning_record, resolve_isdf_grid,
+from src.Base.factorization.separable_ri import (UnrepresentedOrbitals,
+                                                 frame_turning_record, resolve_isdf_grid,
                                                  shell_tuple)
 from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.record_io import record_hash
-from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, distributed,
-                                              is_root, mpi_map, n_ranks)
+from src.Base.utils.parallel.mpi_grid import (agreed, broadcast, current_comm,
+                                              distributed, is_root, mpi_map, n_ranks)
 from src.SingleReference.GW.qp_selection import AdaptivePartition
 from src.SingleReference.BSE.solve import oscillator_strengths
 from src.SingleReference.LinearResponse.casida import CasidaInstability
@@ -325,7 +328,7 @@ from src.properties.spin_vibronic import (complete_derivatives, condon_element,
                                           spin_vibronic_coupling)
 from src.gradients.surface import lockstep_geometry
 from src.gradients.evaluation import geometry_hash
-from src.gradients.surface import (character_text, followed_entry,
+from src.gradients.surface import (NUMERICAL_FAILURES, character_text, followed_entry,
                                    followed_root,
                                    protocol_member, tracking_text)
 from src.gradients.gwbse.surface_factory import (numerics_read_by,
@@ -1194,11 +1197,47 @@ class Run:
             environment=self.relaxed_spec.environment,
             admitted=self.declaration.qp_states.kind == 'admitted')
 
-    def scheme_b_restored(self, stage, record, at, where):
+    def scheme_b_restored(self, stage, record, at, where, energy=None):
         """The scheme-B surface of `stage` built at `at` with `record` (a
         surface record a checkpoint kept, `SolvatedSurface.to_record`) taken
-        in: the walk goes on on the conventions it froze."""
-        return self.loop_surface(stage_kind(stage), at, where).restore(record)
+        in: the walk goes on on the conventions it froze. energy: the
+        recorded one at `at`, which a record of an excited state on the
+        dRPA ground state without its ground chain (written before it was
+        kept) is compared with first (`compare_resumed`)."""
+        def restored():
+            return self.loop_surface(stage_kind(stage), at, where).restore(record)
+        if (energy is not None and stage_kind(stage) != 'S0'
+                and self.declaration.ground == 'rpa'
+                and record.get('ground_half') is None):
+            self.compare_resumed(stage, restored, at, float(energy))
+        return restored()
+
+    def compare_resumed(self, stage, restored, at, energy):
+        """The energy at `at` of one more surface of the record a walk
+        resumes from (`restored`; the walk's own is not evaluated here)
+        against the recorded `energy`: logged, and a difference above
+        RESUMED_ENERGY_TOL, or an evaluation that fails, warned about and
+        flagged 'resumed_energy_moved'; the walk goes on either way. The
+        run's SCF guess is left as it was."""
+        guess = warm_start_record(self.warm_start)
+        try:
+            moved = agreed(lambda: restored().total_energy(at),
+                           events=RESUME_FAILURES) - energy
+            found = f'gives {moved:+.2e} Ha against'
+        except RESUME_FAILURES as exc:
+            moved = float('nan')
+            found = f'does not evaluate ({type(exc).__name__}: {exc}) for'
+        restore_warm_start(self.warm_start, guess)
+        if guess is None and self.warm_start is not None:
+            self.warm_start.dm = None
+        # its mean fields hold whole fits, in reference cycles
+        gc.collect()
+        text = (f'{stage}: the restored surface {found} the energy recorded '
+                f'at the geometry it resumes at (bar {RESUMED_ENERGY_TOL:.0e}'
+                '); its record was written without the dRPA ground chain')
+        log(text)
+        if not abs(moved) <= RESUMED_ENERGY_TOL:
+            flag('resumed_energy_moved', text, RuntimeWarning, stacklevel=4)
 
     def refused_without_record(self, stage, what):
         """A scheme-B `what` of `stage` that keeps no surface record (written
@@ -1290,7 +1329,7 @@ class Run:
                 + (', its refreeze pass from the minimum'
                    if state.get('rebuild') else ''))
             return self.scheme_b_restored(stage, state['surface'], at,
-                                          'resume'), state
+                                          'resume', state['energy']), state
         if state is not None and state['surface'] is None and \
                 self.declaration.scheme_b:
             at = self.molecule_at(np.asarray(state['coords'], float))
@@ -1336,7 +1375,8 @@ class Run:
                 f'resuming at its minimum on the surface it ended on')
             return (mol, held['info'], held['root'],
                     self.scheme_b_restored(stage, held['surface'], mol,
-                                           'minimum'))
+                                           'minimum',
+                                           held['info'].get('energy')))
         if held['surface'] is None and self.declaration.scheme_b:
             self.refused_without_record(stage, 'stored walk')
             mol = self.molecule_at(held['coords_bohr'])
@@ -1567,16 +1607,19 @@ def merged_flags(*parts):
     return out
 
 
+def flagged_loops(where, flags):
+    """[{flag: [f'{where} {loop} loop']}, ...] of {loop: the names of its
+    flags}, one map a loop and name for `merged_flags`, so that a flag of
+    several loops names each of them."""
+    return [{name: [f'{where} {loop} loop']}
+            for loop, names in flags.items() for name in names]
+
+
 # ------------------------------------------------------------ properties
 def soc_pairs(s_key, t_key):
     """The two spin-orbit elements whose derivatives a geometry's
     properties hold: <S|H_SO|T> and <S|H_SO|T+1> (the T2 channel's)."""
     return ((s_key, t_key), (s_key, following(*t_key)[1]))
-
-
-#: The record's name of each spin-orbit derivative model
-#: (`geometry_properties`'s 'soc_dv_model').
-SOC_DV_MODELS = ('complete', 'two-path')
 
 
 def geometry_properties(ev, s_key, t_key, n_states, derivatives=True,
@@ -2183,9 +2226,8 @@ def scheme_b_vertical(run):
               'factor_layout': None if man is None else chain.factor_layout(man),
               'root_symmetry': None if ev is None else spectrum_symmetry(ev),
               'numerical_flags': merged_flags(*(
-                  {name: [f'{where} {loop} loop'] for loop, names in
-                   flags.items() for name in names}
-                  for where, flags in absorption_flags.items()),
+                  part for where, flags in absorption_flags.items()
+                  for part in flagged_loops(where, flags)),
                   *([{props_flag: [f'{label(run.s_key)} properties']}]
                     if props_flag is not None else [])),
               'method': GW_BSE, 'kernel': d.kernel}
@@ -2254,6 +2296,10 @@ def walked_minimum(run, stage, surface, start, resume, hess_init=None,
         run.write_walked(stage, mol, info, root, final)
     return mol, info, root, final
 
+
+#: What an evaluation compared at a resume may fail with
+#: (`Run.compare_resumed`).
+RESUME_FAILURES = NUMERICAL_FAILURES + (UnrepresentedOrbitals,)
 
 #: The refusals of a surface's frozen conventions at a point it cannot
 #: read: what a walk that did not relax may leave at the point it stopped.
@@ -2431,10 +2477,9 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
     fields = walk_fields(info)
     fields['numerical_flags'] = merged_flags(
         fields['numerical_flags'], loop_flags(final, mol),
-        {name: [f'{state} vertical loop'] for state, v in higher.items()
-         for name in v['flags']},
-        {name: [f'emission {loop} loop'] for loop, names in r['flags'].items()
-         for name in names},
+        *flagged_loops('vertical', {state: v['flags']
+                                    for state, v in higher.items()}),
+        *flagged_loops('vertical', r['flags']),
         {'walk_vs_vertical': [f'{gap:.2e} Ha']} if gap_flagged else {})
     record = {'props': props, 'root_followed': root,
               'solvation': d.solvation, 'solvent_scheme': d.solvent_scheme,
@@ -3264,14 +3309,6 @@ def unconverged_walk(run, stage):
     did not; None where none is stored or it converged."""
     verdict, status = walk_policy.walk_verdict(_walk_flags(run, stage))
     return status if verdict == walk_policy.AGAIN else None
-
-
-def budget_exhausted(run, stage):
-    """Whether the stored walk of `stage` (its record or its
-    '<stage>_walked') is flagged 'walk_budget_exhausted_descending'
-    (`relaxation_flags`), read under this declaration's stamp."""
-    return any(walk_policy.BUDGET_EXHAUSTED in (flags or {})
-               for flags in _walk_flags(run, stage))
 
 
 def stage_files(store, stage):
