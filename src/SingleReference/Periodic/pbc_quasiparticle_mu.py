@@ -38,6 +38,7 @@ from scipy.special import expit
 from src.Base.numerical_flags import collecting, flag
 from src.Base.numerics.constants import (HARTREE_TO_EV, PBC_DLIN_SAME_LEVEL_TOL,
                                          PBC_OCCUPATION_THRESHOLD, PBC_QP_MU_SPREAD, PBC_QP_MU_WINDOW)
+from src.Base.pyscf.kpoint_mean_field import only_levels, refuse_no_orbital, without_placeholders
 from src.Base.utils.grids.analytic_continuation import PadeFit
 from src.Base.utils.grids.matsubara import IRBasis, beta_from_mf, matsubara_frequencies, self_energy_range
 from src.SingleReference.Periodic.pbc_casida import warn_of_missing_head
@@ -142,7 +143,7 @@ def is_metal(levels, occupations, mu, width):
     level lies within PBC_QP_MU_WINDOW smearing widths of mu. A narrow smearing on a coarse mesh leaves a metal without
     any level at its Fermi surface; the changing number still tells it from an insulator."""
     filled = (np.asarray(occupations) > 1.0).sum(axis=1)
-    return bool(np.ptp(filled) > 0 or np.abs(np.asarray(levels) - mu).min() < PBC_QP_MU_WINDOW * width)
+    return bool(np.ptp(filled) > 0 or np.abs(only_levels(levels) - mu).min() < PBC_QP_MU_WINDOW * width)
 
 
 def align(levels, occupations, width, mu, static, sigma):
@@ -202,7 +203,7 @@ def _sigma_gdf(mf, levels, beta, mu, coulG_fn, points):
     rho = [stacked_Lw(d, kconserv)[0] @ (X + Y) for kconserv, (_, X, Y) in zip(d.kconserv_pair, states)]
     change = fermi_surface_change(d, states, rho, d.mo_occ, partial(transition_pairs, d.mo_energy, d.mo_occ))
     top = max(float(Omega.real.max()) for Omega, _, _ in states if len(Omega))
-    grid = IRBasis(beta * self_energy_range(np.asarray(mf.mo_energy), mu, top), statistics='fermion')
+    grid = IRBasis(beta * self_energy_range(only_levels(mf.mo_energy), mu, top), statistics='fermion')
     w = matsubara_frequencies(grid.default_matsubara_sampling(positive_only=False), beta, 'fermion')
     return np.array([sigma_c_from_parts(d, states, rho, k, n, mu + 1j * w, None, None, 0.0, change)
                      for k, n in levels]), w
@@ -241,20 +242,28 @@ def quasiparticle_levels(mf, states=None, route='thc', exchange_minus_vxc=None, 
     if beta is None:
         raise ValueError('the Fermi level of quasiparticles needs a mean field with Fermi smearing '
                          '(pyscf.pbc.scf.addons.smearing_). In an insulator any energy in the gap is one: use qp_energy_thc.')
-    e, f = np.asarray(mf.mo_energy, dtype=float), np.asarray(mf.mo_occ, dtype=float)
     asked = [(int(k), int(n)) for k, ns in (states or {}).items() for n in np.atleast_1d(ns)]
     flags = []
     with collecting(flags):
+        mf = without_placeholders(mf)
+        e, f = np.asarray(mf.mo_energy, dtype=float), np.asarray(mf.mo_occ, dtype=float)
+        for k, n in asked:
+            refuse_no_orbital(e, k, n)
         check_reference_filling(e, f, mf.cell, np.asarray(mf.kpts))
         warn_of_missing_head('pbc_gw_no_head', mf.cell, np.asarray(mf.kpts), coulG_fn, GW_WITHOUT_HEAD)
         mu0 = chemical_potential_from_mf(mf, beta)
         metal = is_metal(e, f, mu0, 1.0 / beta)
-        levels = [(k, n) for k in range(len(e)) for n in range(e.shape[1])]
+        levels = [(k, n) for k in range(len(e)) for n in range(e.shape[1]) if not np.isnan(e[k, n])]
         place = {level: i for i, level in enumerate(levels)}
         if exchange_minus_vxc is None:
             exchange_minus_vxc = get_exchange_minus_vxc(mf, coulG_fn=coulG_fn, mesh=points.get('mesh'))
         x = as_exchange_correction(exchange_minus_vxc, mf)
-        static, c, bare, filling = (x.value - x.shift).ravel(), x.shift.ravel(), e.ravel(), f.ravel()
+        if np.shape(x.value) != e.shape or np.shape(x.shift) != e.shape:
+            raise ValueError(f'exchange_minus_vxc has the shape {np.shape(x.value)} and the levels {e.shape}: hand in what '
+                             'get_exchange_minus_vxc(mf) returns, one number for each level')
+        bare, *others = only_levels(e, x.value - x.shift, x.shift, f)
+        static, c, filling = (y.ravel() for y in others)
+        bare = bare.ravel()
 
         sigma, w = ROUTES[route](mf, levels, beta, mu0, coulG_fn, points)
         fits = []

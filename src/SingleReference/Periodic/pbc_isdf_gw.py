@@ -52,6 +52,7 @@ from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (DEFAULT_TAU_TARGET, HARTREE_TO_EV, IR_EPS, PBC_HEAD_Z_MAX,
                                          PBC_QP_CONTINUATION_SPREAD)
 from src.Base.numerics.numerics import numerics_or_default
+from src.Base.pyscf.kpoint_mean_field import only_levels, refuse_no_orbital, without_placeholders
 from src.Base.utils.grids.analytic_continuation import PadeFit
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid, minimax_time_grid
 from src.Base.utils.grids.matsubara import (IRBasis, matsubara_frequencies,
@@ -72,7 +73,7 @@ from src.SingleReference.Periodic.pbc_isdf_rpa import (
     green_functions_tau, polarizability_q_frequency, polarizability_tau_all_q_fft,
     require_fermi_occupation, require_integer_occupation)
 from src.SingleReference.Periodic.pbc_occupations import (fermi_surface_pairs,
-                                                          frontier_states,
+                                                          frontier_states, levels_of_orbitals,
                                                           split_transition_window, transition_pairs,
                                                           transition_window)
 from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling,
@@ -97,7 +98,7 @@ def self_energy_fit_ranges_k(mo_energy, mo_occ, mu=None):
     f = np.asarray(mo_occ, dtype=float)
     mu = chemical_potential(e, f) if mu is None else mu
     e_min, e_max = split_transition_window(e, f > 1.0)
-    return self_energy_fit_ranges_from_window(e, mu, float(e_min), float(e_max))
+    return self_energy_fit_ranges_from_window(only_levels(e), mu, float(e_min), float(e_max))
 
 
 def screened_interaction_tilde_q(Vq, Pi_q):
@@ -173,7 +174,9 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     each level and itself, G_nn(tau) h(tau); its transfers' Pi then have the plane wave
     as their last function.
     """
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
     require_integer_occupation(mo_occ, who='sigma_c_diag_thc')
+    refuse_no_orbital(mo_energy, kn, states)
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
     rW, rS = ranges or self_energy_fit_ranges_k(mo_energy, mo_occ, mu)
 
@@ -286,7 +289,7 @@ def self_energy_range_k(mo_energy, mo_occ, screening_max, mu=None):
     different questions that happen to share this core.
     """
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
-    return self_energy_range(mo_energy, mu, screening_max)
+    return self_energy_range(only_levels(mo_energy), mu, screening_max)
 
 
 def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
@@ -319,8 +322,11 @@ def sigma_c_matsubara_levels(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
     Returns (sigma, omega_fermionic) with sigma of shape (len(levels), nfreq) and
     omega SIGNED.
     """
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
     require_fermi_occupation(mo_energy, mo_occ, beta, mu)
+    for k, n in levels:
+        refuse_no_orbital(mo_energy, k, n)
     bF = IRBasis(beta * omega_max, eps=eps_ir, statistics='fermion')
     bB = IRBasis(beta * omega_max, eps=eps_ir, statistics='boson')
     xF = bF.default_tau_sampling()
@@ -397,6 +403,7 @@ def fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, **kw):
     """What `polarizability_q_frequency` lacks at zero frequency for a metal, shape
     (npts, npts): the response of the pairs of equally filled levels at the
     temperature 1/beta, which `pbc_occupations.fermi_surface_pairs` lists."""
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
     transitions = partial(transition_pairs, mo_energy, mo_occ, **kw)
     out = np.zeros((X[0].shape[0],) * 2, dtype=np.complex128)
     for k in range(len(X)):
@@ -622,6 +629,7 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     (`pbc_self_energy.ExchangeCorrection`).
     """
     refuse_two_heads(coulG_fn, exxdiv)
+    mf = without_placeholders(mf)
     if exchange_minus_vxc is not None:
         if exxdiv is not None:
             raise ValueError(f'exxdiv={exxdiv!r} is for the exchange that this function makes; exchange_minus_vxc has its own '
@@ -655,8 +663,9 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
         return None if term is None else term.plane_wave(q)
 
     if states is None:
-        states = frontier_states(mo_occ[kn])
+        states = frontier_states(only_levels(mo_energy[kn], mo_occ[kn])[1])
     states = [int(n) for n in np.atleast_1d(states)]
+    refuse_no_orbital(mo_energy, kn, states)
 
     if mu is None:
         # A smeared mean field carries what is needed to SOLVE for mu, and

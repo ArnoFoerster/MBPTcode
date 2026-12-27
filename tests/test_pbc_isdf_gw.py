@@ -363,7 +363,7 @@ def test_matsubara_route_refuses_occupations_of_another_beta_or_mu():
                           (integer, 50.0, 0.0),             # 1/beta not small against the gap
                           (integer, 1000.0, 0.1)):          # mu outside the gap
         with pytest.raises(ValueError, match='not the Fermi function'):
-            gw.sigma_c_matsubara_thc(None, None, None, e, occ, [1, 1, 1], beta, 5.0,
+            gw.sigma_c_matsubara_thc([np.ones((1, 4))], None, None, e, occ, [1, 1, 1], beta, 5.0,
                                      0, [1], mu=mu)
 
 

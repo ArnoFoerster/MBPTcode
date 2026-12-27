@@ -49,9 +49,10 @@ from src.Base.numerics.constants import (DEFAULT_BROADENING_ETA,
                                          PBC_HEAD_Z_MAX, PBC_OCCUPATION_THRESHOLD,
                                          PBC_QP_ROOT_TOL, PBC_QP_Z_MIN,
                                          PBC_THERMAL_BOSON_RATIO)
+from src.Base.pyscf.kpoint_mean_field import refuse_no_orbital, without_placeholders
 from src.Solvers.qp_equation import SampledEquation, find_qp_root
 from src.SingleReference.Periodic.pbc_occupations import (
-    fermi_width, has_fermi_surface, smearing_width,
+    fermi_width, has_fermi_surface, levels_of, smearing_width,
     stacked_Lw, transition_pairs)
 from src.SingleReference.Periodic.pbc_casida import (
     BSE_WITHOUT_HEAD, FermiSurfaceTermMissing, build_bse_matrices,
@@ -140,6 +141,12 @@ def solve_bse_all_q(dfints, W_all, mo_energy=None, mo_occ=None, tda=False):
     return out
 
 
+def _pole_levels(dfints, mo_energy, k):
+    """The levels of k-point k as the positions of poles. A place without an orbital (NaN in the integrals) has no
+    residue, and any finite number does; this one lies away from every frequency."""
+    return np.where(np.isnan(dfints.mo_energy[k]), 1e10, mo_energy[k].real)
+
+
 def _frequencies(freq):
     """freq as a 1D array, of floats unless it is complex."""
     freq = np.atleast_1d(freq)
@@ -170,11 +177,7 @@ def spectral_sigma(dfints, eig_all_q, kn, freq, numerator, scale=2.0,
             raise CasidaInstability(
                 f'self-energy: the lowest excitation at transfer {q} has {Omega.real.min():.3e} Ha, not above zero. '
                 'The reference is unstable there and the poles of the self-energy have no meaning.')
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
-    mo_energy = np.asarray(mo_energy)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     mo_occ = np.asarray(mo_occ, dtype=float)
     width = fermi_width(dfints.mo_energy, mo_occ, dfints.mf)
     nq, q_weights = q_grid(dfints)
@@ -185,7 +188,7 @@ def spectral_sigma(dfints, eig_all_q, kn, freq, numerator, scale=2.0,
         Omega, X, Y = eig_all_q[q]
         num_h, num_p = numerator(q, X, Y)              # (nstates, nmo), m@km
         km = dfints.kpoint_minus_q(q, kn)             # km = kn - q
-        eps_m = mo_energy[km].real
+        eps_m = _pole_levels(dfints, mo_energy, km)
         hole = mo_occ[km] / 2.0
         part = 1.0 - hole
         if width > 0.0:
@@ -233,12 +236,13 @@ def sigma_c_diag(dfints, eig_all_q, kn, n, freq, mo_energy=None, mo_occ=None,
     head: a `pbc_head.DielectricHead` of `dfints`, whose q -> 0 term of the screened
     interaction is added (`DielectricHead.level_self_energy`).
     """
-    occupations = dfints.mo_occ if mo_occ is None else mo_occ
-    _warn_of_thermal_bosons(dfints, eig_all_q, occupations)
-    rho_all_q = [stacked_Lw(dfints, kconserv, None, occupations, threshold)[0] @ (X + Y)
+    refuse_no_orbital(dfints.mo_energy, kn, n)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
+    _warn_of_thermal_bosons(dfints, eig_all_q, mo_occ)
+    rho_all_q = [stacked_Lw(dfints, kconserv, None, mo_occ, threshold)[0] @ (X + Y)
                  for kconserv, (_, X, Y) in zip(dfints.kconserv_pair, eig_all_q)]
-    change = fermi_surface_change(dfints, eig_all_q, rho_all_q, occupations,
-                                  partial(transition_pairs, dfints.mo_energy, occupations, threshold=threshold))
+    change = fermi_surface_change(dfints, eig_all_q, rho_all_q, mo_occ,
+                                  partial(transition_pairs, dfints.mo_energy, mo_occ, threshold=threshold))
     if head is not None:
         head.inverse_at_zero(eig_all_q)               # refuses a mesh too coarse for the fit
     return sigma_c_from_parts(dfints, eig_all_q, rho_all_q, kn, n, freq, mo_energy, mo_occ, eta, change,
@@ -265,11 +269,7 @@ def fermi_surface_change(dfints, eig_all_q, rho_all_q, mo_occ, transitions):
 def sigma_c_from_parts(dfints, eig_all_q, rho_all_q, kn, n, freq, mo_energy, mo_occ, eta, change, head=None):
     """`sigma_c_diag` with rho_all_q, the `fermi_surface_change` made of it and
     (head, its poles) in hand and without its warning, for many frequencies or levels."""
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
-    mo_energy = np.asarray(mo_energy)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     mo_occ = np.asarray(mo_occ, dtype=float)
 
     def amp2(q, X, Y):
@@ -291,7 +291,7 @@ def sigma_c_from_parts(dfints, eig_all_q, rho_all_q, kn, n, freq, mo_energy, mo_
         km = dfints.kpoint_minus_q(q, kn)
         L = dfints.Lblock(kn, km)[:, n, :]
         size = -width / dfints.nkpts * np.einsum('Pm,Pm->m', L, dW[q] @ L.conj()).real
-        far = x[:, None] - mo_energy[km].real[None, :]
+        far = x[:, None] - _pole_levels(dfints, mo_energy, km)[None, :]
         poles += (far / (far ** 2 + eta ** 2)) @ size
     return sigma + (poles if not np.isscalar(freq) else poles[0])
 
@@ -344,8 +344,8 @@ def sigma_vertex_diag(dfints, eig_all_q, W_all, kn, n, freq, vertex_mode='GWGamm
     """
     if vertex_mode not in ('GWGammaInf', 'PSD1'):
         raise ValueError(f"unknown vertex_mode '{vertex_mode}'")
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
+    refuse_no_orbital(dfints.mo_energy, kn, n)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     _warn_of_thermal_bosons(dfints, eig_all_q, mo_occ)
     if has_fermi_surface(mo_occ):
         flag('pbc_vertex_fermi_surface_term_missing',
@@ -508,10 +508,14 @@ def get_exchange_minus_vxc(mf, exxdiv=None, coulG_fn=None, mesh=None, kn=None, s
     interaction, and exxdiv stays None. The bare part still comes from the
     integrals of `mf`, the difference of the kernels from the FFT grid `mesh`
     (default: the cell's), for `states` at the k-point `kn` where they are named
-    (others are then nan).
+    (others are then nan). So is a place without an orbital, at a k-point where `mf`
+    kept fewer than at another; named in `states` at `kn` it is refused.
     """
     refuse_two_heads(coulG_fn, exxdiv)
+    mf = without_placeholders(mf)
     refuse_other_cell(coulG_fn, mf.cell, mf.kpts)
+    if kn is not None and states is not None:
+        refuse_no_orbital(mf.mo_energy, kn, states)
     mo = np.asarray(mf.mo_coeff)
     dm = mf.make_rdm1()
     with fresh_rsjk(mf):
@@ -525,6 +529,7 @@ def get_exchange_minus_vxc(mf, exxdiv=None, coulG_fn=None, mesh=None, kn=None, s
         return np.array([np.diag(c.conj().T @ x @ c).real for c, x in zip(mo, v)])
 
     out, share = diagonal(vk - v_mf), exact_exchange_share(mf)
+    out[np.isnan(mf.mo_energy)] = np.nan
     if getattr(mf, 'xc', None) is None:
         shift = out
     elif share == 0.0:
@@ -532,6 +537,7 @@ def get_exchange_minus_vxc(mf, exxdiv=None, coulG_fn=None, mesh=None, kn=None, s
     else:
         inside = vk if exxdiv == mf.exxdiv else _own_exchange(mf, dm, mf.exxdiv)
         shift = share * diagonal(vk - inside)
+        shift[np.isnan(mf.mo_energy)] = np.nan
     if coulG_fn is None:
         return ExchangeCorrection(out, shift, exxdiv)
     states = list(range(nmo) if states is None else states)
@@ -615,20 +621,18 @@ def qp_energy_g0w0(dfints, eig_all_q, kn, n, mo_energy=None, mo_occ=None,
     nor, with exxdiv=None, the exchange has its q -> 0 term; the flag
     'pbc_gw_no_head' says what that does to the levels.
     """
+    refuse_no_orbital(dfints.mo_energy, kn, n)
     if head:
         refuse_spectral_slab(dfints.cell)
     else:
         warn_of_missing_head('pbc_gw_no_head', dfints.cell, dfints.kpts, slab_or_own_kernel(dfints), GW_WITHOUT_HEAD)
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    mo_energy = np.asarray(mo_energy)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     ep = mo_energy[kn][n].real
-    occupations = dfints.mo_occ if mo_occ is None else mo_occ
-    _warn_of_thermal_bosons(dfints, eig_all_q, occupations)
-    rho_all_q = [stacked_Lw(dfints, kconserv, None, occupations, threshold)[0] @ (X + Y)
+    _warn_of_thermal_bosons(dfints, eig_all_q, mo_occ)
+    rho_all_q = [stacked_Lw(dfints, kconserv, None, mo_occ, threshold)[0] @ (X + Y)
                  for kconserv, (_, X, Y) in zip(dfints.kconserv_pair, eig_all_q)]
-    change = fermi_surface_change(dfints, eig_all_q, rho_all_q, occupations,
-                                  partial(transition_pairs, dfints.mo_energy, occupations, threshold=threshold))
+    change = fermi_surface_change(dfints, eig_all_q, rho_all_q, mo_occ,
+                                  partial(transition_pairs, dfints.mo_energy, mo_occ, threshold=threshold))
     static, shift = 0.0, 0.0
     if exchange_minus_vxc is not None:
         x = as_exchange_correction(exchange_minus_vxc, dfints.mf)

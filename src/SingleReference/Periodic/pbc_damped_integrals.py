@@ -22,6 +22,7 @@ pbc_rpa.gspace_ri_factors.
 """
 import numpy as np
 
+from src.Base.pyscf.kpoint_mean_field import without_placeholders
 from src.SingleReference.Periodic.pbc_rpa import (EVEN_TEMPERED, coulomb_metric_inv_sqrt,
                                                   gspace_ri_factors, kernel_cell, make_auxcell)
 from src.SingleReference.Periodic.pbc_integrals import (
@@ -41,6 +42,7 @@ def build_dfintegrals_coulG(mf, coulG_fn=None, auxbasis=EVEN_TEMPERED, mesh=None
 
     auxbasis: the fitting basis, as `pbc_rpa.make_auxcell` takes it, by default made from the
     orbital basis. `fit` of the result says which one it was (`fit_record`)."""
+    mf = without_placeholders(mf)
     kpts = np.asarray(mf.kpts)
     cell, coulG_fn = kernel_cell(mf.cell, kpts, coulG_fn, mesh, check_support)
     mo = np.asarray(mf.mo_coeff)

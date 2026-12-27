@@ -36,6 +36,7 @@ from pyscf.pbc.df.df import _load3c, make_modrho_basis
 from pyscf.pbc.lib.kpts_helper import is_zero
 
 from src.Base.numerical_flags import collecting, flag
+from src.Base.pyscf.kpoint_mean_field import without_placeholders
 
 
 class FitLacksFunctions(RuntimeWarning):
@@ -209,6 +210,9 @@ class PBCDFIntegrals:
     mo_occ : ndarray (nkpts, nmo)
     nocc : ndarray (nkpts,) int
         Occupied count per k-point.
+    norb : ndarray (nkpts,) int
+        Orbitals per k-point: nmo, or fewer where the mean field kept fewer than at
+        another k-point. The places behind them have the level NaN and factors of zero.
     kpts : ndarray (nkpts, 3)
     nkpts, nmo : int
     """
@@ -222,6 +226,11 @@ class PBCDFIntegrals:
         self.nkpts = len(kpts)
         self.nmo = self.mo_energy.shape[1]
         self.nocc = (self.mo_occ > 1e-8).sum(axis=1).astype(int)
+        none = np.isnan(self.mo_energy)
+        self.norb = np.count_nonzero(~none, axis=1)
+        if none.any() and (np.any(none != (np.arange(self.nmo) >= self.norb[:, None])) or np.any(self.mo_occ[none])
+                           or any(np.any(L[0][k][:, none[k]]) for k in range(self.nkpts))):
+            raise ValueError('a level that has an orbital is no number (NaN)')
         self.cell = cell
         self.mf = mf
 
@@ -238,6 +247,7 @@ class PBCDFIntegrals:
         (k, k) alone (`build_every_pair`). Three-dimensional cells only: negative-metric
         blocks are refused, as in `gdf_pair_factors`.
         """
+        mf = without_placeholders(mf)
         mydf = getattr(mf, 'with_df', None)
         if mydf is None:
             raise ValueError("mf has no with_df -- periodic path is DF-only "

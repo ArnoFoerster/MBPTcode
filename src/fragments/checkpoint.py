@@ -161,9 +161,13 @@ class PartitionCheckpoint:
                     return None
                 for name, ref in self.fingerprint.items():
                     saved = f[f'fp_{name}']
+                    # NaN is a level that a k-point does not have, and no number to compare
+                    there = ~np.isnan(ref)
+                    if saved.shape != ref.shape or np.any(np.isnan(saved) == there):
+                        return None
+                    saved, ref = saved[there], ref[there]
                     scale = max(1.0, float(np.abs(ref).max()))
-                    if (saved.shape != ref.shape
-                            or np.abs(saved - ref).max()
+                    if (np.abs(saved - ref).max()
                             > constants.FRAGMENT_CHECKPOINT_MATCH_TOL * scale):
                         return None
                 return {n[4:]: f[n] for n in f.files if n.startswith('out_')}

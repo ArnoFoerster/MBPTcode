@@ -55,15 +55,17 @@ gapped system needs no separate integer route.
 This module holds the occupations and the transition space; the response built
 on it is in pbc_casida (Pi0, the Casida blocks, W) and the self-energy in
 pbc_self_energy.
+
+A level that is NaN is a place without an orbital, at a k-point where the mean field
+kept fewer than at another (`Base.pyscf.kpoint_mean_field`). It is in no pair, no
+range and no count here.
 """
 import numpy as np
 
 from src.Base.numerics.constants import (INTEGER_OCCUPATION_TOL,
                                          PBC_OCCUPATION_THRESHOLD,
                                          PBC_THERMAL_BOSON_RATIO)
-
-# orbital energies above this are the placeholders pyscf pads a pruned spectrum with (Ha)
-PLACEHOLDER_ENERGY = 1e20
+from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
 
 
 def fermi_level(mo_energy, sigma, nelectron, nkpts=None, method='fermi'):
@@ -96,6 +98,7 @@ def fermi_level(mo_energy, sigma, nelectron, nkpts=None, method='fermi'):
 
     e = np.asarray(mo_energy, dtype=float)
     nk = e.shape[0] if (nkpts is None and e.ndim > 1) else (nkpts or 1)
+    e = only_levels(e)
     if method != 'fermi':
         raise NotImplementedError(
             f"smearing method {method!r}: only Fermi-Dirac is inverted here. A "
@@ -164,6 +167,7 @@ def fermi_level_from_mf(mf):
         raise NotImplementedError(
             f"mf carries smearing_method={mf.smearing_method!r}; only "
             f"Fermi-Dirac defines the chemical potential this inverts.")
+    mf = without_placeholders(mf)
     e = np.asarray(mf.mo_energy)
     nelectron = float(np.asarray(mf.mo_occ).sum()) / e.shape[0]
     return fermi_level(e, sigma, nelectron, nkpts=e.shape[0])
@@ -212,7 +216,7 @@ def fermi_width(mo_energy, mo_occ, mf=None):
     field the width is read from the occupations (`smearing_width`)."""
     if is_integer_occupation(mo_occ):
         return 0.0
-    e, f = (np.asarray(x, dtype=float).ravel() for x in (mo_energy, mo_occ))
+    e, f = (np.asarray(x, dtype=float).ravel() for x in only_levels(mo_energy, mo_occ))
     named = getattr(mf, 'sigma', None)
     if named and not is_fermi_smearing(mf):
         return float('nan')
@@ -223,19 +227,6 @@ def fermi_width(mo_energy, mo_occ, mf=None):
     x = np.log(2.0 / f[middle] - 1.0) + (e - e[middle]) / width
     off = np.abs(f - 2.0 / (1.0 + np.exp(np.clip(x, -700.0, 700.0)))).max()
     return width if off <= PBC_OCCUPATION_THRESHOLD else float('nan')
-
-
-def kept_orbitals(mf):
-    """(mo_energy, mo_coeff, mo_occ) of a restricted k-point mean field, one array per k-point,
-    without the placeholders of a pruned spectrum. In a near-linearly-dependent basis pyscf may
-    keep a different number of orbitals at each k-point: before 2.13 the arrays then differ in
-    length, later they are padded with levels above PLACEHOLDER_ENERGY and zero orbitals."""
-    if np.ndim(mf.mo_energy[0]) != 1:
-        raise ValueError('a restricted k-point reference (KRHF/KRKS) is required')
-    keep = [np.abs(e) < PLACEHOLDER_ENERGY for e in mf.mo_energy]
-    return ([np.asarray(e)[m] for e, m in zip(mf.mo_energy, keep)],
-            [np.asarray(c)[:, m] for c, m in zip(mf.mo_coeff, keep)],
-            [np.asarray(f)[m] for f, m in zip(mf.mo_occ, keep)])
 
 
 def occupied_counts(mo_occ):
@@ -262,8 +253,7 @@ def check_occupation_monotonic(mo_energy, mo_occ, tol=1e-9, raise_on_fail=True):
     default, because the consequence downstream is a negative entry in
     A - B that the Casida solver would clip rather than reject.
     """
-    e = np.asarray(mo_energy, dtype=float).ravel()
-    f = np.asarray(mo_occ, dtype=float).ravel()
+    e, f = (np.asarray(x, dtype=float).ravel() for x in only_levels(mo_energy, mo_occ))
     order = np.argsort(e, kind='stable')
     es, fs = e[order], f[order]
     rises = np.where(np.diff(fs) > tol)[0]
@@ -291,13 +281,13 @@ def transition_pairs(mo_energy, mo_occ, ki, ka,
     Returns (m_idx, n_idx, weight, gap) with weight = f_m - f_n > 0 and
     gap = e_n - e_m. Every pair of orbitals appears at most once: the ordering
     is what makes the weight positive, and the reversed pair carries the same
-    physics with both signs flipped.
+    physics with both signs flipped. A place without an orbital (NaN) is in none.
     """
     e = np.asarray(mo_energy, dtype=float)
     f = np.asarray(mo_occ, dtype=float)
     w = f[ki][:, None] - f[ka][None, :]
     gap = e[ka][None, :] - e[ki][:, None]
-    keep = w > threshold
+    keep = (w > threshold) & ~np.isnan(gap)
     m_idx, n_idx = np.nonzero(keep)
     return m_idx, n_idx, w[keep], gap[keep]
 
@@ -329,7 +319,7 @@ def fermi_surface_pairs(mo_energy, mo_occ, ki, ka, width, transitions):
     equal[m_idx, n_idx] = False
     D = e[ka][None, :] - e[ki][:, None]
     room = np.where(D >= 0.0, h[ki][:, None] * (1.0 - h[ka][None, :]), h[ka][None, :] * (1.0 - h[ki][:, None]))
-    m_idx, n_idx = np.nonzero(equal & (room > np.finfo(float).eps))
+    m_idx, n_idx = np.nonzero(equal & (room > np.finfo(float).eps) & ~np.isnan(D))
     x = np.abs(D[m_idx, n_idx]) / width
     small = x < 1e-12
     slope = np.where(small, 1.0, -np.expm1(-x) / np.where(small, 1.0, x))
@@ -339,7 +329,8 @@ def fermi_surface_pairs(mo_energy, mo_occ, ki, ka, width, transitions):
 def stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transitions):
     """S[L, t] = sqrt(g_t) L^{ki,ka}[L, m, n] over the `fermi_surface_pairs` of all
     ki; the static response of the pairs is -S S^H / nk. None without such pairs, as
-    for occupations of 2 and 0, or without a temperature."""
+    for occupations of 2 and 0, or without a temperature. Levels and occupations are those
+    of `levels_of`, which the caller asks."""
     if not width > 0.0:
         return None
     out = []
@@ -350,20 +341,41 @@ def stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transition
     return np.concatenate(out, axis=1) if out else None
 
 
+def _of_orbitals(none, values, of_none, what):
+    """`values` with one number for each place of the mask `none`, and `of_none` at the places without an orbital."""
+    values = np.asarray(values)
+    if values.shape != none.shape:
+        raise ValueError(f'levels and occupations need one number for each orbital of each k-point: the shape is '
+                         f'{values.shape}, that of the orbitals {none.shape}')
+    if np.any(np.isnan(values) & ~none):
+        raise ValueError(f'{what} that has an orbital is no number (NaN)')
+    return np.where(none, of_none, values) if none.any() else values
+
+
+def levels_of(dfints, mo_energy=None, mo_occ=None):
+    """(levels, occupations) for the orbitals of the integrals, by default their own. At a place without an orbital they are
+    NaN and 0, whatever stands there. A level that has an orbital and is no number is refused, and so is another shape."""
+    none = np.isnan(dfints.mo_energy)
+    return (dfints.mo_energy if mo_energy is None else _of_orbitals(none, mo_energy, np.nan, 'a level'),
+            dfints.mo_occ if mo_occ is None else _of_orbitals(none, mo_occ, 0.0, 'the occupation of a level'))
+
+
+def levels_of_orbitals(orbitals, mo_energy, mo_occ):
+    """`levels_of` for orbitals[k], one column for each level: coefficients, or values at points. A column of zeros is a
+    place without an orbital. Functions that take such arrays call it once, before they read a level."""
+    none = np.array([~np.any(c, axis=0) for c in orbitals])
+    return _of_orbitals(none, mo_energy, np.nan, 'a level'), _of_orbitals(none, mo_occ, 0.0, 'the occupation of a level')
+
+
 def transition_layout(dfints, kconserv, mo_energy=None, mo_occ=None,
                       threshold=PBC_OCCUPATION_THRESHOLD):
     """Per-k transition lists and flat offsets for one momentum transfer.
 
     The space is ragged -- a different number of transitions survives at each k --
     which is the point: with a metal the integer nocc is not even the same at
-    every k-point.
+    every k-point. `mo_energy` and `mo_occ` are read by `levels_of`.
     """
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
-    mo_energy = np.asarray(mo_energy, dtype=float)
-    mo_occ = np.asarray(mo_occ, dtype=float)
+    mo_energy, mo_occ = (np.asarray(x, dtype=float) for x in levels_of(dfints, mo_energy, mo_occ))
 
     pairs, sizes = [], []
     for ki in range(dfints.nkpts):
@@ -449,7 +461,7 @@ def split_transition_window(mo_energy, occupied):
     if np.ndim(occupied) == 0:
         occupied = np.arange(e.shape[-1]) < occupied
     occ = np.broadcast_to(occupied, e.shape)
-    e_occ, e_vir = e[occ], e[~occ]
+    e_occ, e_vir = only_levels(e[occ]), only_levels(e[~occ])
     return e_vir.min() - e_occ.max(), e_vir.max() - e_occ.min()
 
 

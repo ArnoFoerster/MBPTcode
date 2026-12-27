@@ -45,7 +45,7 @@ from src.SingleReference.Periodic.pbc_head_limit import PeriodicHeadMissing
 from src.SingleReference.Periodic.pbc_integrals import zero_transfer
 from src.SingleReference.Periodic.pbc_occupations import (
     check_occupation_monotonic, fermi_width, has_fermi_surface,
-    is_integer_occupation, pair_blocks, stacked_fermi_surface, stacked_Lw,
+    is_integer_occupation, levels_of, pair_blocks, stacked_fermi_surface, stacked_Lw,
     transition_layout, transition_pairs)
 
 
@@ -127,12 +127,12 @@ def build_chi0_aux(dfints, kconserv, omega, mo_energy=None, mo_occ=None,
     -(1/nk) sum_t (-df/de) L_t L_t^* over all of them (`fermi_surface_pairs`), for
     occupations that are a Fermi function: the static Fermi-surface term of a metal.
     """
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     M, pairs, offsets, N, weight, gap = stacked_Lw(
         dfints, kconserv, mo_energy, mo_occ, threshold)
     if imaginary and omega == 0:
-        e, f = dfints.mo_energy if mo_energy is None else mo_energy, dfints.mo_occ if mo_occ is None else mo_occ
-        S = stacked_fermi_surface(dfints, kconserv, e, f, fermi_width(e, f, dfints.mf),
-                                  partial(transition_pairs, e, f, threshold=threshold))
+        S = stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, fermi_width(mo_energy, mo_occ, dfints.mf),
+                                  partial(transition_pairs, mo_energy, mo_occ, threshold=threshold))
         if S is not None:
             pairs_only = -(2.0 / dfints.nkpts) * (M / gap[None]) @ M.conj().T
             return pairs_only - S @ S.conj().T / dfints.nkpts
@@ -175,10 +175,7 @@ def build_rpa_matrices(dfints, kconserv, mo_energy=None, mo_occ=None,
     positive -- so the CasidaSolver squaring trick applies (Kresse Sec. II.D).
     Feed straight to `solve_pairs`.
     """
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     if check_monotonic:
         check_occupation_monotonic(mo_energy, mo_occ)
     M, pairs, offsets, N, weight, gap = stacked_Lw(
@@ -238,7 +235,8 @@ def build_W_aux_spectral(dfints, Omega, rho, omega=0.0, imaginary=True, eta=0.0)
 def with_fermi_surface(dfints, kconserv, W, mo_energy, mo_occ, width, transitions):
     """The static W of a transfer with the response of its pairs of equally filled
     levels, (W^-1 + S S^H/nk)^-1 (`stacked_fermi_surface`); W itself without any.
-    transitions(k1, k2) lists the pairs that W has already (`fermi_surface_pairs`)."""
+    transitions(k1, k2) lists the pairs that W has already (`fermi_surface_pairs`).
+    Levels and occupations are those of `levels_of`, which the caller asks."""
     S = stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transitions)
     if S is None:
         return W
@@ -262,11 +260,7 @@ def build_static_W_all_Q(dfints, mo_energy=None, mo_occ=None):
     the occupations are a Fermi function (`stacked_fermi_surface`). Other
     occupations have no temperature, and `FermiSurfaceTermMissing` warns.
     """
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
-    mo_energy = np.asarray(mo_energy)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     check_occupation_monotonic(mo_energy, mo_occ)
     width = fermi_width(mo_energy, mo_occ, dfints.mf)
     if np.isnan(width) and has_fermi_surface(mo_occ):
@@ -382,10 +376,7 @@ def build_bse_matrices(dfints, q, W_all, mo_energy=None, mo_occ=None):
     occupations that belong to mo_energy; partly filled ones have to fall with
     the energy (`check_occupation_monotonic`).
     """
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     if not is_integer_occupation(mo_occ):
         check_occupation_monotonic(mo_energy, mo_occ)
     w = 1.0 / dfints.nkpts

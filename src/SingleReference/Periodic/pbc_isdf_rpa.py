@@ -67,6 +67,7 @@ from src.Base.factorization.separable_ri import write_json_atomic
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (IR_EPS, PBC_OCCUPATION_THRESHOLD,
                                          PBC_RPA_NFREQ)
+from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
 from src.Base.utils.grids.matsubara import thermal_e_min
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
@@ -77,7 +78,7 @@ from src.SingleReference.Periodic.pbc_isdf import (build_isdf_kpts,
                                                    resolve_grid,
                                                    resolve_npoints)
 from src.SingleReference.Periodic.pbc_occupations import (
-    fermi_level_from_mf, is_fermi_smearing, is_integer_occupation,
+    fermi_level_from_mf, is_fermi_smearing, is_integer_occupation, levels_of_orbitals,
     split_transition_window, transition_pairs, transition_window)
 from src.SingleReference.LinearResponse.space_time import dielectric_log_determinant
 from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling, fermi_beta_from_mf,
@@ -135,8 +136,7 @@ def require_fermi_occupation(mo_energy, mo_occ, beta, mu):
     occupations pass when mu lies in the gap and beta times the distance to
     the nearest level is large enough for the Fermi function to be 0 or 2.
     """
-    e = np.asarray(mo_energy, dtype=float)
-    f = np.asarray(mo_occ, dtype=float)
+    e, f = (np.asarray(x, dtype=float) for x in only_levels(mo_energy, mo_occ))
     fermi = 2.0 * expit(-beta * (e - mu))
     off = np.abs(f - fermi)
     if not off.max() <= PBC_OCCUPATION_THRESHOLD:
@@ -159,6 +159,7 @@ def chemical_potential_from_mf(mf, beta=None):
     (`require_fermi_occupation`). Those of a gapped system are 0 and 2 under any
     narrow smearing and pass; a metal with another smearing is refused.
     """
+    mf = without_placeholders(mf)
     e, f = np.asarray(mf.mo_energy), np.asarray(mf.mo_occ)
     fermi = is_fermi_smearing(mf)
     mu = fermi_level_from_mf(mf) if fermi else None
@@ -418,6 +419,7 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
 
     flags: a dict that receives the numerical flags, as in `pbc_rpa.ri_rpa_ecorr`.
     """
+    mf = without_placeholders(mf)
     kpts = np.asarray(mf.kpts)
     mo = [np.asarray(c) for c in mf.mo_coeff]
     mo_energy = np.asarray(mf.mo_energy)
@@ -535,6 +537,7 @@ def rpa_ecorr_thc(cell, mf, npoints=None, nw=PBC_RPA_NFREQ, kmesh=None, mesh=Non
     The time route with a temperature adds 'beta', 'mu', 'omega_max' (the range
     of the IR basis) and 'fit_residual'.
     """
+    mf = without_placeholders(mf)
     kpts = np.asarray(mf.kpts)
     mo = [np.asarray(c) for c in mf.mo_coeff]
     mo_energy = np.asarray(mf.mo_energy)
@@ -647,6 +650,9 @@ def pair_factor_q(X, mo_energy, mo_occ, kplus, q, k,
     Fermi-Dirac at one chemical potential gives identically) makes gap > 0.
 
     plane_wave (nk, nmo, nmo): the elements <m k|e^{-iqr}|n k+q>, one row more in B.
+
+    Levels and occupations are those of `levels_of_orbitals`, which the caller asks before its loop.
+    They cannot be checked here: a level that is NaN counts as no orbital.
     """
     kq = kplus[q, k]
     m_idx, n_idx, w, gap = transition_pairs(mo_energy, mo_occ, k, kq,
@@ -671,6 +677,7 @@ def polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, freqs,
     plane_wave: that of `pair_factor_q`, which makes the G = 0 plane wave the last of
     npts + 1 functions.
     """
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
     nkpts, npts = len(X), X[0].shape[0] + (plane_wave is not None)
     Pi = np.zeros((len(freqs), npts, npts), dtype=np.complex128)
     for k in range(nkpts):
@@ -728,6 +735,9 @@ def green_functions_tau(X, mo_energy, mo_occ, tau, mu):
     large enough to matter (measured: NaN at beta = 100 on diamond). In logs,
     log f_m + (eps_m - mu) tau ~ (eps_m - mu)(tau - beta), which is simply
     small. No Fermi-Dirac form is assumed -- only that mo_occ is the occupation.
+
+    Levels and occupations are those of `levels_of_orbitals`, which the caller asks before its loop.
+    They cannot be checked here: a level that is NaN counts as no orbital.
     """
     e = np.asarray(mo_energy)
     f = np.asarray(mo_occ, dtype=float)
@@ -737,7 +747,7 @@ def green_functions_tau(X, mo_energy, mo_occ, tau, mu):
     for k in range(len(X)):
         Xk, x = X[k], e[k] - mu
         eo = np.where(f[k] > 0, np.exp(logf[k] + x * tau), 0.0)
-        ev = np.where(f[k] < 2.0, np.exp(logh[k] - x * tau), 0.0)
+        ev = np.where((f[k] < 2.0) & ~np.isnan(x), np.exp(logh[k] - x * tau), 0.0)
         Go.append((Xk * eo) @ Xk.conj().T)
         Gv.append((Xk.conj() * ev) @ Xk.T)
     return np.asarray(Go), np.asarray(Gv)
@@ -760,6 +770,9 @@ def green_function_tau_matsubara(X, mo_energy, mo_occ, tau, beta, mu):
 
     Formed in LOGS: the small factor underflows where its exponential
     overflows. The product is bounded on [0, beta]; neither factor is.
+
+    Levels and occupations are those of `levels_of_orbitals`, which the caller asks before its loop.
+    They cannot be checked here: a level that is NaN counts as no orbital.
     """
     e = np.asarray(mo_energy)
     h = 0.5 * np.asarray(mo_occ, dtype=float)
@@ -770,6 +783,7 @@ def green_function_tau_matsubara(X, mo_energy, mo_occ, tau, beta, mu):
         w = np.empty_like(x)
         w[~filled] = np.exp(np.log1p(-h[k][~filled]) - x[~filled] * tau)
         w[filled] = np.exp(np.log(h[k][filled]) - x[filled] * (tau - beta))
+        w[np.isnan(x)] = 0.0                            # a place without an orbital
         G.append(-(Xk * w) @ Xk.conj().T)
     return np.asarray(G)
 
@@ -798,6 +812,7 @@ def polarizability_all_q_imaginary_time(X, mo_energy, mo_occ, grid, kmesh,
     A metal is refused there: the summand grows past tau = beta, and the
     integral over the half line does not turn f_m (2 - f_n)/2 into f_m - f_n.
     """
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
     nk, npts = len(X), X[0].shape[0]
     bosonic = grid.method == 'IR' and grid.meta.get('statistics') == 'boson'
@@ -841,7 +856,8 @@ def polarizability_matsubara(X, V, mo_energy, mo_occ, beta, mu, kmesh):
     (`rpa_spectral_bound`); if the bound lies above the range, the grid and Pi are
     built once more with the bound as the range.
     """
-    e_max = float(np.ptp(np.asarray(mo_energy)))
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
+    e_max = float(np.ptp(only_levels(mo_energy)))
     omega_max = 1.5 * e_max
     grid = TimeFrequencyGrid.ir(beta, omega_max, statistics='boson')
     Pi = polarizability_all_q_imaginary_time(X, mo_energy, mo_occ, grid, kmesh, mu=mu)
@@ -867,4 +883,4 @@ def chemical_potential(mo_energy, mo_occ, threshold=0.5):
     if partial.any():
         return float(e[partial].mean())
     occ, virt = f > 1.0, f <= 1.0
-    return 0.5 * (float(e[occ].max()) + float(e[virt].min()))
+    return 0.5 * (float(e[occ].max()) + float(only_levels(e[virt]).min()))

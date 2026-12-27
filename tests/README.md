@@ -199,6 +199,7 @@ optional third-party one.
 | periodic: one-shot GWGammaInf on its linearized density matrix | `test_pbc_dlin*`, `test_pbc_head`, `test_pbc_riccati`, `test_pbc_exchange_grid` |
 | periodic: ISDF / THC | `test_pbc_isdf_gamma`, `test_pbc_isdf_kpts`, `test_pbc_isdf_kindex`, `test_pbc_isdf_symm`, `test_pbc_isdf_rpa`, `test_pbc_isdf_gw`, `test_pbc_isdf_2d`, `test_thc_rank_grids`, `test_thc_metallic_frequency_grid` |
 | periodic: the Fermi level of the quasiparticles of a metal | `test_pbc_quasiparticle_mu` |
+| periodic: a mean field with fewer orbitals than basis functions, in every one-shot route | `test_pbc_placeholder_levels` |
 | periodic: exchange, levels and missing q -> 0 term of one-shot G0W0 | `test_pbc_g0w0_conventions` |
 | periodic: the q -> 0 head of W in one-shot G0W0 and in the BSE | `test_pbc_head_one_shot` |
 | periodic: metals | `test_pbc_occupations`, `test_pbc_fractional_bse` (the BSE with partly filled levels against the linearized equation of motion of the density matrix, and its vertex self-energy), `test_metallic_grid_wiring` |

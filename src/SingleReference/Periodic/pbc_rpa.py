@@ -32,11 +32,12 @@ from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (COUPLING_DEGENERACY_TOL, PBC_FITTING_RATIO,
                                          PBC_METRIC_EIG_FLOOR, PBC_OCCUPATION_THRESHOLD, PBC_RPA_NFREQ,
                                          PBC_RPA_WINDOW_ERROR)
+from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
 from src.Base.utils.grids.grids import (gap_scaled_w0, gauss_legendre_grid,
                                         minimax_frequency_grid, minimax_supported_sizes)
 from src.Base.utils.grids.matsubara import beta_from_mf, thermal_e_min
 from src.SingleReference.Periodic.pbc_occupations import (is_fermi_smearing, is_integer_occupation,
-                                                          split_transition_window,
+                                                          levels_of, levels_of_orbitals, split_transition_window,
                                                           transition_pairs, transition_window)
 from src.SingleReference.Periodic.pbc_casida import build_chi0_aux
 from src.SingleReference.Periodic.pbc_integrals import (bz_index,
@@ -111,8 +112,8 @@ def check_reference_filling(mo_energy, mo_occ, cell=None, kpts=None, flags=None)
                          for k in ks)
 
     remedy = 'Use a mean field with Fermi smearing (pyscf.pbc.scf.addons.smearing_).'
-    if filled.any() and not filled.all():
-        top, bottom = e[filled].max(), e[~filled].min()
+    if filled.any() and (~filled & ~np.isnan(e)).any():
+        top, bottom = e[filled].max(), only_levels(e[~filled]).min()
         if bottom - top <= COUPLING_DEGENERACY_TOL:
             full = np.flatnonzero((filled & (e >= bottom - COUPLING_DEGENERACY_TOL)).any(axis=1))
             empty = np.flatnonzero((~filled & (e <= top + COUPLING_DEGENERACY_TOL)).any(axis=1))
@@ -345,7 +346,7 @@ def gspace_ri_factors(cell, aux, mo_coeff, kpts, coulG_fn, bra=slice(None),
     """
     nkpts = len(kpts)
     naux = aux.nao_nr()
-    nmo = mo_coeff.shape[-1]
+    nao, nmo = mo_coeff.shape[1:]           # fewer orbitals than functions in a nearly dependent basis
     kscaled = cell.get_scaled_kpts(kpts)
     kscaled -= kscaled[0]
     b = cell.reciprocal_vectors()
@@ -372,7 +373,7 @@ def gspace_ri_factors(cell, aux, mo_coeff, kpts, coulG_fn, bra=slice(None),
                 auxG = ft_ao.ft_ao(aux, Gblk, kpt=qtrue)         # chi_P(q+G)
                 pqG = ft_ao.ft_aopair(cell, Gblk, aosym='s1',
                                       kpti_kptj=(kpts[ki], kpts[kj]), q=qtrue)
-                pqG = pqG.reshape(p1 - p0, nmo, nmo)
+                pqG = pqG.reshape(p1 - p0, nao, nao)
                 rho = einsum('gpq,pi,qa->gia', pqG, ci, cj)
                 w_auxG = auxG.conj() * vG[:, None]               # chi_P^* v
                 J += einsum('gP,gQ->PQ', w_auxG, auxG)
@@ -402,6 +403,7 @@ def build_Pi_all(cell, aux, mo_coeff, mo_energy, mo_occ, kpts, coulG_fn,
     `pbc_casida.build_chi0_aux` sums them: any occupation, partly filled levels
     and counts that change with k included.
     """
+    mo_energy, mo_occ = levels_of_orbitals(mo_coeff, mo_energy, mo_occ)
     nkpts = len(kpts)
     naux = aux.nao_nr()
     kconserv = get_momentum_transfer_map(cell, kpts)
@@ -461,17 +463,13 @@ def ri_rpa_ecorr_from_dfints(dfints, nw=PBC_RPA_NFREQ, grid='gauss_legendre',
     `warn_if_grid_misses_window`: 'frequency_grid_too_narrow';
     `check_reference_filling`: 'filling_changes_with_k', 'electron_count_differs').
     """
-    if mo_energy is None:
-        mo_energy = dfints.mo_energy
-    mo_energy = np.asarray(mo_energy)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
 
     if dfints.cell is not None:
         require_inverse_kpts(dfints.cell, dfints.kpts)
     nq = dfints.nkpts
     qw = np.full(nq, 1.0 / nq)
 
-    if mo_occ is None:
-        mo_occ = dfints.mo_occ
     if beta is None:
         beta = fermi_beta_from_mf(dfints.mf)
     check_reference_filling(mo_energy, mo_occ, dfints.cell, dfints.kpts, flags)
@@ -523,6 +521,7 @@ def ri_rpa_ecorr(mf, auxbasis=EVEN_TEMPERED, nw=PBC_RPA_NFREQ, coulG_fn=None, me
     flags: a dict that receives the numerical flags, as in
     `ri_rpa_ecorr_from_dfints`.
     """
+    mf = without_placeholders(mf)
     kpts = mf.kpts
     require_inverse_kpts(mf.cell, kpts)
     cell, coulG_fn = kernel_cell(mf.cell, kpts, coulG_fn, mesh, check_support)

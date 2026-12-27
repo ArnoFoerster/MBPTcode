@@ -43,6 +43,7 @@ from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (PBC_DLIN_SAME_LEVEL_TOL, PBC_DLIN_START_BROADENING, PBC_DLIN_START_POLES,
                                          QP_WINDOW_Z_MIN)
 from src.Base.numerics.numerics import numerics_or_default
+from src.Base.pyscf.kpoint_mean_field import kept_orbitals, without_placeholders
 from src.Base.utils.linear_algebra.orthogonalization import real_span
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, reduce_sum
 from src.SingleReference.Periodic.pbc_amplitudes import (
@@ -52,7 +53,7 @@ from src.SingleReference.Periodic.pbc_exchange_grid import GridExchange
 from src.SingleReference.Periodic.pbc_head import DielectricHead, with_static_head
 from src.SingleReference.Periodic.pbc_head_limit import PeriodicHeadMissing
 from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals
-from src.SingleReference.Periodic.pbc_occupations import kept_orbitals, occupied_counts, transition_layout
+from src.SingleReference.Periodic.pbc_occupations import occupied_counts, transition_layout
 from src.SingleReference.Periodic.pbc_riccati import (SpaceTimeSubspace, local_excitons, static_screening,
                                                          uniform_points)
 from src.SingleReference.Periodic.pbc_self_energy import q_grid
@@ -108,12 +109,9 @@ def determinant_density(nocc, nmo):
 
 def semicanonical_kpts(mf, fock):
     """The mean field's determinant with F^k[gamma] diagonal in the occupied and in the virtual block, C(-k) = C(k)^*.
-    The orbitals are those the mean field kept (`kept_orbitals`), as many at every k-point."""
-    _, C0, mo_occ = kept_orbitals(mf)
-    counts = sorted({c.shape[1] for c in C0})
-    if len(counts) > 1:
-        raise ValueError(f'the mean field keeps between {counts[0]} and {counts[-1]} orbitals at a k-point (near-linearly '
-                         'dependent basis); one-shot GWGammaInf at k-points needs the same number at each')
+    The orbitals are those the mean field kept (`without_placeholders`), as many at every k-point: the blocks of F and the
+    matrices of the Dyson equation have one size, so another number at another k-point is refused."""
+    _, C0, mo_occ = kept_orbitals(without_placeholders(mf, unequal='refuse'))
     C0, mo_occ = np.array(C0), np.array(mo_occ)
     nk, nmo = C0.shape[0], C0.shape[2]
     nocc = occupied_counts(mo_occ)

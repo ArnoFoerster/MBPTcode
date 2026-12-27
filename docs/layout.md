@@ -29,7 +29,9 @@ src/Base/                      the foundation
     pyscf/                     pyscf_interface.py (integrals, the mean field's
                                pieces), cc_run.py (running a pyscf coupled-cluster
                                object and flagging an unconverged run),
-                               spin_orbit_mean_field.py (the
+                               kpoint_mean_field.py (the orbitals of a
+                               k-point mean field, without pyscf's
+                               placeholder levels), spin_orbit_mean_field.py (the
                                two-electron spin-orbit mean-field operator),
                                scf_convergence.py, scaled_diis.py (the SCF
                                DIIS on its scaled DIIS matrix), dispersion.py

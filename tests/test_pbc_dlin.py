@@ -505,10 +505,16 @@ def test_the_placeholders_of_a_pruned_basis_are_no_levels():
 
 
 def test_another_number_of_orbitals_at_every_k_point_is_refused():
-    kept = SimpleNamespace(mo_energy=[np.arange(4.0), np.append(np.arange(3.0), 1e30)], mo_coeff=[np.eye(4)] * 2,
+    kept = SimpleNamespace(mo_energy=[np.arange(4.0), np.append(np.arange(3.0), 1e30)], mo_coeff=[np.eye(4), np.diag([1.0, 1.0, 1.0, 0.0])],
                            mo_occ=[np.array([2.0, 0.0, 0.0, 0.0])] * 2)
     with pytest.raises(ValueError, match='between 3 and 4 orbitals'):
         semicanonical_kpts(kept, None)
+
+
+def test_an_unrestricted_reference_is_refused():
+    two = SimpleNamespace(mo_energy=np.zeros((2, 3, 4)), mo_coeff=np.zeros((2, 3, 4, 4)), mo_occ=np.zeros((2, 3, 4)))
+    with pytest.raises(ValueError, match='restricted k-point reference'):
+        semicanonical_kpts(two, None)
 
 
 @pytest.mark.parametrize('per_orbital', [None, 1000])       # 1000: the subspace route falls back to the pair space

@@ -18,6 +18,30 @@ Two factorizations:
   `route='frequency'` is the T = 0 integral and is incomplete on a smeared metal
   (it lacks the static Fermi-surface term).
 
+In a nearly linearly dependent basis pyscf drops combinations of the basis
+functions. The one-shot routes then work with the orbitals that are left and say
+how many are missing, so `x` of `get_exchange_minus_vxc` and the levels of the
+integrals have fewer columns than `mf.mo_energy`.
+
+Often a k-point keeps fewer orbitals than another, above all in a metal. RPA,
+G0W0, BSE and the Fermi level take that. Arrays with one entry per level are then
+as long as the largest number, and hold NaN where a k-point has no orbital:
+
+```python
+d = PBCDFIntegrals.from_scf(cell, mf)
+d.norb                      # orbitals at each k-point, for example [27, 28, 28]
+np.isnan(d.mo_energy)       # the places without one
+```
+
+Such a place is in no electron-hole pair, and a level asked for there is refused.
+Levels and occupations that you hand in may hold anything in it. A NaN for a level
+that has an orbital, such as a quasiparticle level that was not found, is refused.
+A chemical potential or an energy range that you work out yourself has to leave such
+places out, for example with `np.nanmax(d.mo_energy)`: `np.max` gives NaN there, and a
+number that you have put into such a place counts as a level.
+Self-consistent GW takes another number at another k-point too. `KPointDlinGWGammaInf`
+refuses it, since its Dyson equation has matrices of one size.
+
 The k-mesh may start at any point: `cell.make_kpts(..., with_gamma_point=False)`
 works on every RPA route. The RPA routes and `qp_energy_thc` refuse a mesh that
 lacks -k for some k (`scaled_center`), and those that run in imaginary time

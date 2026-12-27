@@ -44,6 +44,7 @@ from scipy.special import expit
 from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import QP_WINDOW_Z_MIN, SCGW_WMAX_FACTOR
 from src.Base.numerics.numerics import PeriodicScGWNumerics, numerics_or_default
+from src.Base.pyscf.kpoint_mean_field import kept_orbitals
 from src.Base.utils.grids.analytic_continuation import pade_fit_elementwise
 from src.Base.utils.grids.ir_pair import IRPair
 from src.Base.utils.parallel.mpi_grid import (broadcast, current_comm, is_root, lockstep,
@@ -52,7 +53,6 @@ from src.SingleReference.GW.scgw_real_axis import trace_Greal_from_pade
 from src.SingleReference.GW.scgw_vertex_bse import VertexGMRESNotConverged
 from src.SingleReference.GW.spectral_peaks import analyze_peaks
 from src.SingleReference.Periodic.pbc_head_limit import PeriodicHeadMissing, in_range
-from src.SingleReference.Periodic.pbc_occupations import kept_orbitals
 from src.SingleReference.Periodic.pbc_scgw_sigma import (KPointDFScreening,
                                                          canonical_orthogonalization,
                                                          coulomb_exchange_k, density_matrix_k,

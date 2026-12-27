@@ -118,6 +118,7 @@ pytest test_pbc_low_dim_support_wiring.py
 pytest test_pbc_fractional_bse.py
 pytest test_pbc_g0w0_conventions.py
 pytest test_pbc_quasiparticle_mu.py
+pytest test_pbc_placeholder_levels.py
 pytest test_pbc_occupations.py
 pytest test_pbc_rpa.py
 pytest test_pbc_scgw.py

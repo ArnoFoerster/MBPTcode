@@ -70,7 +70,7 @@ from src.SingleReference.Periodic.pbc_head import (one_shot_head,
                                                    with_static_head)
 from src.SingleReference.Periodic.pbc_integrals import (gdf_pair_factors,
                                                         zero_transfer)
-from src.SingleReference.Periodic.pbc_occupations import is_integer_occupation
+from src.SingleReference.Periodic.pbc_occupations import is_integer_occupation, levels_of
 from src.SingleReference.Periodic.pbc_self_energy import fresh_rsjk
 from src.SingleReference.Periodic.pbc_slab_limit import refuse_other_cell
 
@@ -135,10 +135,10 @@ class KPointBSE:
         if not is_integer_occupation(dfints.mo_occ):
             raise ValueError('the fragment pairs join occupied and virtual '
                              'orbitals; the mean field has partly filled levels')
-        shapes = [(int(no), dfints.nmo - int(no)) for no in dfints.nocc]
+        shapes = [(int(no), int(n - no)) for no, n in zip(dfints.nocc, dfints.norb)]
         if shapes != pairs.shapes or (dfints.mf is not None and not all(
-                np.array_equal(a, b) for a, b in zip(dfints.mf.mo_coeff,
-                                                     pairs.mo_coeff))):
+                np.array_equal(a[:, :n], b[:, :n]) for a, b, n in zip(
+                    dfints.mf.mo_coeff, pairs.mo_coeff, dfints.norb))):
             raise ValueError('the integrals and the pairs belong to different '
                              'orbitals')
         if head and screening is not None:
@@ -146,7 +146,7 @@ class KPointBSE:
         if energies is None:
             bare = getattr(dfints, 'coulG_fn', 'fitted') is not None
             energies = dfints.mo_energy if head and bare else mean_field_levels(dfints)
-        energies = np.asarray(energies, float)
+        energies = np.asarray(levels_of(dfints, energies)[0], float)
         if head:
             term = one_shot_head(dfints, 'ewald', numerics)
             dfints, screening, _ = with_static_head(dfints, build_static_W_all_Q(dfints), term)

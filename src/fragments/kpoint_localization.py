@@ -57,6 +57,7 @@ from src.Base.numerics.constants import (INTEGER_OCCUPATION_TOL,
                                          LOCALIZED_ASSIGNMENT_FLOOR,
                                          OVERLAP_NULL_CUT)
 from src.Base.orbital_spaces import closed_shell_nocc
+from src.Base.pyscf.kpoint_mean_field import without_placeholders
 from src.Base.utils.linear_algebra.krylov import root_driven_solve
 
 from .localization import check_partition, fragment_ao_indices
@@ -255,6 +256,7 @@ class KPointFragmentOrbitals:
                 or len(mf.mo_coeff[0]) != mf.cell.nao_nr()):
             raise ValueError('the k-point localization takes a restricted '
                              'k-point mean field')
+        mf = without_placeholders(mf, unequal='lists')
         ao_a = fragment_ao_indices(mf.cell, fragments)[0]
         nocc = _gapped_nocc(mf.mo_occ) if spaces == 'separate' else None
         s = mf.get_ovlp()

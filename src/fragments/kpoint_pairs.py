@@ -274,11 +274,11 @@ class KPointCanonical:
         self.pairs = pairs
         self.occ, self.vir = {}, {}          # k -> (rotation, energies)
         for k in pairs.half_mesh():
-            no, own = pairs.shapes[k][0], pairs.minus[k] == k
+            (no, nv), own = pairs.shapes[k], pairs.minus[k] == k
             e = np.asarray(eps[k], float)
             self.occ[k] = _fragment_canonical(pairs.u_occ[k], e[:no],
                                               pairs.occ_fragments[k], own)
-            self.vir[k] = _fragment_canonical(pairs.u_vir[k], e[no:],
+            self.vir[k] = _fragment_canonical(pairs.u_vir[k], e[no:no + nv],
                                               pairs.vir_fragments[k], own)
         self.occ, self.vir = lockstep((self.occ, self.vir), check=True)
 

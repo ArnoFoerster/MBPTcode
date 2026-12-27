@@ -142,7 +142,8 @@ class DielectricHead:
         d = self.dfints
         kq = d.kconserv_pair[q]
         ao = plane_wave_pairs(d.cell, d.kpts[kq], qv)
-        ov = [(C[k][:, :d.nocc[k]].conj().T @ ao[k] @ C[kq[k]][:, d.nocc[kq[k]]:]).ravel() for k in range(d.nkpts)]
+        ov = [(C[k][:, :d.nocc[k]].conj().T @ ao[k] @ C[kq[k]][:, d.nocc[kq[k]]:d.norb[kq[k]]]).ravel()
+              for k in range(d.nkpts)]
         return np.sqrt(self.coulomb[q]) * np.concatenate(ov)
 
     def static_limit(self):
@@ -326,7 +327,9 @@ def add_static_head(dfints, W_all, head, chi):
     interaction, unless that is smaller than the head."""
     zero = zero_transfer(dfints)
     scale = max(abs(chi), abs(head))
-    row = np.broadcast_to(np.sqrt(dfints.nkpts * scale) * np.eye(dfints.nmo), (dfints.nkpts, 1, dfints.nmo, dfints.nmo))
+    # one between an orbital and itself, nothing in a place without one
+    there = ~np.isnan(dfints.mo_energy)[:, None, None, :]
+    row = np.sqrt(dfints.nkpts * scale) * np.eye(dfints.nmo) * there
     L, W = list(dfints.L), list(W_all)
     L[zero] = np.concatenate([L[zero], row], axis=1)
     n = len(W[zero])

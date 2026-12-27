@@ -100,6 +100,7 @@ from pyscf.pbc.df import ft_ao
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (PBC_CAVITY_LEAK_MAX, PBC_CAVITY_LEAK_WARN,
                                          PBC_K_HEAD_TOL)
+from src.Base.pyscf.kpoint_mean_field import without_placeholders
 from src.environments.solvent_screening import resolve_optical_eps
 from src.SingleReference.Periodic.pbc_damped_integrals import exchange_factors_at_zero, fit_record
 from src.SingleReference.Periodic.pbc_rpa import (EVEN_TEMPERED, coulomb_metric_inv_sqrt,
@@ -405,6 +406,7 @@ def build_dfintegrals_screened(mf, env, coulG_fn=None, auxbasis=EVEN_TEMPERED,
     `environment` and `slab_kernel`, the bare part, for the q -> 0 head of the screened
     interaction (`pbc_head`). `auxbasis` and `fit` are those of build_dfintegrals_coulG.
     """
+    mf = without_placeholders(mf)
     kpts = np.asarray(mf.kpts)
     cell = kernel_cell(mf.cell, kpts, mesh=mesh)[0]
     if env.cell.nao_nr() != cell.nao_nr():
@@ -521,7 +523,8 @@ def solvent_cohsex_kpts(dfints_bare, dfints_screened):
     integral machinery is needed. Pass the SAME auxbasis/mesh/coulG_fn to both
     builders or the difference is contaminated by the RI error.
 
-    Add the diagonal to `exchange_minus_vxc` in qp_energy_g0w0.
+    Add the diagonal to `exchange_minus_vxc` in qp_energy_g0w0. Rows and columns of places
+    without an orbital are NaN, as the levels there.
 
     The result is symmetrized explicitly. vtilde is a real symmetric kernel, so
     Sigma^solv is Hermitian by construction; what symmetrizing removes is the
@@ -545,4 +548,7 @@ def solvent_cohsex_kpts(dfints_bare, dfints_screened):
                 term = (_weighted_level_sum(L1, L2, 1.0 - filled[kp])
                         - _weighted_level_sum(L1, L2, filled[kp]))
                 sigma[kn] += sign * 0.5 * term / nkpts
-    return 0.5 * (sigma + sigma.conj().transpose(0, 2, 1))
+    sigma = 0.5 * (sigma + sigma.conj().transpose(0, 2, 1))
+    for operator, none in zip(sigma, np.isnan(dfints_bare.mo_energy)):       # places without an orbital
+        operator[none, :] = operator[:, none] = np.nan
+    return sigma
