@@ -360,14 +360,17 @@ def space_time_reads(qp, route=None):
     AXIS_READS: the continued self-energy and the one at zero frequency, and
     the conventional Pade solves the surface's energy stands on
     (`QuasiparticleSet.continuation_shifts`, `continued_set_solve`): the
-    set's own on CONTINUATION_ROUTE, the outside curve's knots, the adaptive
-    selection's. The conventional solve reads its
-    node count `npade` too; a continued self-energy has its own
-    (`qp.continued_points`). route: {'section.name': value}, what an entry
+    set's own on CONTINUATION_ROUTE, the outside curve's knots unless they
+    are read off the continued self-energy, the adaptive selection's. The
+    conventional solve reads its node count `npade` too; a continued
+    self-energy has its own (`qp.continued_points`), and a vertical arm that
+    solves every orbital again on such a surface (`StateManifold.ac_shifts`)
+    takes the default count. route: {'section.name': value}, what an entry
     point was asked for in place of the field of `qp`."""
     route = route or {}
     residues = route.get('qp.residue_route', qp.residue_route)
-    if (residues == CONTINUATION_ROUTE or qp.outside_scissor != 'tiers'
+    if (residues == CONTINUATION_ROUTE
+            or (qp.outside_scissor != 'tiers' and qp.continued_points is None)
             or route.get('qp.select', qp.select) is not None):
         return AXIS_READS | {'quadrature.npade'}
     if qp.continued_points is not None or residues in ZERO_FREQUENCY_ROUTES:

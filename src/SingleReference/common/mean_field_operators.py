@@ -13,6 +13,7 @@ import weakref
 import numpy as np
 from pyscf import gto as _pyscf_gto
 
+from src.Base.factorization.df_distribution import own_with_df
 from src.Base.factorization.distributed_df import distributed_fock
 from src.Base.utils.parallel.mpi_grid import current_comm, reduce_max
 from src.Base.utils.parallel.threads import blas_single_threaded
@@ -44,7 +45,9 @@ def mean_field_static_operator(mf, mol=None):
     the EXX double counting's (`gradients.isdf_derivatives`) all read: built
     once per mean field and kept beside it (a weak reference, so it goes with
     the mean field) for as long as its density, molecule, functional and
-    fit are the ones it was built from; any change rebuilds it.
+    fit are the ones it was built from; any change rebuilds it. The fit is
+    the mean field's own, inside `distributed_fock` too, whose handle stands
+    in for it there.
 
     Over ranks the build may be a collective (`distributed_fock`), so a
     held operator is used only where every rank holds one.
@@ -55,7 +58,7 @@ def mean_field_static_operator(mf, mol=None):
                            digest_size=32).digest(),
            mol._atm.tobytes(), mol._bas.tobytes(),
            mol._env[_pyscf_gto.mole.PTR_ENV_START:].tobytes(),
-           getattr(mf, 'xc', None), id(getattr(mf, 'with_df', None)))
+           getattr(mf, 'xc', None), id(own_with_df(mf)))
     with _STATIC_OPERATORS_LOCK:
         held = _STATIC_OPERATORS.get(mf)
     hit = held is not None and held[0] == key

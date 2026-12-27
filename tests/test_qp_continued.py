@@ -24,6 +24,15 @@ factor and the G1 separable factors.
     once for the energy and once in the reverse pass, for every scheme, the
     explicit set and all orbitals, the reference with the choice of its set
     included;
+  * so does the reference that places the frozen curve outside a smaller set:
+    its corrections are read off the same build, they are those of a sweep of
+    their own at the same accuracy within CURVE_BAR, and the total force on
+    that curve is the central difference;
+  * the roots of every orbital read off the build are the same on 2 and 3
+    simulated ranks, and near the gap those of one rank to rounding;
+  * so are the curve they place, its knots the same bits on every rank and
+    those of one rank within CURVE_BAR, and the energy on it, with one build
+    over all ranks;
   * so are the forces of two excited states at one geometry together;
   * the total force of the three schemes, with the explicit set and with every
     orbital, is the central difference of the total energy;
@@ -102,6 +111,8 @@ SETS = {'explicit': 'admitted', 'every': 'all'}
 GRADIENT_BAR = 5e-6
 #: Ha: the values the fraction goes through, against the largest grid
 SAMPLE_BAR = 1e-8
+#: Ha: the corrections outside the set, off the tape and from a sweep
+CURVE_BAR = 1e-6
 
 
 def test_the_continued_fraction_and_its_adjoint():
@@ -298,9 +309,35 @@ def test_ranks_agree():
     assert np.array_equal(roots[2], roots[3])
 
 
-def surface(scheme, states, factorization, points=POINTS, atom=WATER):
+def test_ranks_read_the_same_roots_of_every_orbital():
+    x, d, eps, nocc, _ = case(WATER, 'isdf')
+    grid = ContinuedGrid.build(eps, nocc, Numerics().quadrature, POINTS)
+    every = np.arange(len(eps))
+
+    def run(comm):
+        failed = {}
+        tape = grid.tape(qp_factors.qp_factors(x, d), eps, nocc, RULE,
+                         near_gap(nocc), comm=comm)
+        roots, z = tape.diagonal_roots(every, np.zeros(len(eps)), failed)
+        assert not failed
+        # a held orbital's root here is a root of its own element
+        for p in near_gap(nocc):
+            assert abs(roots[p] - eps[p]
+                       - tape.element(p, p).value(roots[p])) < 1e-7
+        return np.array([roots, z])
+    with distributed(None):
+        one = run(None)
+    outs = [run_simulated(run, size) for size in (2, 3)]
+    for got in outs[0] + outs[1]:
+        assert np.array_equal(got, outs[0][0])
+    # a deep or high level's root is less well conditioned
+    near = near_gap(nocc)
+    assert np.abs(outs[0][0] - one)[:, near].max() < 1e-7
+
+
+def surface(scheme, states, factorization, points=POINTS, atom=WATER, **qp):
     mol = molecule(atom)
-    settings = {'qp': dict(SCHEMES[scheme], continued_points=points)}
+    settings = {'qp': dict(SCHEMES[scheme], continued_points=points, **qp)}
     if factorization == 'isdf':
         settings['isdf'] = {'counts': g1(mol)}
     return mol, potential_energy_surface(
@@ -341,6 +378,79 @@ def test_one_self_energy_build_an_evaluation(monkeypatch, scheme, states,
               f'points, {reverse} reverse')
         assert built and sorted(built) == list(range(len(built)))
         assert reverse == 1
+
+
+@pytest.mark.parametrize('factorization', ['df', 'isdf'])
+def test_the_outside_curve_reads_the_one_build(monkeypatch, factorization):
+    """The valence set of water, whose core level and high virtuals are on
+    the curve."""
+    mol, s = surface('switched', 'valence', factorization,
+                     outside_scissor='curve', curve_core=None)
+    _, built, reverse = counted(monkeypatch, lambda: s.total_gradient(mol))
+    chain = driven_chain(s)
+    assert sorted(built) == list(range(len(chain.qp_continued.tau)))
+    assert reverse == 1
+    curves = chain.resolved.outside_curve
+    assert 'virtual' in curves
+    mf = chain.mean_field(mol, None)[1]
+    x_mo, d = chain.factors_for(mol, mf)[:2]
+    quadrature = replace(chain.settings.quadrature,
+                         tau_target=CONTINUED_TAU_TARGET)
+    monkeypatch.setattr(chain, 'settings',
+                        replace(chain.settings, quadrature=quadrature))
+    probes = {p: r for c in curves.values() for p, r in c.probes.items()
+              if r.get('used')}
+    own, _, _ = chain.quasiparticles.continuation_shifts(
+        mol, mf, x_mo, d, np.array(sorted(probes)), None, 'own sweep')
+    worst = max(abs(own[p] - r['ac']) for p, r in probes.items())
+    print(f'\n{factorization}: {len(probes)} probes, off the tape and from a '
+          f'sweep {worst:.2e} Ha apart')
+    assert worst <= CURVE_BAR
+    monkeypatch.undo()
+    check_total_gradient(mol, s)
+    # in a continuum Eq. (18) is added to each root whole, after its solve
+    shared, _ = chain.follower.forward(mol, mf)
+    field = np.linspace(-0.02, 0.03, len(shared.eps))
+    bare, inside = (chain.quasiparticles.continuation_shifts(
+        mol, mf, x_mo, d, np.arange(len(field)), env, 'off the tape',
+        shared.qp_tape)[0] for env in (None, field))
+    shared.release()
+    for p, shift in enumerate(field):
+        assert inside[p] - bare[p] == pytest.approx(shift, abs=1e-12)
+
+
+def test_ranks_place_the_same_curve():
+    def run(comm=None):
+        mol, s = surface('switched', 'valence', 'isdf',
+                         outside_scissor='curve', curve_core=None)
+        energy = s.total_energy(mol)
+        chain = driven_chain(s)
+        return energy, len(chain.qp_continued.tau), {
+            side: (c.members, sorted(p for p, q in c.probes.items()
+                                     if q.get('used')), np.array(c.knots))
+            for side, c in chain.resolved.outside_curve.items()}
+    with distributed(None):
+        energy, points, one = run()
+    assert set(one) == {'occupied', 'virtual'}
+    assert all(used for _, used, _ in one.values())
+    for size in (2, 3):
+        log = it.counting_sigma_builds()
+        try:
+            out = run_simulated(run, size)
+        finally:
+            it.stop_counting_sigma_builds()
+        assert sorted(k for _, k in log) == list(range(points))
+        worst = 0.0
+        for e, _, curves in out:
+            assert e == out[0][0] and abs(e - energy) < 1e-7
+            assert set(curves) == set(one)
+            for side, (members, used, knots) in curves.items():
+                assert (members, used) == one[side][:2]
+                assert np.array_equal(knots, out[0][2][side][2])
+                worst = max(worst, np.abs(knots - one[side][2]).max())
+        print(f'\n{size} ranks: knots within {worst:.2e} Ha of one rank, '
+              f'energy {out[0][0] - energy:+.2e} Ha')
+        assert worst <= CURVE_BAR
 
 
 @pytest.mark.parametrize('states', SETS)

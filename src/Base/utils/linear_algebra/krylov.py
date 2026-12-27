@@ -31,12 +31,14 @@ outer cycle ends with either sign of the floor (`Stall`):
 
 A floor above that bar shows in the same departure. There the residual of a
 restart is the operator's round-off on the new iterate: it moves up and down
-from one restart to the next, and a lower one is chance. The solve ends after
-`restarts` of them in a row that find no residual below the lowest so far and
-whose residual is, by the same share, that departure, and returns the iterate
-of the lowest residual. A solve that still finds a lower residual at least
-once in so many restarts is not ended, nor one whose residual is unfinished
-work of the solver (a small share), however slowly it falls.
+from one restart to the next, and a lower one is chance. The solve ends at the
+first restart whose residual is above `gain` times the lowest before it and,
+by the same share, that departure, and returns the iterate of the lowest
+residual. Where the residual is a new lowest, the departure itself has to be
+above the bar: below it the next restarts can still reach the bar. A solve
+that lowers its residual by that factor at every restart is not ended, nor one
+whose residual is unfinished work of the solver (a small share), however
+slowly it falls.
 
 The number of operator applications is bounded by a ceiling, read at every
 restart; there too the iterate of the lowest residual is returned.
@@ -109,17 +111,18 @@ class Stall(NamedTuple):
     cycle's or, where it is at most `ratio` times `bar`, made up to at least
     `share` of the operator's departure from the Krylov vectors
     (`floor_share`; module docstring). It also ends, on the iterate of its
-    lowest residual, after `restarts` outer cycles in a row whose residual is
-    above `bar`, not below the lowest so far, and by `share` that departure.
+    lowest residual, at the first outer cycle whose residual is above `bar`,
+    above `gain` times the lowest before it, and by `share` that departure;
+    where it is below that lowest, the departure has to be above `bar` too.
 
     denominators: what the preconditioner divides by; None leaves the tests
         on the departure out.
-    restarts: None leaves the end above `bar` out."""
+    gain: None leaves the end above `bar` out."""
     bar: float
     ratio: float
     share: float = np.inf
     denominators: np.ndarray = None
-    restarts: int = None
+    gain: float = None
 
 
 class _Stopped(Exception):
@@ -161,7 +164,7 @@ def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall, report=None):
     |dx|."""
     n = int(np.size(rhs))
     last, steps, applied = [None, None], [], 0
-    before, lowest, idle, restart = None, (np.inf, None), 0, 0
+    before, lowest, restart = None, (np.inf, None), 0
 
     def recorded(v):
         nonlocal applied
@@ -171,15 +174,15 @@ def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall, report=None):
         return out
 
     def check(xk):
-        nonlocal before, lowest, idle, restart
+        nonlocal before, lowest, restart
         if last[0] is None or not np.array_equal(last[0], np.ravel(xk)):
             return
         x, ax = last[0], np.array(last[1], dtype=float).ravel()
         r = float(np.linalg.norm(ax - rhs))
         first = before is None
-        lower = r < lowest[0]
-        if lower:
-            lowest, idle = (r, x), 0
+        so_far = lowest[0]
+        if r < so_far:
+            lowest = r, x
         if not first:
             restart += 1
             if report is not None:
@@ -187,20 +190,20 @@ def _lgmres(matvec, rhs, precond_op, atol, maxiter, stall, report=None):
         if not first and r > atol:
             r_before, x_before, ax_before = before
 
-            def departs():
-                return (stall.denominators is not None
-                        and floor_share(steps, x - x_before, ax - ax_before,
-                                        ax - rhs, stall.denominators)
-                        >= stall.share)
+            def departure():
+                if stall.denominators is None:
+                    return 0.0
+                share = floor_share(steps, x - x_before, ax - ax_before,
+                                    ax - rhs, stall.denominators)
+                return share * r if share >= stall.share else 0.0
             if stall is not None and r <= stall.bar:
                 if r > stall.ratio * r_before or (
-                        r <= stall.ratio * stall.bar and departs()):
+                        r <= stall.ratio * stall.bar and departure()):
                     raise _Stopped(x)
-            elif (stall is not None and stall.restarts is not None
-                  and not lower):
-                idle = idle + 1 if departs() else 0
-                if idle >= stall.restarts:
-                    raise _Stopped(lowest[1])
+            elif (stall is not None and stall.gain is not None
+                  and r > stall.gain * so_far
+                  and departure() > (stall.bar if r < so_far else 0.0)):
+                raise _Stopped(lowest[1])
             if applied >= maxiter:
                 raise _Stopped(lowest[1], applied)
         before = r, x, ax

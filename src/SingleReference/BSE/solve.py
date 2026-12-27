@@ -732,7 +732,8 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     tda: the Tamm-Dancoff BSE, A X = omega X with B = 0 and Y returned zero,
     on the A half of the same block action (`solve_casida_davidson`);
     `probe` is skipped, as on the dense route, since that problem makes no
-    omega^2 reduction.
+    omega^2 reduction. More than one root solved without a `guess` is checked
+    to be the lowest ones (`run_davidson`'s complete_lowest).
 
     refuse_unconverged: False (the default) returns a root left above
     conv_tol as solved, warned about and named in info['davidson_flags']
@@ -908,7 +909,8 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
                                     max_memory=_job_max_memory(mf),
                                     preconditioner=preconditioner,
                                     guess=guess, tda=tda, tracked=tracked,
-                                    refuse_unconverged=refuse_unconverged)
+                                    refuse_unconverged=refuse_unconverged,
+                                    complete_lowest=tda and guess is None)
     except CasidaBreakdown as exc:
         # The projected (A-B) broke down and the measurement it ran says the
         # reference, not the subspace, is what failed; named with or without
@@ -991,7 +993,8 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
 
     tda: the Tamm-Dancoff BSE, A X = omega X with B = 0 and Y returned zero
     (`solve_casida_davidson`); `probe` is skipped, as on the dense route,
-    since that problem makes no omega^2 reduction.
+    since that problem makes no omega^2 reduction. More than one root is
+    checked to be the lowest ones (`run_davidson`'s complete_lowest).
 
     refuse_unconverged: as for the ISDF twin.
 
@@ -1053,7 +1056,7 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
             stats=stats, spin=spin, timings=t,
             max_memory=_job_max_memory(mf),
             tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged,
-            probe=probe)
+            probe=probe, complete_lowest=tda)
     except CasidaBreakdown as exc:
         # As on the ISDF twin: the breakdown's own measurement names an
         # unstable reference whether or not `probe` was asked for.

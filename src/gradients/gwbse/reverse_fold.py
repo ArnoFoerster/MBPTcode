@@ -20,7 +20,7 @@ from src.gradients.gwbse.bse_df import df_screening_backward
 from src.gradients.gwbse.qp_factors import is_density_fitted
 from src.gradients.gwbse.reaction_field_adjoint import (
     added_reaction_field_adjoint, offdiagonal_reaction_field_seeds,
-    reaction_field_backward)
+    reaction_field_backward, reaction_field_matrix_seeds)
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint
 from src.gradients.rpa.space_time_adjoint import chi0_backward, chi0_backward_rows
 from src.Base.factorization.factor_storage import as_tiles, is_tiled
@@ -156,10 +156,7 @@ class ReversePass:
             # the switched elements are s times the window's: their adjoint
             # is h_bar scaled, and s moves with the units' energies, a seed
             # on a lone root's eps^QP and on a group's H (`qp_switch`)
-            if switched.unit_blend is not None and ks_adj is None:
-                from src.gradients.gwbse.qp_ks_block import KSBlockAdjoint
-                ks_adj = KSBlockAdjoint(len(eqp_bar))
-            h_bar, m = switched.seeds(h_bar, w_seed, ks_adj)
+            h_bar, m = switched.seeds(h_bar)
             eqp_bar = np.asarray(eqp_bar, float) + np.diag(m)
             if switched.energy_blend is not None:
                 # a Kohn-Sham near-degenerate set's links read its blended
@@ -182,14 +179,21 @@ class ReversePass:
         quasiparticle Hamiltonian is taken at zero imaginary frequency
         (`qp_zero_frequency`): the adjoint on the whole H through its tape,
         and the static screening's. The adjoint on F is the weight matrix of
-        the static correction and, on its diagonal, part of eps_bar."""
-        x_mo, eps = shared.x_mo, shared.eps
+        the static correction and, on its diagonal, part of eps_bar. In a
+        continuum the self-energy's D adjoint lands on the bare factor it
+        screened with, and the reaction field, added to the solved H, takes
+        the seed on H itself."""
+        x_mo, eps, d_bare = shared.x_mo, shared.eps, shared.d_bare
         if shared.resolved is not None:
             self.chain.resolved_view = shared.resolved
         block = self.adjoint_rows(x_mo)
         if block is not None:
             x_bar = self.as_rows(x_bar, block)
             d_bar = self.as_rows(d_bar, block)
+        d_bar_bare = (None if d_bare is None
+                      else self.chain.zero_adjoint(d_bare, block))
+        if d_bar_bare is not None and block is not None:
+            d_bar_bare = self.as_rows(d_bar_bare, block)
         seed = np.diag(np.asarray(eqp_bar, float))
         if h_bar is not None:
             seed = seed + h_bar
@@ -198,16 +202,55 @@ class ReversePass:
         if release_tape:
             shared.qp_tape.release()
         x_bar += x_qp
-        if d_qp is not None:
+        if d_qp is None:
+            pass
+        elif d_bare is None:
             d_bar += d_qp
+        else:
+            d_bar_bare += d_qp
         del x_qp, d_qp
         st = ReverseState(
-            xc=None, block=block, x_bar=x_bar, d_bar=d_bar, d_sigma=shared.d,
-            d_bar_bare=None, eps_bar=eps_bar, mask=np.zeros(len(eps), bool),
+            xc=None, block=block, x_bar=x_bar, d_bar=d_bar,
+            d_sigma=shared.d if d_bare is None else d_bare,
+            d_bar_bare=d_bar_bare, eps_bar=eps_bar, mask=np.zeros(len(eps), bool),
             lam=f_bar, qp_h=shared.qp_h, seed_set=np.zeros(0), pairs=(),
             h_bar=h_bar, w_corr=np.diag(f_bar).copy())
         self._fold_screening(shared, st, w_bar)
+        if shared.shift is not None:
+            self._fold_reaction_matrix(shared, st, eqp_bar)
         return st
+
+    def _fold_reaction_matrix(self, shared, st, eqp_bar):
+        """The adjoint of the reaction field on every element of a
+        zero-frequency Hamiltonian (`QuasiparticleSet.zero_frequency_solve`):
+        Eq. (18) at the seed on the diagonal and the matrix between the
+        near-degenerate orbitals at h_bar times their weight, whose own
+        slope lands on eps; the chi0 seeds ride in the sweep that carries
+        the kernel's (`_fold_reaction_field`)."""
+        from src.gradients.gwbse.qp_zero_frequency import (
+            near_degenerate_weights)
+        factors = (shared.x_mo, st.d_w, shared.d_bare, shared.eps,
+                   self.chain.nocc)
+        with self.chain.phase('t_reaction_field_backward'):
+            dressed, bare = st.chi0_bar, None
+            if st.h_bar is not None and shared.qp_h.reaction is not None:
+                h_bar = 0.5 * (st.h_bar + st.h_bar.T)
+                weights, slopes = near_degenerate_weights(
+                    shared.eps, self.chain.nocc, self.chain.qp_ks_block)
+                st.eps_bar = st.eps_bar + 2.0 * np.sum(
+                    h_bar * shared.qp_h.reaction * slopes, axis=1)
+                terms, (seed, bare) = reaction_field_matrix_seeds(
+                    h_bar * weights, *factors, shared.screening, block=st.block)
+                st.eps_bar = added_reaction_field_adjoint(
+                    st.eps_bar, st.x_bar, st.d_bar_w, st.d_bar_bare, terms)
+                dressed = seed if dressed is None else dressed + seed
+            st.eps_bar = added_reaction_field_adjoint(
+                st.eps_bar, st.x_bar, st.d_bar_w, st.d_bar_bare,
+                reaction_field_backward(
+                    np.asarray(eqp_bar, float), *factors,
+                    grid=self.chain.w_grid, screening=shared.screening,
+                    block=st.block, dressed_chi0_bar=dressed,
+                    bare_chi0_bar=bare))
 
     @staticmethod
     def _energy_blend_backward(switched, m, w_seed, eqp_bar, ks_adj, norb):

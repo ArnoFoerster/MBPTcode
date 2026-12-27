@@ -179,6 +179,7 @@ pytest test_vertical_properties.py
 pytest test_xc_grid_response.py
 script test_davidson_isdf_bse.py
 pytest test_davidson_tda.py
+pytest test_tda_lowest_roots.py
 pytest test_davidson_trial_space.py
 pytest test_relaxed_equilibrium_solvation.py
 pytest test_solvated_row_fit.py
@@ -261,7 +262,9 @@ pytest test_b_vertical_at_input.py
 pytest test_qp_switch.py
 pytest test_qp_switched_pair_tie.py
 pytest test_qp_tied_pair_mode_b.py
+pytest test_qp_joined_pair_switch.py
 pytest test_qp_tied_pair_third_orbital.py
+pytest test_qp_tied_pairs_share_orbital.py
 pytest test_df_factorization.py
 pytest test_df_space_time.py
 pytest test_df_quasiparticle.py
@@ -293,5 +296,7 @@ pytest test_low_modes.py  # soft modes and hybrid Hessian from Hessian products,
 pytest test_qp_zero_frequency.py
 pytest test_qp_continued.py  # the schemes on a continued self-energy: adjoints, ranks, one self-energy build, total forces
 pytest test_qp_exact_poles.py  # the schemes on the exact RPA poles: elements and adjoints, total forces, the dense surface with every orbital
+pytest test_zero_frequency_solvent.py  # the same scheme in a continuum: forces, ranks and a scheme-B walk of water
 pytest test_scgw_vertex_self_energy.py
 pytest test_held_s1_t1_walks.py  # formaldehyde S1 and T2 walks held in C2v (minutes)
+pytest test_s0_saddle_check.py  # planar ammonia leaves its inversion saddle; the check resumes where it stopped

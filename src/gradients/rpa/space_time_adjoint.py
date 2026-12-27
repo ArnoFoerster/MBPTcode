@@ -730,16 +730,18 @@ def self_energy_backward_tiles(tiled, Wt, tau_points, seeds, comm=None):
             DW, xo, xv, xl, xg, y_l, y_g, i_l, i_g, RD = state
             x_q, D_q = rows[:, :nmo], rows[:, nmo:]
             Zt = DW @ D_q.T
+            R = np.zeros_like(Zt)
             for x_m, cols, x_a, y, inner, sign in (
                     (xo, slice(0, no), xl, y_l, i_l, 1.0),
                     (xv, slice(no, nmo), xg, y_g, i_g, -1.0)):
                 G = x_m @ x_q[:, cols].T
                 P = x_a @ x_q.T
-                RD += sign * ((P * G) @ D_q)
+                R += sign * (P * G)
                 G *= Zt
                 y += G @ x_q
                 P *= Zt
                 inner += P @ x_q[:, cols]
+            RD += R @ D_q
 
         def finish(t, p, rows, state):
             y_l, y_g, i_l, i_g, RD = state[5:]

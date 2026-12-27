@@ -1200,16 +1200,20 @@ ORBITAL_MULTIPLIER_STALL_RATIO = 0.1
 ORBITAL_MULTIPLIER_FLOOR_SHARE = 0.5
 
 # A multiplier solve whose round-off floor lies above
-# ORBITAL_MULTIPLIER_RESIDUAL_TOL ends after this many restarts in a row that
-# find no residual below the lowest so far, each residual by the share above
-# the operator's round-off; the iterate of the lowest residual is returned,
-# warned about and flagged. Measured on an acridine-type emitter (984
+# ORBITAL_MULTIPLIER_RESIDUAL_TOL ends at the first restart whose residual is
+# above this times the lowest before it and, by the share above, the operator's
+# round-off (which has to be above the threshold itself where the residual still
+# fell); the iterate of the lowest residual is returned, warned about and
+# flagged. Measured on an acridine-type emitter (984
 # orbitals, BHLYP, aug-cc-pVDZ, ISDF, the relaxed density of the dRPA
 # energy): 2.6e-7 at the first restart, then 1.5e-7 to 6.5e-7 without a trend
 # over thirteen more, the share 1.0 at each, the dipole of the density the same
 # to 4e-8 e bohr. On such a floor a residual falls below the threshold by
-# chance, after one restart or after forty.
-ORBITAL_MULTIPLIER_FLOOR_RESTARTS = 3
+# chance, after one restart or after forty. In 316 solves of ten walks of four
+# emitters whose first restart ended above the threshold, at 1.1e-7 to 6.1e-7,
+# the second ended at 0.35 to 3.4 times that residual (median 0.92), at the
+# cost of eleven more applications.
+ORBITAL_MULTIPLIER_FLOOR_GAIN = 0.5
 
 # A block solve of many orbital-response equations (`cphf.solve_many`) drops
 # the new search directions whose image lies in the span of the others within
@@ -4264,6 +4268,13 @@ LOOP_FORCE_FRACTION = 1.0 / 3.0
 # 7.9e-4 left G 1.2e-7 / 3.1e-7 / 1.2e-6 / 2.85e-5 Ha above the converged
 # loop's, the last the fixed offset the walk stalled on.
 LOOP_TIED_Q_FLOOR = 5e-5
+# On a surface frozen before, S0's loop only gives the state's loop its start
+# charges on the sites the cavity gained: it stops at the first cycle whose
+# largest charge change max|dq| is at most this (e). The state's loop moves
+# these charges again and ends on its own criterion. S0 of four emitters
+# (aug-cc-pVDZ, dRPA, toluene and two hosts) gets there in its second cycle,
+# where 1e-9 e takes six.
+LOOP_FILL_Q = 1e-4
 # The state solvers a solvation loop drives (an ADC state's roots, the BSE's)
 # converge their residual to this fraction of the loop's charge tolerance
 # loop_tol_q (`Numerics.solved_for_the_loop`): the charges answer the state's
@@ -4388,9 +4399,13 @@ DF_FORCE_BLOCK_ARRAYS = 5
 # (src/CodeGeneration/pdaggerq_interface.exact_coefficient).
 PDAGGERQ_COEFFICIENT_PRINT_TOLERANCE = 5.5e-8
 
-# Seed of the random directions solve_symmetric's lowest-k completion adds to
-# the start of its solve on the complement of the converged roots.
+# Seed of the random directions solve_symmetric's lowest-k completion starts
+# its solve on the complement of the converged roots from.
 DAVIDSON_COMPLETION_SEED = 0
+# Hartree. That solve's correction r / (d - aim) aims this far below the lowest
+# level it can end at until its residual norm is below the same number, and at
+# its Ritz value after that.
+DAVIDSON_COMPLETION_SHIFT = 0.01
 
 # Root following (Solvers.davidson.overlap_pick): two Ritz vectors whose
 # overlaps on the followed reference differ by less than this are a tie,

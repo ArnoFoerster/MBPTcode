@@ -86,6 +86,7 @@ pytest test_davidson_residual_floor.py
 pytest test_davidson_small_pair_space.py
 pytest test_davidson_one_source.py
 script test_davidson_symmetric.py
+pytest test_davidson_lowest_certificate.py  # a lower root of another symmetry block is found before a set is certified the lowest
 pytest test_davidson_triplet.py
 pytest test_declaration.py
 pytest test_distributed_diis.py
@@ -787,3 +788,5 @@ pytest test_static_sweeps.py
 pytest test_screened_kernel_shared.py  # one screened grid kernel for the singlet and the triplet solve
 pytest test_tau_target_reaches_every_grid.py  # one accuracy for every time grid of a surface, and which rows read it
 pytest test_open_shell_screening.py  # one screened interaction for both spins of an unrestricted reference
+pytest test_walk_start_charges.py  # a scheme-B walk starts from the solvent charges its vertical kept
+pytest test_adiabatic_energies_record.py  # adiabatic S1, T1 and dE_ST in the t1 record

@@ -197,6 +197,8 @@ class GroupChain(QuasiparticleSet):
     """A chain whose quasiparticle Hamiltonian has one group (3, 4): the chain
     and its quasiparticle set in one."""
     is_ks, tile_gb, nocc, qp_offdiagonal, qp_switch = False, None, 3, None, None
+    #: every coupled group is solved
+    qp_groups = True
 
     @property
     def chain(self):

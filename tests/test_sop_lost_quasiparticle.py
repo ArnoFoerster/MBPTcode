@@ -273,6 +273,8 @@ class _GroupConventions:
 
 class _GroupChain:
     is_ks = True
+    #: every coupled group is solved
+    qp_groups = True
     tile_gb = None
     sop_stride = None
     sop_refit_z_min = SOP_QP_REFIT_Z_MIN

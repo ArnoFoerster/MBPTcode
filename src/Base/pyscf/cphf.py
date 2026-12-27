@@ -23,10 +23,11 @@ the operator with it (a collective coupling stays one) and ends on rank 0's x.
 A solve whose true residual is already below the acceptance bar ends at the
 first outer cycle that shows the operator's round-off floor above
 `multiplier_tol`, on which lgmres would restart to its ceiling. Where the
-floor lies above the bar itself, the solve ends after
-ORBITAL_MULTIPLIER_FLOOR_RESTARTS restarts in a row on that floor without a
-lower residual, on the iterate of the lowest one (`krylov.Stall`). A solve of
-minutes reports every restart (`progress`, the stage 'orbital response').
+floor lies above the bar itself, the solve ends at the first restart on that
+floor that does not lower the residual by the factor
+ORBITAL_MULTIPLIER_FLOOR_GAIN, on the iterate of the lowest one
+(`krylov.Stall`). A solve of minutes reports every restart (`progress`, the
+stage 'orbital response').
 
 The true residual |rhs - A x| is recomputed from the solution, since lgmres
 reports success on stagnation too, and checked against
@@ -53,7 +54,7 @@ from pyscf import lib, scf
 
 from src.Base import progress
 from src.Base.numerics.constants import (BLOCK_SOLVE_DEPENDENCE_TOL,
-                                         ORBITAL_MULTIPLIER_FLOOR_RESTARTS,
+                                         ORBITAL_MULTIPLIER_FLOOR_GAIN,
                                          ORBITAL_MULTIPLIER_FLOOR_SHARE,
                                          ORBITAL_MULTIPLIER_STALL_RATIO,
                                          SCF_KERNEL_AUX_BLOCK,
@@ -104,15 +105,15 @@ def solve_operator(apply, rhs, denominators, numerics, flags=None):
             maxiter=s.multiplier_max_iter,
             stall=Stall(bar, ORBITAL_MULTIPLIER_STALL_RATIO,
                         ORBITAL_MULTIPLIER_FLOOR_SHARE, denominators=m,
-                        restarts=ORBITAL_MULTIPLIER_FLOOR_RESTARTS),
+                        gain=ORBITAL_MULTIPLIER_FLOOR_GAIN),
             report=lambda restart, applied, residual: stage.report(
                 restart, f'{applied} applications, residual {residual:.1e}, '
                          f'accepted below {bar:.1e}'))
         res = lockstep(np.linalg.norm(apply(x) - rhs))
     if info != 0 or res > bar:
         ended = (f'info={info}' if info else
-                 f'info=0, {ORBITAL_MULTIPLIER_FLOOR_RESTARTS} restarts on the '
-                 f"operator's round-off without a lower residual")
+                 "info=0, on the operator's round-off, where a restart no "
+                 'longer lowers the residual')
         not_converged(f'orbital-response solve not converged: {ended}, '
                       f'true residual {res:.3e} (tol '
                       f'{s.multiplier_residual_tol:.0e} relative); its best '

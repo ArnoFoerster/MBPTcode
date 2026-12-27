@@ -70,7 +70,10 @@ Four settings shape a walk.
 - **Saddle check** (`--saddle-check 1`). After a walk converges, the Hessian
   of the state at the minimum is taken by finite differences of the analytic
   force. A negative eigenvalue starts an escape walk along it, so that a
-  minimum is a minimum and not a saddle.
+  minimum is a minimum and not a saddle. `--s0-saddle-check` does the same for
+  the ground state at the end of the `s0` stage, before any other stage uses
+  R0. Without it, only the `hess` stage tells you that R0 is a saddle (flag
+  `hess_imaginary_at_r0`), and the run stays on it.
 
 The walk's limits are in `Numerics(walk=...)`: `max_cycle` (50 steps),
 `trust` (0.1 Bohr to start), `trust_max` (0.5 Bohr) and `trust_min`
@@ -111,8 +114,19 @@ slow (orbital and nuclear) parts of the response follow the Marcus partition:
     emission     G_eq(X) - G_neq(S0 | X)       at the X minimum
 
 (Cammi and Mennucci, J. Chem. Phys. 110, 9877 (1999)). Adiabatic energies
-are differences of G_eq, each at its own minimum. The loop and its state
-models are described in [Environments](environments.md). Loop settings
+are differences of G_eq, each at its own minimum.
+
+The loop can have two solutions for one state, for example when a charge-transfer
+state lies close to a local one: each is lowest in its own charges, and the
+start decides which one the loop finds. With `--loop-starts multi`, the
+default, the triplet's loop at R0 runs from S0's charges and from S1's, and
+the lower free energy is kept. If that is a different solution from the one
+S0's charges lead to, the T1 walk starts from the kept charges, stays on that
+solution when it refreezes, and its record is flagged
+`walk_start_non_default`. A T1 walk that ran before the vertical started from
+S0's charges; its stored record is used as it is and flagged
+`walk_start_upper_solution` if the vertical then finds a lower solution. The
+loop and its state models are described in [Environments](environments.md). Loop settings
 (`--loop-tol-q`, `--loop-tol-energy`, `--loop-density`, `--loop-qp-branch`,
 `--loop-starts`) default to the production values.
 
@@ -121,6 +135,61 @@ states and their walks stand in a continuum. The vertical stage is
 non-equilibrium either way. Under scheme B the value has to agree with the
 scheme (`scheme-b-eq` is `equilibrium`, `scheme-b-noneq` is
 `nonequilibrium`), and a run that disagrees is refused.
+
+## Adiabatic energies without a rate table
+
+When the `t1` stage ends, its record (`t1.json`) takes the field `adiabatic`:
+the adiabatic S1 and T1 energies against the ground state at R0, and their
+difference dE_ST, in eV and without zero-point energies. They are the numbers
+the rate table reports, so a run with `--properties energies`, which has no
+rate table, has them too. `adiabatic.flags` lists, for each number, the
+numerical flags of the stages it was computed from. Under `--r0 input` the
+ground state is taken at the input geometry (`adiabatic.r0` is `input`), so the
+S1 and T1 energies are not measured from a minimum. A number is `null` when a
+stage it needs is missing from the store: `vert` for the S1 and T1 energies,
+`s1` for the S1 energy and dE_ST.
+
+```bash
+python -m src.photophysics --system formaldehyde \
+    --atom 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; H 0 -0.9429 -1.1123' \
+    --basis cc-pvdz --environment gas --grid-accuracy G1 --scf-grid GH \
+    --temperature 300 --lambda-env 0.05 \
+    --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 1 --df-check 0 \
+    --hessian analytic --relaxed-solvation equilibrium --span full \
+    --manifold-gaps stacked --properties energies --s0-saddle-check \
+    --stages s0,vert,s1,t1 --out adiabatic_only
+```
+
+## Energies in a solvent
+
+The same four stages give the absorption, emission and adiabatic energies of
+S1 and T1 in a solvent, every state self-consistent with its own charges:
+
+```bash
+python -m src.photophysics --system formaldehyde \
+    --atom 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; H 0 -0.9429 -1.1123' \
+    --basis cc-pvdz --environment toluene --solvent-scheme scheme-b-eq \
+    --temperature 300 --lambda-env 0.05 --nudge 0.02 --no-far-start \
+    --refreeze 1 --saddle-check 1 --df-check 0 --hessian numerical --hessian-grid G1 \
+    --relaxed-solvation equilibrium --span full --manifold-gaps stacked \
+    --tda --scf df --grid-accuracy G1 --scf-grad-tol 1e-9 \
+    --properties energies --s0-saddle-check --stages s0,vert,s1,t1 \
+    --out toluene_energies
+```
+
+`vert.json` holds `absorption_eV`, `s1.json` and `t1.json` hold
+`emission_eV`, and `t1.json` holds `adiabatic`. One run takes one environment,
+so a comparison with the gas phase is two runs, the second with
+`--environment gas` and no `--solvent-scheme`.
+
+`python -m src.photophysics solvated` computes these energies with ADC(2)
+states, gas phase and solvent in one JSON record ([Potential-energy surfaces
+and properties](properties.md)). Its defaults are its own. It stands on
+density-fitted Hartree-Fock and takes the lowest root of each spin at every
+geometry. The stages stand on the functional `--reference` names
+(lrc-wPBEh), solve the full BSE unless `--tda` is given, converge the mean
+field with ISDF exchange unless `--scf df` is given, and follow a state by its
+overlap with the step before; `--track index` takes the lowest root here too.
 
 ## The rate table
 
@@ -220,7 +289,6 @@ python -m src.photophysics --system formaldehyde \
 `vertical_only/formaldehyde/gas/` holds the singlet and triplet energies, the
 oscillator strengths and the spin-orbit table.
 
-For ADC(2) in place of BSE@GW, and for gas and solvent absorption, emission
-and adiabatic energies of one molecule as one JSON record, use
-`python -m src.photophysics solvated` ([Potential-energy surfaces and
-properties](properties.md)).
+For absorption, emission and adiabatic energies with ADC(2) in place of
+BSE@GW, use `python -m src.photophysics solvated`
+([Energies in a solvent](#energies-in-a-solvent)).

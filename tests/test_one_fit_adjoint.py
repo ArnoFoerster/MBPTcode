@@ -35,8 +35,11 @@ the fit it was asked for:
     by the balanced Gram matrix's conditioning, so the pooled force sits
     2e-12 to 6e-12 relative from the separate
     calls' (printed); the physics of the pooled default is the difference
-    gate below. With every deposit its own target the force is within 1e-12
-    relative of the separate path's (measured 4e-16). Every rank holds rank
+    gate below. With the skeletons a target apart from the chain's the force is
+    to a few ulp the separate path's on Hartree-Fock, which has one skeleton
+    beside the mean field's. With Sigma_x - v_xc there are two: the sweep adds
+    their densities and forms a shared interaction once, sums in another order
+    again (measured 3.4e-12 relative, bar RESUMMED_BAR). Every rank holds rank
     0's;
   * the mean field's fitted Coulomb skeleton comes out of the relaxed
     density's pass: the force makes no second pass for it, and is the force
@@ -119,6 +122,9 @@ BSE_CONV_TOL = 1e-9
 #: What the seeds of one sweep may miss the requests' own sweeps by, relative
 #: to the largest: the same sums over the grid in another order.
 SWEEP_BAR = 1e-11
+#: What the force may move by, relative, when seeds are summed in another
+#: order before the fit's adjoint amplifies their last digits.
+RESUMMED_BAR = 1e-10
 MAX_MEMORY = 4000
 _SEPARATE = threading.local()
 _MADE = threading.local()
@@ -576,9 +582,10 @@ def test_the_force_makes_one_fit_adjoint_call(xc, switches, monkeypatch):
     excitation skeletons' seeds pool into the chain's own target, since the
     mean field's points stand on the chain's frozen frames, and the mean
     field's ride apart -- each target of it to a few ulp the one-target call on
-    the seeds it should carry; with
-    every deposit a target of its own the force is within 1e-12 relative of
-    the separate path's; every rank holds rank 0's."""
+    the seeds it should carry; with the skeletons a target apart from the
+    chain's the force is the separate path's, to a few ulp where one skeleton
+    is swept and to RESUMMED_BAR where the sweep adds two; every rank holds
+    rank 0's."""
     # each arm on a fresh chain: a second force on one chain starts its
     # Davidson from the first one's roots and lands 1e-12 away
     def rank(comm):
@@ -626,13 +633,19 @@ def test_the_force_makes_one_fit_adjoint_call(xc, switches, monkeypatch):
         out = run_simulated(unpooled, size)
         whole, separate = out[0]
         scale = np.abs(separate).max()
-        lines.append(f'{size} ranks unpooled: '
-                     f'{np.abs(whole - separate).max() / scale:.1e} rel')
-        # a few ulp where the BLAS is the recording one; elsewhere the two
-        # arms' orbital-response solves (ORBITAL_MULTIPLIER_TOL = 1e-11) may
-        # stop at different iterations, so the force differs by that scale
-        assert_same_within(whole / scale, separate / scale, 1e-10,
-                           label=f'unpooled, {size} ranks: {lines}')
+        gap = np.abs(whole - separate).max() / scale
+        lines.append(f'{size} ranks unpooled: {gap:.1e} rel')
+        if xc == 'hf':
+            # one swept skeleton: a few ulp where the BLAS is the recording
+            # one; elsewhere the two arms' orbital-response solves
+            # (ORBITAL_MULTIPLIER_TOL = 1e-11) may stop at different
+            # iterations, so the force differs by that scale
+            assert_same_within(whole / scale, separate / scale, RESUMMED_BAR,
+                               label=f'unpooled, {size} ranks: {lines}')
+        else:
+            # the sweep adds Sigma_x - v_xc's skeleton and the relaxed
+            # density's before the fit's adjoint reads them
+            assert gap <= RESUMMED_BAR, lines
         for o in out:
             assert_same(o[0], whole, quantity='gradient', label='unpooled')
     print(f'\n{xc}: ' + '; '.join(lines))

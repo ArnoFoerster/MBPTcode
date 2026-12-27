@@ -13,6 +13,7 @@ Duchemin and Blase, J. Chem. Phys. 150, 174120 (2019) and J. Chem. Theory
 Comput. 17, 2383 (2021) -- the separable RI (ISDF) used here in place of PADF,
 which is what makes the full self-energy build O(N^3).
 """
+import itertools
 import os
 
 import numpy as np
@@ -21,8 +22,9 @@ from src.Base.numerics.constants import (BYTES_PER_GB, DEFAULT_TAU_TARGET, ISDF_
                                          SCREENED_CHUNK_BYTES)
 from src.Base.factorization.sliced_factors import column_tiles
 from src.Base.utils.parallel.mpi_grid import (agreement, contiguous_block,
-                                              current_comm, ordered_sum,
-                                              partition, reduce_sum)
+                                              current_comm,
+                                              ordered_sliced_fold, partition,
+                                              reduce_sum)
 from src.Base.utils.grids.grids import minimax_frequency_grid
 from src.Base.utils.grids.time_frequency import (minimax_transform_weights,
                                           minimax_points_for_ranges,
@@ -605,7 +607,7 @@ def self_energy_mo_tiles(tiled, Wt, tau_points, take, far=None):
     return [got[k] for k in range(len(tau_points))]
 
 
-def self_energy_tau_points(tiled, Wt, tau_points, far=None):
+def self_energy_tau_points(tiled, Wt, tau_points, far=None, half=False):
     """(k, Sigma^<(tau_k), Sigma^>(tau_k)) for this rank's tau points: the
     ONE self-energy build per tau point of a space-time GW evaluation. A
     collective: every rank reads the iterator to its end.
@@ -622,7 +624,10 @@ def self_energy_tau_points(tiled, Wt, tau_points, far=None):
     a tau point's matrix is the same bits at every rank count, one rank
     included. A rank holds its tiles, the passing q tile and two (nmo, nmo)
     accumulators; Wt(tau) is gathered whole on its owner alone. far: the
-    (p, q) tile pairs the far-field screen drops."""
+    (p, q) tile pairs the far-field screen drops. half: Zt * G is symmetric
+    on the grid, so the tile pairs q > p stand for their mirror images too:
+    half the products for the same matrices, exactly symmetric, their sums
+    in another order."""
     size, rank = Wt.size_rank()
     F, no, nmo = tiled.tiles, tiled.nocc, tiled.nmo
     naux = tiled.naux
@@ -647,9 +652,11 @@ def self_energy_tau_points(tiled, Wt, tau_points, far=None):
 
         def step(state, q, rows):
             p, DW, xo, xv, y_l, y_g = state
-            if far is not None and far[p, q]:
+            if (half and q < p) or (far is not None and far[p, q]):
                 return
             Zt = DW @ rows[:, nmo:].T
+            if half and q > p:
+                Zt *= 2.0
             x_q = rows[:, :nmo]
             G = xo @ x_q[:, :no].T
             G *= Zt
@@ -669,6 +676,8 @@ def self_energy_tau_points(tiled, Wt, tau_points, far=None):
                 * (naux + 3 * nmo + F.rows.shape[1]))
         if own:
             _record_sigma_build('tiles', k)
+            if half:
+                acc = [0.5 * (a + a.T) for a in acc]
             yield k, acc[0], acc[1]
         del slabs, acc
 
@@ -676,8 +685,9 @@ def self_energy_tau_points(tiled, Wt, tau_points, far=None):
 def self_energy_at_zero(points, weights, tau_points, nmo, comm=None):
     """(Sigma^c(0), M) in the MO basis, (nmo, nmo) and symmetric, the same on
     every rank: Sigma^c(i.omega) at omega = 0 and M = 1 - dSigma^c/d(i.omega)
-    there, from `points`, this rank's (k, Sigma^<, Sigma^>) of the one build
-    (`self_energy_tau_points`), and the Laplace quadrature
+    there, from `points`, the iterator over this rank's (k, Sigma^<, Sigma^>)
+    of the one build (`self_energy_tau_points`: tau k on rank k % size, in
+    rounds of `size`), and the Laplace quadrature
     sum_k w_k exp(-x tau_k) = 1/x:
 
         Sigma^c(0) = -sum_k w_k (Sigma^> + Sigma^<)(tau_k)
@@ -686,11 +696,23 @@ def self_energy_at_zero(points, weights, tau_points, nmo, comm=None):
     the second from minus the x derivative of the quadrature, 1/x^2. With
     W(tau) negative semidefinite every term of M - 1 is positive
     semidefinite. The terms are added in tau order, so the sums are the same
-    bits at every rank count."""
-    terms = [(k, np.stack([-weights[k] * (s_g + s_l),
-                           weights[k] * tau_points[k] * (s_g - s_l)]))
-             for k, s_l, s_g in points]
-    total = ordered_sum(terms, comm, shape=(2, nmo, nmo))
+    bits at every rank count. Each round is added before the next is built
+    (`ordered_sliced_fold`): a rank holds its own term and the few copies the
+    exchange makes of it, whatever the number of tau points, and receives the
+    sum once at the end."""
+    points, ntau = iter(points), len(tau_points)
+    size = 1 if comm is None else comm.Get_size()
+
+    def rounds():
+        for k0 in range(0, ntau, size):
+            # a rank without a tau point in the last round still takes part
+            # in its sweep: every rank asks once a round
+            terms = {k - k0: np.stack([-weights[k] * (s_g + s_l),
+                                       weights[k] * tau_points[k]
+                                       * (s_g - s_l)])
+                     for k, s_l, s_g in itertools.islice(points, 1)}
+            yield terms, range(min(size, ntau - k0))
+    total = ordered_sliced_fold(rounds(), comm, np.zeros((2, nmo, nmo)))
     sigma0, m = (0.5 * (a + a.T) for a in total)
     m[np.diag_indices(nmo)] += 1.0
     return sigma0, m

@@ -7,6 +7,7 @@ along a walk. `ExcitedStateChain` inherits these methods; `forward`,
 `shared_forward`, `solve_casida` and `tracked_root` are its public stages.
 """
 from dataclasses import dataclass
+import weakref
 
 import numpy as np
 
@@ -48,6 +49,7 @@ from src.gradients.gwbse.qp_set import QPGroupsDemoted
 from src.gradients.gwbse.qp_ks_block import flag_diagonal_near_degenerate
 from src.gradients.state_identity import ORBITAL_IDENTITY
 from src.gradients.state_identity import follow_state, transported_overlap
+from src.gradients.surface import driven_chain
 from src.Base.factorization.factor_storage import grid_size, paired_factors
 from src.Base.geometry.point_group import held, transition_characters
 
@@ -113,6 +115,37 @@ class CasidaSolution:
     cache: dict
 
 
+class VerticalCheck:
+    """Which mean fields a chain marked by `check_vertical_roots` checks its
+    roots on: the first one it solves on, whatever its spin. The next cycle
+    of a solvation loop and the next geometry of a walk come with another. A
+    chain that takes its root by index picks its state again in every cycle,
+    so it checks each mean field at the first one's geometry."""
+
+    def __init__(self):
+        self._mf = self._coords = None
+
+    def covers(self, mf, by_index=False):
+        coords = mf.mol.atom_coords()
+        if self._mf is None:
+            self._mf, self._coords = weakref.ref(mf), np.array(coords)
+        return self._mf() is mf or (by_index
+                                    and np.array_equal(coords, self._coords))
+
+
+def check_vertical_roots(surface):
+    """Mark `surface` for a vertical evaluation: on the next mean field its
+    excited-state chain solves on, and on no later one unless it takes its
+    root by index (`VerticalCheck`), a matrix-free Tamm-Dancoff solve for more
+    than one root checks that the roots are the lowest (`run_davidson`'s
+    complete_lowest). The spin views of the chain share the mark; its record
+    does not keep it, so a chain rebuilt for a walk checks nothing. Any other
+    surface is left as it is."""
+    chain = driven_chain(surface)
+    if getattr(chain, 'bse_tda', False):
+        chain.vertical_check = VerticalCheck()
+
+
 class RootFollowingLost(StepFailed):
     """The followed excited state has no counterpart among the roots solved
     at this geometry, even after solving for more of them."""
@@ -132,7 +165,7 @@ class StateFollower:
         self.chain = chain
 
     def _casida(self, x_mo, d, eps_qp, w_aux, qp_h=None, at=None,
-                kernel=None):
+                kernel=None, complete_lowest=False):
         """(Omega, X, Y, cache): every root densely, or the lowest `nroots`
         matrix-free on the SAME static W, sorted.
 
@@ -144,6 +177,9 @@ class StateFollower:
 
         kernel: a `ScreenedKernel` the matrix-free grid route takes its
         screened kernel from (`solve_casida`).
+
+        complete_lowest: a matrix-free Tamm-Dancoff solve checks that its
+        roots are the lowest (`run_davidson`'s).
 
         The cache is what the explicit adjoint reads. The dense route's blocks
         are the ones its Casida matrices were built from and ride along on the
@@ -211,7 +247,8 @@ class StateFollower:
             stats=solve['stats'], timings=solve['timings'],
             refuse_unconverged=False, read_roots=read, read_tol=read_tol,
             tda=self.chain.bse_tda, one_body=one_body, probe=self.chain.probe,
-            guess=guess, tracked=tracked, kernel=kernel)
+            guess=guess, tracked=tracked, kernel=kernel,
+            complete_lowest=complete_lowest and self.chain.bse_tda)
         if warm:
             holder.offer(at[0], at[1].mo_coeff, self.chain.nocc, self.chain.spin,
                          tracked.get('X', xn), tracked.get('Y', yn))
@@ -226,9 +263,10 @@ class StateFollower:
         Davidson left unusable for a force, from the flags and residuals it
         recorded in `timings`: 'not_converged', a read root above `read_tol`
         (its |r| recomputed from the returned vectors), or 'unconfirmed', a
-        read root an unsettled extra Ritz pair may lie below (Tamm-Dancoff;
-        its residual within conv_tol). Once per kind, roots, spin, state and
-        geometry; the roots and vectors are kept as solved."""
+        read root an unsettled extra Ritz pair may lie below or whose check
+        for a lower root failed (Tamm-Dancoff; its residual within
+        conv_tol). Once per kind, roots, spin, state and geometry; the
+        roots and vectors are kept as solved."""
         flags = timings.get('davidson_converged')
         if flags is None or all(flags):
             return
@@ -271,8 +309,9 @@ class StateFollower:
                 'left above read_tol = %g at |r| = %s' % (
                     read_tol, ', '.join(f'{r:.2e}' for _, r in hit))
                 if kind == 'not_converged' else
-                'not confirmed as the lowest (an extra Ritz pair was still '
-                'unsettled)')
+                'not confirmed as the lowest (' + (
+                    timings.get('davidson_lowest_check_why')
+                    or 'an extra Ritz pair was still unsettled') + ')')
             text = (f'excited-state chain ({self.chain.spin}, state {self.chain.state}): the '
                     f'Casida roots {entry["roots"]} the force reads were {detail}; '
                     'kept as solved, so the energy and force carry their error, '
@@ -357,13 +396,19 @@ class StateFollower:
         warm: the matrix-free solve starts from the roots of the last
         geometry a walk committed (`_casida(at=)`); False solves cold, as a
         second spin read off another spin's forward does.
+
+        On the mean fields a vertical evaluation marked
+        (`check_vertical_roots`) the roots are checked to be the lowest.
         """
+        check = getattr(self.chain, 'vertical_check', None)
         with self.chain.phase('t_casida'), progress.stage(
                 'bse', f'{self.chain.nroots} roots'):
             om, xn, yn, cache = self._casida(
                 shared.x_mo, shared.d, shared.eps_qp, shared.w_aux,
                 **coupled(shared.qp_h),
-                at=(shared.mol, shared.mf) if warm else None, kernel=kernel)
+                at=(shared.mol, shared.mf) if warm else None, kernel=kernel,
+                complete_lowest=check is not None and check.covers(
+                    shared.mf, by_index=self.chain.track is None))
         return CasidaSolution(om, xn, yn, cache)
 
     def pair_action(self, shared):
@@ -465,11 +510,13 @@ class StateFollower:
             with self.chain.phase('t_qp'):
                 eps_qp, qp_h, tape = (
                     self.chain.quasiparticles.zero_frequency_solve(
-                        mf, x_mo, d, d_bare, eps))
+                        mf, x_mo, d_sigma, eps,
+                        None if shift is None
+                        else (x_mo, d_w, d_bare, screening, shift)))
             self.chain.conventions.anchor(mol)
             return SharedForward(mol, mf, auxmol, crd, x_mo, d, eps, eps_qp,
-                                 w_aux, mu, None, None, None, tape, None,
-                                 None, qp_h, resolved)
+                                 w_aux, mu, d_bare, shift, screening, tape,
+                                 None, split, qp_h, resolved)
         qp_h = None
         self.chain.qp_ks_block_pairs = None
         self.chain.qp_ks_diagonal_pairs = None
@@ -568,7 +615,7 @@ class StateFollower:
         with timed_stage(None, 'outside_scissor'):
             if self.chain.outside_scissor != 'tiers':
                 self.chain.quasiparticles.freeze_outside_curve(
-                    mol, mf, x_mo, d_sigma, eps, eps_qp, shift)
+                    mol, mf, x_mo, d_sigma, eps, eps_qp, shift, qp_tape)
             self.chain.quasiparticles.freeze_outside_shift(eps, ws, shift)
             for p in np.flatnonzero(self.chain.quasiparticles.outside_window(len(eps))):
                 scissor_p = frozen_scissor(self.chain.resolved.outside_shift, p)

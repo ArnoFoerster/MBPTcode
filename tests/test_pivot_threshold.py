@@ -50,10 +50,12 @@ from src.Base.numerics.constants import ISDF_PIVOT_GROWTH
 from src.Base.numerics.numerics import Numerics, default_pivot_rule
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.rpa.factor_chain import FrozenFactorization
-from src.photophysics import chain, cli, solvated
+from src.photophysics import chain, cli
+from src.photophysics.store import StoreRefused
 from src.SingleReference.GW.space_time import separable_factors
 from tests.isdf_test_grid import g1_numerics
 from tests.molecules import WATER
+from tests.photophysics_cases import run_of
 from tests.test_isdf_pivot_growth import AUXBASIS, BASIS, rhf
 
 #: The thresholds of the tests: a coarse one whose count misses an orbital
@@ -412,34 +414,23 @@ def test_a_factorization_grows_and_the_grown_count_is_carried(water):
 
 
 # ----------------------------------------------------------------- resume
-def _gwbse_args(tmp_path, *extra, out='r.json'):
-    xyz = tmp_path / 'w.xyz'
-    xyz.write_text('3\n\nO 0 0 0.119\nH 0 0.763 -0.477\nH 0 -0.763 -0.477\n')
-    return solvated._parse_args(
-        ['--xyz', str(xyz), '--basis', 'cc-pvdz', '--method', 'gwbse',
-         '--environment', 'none', '--grid-accuracy', 'G1', '--saddle-check',
-         '0', '--out', str(tmp_path / out), *extra])
+def test_a_record_of_the_other_rule_or_threshold_is_refused_on_resume(tmp_path):
+    """A stored vertical of the photophysics stages is read by a run of its
+    own rule and threshold alone."""
+    def run(where, *extra):
+        return run_of(tmp_path / where, *extra)
 
+    def stored(where, *extra):
+        made = run(where, *extra)
+        made.write('s0', {'coords_bohr': made.mol_in.atom_coords()})
+        made.write('vert', {'x': 1})
+        return run(where, *extra)
 
-def test_a_record_of_the_other_mode_or_threshold_is_refused_on_resume(tmp_path):
-    assert 'pivot_threshold' in solvated.RESUME_KEY
-    made = _gwbse_args(tmp_path, '--pivot-threshold', '1e-3')
-    rec = solvated._start_record(made)
-    assert rec['pivot_threshold'] == 1e-3
-    solvated._save(rec, made.out)
-    assert solvated._start_record(
-        _gwbse_args(tmp_path, '--pivot-threshold', '1e-3'))
-    for extra in (('--pivot-threshold', '1e-4'), (),
+    assert stored('threshold', '--pivot-threshold', '1e-3').reusable('vert')
+    for other in (('--pivot-threshold', '1e-4'), (),
                   ('--pivot-points-per-atom', '200')):
-        with pytest.raises(SystemExit, match='other settings'):
-            solvated._start_record(_gwbse_args(tmp_path, *extra))
-    # a record of the count rule, and one from before the option existed
-    plain = _gwbse_args(tmp_path, out='count.json')
-    older = solvated._start_record(plain)
-    assert older['pivot_threshold'] is None
-    older.pop('pivot_threshold')
-    solvated._save(older, plain.out)
-    assert solvated._start_record(plain)['pivot_threshold'] is None
-    with pytest.raises(SystemExit, match='other settings'):
-        solvated._start_record(_gwbse_args(
-            tmp_path, '--pivot-threshold', '1e-3', out='count.json'))
+        with pytest.raises(StoreRefused, match='numerics'):
+            run('threshold', *other).reusable('vert')
+    assert stored('count').reusable('vert')
+    with pytest.raises(StoreRefused, match='numerics'):
+        run('count', '--pivot-threshold', '1e-3').reusable('vert')

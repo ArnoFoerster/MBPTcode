@@ -19,10 +19,11 @@ Gated here:
     cycle that reaches the floor; one small denominator, whose error fills
     the preconditioned residual alone, does not stop it; what scipy keeps of
     a cycle's step is the operator on that step;
-  * a floor above the caller's bar ends the solve after `Stall.restarts`
-    restarts in a row without a lower residual, on the iterate of the lowest
-    one, at 1 and 3 ranks; a residual that still falls, that finds a lower
-    value now and then, or that is not the operator's round-off never ends it;
+  * a floor above the caller's bar ends the solve at the first restart that
+    does not lower the residual by the factor `Stall.gain`, on the iterate of
+    the lowest one, at 1 and 3 ranks; a residual that falls by that factor at
+    every restart, or that is not the operator's round-off, never ends it, nor
+    one that falls by less where that round-off is below the bar;
     a slow solve that is above the bar for several restarts and then reaches
     it is the same to the bit with that rule and without; the ceiling counts
     operator applications and returns the iterate of the lowest residual;
@@ -300,7 +301,7 @@ def test_an_error_that_does_not_grow_with_the_vector_costs_one_cycle():
     assert atol < res[0.5] < 1e-4 * bar
 
 
-def replayed(monkeypatch, cycles, bar, maxiter=10 ** 6, restarts=3):
+def replayed(monkeypatch, cycles, bar, maxiter=10 ** 6, gain=0.5):
     """(the outer cycle whose iterate `lgmres_root_driven` returns, info, the
     outer cycles it ran) where scipy's lgmres is replaced by one whose outer
     cycles end on the given residuals, each with the given share of the
@@ -330,46 +331,60 @@ def replayed(monkeypatch, cycles, bar, maxiter=10 ** 6, restarts=3):
     with distributed(None):
         x, info = lgmres_root_driven(lambda v: 1.0 * v, rhs, lambda v: v / m,
                                      1e-11, maxiter,
-                                     stall=Stall(bar, 0.1, 0.5, m, restarts))
+                                     stall=Stall(bar, 0.1, 0.5, m, gain))
     kept = [k for k, p in enumerate(points) if np.array_equal(p, x)]
     assert len(kept) == 1
     return kept[0], info, ran[-1]
 
 
 #: true residuals of an emitter's solve at its restarts, all of them the
-#: operator's round-off (ORBITAL_MULTIPLIER_FLOOR_RESTARTS), over a bar of 1e-7
+#: operator's round-off (ORBITAL_MULTIPLIER_FLOOR_GAIN), over a bar of 1e-7
 HOVERING = [2.617e-7, 3.903e-7, 2.952e-7, 1.547e-7, 2.893e-7, 2.220e-7,
             4.083e-7, 4.982e-7, 2.293e-7, 1.727e-7, 3.887e-7, 6.458e-7]
 
 
 def test_a_floor_above_the_bar_ends_on_the_lowest_residual(monkeypatch):
-    """The measured residuals: the fourth is the lowest, three more find no
-    lower one, and the solve ends on the fourth iterate. Without the rule it
-    runs on."""
+    """The measured residuals: the second is above the first, and the solve
+    ends there on the first iterate; from the third on, the fourth is lower
+    but not by half, and it ends there on the fourth. Without the rule it runs
+    on."""
     cycles = [(r, 1.0) for r in HOVERING]
-    assert replayed(monkeypatch, cycles, 1e-7) == (4, 0, 7)
-    assert replayed(monkeypatch, cycles, 1e-7, restarts=None) == (12, -1, 12)
+    assert replayed(monkeypatch, cycles, 1e-7) == (1, 0, 2)
+    assert replayed(monkeypatch, cycles[2:], 1e-7) == (2, 0, 2)
+    assert replayed(monkeypatch, cycles, 1e-7, gain=None) == (12, -1, 12)
 
 
 def test_a_solve_that_still_improves_is_not_ended(monkeypatch):
-    """Above the bar: a residual that falls by a twentieth a restart, one that
-    finds a lower value every third restart, and one that stands still but is
-    not the operator's round-off all run on."""
-    falling = [(1e-5 * 0.95 ** k, 1.0) for k in range(40)]
-    now_and_then = [(1e-5 * 0.9 ** (k // 3) * (1.0 if k % 3 == 0 else 2.0), 1.0)
-                    for k in range(40)]
+    """Above the bar: a residual on the operator's round-off that falls by more
+    than half at every restart, one that is not that round-off and falls by a
+    twentieth, and one that is not and stands still all run on."""
+    falling = [(1e-3 * 0.45 ** k, 1.0) for k in range(11)]
+    slowly = [(1e-5 * 0.95 ** k, 0.4) for k in range(40)]
     unfinished = [(r, 0.4) for r in HOVERING]
-    for cycles in (falling, now_and_then, unfinished):
+    for cycles in (falling, slowly, unfinished):
         kept, info, ran = replayed(monkeypatch, cycles, 1e-7)
         assert (kept, info, ran) == (len(cycles), -1, len(cycles))
 
 
 def test_a_solve_that_reaches_the_bar_first_ends_as_before(monkeypatch):
-    """Below the bar after two idle restarts: the iterate, info and number of
-    restarts are those of the solve without the rule."""
-    cycles = [(r, 1.0) for r in HOVERING[:3] + [0.8e-7] + HOVERING[3:]]
-    assert (replayed(monkeypatch, cycles, 1e-7) == (4, 0, 4)
-            == replayed(monkeypatch, cycles, 1e-7, restarts=None))
+    """Below the bar at the restart after the first: the iterate, info and
+    number of restarts are those of the solve without the rule."""
+    cycles = [(r, 1.0) for r in HOVERING[:1] + [0.8e-7] + HOVERING[1:]]
+    assert (replayed(monkeypatch, cycles, 1e-7) == (2, 0, 2)
+            == replayed(monkeypatch, cycles, 1e-7, gain=None))
+
+
+def test_a_floor_below_the_bar_does_not_end_a_residual_that_falls(monkeypatch):
+    """An operator error of 0.8e-7 under a bar of 1e-7: the second residual is
+    lower by a third and more than half that error, and the solve goes on to
+    the third, below the bar, as without the rule. With the error above the
+    bar the same residuals end it at the second."""
+    residuals = [2.2e-7, 1.5e-7, 0.9e-7]
+    cycles = [(r, 0.8e-7 / r) for r in residuals]
+    assert (replayed(monkeypatch, cycles, 1e-7) == (3, 0, 3)
+            == replayed(monkeypatch, cycles, 1e-7, gain=None))
+    above = [(r, min(1.0, 1.2e-7 / r)) for r in residuals]
+    assert replayed(monkeypatch, above, 1e-7) == (2, 0, 2)
 
 
 def test_the_ceiling_counts_applications(monkeypatch):
@@ -389,12 +404,12 @@ def test_a_slow_solve_above_the_bar_is_not_ended():
     m = np.full(n, 2.01)
     rhs = np.random.default_rng(3).standard_normal(n)
     bar, out = 1e-7 * np.linalg.norm(rhs), []
-    for restarts in (None, 3):
+    for gain in (None, 0.5):
         seen = []
         with distributed(None):
             x, info = lgmres_root_driven(
                 lambda v: a @ v, rhs, lambda v: v / m, 1e-10, 10000,
-                stall=Stall(bar, 0.1, 0.5, m, restarts),
+                stall=Stall(bar, 0.1, 0.5, m, gain),
                 report=lambda *row: seen.append(row))
         out.append((x, info, seen))
     print([f'{r:.1e}' for _, _, r in seen])
@@ -409,7 +424,7 @@ def test_scipys_lgmres_on_a_floor_above_the_bar_ends(size):
     rank 0's iterate after the same applications, long before the ceiling, and
     serially that iterate has the lowest residual of all restarts."""
     a, precond, rhs = system()
-    stall = Stall(1e-7 * np.linalg.norm(rhs), 0.1, 0.5, np.diag(a), 3)
+    stall = Stall(1e-7 * np.linalg.norm(rhs), 0.1, 0.5, np.diag(a), 0.5)
     ceiling, calls, seen = 10000, {}, []
 
     def solve(comm):
@@ -430,7 +445,7 @@ def test_scipys_lgmres_on_a_floor_above_the_bar_ends(size):
     out = run_simulated(solve, size)
     assert len(set(calls.values())) == 1, calls
     assert [k for k, _, _ in seen] == list(range(1, len(seen) + 1))
-    assert len(seen) > 3 and seen[-1][1] == calls[0] < ceiling
+    assert len(seen) > 1 and seen[-1][1] == calls[0] < ceiling
     for x, info in out:
         assert info == 0
         assert np.array_equal(x, out[0][0])

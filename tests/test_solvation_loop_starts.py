@@ -29,6 +29,13 @@ unflagged, to the upper solution a.
      (without_loop_starts).
   6. a walk's surface (SolvatedSurface) given start_charges, the branch a
      vertical kept, starts its first loop there and lands on b; without, on a.
+     So does a walk, whose first geometry is displaced from the one the charges
+     were found at (carried by cavity site), a surface built at another
+     geometry than the charges' (start_keys), its refreeze, and the surface a
+     resumed walk takes from its record.
+  7. on_other_solution: a named start kept within loop_start_spread of the
+     default start's G is the default's solution; one kept further below, or
+     beside a default start that did not converge, is another.
 
 Run: python -m pytest -q tests/test_solvation_loop_starts.py
 """
@@ -148,6 +155,24 @@ def test_vertical_energies_start_from_the_partner(numerics, lower):
         assert 'solvation_starts_disagree' in r['flags']['eq_state']
 
 
+def test_a_kept_start_within_the_spread_is_the_default_solution():
+    spread = MULTI.solvent.loop_start_spread
+    lower, _ = runs(MULTI, {'partner': np.array([-1.0])})
+    assert lower.start == 'partner' and sl.on_other_solution(lower, spread)
+    # the same loop, the default start's G beside it as jitter leaves it
+    default, partner = lower.starts
+    for G, converged, other in ((lower.energy + 0.1 * spread, True, False),
+                                (lower.energy + 10 * spread, True, True),
+                                (float('nan'), False, True)):
+        lower.starts = [dict(default, G=G, converged=converged), partner]
+        assert sl.on_other_solution(lower, spread) is other
+        assert not sl.on_other_solution(lower, spread, than='partner')
+    same, _ = runs(MULTI, {'near_a': np.array([-0.12])})
+    plain = sl.equilibrate(Model(), Field(), numerics=SINGLE)
+    assert not sl.on_other_solution(same, spread)
+    assert not sl.on_other_solution(plain, spread)
+
+
 def test_numerics_identity_and_stamps():
     from src.photophysics.stages import without_loop_starts
     base = Numerics().identity()
@@ -167,3 +192,65 @@ def test_walk_surface_starts_on_the_chosen_branch(start, G):
     surf = SolvatedSurface(mol, lambda m: Field(), lambda m, f: Model(),
                            start_charges=start, numerics=MULTI)
     assert abs(surf.total_energy(mol) - G) < 1e-12
+
+
+class Frozen(Model):
+    """`Model` on a surface of its own (a `surface_key`), as a GW-BSE state
+    is: built in the charges its loop starts from, rebuilt by a refreeze."""
+    lr_environment = make_scf = None
+
+    def __init__(self, key=None):
+        super().__init__()
+        self.surface_key = object() if key is None else key
+
+    def at(self, mol, make_scf, lr):
+        return Frozen(self.surface_key)
+
+    def refrozen(self, mol, lr):
+        return Frozen()
+
+
+@pytest.mark.parametrize('start,G', [(None, -0.005), ([-1.0], -0.3)])
+@pytest.mark.parametrize('keys', [None, [0]])
+def test_a_displaced_walk_and_its_refreeze_stay_on_the_chosen_branch(start, G, keys):
+    from pyscf import gto
+    from src.Base.geometry.geometry import molecule_at
+    from src.gradients.solvated_surface import SolvatedSurface
+    from src.properties.optimize import nudge_vector
+    mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+    moved = molecule_at(mol, mol.atom_coords() + nudge_vector(mol.atom_coords()))
+    assert not np.array_equal(moved.atom_coords(), mol.atom_coords())
+    ground = lambda m, f: Model(states=((0.0, 0.1),))
+
+    def surface():
+        first = []
+
+        def make_state(m, f):
+            first.append(first[0].at(m, None, None) if first else Frozen())
+            return first[-1]
+        return SolvatedSurface(mol, lambda m: Field(), make_state,
+                               make_ground=ground, start_charges=start,
+                               start_keys=None if start is None else keys,
+                               numerics=MULTI)
+    walked = surface()
+    assert abs(walked.total_energy(moved) - G) < 1e-12
+    refrozen = walked.refreeze(moved)
+    assert refrozen is not walked
+    assert abs(refrozen.total_energy(moved) - G) < 1e-12
+    # a resumed walk's surface refreezes on the branch it stood on
+    record = walked.to_record()
+    assert record['loop'].get('kept_start', False) is (start is not None)
+    again = SolvatedSurface(moved, lambda m: Field(), lambda m, f: Frozen(),
+                            make_ground=ground, numerics=MULTI).restore(record)
+    assert again.kept_start is (start is not None)
+
+
+def test_start_charges_of_another_cavity_are_left_out():
+    from pyscf import gto
+    from src.gradients.solvated_surface import SolvatedSurface
+    mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+    moved = gto.M(atom='H 0 0 0; H 0 0 0.75', basis='sto-3g', verbose=0)
+    for at in (mol, moved):
+        surf = SolvatedSurface(mol, lambda m: Field(), lambda m, f: Model(),
+                               start_charges=[-1.0, -1.0], numerics=MULTI)
+        assert abs(surf.total_energy(at) - (-0.005)) < 1e-12

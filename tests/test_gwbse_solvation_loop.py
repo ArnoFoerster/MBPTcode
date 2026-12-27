@@ -107,6 +107,7 @@ from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.state_model import GWBSEState
 from src.gradients.scf_loop_response import loop_density_response
 from src.properties.optimize import relax
+from src.gradients import solvated_surface
 from src.gradients.solvated_surface import SolvatedSurface
 from src.gradients.surface import commit
 from tests.adc_common import (FD_STEP_DENSITY, FD_STEP_SOLVATION, Stop, central, five_point,
@@ -960,6 +961,41 @@ def _toluene_surface(m0, kind):
         m0, lambda m: ContinuumField.from_environment(screening(m)), make_state,
         label=f'{kind} toluene', numerics=numerics(m0),
         make_ground=lambda m, f: setup(m, 'ground', field=f)[1]), ref
+
+
+@pytest.mark.parametrize('kind', ['singlet', 'triplet'])
+def test_a_loose_s0_loop_leaves_the_converged_state(mol, monkeypatch, kind):
+    """At a second geometry whose cavity gained sites S0's loop only starts
+    the state's. Stopped at LOOP_FILL_Q against converged to the tolerances:
+    fewer S0 cycles, the state's G within 1e-9 Ha and its force within 1e-7
+    Ha/Bohr (both loops converged to 1e-10 e)."""
+    keys = ContinuumField.from_environment(screening(mol)).site_keys()
+    moved = next(m for m in (molecule(_offset(seed)) for seed in range(60))
+                 if not np.isin(ContinuumField.from_environment(screening(m))
+                                .site_keys(), keys).all())
+    run, cycles = sl.equilibrate, []
+
+    def counted(state, field, **kw):
+        r = run(state, field, **kw)
+        cycles.append((getattr(state, 'spin', None), len(r.history), r.converged))
+        return r
+    monkeypatch.setattr(solvated_surface.sl, 'equilibrate', counted)
+    got = {}
+    for bar in (solvated_surface.LOOP_FILL_Q, 0.0):
+        monkeypatch.setattr(solvated_surface, 'LOOP_FILL_Q', bar)
+        surf, _ = _toluene_surface(mol, kind)
+        surf.total_energy(mol)
+        cycles.clear()
+        force, energy, _ = surf.total_gradient(moved)
+        assert [c[0] for c in cycles] == [None, kind]
+        assert all(c[2] for c in cycles)
+        got[bar] = energy, force, cycles[0][1]
+    (e, f, n), (e0, f0, n0) = got.values()
+    print(f'\n{kind}: S0 cycles {n} against {n0}, dG {e - e0:.2e} Ha, '
+          f'max |dF| {np.abs(f - f0).max():.2e} Ha/Bohr')
+    assert n < n0
+    assert abs(e - e0) < 1e-9
+    assert np.abs(f - f0).max() < 1e-7
 
 
 def _vertical_g(m, kind):

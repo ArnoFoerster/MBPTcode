@@ -66,6 +66,40 @@ def test_an_unconverged_ground_walk_takes_every_stage(tmp_path):
     assert [n for n in EVERY if run.store.has(n)] == ['s1_start_chain']
 
 
+def test_an_escape_walk_of_s0_out_of_steps_is_the_one_resumed(tmp_path):
+    """Where the first walk relaxed and the saddle check's escape walk ran out
+    of steps on its way down, the escape walk's progress, the first walk and
+    the Hessian it left from stay; where the first walk itself ran out, only
+    its own progress does."""
+    out_of_steps = {'numerical_flags': {
+        'walk_budget_exhausted_descending': 'max cycles'}}
+    names = ('s0_progress', 's0_escape_progress', 's0_escape_trajectory',
+             'hess', 'vert', 's1')
+    for first, kept in (({'numerical_flags': {}}, {
+            's0_walked', 's0_progress', 's0_escape_progress',
+            's0_escape_trajectory', 'hess_s0'}), (out_of_steps, {'s0_progress'})):
+        run = run_of(tmp_path / f'{len(kept)}')
+        stored(run, *names)
+        run.write('s0', dict(out_of_steps, coords_bohr=np.zeros((2, 3))))
+        run.write('s0_walked', {'info': first})
+        (run.store.workdir('hess_s0') / 'forces.json').write_text('{}')
+        assert set(stages.walk_again(run, stages.STAGE_ORDER)) == {'s0'}
+        left = {n.split('.')[0] for n in run.store.names()}
+        assert left & {*names, 's0', 's0_walked', 'hess_s0'} == kept
+
+
+def test_an_unconverged_escape_walk_takes_its_hessian_along_once(tmp_path):
+    """The saddle check's force directory 'hess_s1' belongs to the s1 stage
+    and to hess_s1, both walked again: it is moved once, not looked for
+    again where it no longer is."""
+    run = run_of(tmp_path)
+    stored(run, *EVERY, flagged=('s1',))
+    run.store.workdir('hess_s1')
+    out = stages.walk_again(run, stages.STAGE_ORDER)
+    assert out['s1'].count('hess_s1') == 1
+    assert not (run.store.dir / 'hess_s1').exists()
+
+
 def test_converged_and_unasked_walks_stay(tmp_path):
     run = run_of(tmp_path)
     stored(run, *EVERY, flagged=('t1',))

@@ -32,8 +32,10 @@ adjoint goes onto Sigma_c at the time points through the transposed
 transforms, through the self-energy build onto the factors and W(tau), and
 through the inversion of [1 - chi0] onto chi0.
 
-One self-energy build an evaluation serves every orbital and pair, and one
-reverse pass every adjoint. Density-fitted factors on one rank, separable
+One self-energy build an evaluation serves every orbital and pair, the
+corrections the frozen curve outside the explicit set is placed on at the
+reference included (`ContinuedTape.diagonal_roots`), and one reverse pass every
+adjoint. Density-fitted factors on one rank, separable
 ones on any number. In a continuum the diagonal scheme and the switched pairs
 add the reaction field's static term to the roots and elements, as on the
 pole model; the off-diagonal window has no such term here and is refused
@@ -54,6 +56,7 @@ from src.Base.utils.grids.time_frequency import (COSINE_TW, COSINE_WT,
                                                  SINE_TW,
                                                  minimax_transform_weights)
 from src.Base.utils.parallel.mpi_grid import ordered_chain_sum
+from src.SingleReference.GW.qp_solve import finish_qp
 from src.SingleReference.GW.space_time import space_time_grids
 from src.Solvers.qp_equation import SampledEquation, find_qp_root
 from src.gradients.gwbse.qp_factors import axis_screening, self_energy_adjoint
@@ -346,7 +349,8 @@ class ContinuedTape:
     middle: Re Sigma_c(mu) of every orbital pair, (norb, norb) symmetric;
     block: Sigma_c at every point between the orbitals `held`, (npoints,
         nheld, nheld), whose elements can be continued (`element`);
-    largest: the largest diagonal element of any orbital at any point.
+    diagonal: Sigma_c of every orbital at every point, (npoints, norb);
+    largest: the largest element of `diagonal`.
 
     levels_read: `flag_levels` has been through this tape's levels."""
 
@@ -360,6 +364,7 @@ class ContinuedTape:
     held: dict
     middle: np.ndarray
     block: np.ndarray
+    diagonal: np.ndarray
     largest: float
     screened: dict
     w_tau: object
@@ -402,13 +407,14 @@ class ContinuedTape:
         middle, d_re, d_im, re, im = np.split(total, np.cumsum(sizes)[:-1])
         middle = middle.reshape(norb, norb)
         block = (re + 1j * im).reshape(n, nh, nh)
+        diagonal = (d_re + 1j * d_im).reshape(n, norb)
         return cls(factors, np.array(eps, float), nocc, mu,
                    mid_gap_weights(eps, nocc, rule), grid,
                    np.array(states, int),
                    {int(p): i for i, p in enumerate(orbitals)},
                    0.5 * (middle + middle.T),
                    0.5 * (block + block.transpose(0, 2, 1)),
-                   float(np.abs(d_re + 1j * d_im).max()), screened, w_tau,
+                   diagonal, float(np.abs(diagonal).max()), screened, w_tau,
                    comm)
 
     def serves(self, factors, eps, grid, states):
@@ -432,6 +438,17 @@ class ContinuedTape:
             self.grid.omega, self.block[:, self.held[p], self.held[q]],
             self.mu, 0.0 if p == q else ELEMENT_FLOOR * self.largest)
 
+    def diagonal_roots(self, states, xc_diagonal, failures):
+        """(roots, Z) of any `states`, held or not, by the root finish of the
+        space-time GW (`qp_solve.finish_qp`, the root of largest Z), the static
+        term `xc_diagonal` in and no reaction field; energies only. A state
+        whose continuation fails is NaN, its exception in `failures`."""
+        return finish_qp(self.diagonal[1:, states].T, self.eps, self.nocc,
+                         states, self.mu, self.grid.omega[1:], None, None,
+                         None, True, None, comm=self.comm,
+                         xc_diagonal=xc_diagonal, with_z=True,
+                         failures=failures)
+
     def mid_gap_adjoint(self, g):
         """The adjoint of g times an element of `middle`."""
         return mid_gap_vector(len(self.grid.omega), g)
@@ -447,7 +464,8 @@ class ContinuedTape:
             rescan=rescan), start, label=f'orbital {p}', follow=follow)
 
     def release(self):
-        self.middle = self.block = self.screened = self.w_tau = None
+        self.middle = self.block = self.diagonal = None
+        self.screened = self.w_tau = None
 
     def drop_residues(self):
         """Nothing here is kept for the residues."""

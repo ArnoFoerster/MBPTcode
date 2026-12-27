@@ -777,7 +777,8 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                  `qp.exact_poles` are not acted on: this driver always
                  continues its own Sigma by Pade, also on a surface that runs
                  with one of them and takes from here the choice of the
-                 explicit orbitals and the knots of the outside curve.
+                 explicit orbitals and, with `qp.exact_poles`, the knots of
+                 the outside curve.
     counts, grid_accuracy, radii: the interpolation grid of the factors
                  built here when `factors` is not given; one is required.
     factors:     pre-built (X_mo, D), to reuse the factorization across calls,

@@ -35,7 +35,7 @@ would have written the same run.
     the frozen factorization (`factor_chain.FrozenFactorization.from_record`)
       FACTORIZATION_ABSENT
     the solvated driver's record (`solvated._start_record`)
-      SOLVATED_ABSENT, solvated_absent
+      SOLVATED_ABSENT, SOLVATED_GWBSE, solvated_absent
     the code stamp
       same_code                 a full commit of the old form
 """
@@ -189,7 +189,8 @@ def numerics_sections_as_read(record, sections):
 #: vert_derivatives: the vertical stage withholds R0's derivatives (a vert
 #: record from before the policy holds them, which no rate reads);
 #: loop_density: the scheme-B loop's relaxed density (SolventNumerics);
-#: loop_qp_branch: a rebuilt loop chain's roots by weight (SolventNumerics).
+#: loop_qp_branch: a rebuilt loop chain's roots by weight (SolventNumerics);
+#: s0_saddle_check: a ground-state minimum no saddle check looked at.
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
                       'pivot_points_per_atom': None,
@@ -198,7 +199,7 @@ STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       't1_far_start': None, 'vert_derivatives': False,
                       'loop_density': 'relaxed', 'loop_qp_branch': 'refit',
                       'singlet_transition': None,
-                      'restart_from': None}
+                      'restart_from': None, 's0_saddle_check': False}
 
 
 def stamp_unless(stamp, name, value):
@@ -297,6 +298,11 @@ SOLVATED_ABSENT = dict(outside_scissor=None, residues=None, xc_grid=None,
                        pivot_threshold=None, cavity='bondi-1.2',
                        spin_scaling=None, solvent_arm=None, loop_tolerance='fixed',
                        loop_starts='single', walk_start=None, ground=None)
+#: The settings of a GW-BSE run, which this driver took beside ADC(2): every
+#: ADC(2) record, and the stamp of its walks' progress, holds them as None
+#: and is compared by them.
+SOLVATED_GWBSE = dict(xc=None, isdf_grid=None, bse_kernel=None, bse_solver=None,
+                      refreeze=None)
 
 
 def solvated_absent(rec, key):

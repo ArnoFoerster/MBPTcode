@@ -254,10 +254,12 @@ def test_python_m_runs_both_command_lines():
     assert 'python -m src.photophysics solvated' in solvated
     assert '--solvent-arm' in solvated and '--rate-model' not in solvated
     # the options both take have one name and type (`cli`'s groups)
-    for option in ('--environment ENVIRONMENT', '--grid-accuracy GRID_ACCURACY',
-                   '--refreeze {0,1}', '--saddle-check {0,1}',
+    for option in ('--environment ENVIRONMENT', '--saddle-check {0,1}',
                    '--loop-tol-q LOOP_TOL_Q'):
         assert option in staged and option in solvated
+    # the GW-BSE states' options, which an ADC(2) run has no use for
+    for option in ('--grid-accuracy', '--refreeze', '--residues', '--reference'):
+        assert option in staged and option not in solvated
 
 
 def test_the_default_stages_are_the_rate_model_s(tmp_path):

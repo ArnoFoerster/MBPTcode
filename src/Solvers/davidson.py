@@ -36,6 +36,7 @@ from pyscf.lib.linalg_helper import LinearDependenceError
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (DAVIDSON_COMPLETION_SEED,
+                                         DAVIDSON_COMPLETION_SHIFT,
                                          DAVIDSON_DENOMINATOR_FLOOR,
                                          DAVIDSON_FOLLOW_OVERLAP_TIE,
                                          DAVIDSON_GUESS_DEG_TOL,
@@ -274,11 +275,11 @@ def solve_symmetric(matvec, diag, nroots=1, x0=None, pick=None,
         subspace never reached (floating point does not leave an invariant
         subspace the start missed) sits below the top root unseen. So the
         lowest root of the operator on the complement of X (X lifted above
-        the top root) is solved, from the lowest-diagonal unit vectors and
-        seeded random directions off X, and merged while it lies below the
-        top root, at most nroots + 1 rounds (_complete_lowest). If that solve
-        does not converge or no round certifies the set, every conv is set
-        False. False skips it (the complement solve itself).
+        the top root) is solved, from seeded random directions off X, and
+        merged while it lies below the top root, at most nroots + 1 rounds
+        (_complete_lowest). If that solve does not converge or no round
+        certifies the set, every conv is set False. False skips it (the
+        complement solve itself).
 
     Returns (e, X, conv): e (nroots,) ascending, X (n, nroots) columns
     matching e, conv (nroots,) bool. conv is a real flag -- check it.
@@ -316,6 +317,7 @@ def solve_symmetric(matvec, diag, nroots=1, x0=None, pick=None,
         # is opened by the corrections, so the cut is not a warning
         guess = diagonal_seeds(diag, min(n, 2 * nroots + 4, seed_room),
                                limit=seed_room, warn=False)
+    own_precond = precond
     if precond is None:
         precond = jacobi_davidson_precond(diag)
 
@@ -363,7 +365,7 @@ def solve_symmetric(matvec, diag, nroots=1, x0=None, pick=None,
         e, X, conv = _complete_lowest(
             matvec, block, diag, e, X, warn_unconverged, dict(
                 tol_residual=tol_residual, tol_eig=tol_eig, max_cycle=max_cycle,
-                max_subspace=max_subspace, precond=precond, lindep=lindep,
+                max_subspace=max_subspace, precond=own_precond, lindep=lindep,
                 verbose=verbose, label=label + ' (complement)',
                 max_memory=max_memory))
         if not conv.all():
@@ -422,34 +424,91 @@ def _off(V, X):
     return V[:, keep] / nrm[keep]
 
 
+def completed_lowest(matvec, diag, e, X, tol_residual=DAVIDSON_TOL_RESIDUAL,
+                     max_subspace=None, max_memory=None, label='Davidson'):
+    """(e, X, why): solve_symmetric's check that a set is the lowest, on
+    eigenpairs solved elsewhere: e (k,) ascending, X (n, k) orthonormal
+    columns, converged to `tol_residual`. The arguments are
+    solve_symmetric's; the check runs for at most DAVIDSON_MAX_CYCLE cycles,
+    whatever the solve before it was given. A set that passes comes back as
+    it is, the same arrays; one that misses a lower root comes back with that
+    root in the place of its top one. why: None where the set returned is
+    certified, else what stopped the check (`_completed`)."""
+    block = getattr(matvec, 'matmat', None)
+    matvec = matvec.matvec if hasattr(matvec, 'matvec') else matvec
+    diag = np.asarray(diag, float).ravel()
+    room = _default_subspace(X.shape[1])
+    room = int(min(room if max_subspace is None else min(room, max_subspace),
+                   diag.size))
+    return _completed(matvec, block, diag, e, X, dict(
+        tol_residual=tol_residual, tol_eig=tol_residual,
+        max_cycle=DAVIDSON_MAX_CYCLE, max_subspace=room, precond=None,
+        lindep=_lindep_for(tol_residual), verbose=0,
+        label=label + ' (complement)', max_memory=max_memory))
+
+
 def _complete_lowest(matvec, block, diag, e, X, warn, opts):
-    """(e, X, conv) of solve_symmetric's lowest-k set, completed: the lowest
+    """(e, X, conv) of solve_symmetric's lowest-k set after `_completed`:
+    conv all True where it is certified, else all False, warned about."""
+    e, X, why = _completed(matvec, block, diag, e, X, opts)
+    if why is not None and warn:
+        flag('davidson_lowest_not_certified',
+            f"{opts['label']}: the {len(e)} converged roots are not certified "
+            f'to be the lowest ({why}); all reported unconverged.',
+            RuntimeWarning, stacklevel=3)
+    return e, X, np.full(len(e), why is None)
+
+
+def _completed(matvec, block, diag, e, X, opts):
+    """(e, X, why) of a converged lowest-k set, completed: the lowest
     root of A on the complement of X (X lifted above the top root) replaces the
     top root when it lies below it by more than tol_residual (so an exactly
     degenerate copy at the top is not swapped back and forth); repeated until
     a complement solve certifies the set, at most k + 1 rounds. One root per
     round: the decision needs only the lowest, and a many-root complement
-    solve stalls at tight tolerance when its roots span a wide range. conv all
-    False if a complement solve does not converge or no round certifies."""
+    solve stalls at tight tolerance when its roots span a wide range. why:
+    None for a certified set, else that a complement solve did not converge
+    or that no round certified it.
+
+    The start is k random vectors and no unit vector. A one-root solve refines
+    its lowest Ritz vector alone, so a unit vector that is an eigenvector, or
+    nearly one, converges before the random vectors have shown a lower root of
+    another symmetry block.
+
+    A random vector's Ritz value starts in the middle of the spectrum, and a
+    correction r / (d - aim) aimed at a level converges to one near it. d is
+    the diagonal of the deflated operator, which has no eigenvalue above its
+    smallest element: aimed DAVIDSON_COMPLETION_SHIFT below that element and
+    the top root the correction is positive on every configuration and leads
+    downwards, and once the residual norm is below the shift the root has
+    settled and the aim is its Ritz value.
+
+    A certificate from random vectors is no proof: a start with almost no
+    weight on the missed root can converge past it."""
     n, k = X.shape
-    tol = opts['tol_residual']
+    tol, shift = opts['tol_residual'], DAVIDSON_COMPLETION_SHIFT
     rng = np.random.default_rng(DAVIDSON_COMPLETION_SEED)
-    seeds = np.zeros((n, min(n, 2 * k + 4)))
-    seeds[np.argsort(diag)[:seeds.shape[1]], np.arange(seeds.shape[1])] = 1.0
-    why = None
     for _ in range(k + 1):
         if n - k < 1:
-            return e, X, np.ones(k, bool)
-        lift = e[-1] + abs(e[-1]) + (e[-1] - e[0]) + 1.0
-        start = _off(np.column_stack([seeds, rng.standard_normal((n, k))]), X)
+            return e, X, None
+        top = e[-1]
+        lift = top + abs(top) + (top - e[0]) + 1.0
+        lifted = diag + X ** 2 @ (lift - e)
+        aim = min(top, lifted.min()) - shift
+        correct = opts['precond'] or jacobi_davidson_precond(lifted)
+
+        def precond(r, theta, x, aim=aim, correct=correct):
+            settled = np.linalg.norm(r) < shift
+            return correct(r, theta if settled else min(theta, aim), x)
+
         mu, Y, cconv = solve_symmetric(
-            _Deflated(matvec, block, X, lift), diag, nroots=1, x0=start,
-            warn_unconverged=False, complete_lowest=False, **opts)
+            _Deflated(matvec, block, X, lift), lifted, nroots=1,
+            x0=_off(rng.standard_normal((n, k)), X), warn_unconverged=False,
+            complete_lowest=False, **{**opts, 'precond': precond})
         if not cconv.all():
-            why = 'the solve on their complement did not converge'
-            break
-        if mu[0] >= e[-1] - tol:
-            return e, X, np.ones(k, bool)
+            return e, X, 'the solve on their complement did not converge'
+        if mu[0] >= top - tol:
+            return e, X, None
         y = np.asarray(Y)[:, 0]
         y = y - X @ (X.T @ y)
         y = y / np.linalg.norm(y)
@@ -457,14 +516,7 @@ def _complete_lowest(matvec, block, diag, e, X, warn, opts):
         X_all = np.column_stack([X, y])
         order = np.argsort(w_all, kind='stable')[:k]
         e, X = w_all[order], X_all[:, order]
-    else:
-        why = f'{k + 1} rounds of merging did not end in a certificate'
-    if warn:
-        flag('davidson_lowest_not_certified',
-            f"{opts['label']}: the {k} converged roots are not certified to be "
-            f'the lowest ({why}); all reported unconverged.',
-            RuntimeWarning, stacklevel=3)
-    return e, X, np.zeros(k, bool)
+    return e, X, f'{k + 1} rounds of merging did not end in a certificate'
 
 
 def solve_harmonic(matvec, diag, x0, shift, n_wanted, ucc, project=None, log=None):

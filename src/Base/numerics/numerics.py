@@ -868,7 +868,8 @@ class QPNumerics:
                                  f'{self.ks_block!r}')
             object.__setattr__(self, 'ks_block', d)
         if self.residue_route in ZERO_FREQUENCY_ROUTES:
-            # here the rule is the switch of the mid-gap energy, always on
+            # here the rule is the switch of the mid-gap energy and of a
+            # continuum's element between two orbitals, always on
             if self.ks_block is None:
                 object.__setattr__(self, 'ks_block', tuple(QP_KS_BLOCK_SWITCH))
             return

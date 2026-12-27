@@ -58,6 +58,7 @@ from src.Base.utils.parallel.mpi_grid import lockstep
 from src.Base.utils.timing import stage
 from src.SingleReference.LinearResponse.rpa_energy import (ground_state_energy,
                                                            reference_energy)
+from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse.state_manifold import StateManifold
 from src.properties.hessian import surface_hessian
 from src.properties.optimize import escape_saddle
@@ -678,7 +679,8 @@ def vertical_block(excited, ground, mol, timer=None, gradient=True,
             'mol_reference': mol}
 
 
-def saddle_check(surface, mol, walk, verbose=False, cache_dir=None):
+def saddle_check(surface, mol, walk, verbose=False, cache_dir=None,
+                 begun=None):
     """(minimum, the re-walk's record or None, the check's record) at a
     walk's minimum `mol` on `surface`: the state's Hessian there (6N forces,
     `surface_hessian`) and a saddle left along its negative mode and walked
@@ -687,7 +689,7 @@ def saddle_check(surface, mol, walk, verbose=False, cache_dir=None):
     'second': relative asymmetry} of each Hessian `check_hessian_noise`
     flagged, None when neither was) and how many forces each Hessian read
     back from `cache_dir` (its force cache; the second Hessian's is its
-    subdirectory 'second')."""
+    subdirectory 'second'). begun: `escape_saddle`'s."""
     info, second = {}, {}
     hess = surface_hessian(surface, mol, verbose=verbose, info=info,
                            cache_dir=cache_dir)
@@ -696,7 +698,7 @@ def saddle_check(surface, mol, walk, verbose=False, cache_dir=None):
         lambda at_surface, at, cache_dir=None: surface_hessian(
             at_surface, at, verbose=verbose, info=second,
             cache_dir=cache_dir),
-        cache_dir=cache_dir)
+        cache_dir=cache_dir, begun=begun)
     record['hessian_asymmetry'] = info.get('asymmetry')
     record['hessian_asymmetry_rel'] = info.get('asymmetry_rel')
     record['hessian_asymmetric'] = {
@@ -921,6 +923,9 @@ def calc_vertical_excitation(spec, excitation, mol, scf_factory, timer=None,
     (`reference_scf`, `scf_record`).
 
     gradient=False evaluates the energies alone (`vertical_block`).
+
+    A matrix-free Tamm-Dancoff solve for more than one root checks that its
+    roots are the lowest (`check_vertical_roots`).
     """
     started = time.perf_counter()
     parts = {}
@@ -932,6 +937,7 @@ def calc_vertical_excitation(spec, excitation, mol, scf_factory, timer=None,
                                       spec.numerics)
         with stage(parts, 'excited_surface'):
             excited = surface_of(spec, excitation, mol, scf_factory, mf=mf)
+            check_vertical_roots(excited)
         with stage(parts, 'ground_surface'):
             ground = ground_surface_of(spec, excited, mol, scf_factory)
     if gradient:
@@ -989,6 +995,7 @@ def calc_vertical_states(spec, excitations, mol, scf_factory, timer=None,
                                       spec.numerics)
         with stage(parts, 'excited_surface'):
             excited = surface_of(spec, first, mol, scf_factory, mf=mf)
+            check_vertical_roots(excited)
         with stage(parts, 'ground_surface'):
             ground = ground_surface_of(spec, excited, mol, scf_factory)
     if gradient:

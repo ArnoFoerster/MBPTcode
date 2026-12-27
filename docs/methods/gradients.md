@@ -87,8 +87,7 @@ uses the self-energy matrix there together with its slope, which is the
 Dyson equation to first order in the frequency; `QP_SCHEME_STATIC` leaves the
 slope out, which places the levels too far from the gap by about 1/Z. Both
 couple every pair of occupied and every pair of virtual orbitals, and the
-levels far from the gap are the least accurate. They are asked for by name,
-in the gas phase or in a field of point charges:
+levels far from the gap are the least accurate. They are asked for by name:
 
 ```python
 from src.Base.numerics.numerics import QP_SCHEME_LINEARIZED
@@ -99,6 +98,16 @@ s1_lin = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pb
                                   numerics=Numerics(isdf={'level': 'G1'},
                                                     qp=QP_SCHEME_LINEARIZED))
 ```
+
+They run in the gas phase, in a field of point charges and in a polarizable
+continuum. In a continuum the self-energy keeps the bare interaction, and
+the static reaction field is added to the finished quasiparticle matrix.
+One case needs care: a molecule with a four-fold rotation or
+rotation-reflection axis, such as allene, whose orbitals come in degenerate
+pairs. There the levels of a pair depend slightly on which two orbitals the
+mean field returned for it, so the energy is not fully defined. The solvation
+loop (`--solvent-scheme scheme-b-eq`) does not have this problem: it puts the
+solvent into the mean field, and this term is zero.
 
 The self-energy can also be continued from the imaginary axis in place of the
 pole model: a Padé fit through a number of points there, one per matrix
@@ -152,8 +161,9 @@ downfolding, `solve_qp_diagonal_space_time`, `solve_qp_energy_contour`,
 `solve_qp_energy_imaginary_axis`, `solve_qp_energy_scgw` and
 `steom_unrestricted`) refuse both settings too. `solve_qp_energy_space_time`
 ignores them: a surface calls it with its own settings to choose the explicit
-orbitals and to place the outside curve, so on both settings these two still
-come from the ordinary Pade continuation.
+orbitals, and with `exact_poles` to place the outside curve, so these still
+come from the ordinary Pade continuation. With `continued_points` the curve is
+read off the self-energy the surface has already built.
 
 Some residue routes cannot carry part of A_sw: the switched coupling needs
 the pole model, `continued_points` or `exact_poles`, and the quasiparticle Hamiltonian cannot

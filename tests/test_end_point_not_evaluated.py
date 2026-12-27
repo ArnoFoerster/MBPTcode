@@ -57,6 +57,7 @@ def make_run(store, scheme_b):
             mol, info, root, final, None),
         manifold=lambda *keys, chain=None: LostManifold(),
         minimum_requests=lambda s, t: ((), None, False),
+        kept_start=lambda stage: None,
         write=store.__setitem__, read=store.__getitem__,
         store=SimpleNamespace(write_xyz=lambda *a: None))
 

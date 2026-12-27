@@ -904,6 +904,20 @@ def equilibrate_starts(make_state, field, starts=None, slow=None, q0=None,
     return r
 
 
+def on_other_solution(loop, spread, than='default'):
+    """Whether the loop kept from several starts (`equilibrate_starts`)
+    converged to another solution than the start `than` leads to: another
+    start was kept, and the loop from `than` did not converge or lies more
+    than `spread` (Ha, the Numerics' loop_start_spread) above it. Of two
+    loops that reach one solution the jitter of their G picks the kept one,
+    so its name alone says nothing. False for a loop of one start."""
+    if getattr(loop, 'start', None) in (None, than) or not loop.converged:
+        return False
+    other, = (s for s in loop.starts if s['start'] == than)
+    return bool(not other['converged']
+                or other['G'] - loop.energy > spread)
+
+
 def _kept(path):
     """The checkpoint keyword where there is a path: a loop without one is
     called as before (its stand-ins in tests take no such keyword)."""

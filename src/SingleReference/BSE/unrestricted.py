@@ -550,7 +550,8 @@ def _solve_davidson(space, eps, B, W_aux, nocc, tda, numerics, timings=None):
     omega, X, Y = run_davidson(action, action.d[None, :], min(nroots, work.size),
                                conv_tol, max_cycle, None, guess_factor,
                                timings=timings,
-                               preconditioner=preconditioner, tda=tda)
+                               preconditioner=preconditioner, tda=tda,
+                               complete_lowest=tda)
     return omega, X, Y, None
 
 

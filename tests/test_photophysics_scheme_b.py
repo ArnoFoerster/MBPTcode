@@ -431,7 +431,7 @@ def test_a_t1_walk_that_raises_at_the_instability_falls_back(tmp_path,
         monkeypatch.setattr(run, 'reusable', lambda stage: True)
         monkeypatch.setattr(run, 'read', lambda stage: {
             'props': {'coords_bohr': run.mol_in.atom_coords()}})
-        monkeypatch.setattr(run, 'loop_surface', lambda *a: None)
+        monkeypatch.setattr(run, 'loop_surface', lambda *a, **kw: None)
         if falls:
             stages.t1_minimum(run)
             assert taken == ['CasidaInstability: min eig(A - B) -1.0e-03']

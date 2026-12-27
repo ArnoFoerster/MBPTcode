@@ -117,7 +117,11 @@ def test_the_pole_routes_refuse_the_imaginary_axis_sizes(row, field, qp):
 
 
 @pytest.mark.parametrize('qp, route, nodes', (
-    [({'continued_points': 16}, {}, False)]
+    [({'continued_points': 16}, {}, False),
+     # the curve is read off the continued self-energy
+     ({'continued_points': 16, 'outside_scissor': 'curve'}, {}, False),
+     ({'continued_points': 16}, {'qp.select': QPStates(kind='adaptive')},
+      True)]
     + [({'residue_route': r}, {}, False) for r in ZERO_FREQUENCY_ROUTES]
     + [({}, {ROUTE: r}, False) for r in ZERO_FREQUENCY_ROUTES]
     + [({'residue_route': CONTINUATION_ROUTE}, {}, True),

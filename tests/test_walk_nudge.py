@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from src.properties.optimize import derived_walk
+from src.Base.geometry.geometry import molecule_at
 from src.Base.numerics.constants import (SADDLE_CURVATURE_TOL, START_NUDGE_BOHR,
                                          START_NUDGE_SEED)
 from src.properties.hessian import surface_hessian
@@ -184,6 +185,35 @@ def test_a_saddle_is_left_and_the_new_minimum_checked(planar_start,
     assert not record['second']['saddle']
     assert record['direction'] in (+1, -1) and len(record['energies']) == 2
     assert new_hess is not None
+
+
+def test_an_escape_already_begun_keeps_its_side(planar_start):
+    """The two sides of the plane have one energy: a relaunch takes the side
+    the stored escape walk began on, whatever the last digits say; a start of
+    another saddle's walk changes nothing."""
+    surface = DoubleWell(planar_start)
+    saddle, _ = optimize(surface, planar_start,
+                         numerics=derived_walk(surface, 'a capped test walk', max_cycle=200),
+                         verbose=False, nudge=0)
+    hess = surface_hessian(surface, saddle)
+
+    def side(begun):
+        taken = []
+
+        def walk(surface, start):
+            taken.append(start.atom_coords())
+            return start, {'converged': False, 'status': 'not walked'}
+        record = escape_saddle(surface, saddle, hess, walk, surface_hessian,
+                               begun=begun)[3]
+        return record, taken[0]
+    record, start = side(None)
+    here, step, mode = record['direction'], record['step_bohr'], record['first']['mode']
+    other = molecule_at(saddle, saddle.atom_coords() - here * step * mode).atom_coords()
+    for begun, direction, at in ((start, here, start), (other, -here, other),
+                                 (start + 1.0, here, start)):
+        again, taken = side(begun)
+        assert again['direction'] == direction
+        assert np.array_equal(taken, at)
 
 
 def test_a_true_minimum_passes_unchanged(planar_start):

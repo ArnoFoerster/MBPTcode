@@ -798,7 +798,7 @@ def saddle_test(hessian, coords, tol=SADDLE_CURVATURE_TOL):
 
 def escape_saddle(surface, mol, hessian, walk, hessian_at,
                   step=SADDLE_ESCAPE_STEP_BOHR, tol=SADDLE_CURVATURE_TOL,
-                  cache_dir=None):
+                  cache_dir=None, begun=None):
     """(minimum, the re-walk's record or None, its Hessian, the check's
     record) after the saddle test of a walk's minimum `mol` on `surface`.
 
@@ -811,7 +811,10 @@ def escape_saddle(surface, mol, hessian, walk, hessian_at,
     tested again. A second saddle is reported and not left: the check stops.
     cache_dir: the first Hessian's force cache (`surface_hessian`); the
     second Hessian keeps its forces in its own subdirectory 'second',
-    `hessian_at(surface, mol, cache_dir=...)`.
+    `hessian_at(surface, mol, cache_dir=...)`. begun: the start (Bohr) of an
+    escape walk an earlier launch began; where it is one of the two displaced
+    starts it is the one taken: the two sides of a symmetric saddle have one
+    energy, and its last digits would choose anew.
 
     The record: 'first' and 'second' (`saddle_test` of each Hessian), 'status'
     ('minimum', 'escaped', 'escape walk failed: ...' or 'second saddle:
@@ -829,6 +832,9 @@ def escape_saddle(surface, mol, hessian, walk, hessian_at,
     energies = [float(lockstep(surface.total_energy(lockstep_geometry(m))))
                 for m in starts]
     k = int(np.argmin(energies))
+    if begun is not None:
+        k = next((i for i, m in enumerate(starts)
+                  if np.array_equal(m.atom_coords(), begun)), k)
     at_saddle = float(lockstep(surface.total_energy(lockstep_geometry(mol))))
     moved, info = walk(surface, starts[k])
     record.update(step_bohr=float(step), direction=(+1, -1)[k],

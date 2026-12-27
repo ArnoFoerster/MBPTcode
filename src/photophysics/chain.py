@@ -42,7 +42,8 @@ from src.Base.numerical_flags import flag
 from src.Base.factorization.isdf_exchange_guard import guard_exchange
 from src.Base.numerics.constants import (CONVENTION_SPAN_MIN, ISDF_TEST_SETS,
                                          SCF_NEWTON_FINISH_FROM,
-                                         SOLVENT_RI_RESIDUAL_MAX, ISDF_HEAVY_Z)
+                                         SOLVENT_RI_RESIDUAL_MAX, ISDF_HEAVY_Z,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.declaration import Excitation, GroundState
 from src.Base.numerics.numerics import Numerics, SolventNumerics
 from src.Base.geometry.geometry import elements_of, molecule_at
@@ -542,6 +543,9 @@ class DeclaredChain:
         if pivot_floor is not None:
             spec = replace(spec, options=dict(spec.options,
                                               pivot_floor=int(pivot_floor)))
+        if not self.has_set:
+            return driven_chain(surface_of(spec, excitation, mol,
+                                           _in_the_loop, mf=mf))
         if not self.carried.empty:
             self.carried.settle(now=True)
         carried = None if self.carried.empty else self.carried.at(mol, mf)
@@ -569,8 +573,17 @@ class DeclaredChain:
 
     def follow(self, chain):
         """A walk accepted a step on `chain`: the run's set follows it
-        (`CarriedQPSet.follow`)."""
-        self.carried.follow(chain)
+        (`CarriedQPSet.follow`), where the scheme has one (`has_set`)."""
+        if self.has_set:
+            self.carried.follow(chain)
+
+    @property
+    def has_set(self):
+        """Whether the scheme solves an explicit quasiparticle set. The
+        zero-frequency routes treat every orbital alike, so no set is
+        resolved, carried or kept in the store."""
+        return (self.declaration.numerics.qp.residue_route
+                not in ZERO_FREQUENCY_ROUTES)
 
     def _beyond_reach(self, mol, mf, carried, spin, state):
         """The carried set this chain takes (`carried`, indices of `mf`),

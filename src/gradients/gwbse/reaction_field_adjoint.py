@@ -28,7 +28,8 @@ import numpy as np
 from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import agreement, current_comm, lockstep
 from src.SingleReference.GW.reaction_field import (
-    density_projection, pair_densities, projected_quasiparticle_shift)
+    density_projection, pair_densities, projected_quasiparticle_shift,
+    reaction_field_potentials, sliced_density)
 from src.SingleReference.LinearResponse.space_time import (
     add_transpose, static_screening_grid, static_screening_matrices)
 from src.gradients.rpa.space_time_adjoint import static_chi0_backward
@@ -284,6 +285,55 @@ def offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed, d_bare,
     else:
         x_bar += tail
     return (eps_bar, x_bar, d_bars[0], d_bars[1]), tuple(seeds)
+
+
+def reaction_field_matrix_seeds(h_bar, x_mo, d_dressed, d_bare, eps, nocc,
+                                screening, block=None):
+    """`offdiagonal_reaction_field_seeds` of every pair on one side of the
+    gap: the same four adjoints and two chi0 seeds, of
+    sum_pq h_bar_pq Sigma^env_pq over `offdiagonal_reaction_field_matrix`,
+    h_bar symmetric; its diagonal and its elements between the sides are not
+    read.
+
+    With K = h_bar at the occupancy's and the gauge's sign, the sum is
+    sum_gp U_gp X_gp (X K)_gp, U = D W A the screened potential of every
+    orbital density. So U takes P = X o (X K), A takes W D^T P, D takes
+    P (W A)^T and chi0 the symmetric part of W D^T P A^T W: products of the
+    factors' shape alone, whatever the number of pairs.
+    """
+    k_bar = 0.5 * (np.asarray(h_bar, float) + np.asarray(h_bar, float).T)
+    k_bar[:nocc, :nocc] *= -1.0
+    k_bar[:nocc, nocc:] = 0.0
+    k_bar[nocc:, :nocc] = 0.0
+    np.fill_diagonal(k_bar, 0.0)
+    sliced = is_sliced(x_mo)
+    if sliced and block is None:
+        raise ValueError('sliced factors return the adjoints in grid tiles; '
+                         'pass their tile edge (block)')
+    comm = x_mo.require(current_comm()).comm if sliced else None
+
+    def placed(rows):
+        return (GridTileRows.from_blocks(rows, x_mo.npts, block, comm)
+                if sliced else rows)
+    x = x_mo.X_mo if sliced else x_mo
+    y = x @ k_bar
+    p = x * y
+    x_bar = np.zeros(x.shape)
+    rho_bar = np.zeros(x.shape)
+    d_bars, seeds = [], []
+    for (a, w), d, sign in zip(screening, (d_dressed, d_bare), (1.0, -1.0)):
+        v, u, _ = reaction_field_potentials(x_mo, d, a, w)
+        b = (sliced_density(x_mo, d, p, 'pair densities') if sliced
+             else d.T @ p)
+        a_bar = sign * (w @ b)
+        half = a_bar @ v.T
+        seeds.append(0.5 * (half + half.T))
+        x_bar += sign * (u * y + (u * x) @ k_bar)
+        rho_bar += (d.D if sliced else d) @ a_bar
+        d_bars.append(placed(sign * (p @ v.T) + (x ** 2) @ a_bar.T))
+    x_bar += 2.0 * x * rho_bar
+    return ((np.zeros(np.asarray(eps, float).shape), placed(x_bar), *d_bars),
+            tuple(seeds))
 
 
 def _backward_rows(u, x_mo, factors, screening, eps, nocc, grid, mu, block,

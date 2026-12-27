@@ -74,6 +74,8 @@ class _Chain(QuasiparticleSet):
     `h` with Newton verdict `converged`."""
     is_ks, tile_gb, qp_offdiagonal, qp_switch = False, None, None, None
     qp_select, sop_refit_z_min = None, 0.1
+    #: every coupled group is solved
+    qp_groups = True
 
     def __init__(self, h, converged, nocc=2, seeded=False, admitted=True):
         self.h, self.converged, self.nocc = np.asarray(h, float), converged, nocc

@@ -200,7 +200,9 @@ def test_the_command_line_option_reaches_the_first_chain(tmp_path, given,
 
 @pytest.mark.parametrize('rebuild', ['loop', 'walk'])
 @pytest.mark.parametrize('chosen', [('--singlet-transition', 'H-1:L'),
-                                    ('--singlet', '2')])
+                                    ('--singlet', '2'),
+                                    ('--singlet', '2', '--residues',
+                                     'linearized', '--no-qp-hamiltonian')])
 def test_a_rebuilt_chain_keeps_the_state_and_not_its_index(
         tmp_path, monkeypatch, chosen, rebuild):
     """A state named by its transition or by its index, on the run's own chain

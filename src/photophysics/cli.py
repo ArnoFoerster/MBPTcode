@@ -267,7 +267,12 @@ def add_policies(ap):
                           '(its t1.xyz), where the T1 single point is taken '
                           'when the full kernel\'s triplet walk stops at the '
                           'instability')
-    add_walk_policies(pol, refreeze_required=False)
+    # required too, unless the walk recipe sets it (`parser`)
+    pol.add_argument('--refreeze', type=int, choices=(0, 1), default=None,
+                     help='rebuild the frozen conventions at each excited '
+                          'minimum and walk again while the drift exceeds '
+                          'REFREEZE_TOL_MEV')
+    add_saddle_check_option(pol)
     pol.add_argument('--df-check', type=int, choices=(0, 1), required=True)
     pol.add_argument('--hessian', choices=HESSIAN_ROUTES, required=True)
     pol.add_argument('--hessian-file', metavar='HESS', default=None,
@@ -293,6 +298,11 @@ def add_policies(ap):
                          "state (the s0 stage), 'input' takes the input "
                          'geometry as it is (a film or trajectory frame); '
                          'the s0 stage then only records it')
+    ap.add_argument('--s0-saddle-check', action='store_true',
+                    help='the Hessian of the ground state at the minimum the '
+                         's0 stage reaches (6N forces), and a saddle left '
+                         'along its negative mode, before any stage is built '
+                         "on it; not with --r0 input")
     ap.add_argument('--t1-start', default=None,
                     choices=[t for t in T1_STARTS if t != 'far'],
                     help="where the T1 walk starts: 's1' the S1 minimum on "
@@ -541,10 +551,11 @@ def add_launch(ap):
                          'such a resume is refused')
 
 
-# ------------------------------------------- options the drivers share
-# One name, one type and one meaning on both command lines: this one and the
-# solvated driver's (`solvated`). An option the declaration requires has no
-# default; `ap` is a parser or one of its groups.
+# ------------------------------------------------------- groups of options
+# --basis, --basis-for, --environment, --saddle-check and the loop's options
+# have one name, one type and one meaning on two command lines: this one and
+# the solvated driver's (`solvated`). An option the declaration requires has
+# no default; `ap` is a parser or one of its groups.
 def add_basis_options(ap):
     """--basis (required) and --basis-for."""
     ap.add_argument('--basis', required=True,
@@ -620,24 +631,19 @@ def add_xc_grid_option(ap):
                          'field; omitted is XC_GRID_LEVEL')
 
 
-def add_walk_policies(ap, refreeze_required=True):
-    """--refreeze and --saddle-check, each 0 or 1 with no default; the
-    refreeze is required where every run declares it (`refreeze_required`),
-    else refused where the run needs it."""
-    ap.add_argument('--refreeze', type=int, choices=(0, 1),
-                    required=refreeze_required, default=None,
-                    help='rebuild the frozen conventions at each excited '
-                         'minimum and walk again while the drift exceeds '
-                         'REFREEZE_TOL_MEV')
+def add_saddle_check_option(ap):
+    """--saddle-check, 0 or 1 with no default."""
     ap.add_argument('--saddle-check', type=int, choices=(0, 1), required=True,
                     help='the Hessian at each minimum, and a saddle left '
                          'along its negative mode')
 
 
-def add_loop_options(ap):
+def add_loop_options(ap, energy_only=True):
     """The state-specific loop's tolerances and starts: --loop-tol-q,
-    --loop-tol-energy, --loop-tolerance and --loop-starts, each omitted for
-    the run's default."""
+    --loop-tol-energy, --loop-tolerance and --loop-starts, and with
+    `energy_only` the choices of a run whose stages take energies alone,
+    --loop-density and --loop-qp-branch; each omitted for the run's
+    default."""
     ap.add_argument('--loop-tol-q', type=float, default=None,
                     help='the loop\'s largest charge change (e) at '
                          'convergence; omitted is PHOTOPHYSICS_LOOP_TOL_Q')
@@ -653,20 +659,23 @@ def add_loop_options(ap):
                          'error is LOOP_FORCE_FRACTION of the walk\'s '
                          'gradient (the first gradient of each surface and '
                          'the converged one at the tolerances above)')
-    ap.add_argument('--loop-density', default=None,
-                    choices=('relaxed', 'unrelaxed'),
-                    help='the density an excited state\'s solvation loop builds '
-                         'its charges on: relaxed dOmega/dh (the default) or the '
-                         'unrelaxed amplitude density, for energy-only stages '
-                         '(vert) alone; a walk\'s or force\'s loop refuses it')
-    ap.add_argument('--loop-qp-branch', default=None,
-                    choices=('refit', 'carried'),
-                    help='the quasiparticle roots of a chain an excited '
-                         'state\'s solvation loop rebuilds at the same nuclei: '
-                         'picked again by the largest pole strength (refit, '
-                         'the default) or following the roots the chain '
-                         'before kept (carried), for energy-only stages (vert) '
-                         'alone; a walk\'s or force\'s loop refuses it')
+    if energy_only:
+        ap.add_argument('--loop-density', default=None,
+                        choices=('relaxed', 'unrelaxed'),
+                        help='the density an excited state\'s solvation loop '
+                             'builds its charges on: relaxed dOmega/dh (the '
+                             'default) or the unrelaxed amplitude density, for '
+                             'energy-only stages (vert) alone; a walk\'s or '
+                             'force\'s loop refuses it')
+        ap.add_argument('--loop-qp-branch', default=None,
+                        choices=('refit', 'carried'),
+                        help='the quasiparticle roots of a chain an excited '
+                             'state\'s solvation loop rebuilds at the same '
+                             'nuclei: picked again by the largest pole '
+                             'strength (refit, the default) or following the '
+                             'roots the chain before kept (carried), for '
+                             'energy-only stages (vert) alone; a walk\'s or '
+                             'force\'s loop refuses it')
     ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
                     help='a vertical\'s equilibrium loop in a solvent from '
                          'S0\'s charges and the other spin\'s equilibrium '
@@ -1016,7 +1025,8 @@ def policies_of(args):
         vert_derivatives=args.vert_derivatives,
         restart_from=restart_record_of(getattr(args, 'restart_from', None)),
         point_states=point_states_of(getattr(args, 'point_states', None)),
-        span_kept=getattr(args, 'span_kept', None))
+        span_kept=getattr(args, 'span_kept', None),
+        s0_saddle_check=getattr(args, 's0_saddle_check', False))
 
 
 def point_states_of(text):

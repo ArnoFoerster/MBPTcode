@@ -359,6 +359,9 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
     HOLDS_QP_SET = True
 
     first_point = HandedOverPoint()
+    #: The mark of a vertical evaluation (`check_vertical_roots`), None on a
+    #: chain whose roots are not checked to be the lowest.
+    vertical_check = None
 
     # The settings the kernels read, each one choice of the chain's
     # `Numerics` (`settings`), written by replacing it and nowhere

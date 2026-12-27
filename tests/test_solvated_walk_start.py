@@ -15,6 +15,11 @@ IEF-PCM, frozen 1, cc-pvdz-ri / cc-pvdz-jkfit (ADC(2)).
      the other spin's charges there (start_loop_starts, start_loop_kept);
      the minimum names its start (path and sha256), and 'S0 minimum' without
      the option.
+  4. the emission at a minimum on a branch S0's charges do not lead to: its
+     equilibrium loop starts from the walk's charges too, and the adiabatic
+     energy carries 'solvation_starts_disagree' only where that loop found a
+     lower solution than the one the walk's start leads to there, however far
+     the walk's own G lies from it (another frozen chain).
 
 The walks themselves (formaldehyde, gas and toluene, same minimum from a
 given start as from the S0 nudge) are tests/test_solvated_walk_start_walks.py.
@@ -24,6 +29,7 @@ Run: python -m pytest -s tests/test_solvated_walk_start.py
 import os
 import sys
 import warnings
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -144,8 +150,10 @@ def test_the_walk_starts_at_the_given_geometry(tmp_path, monkeypatch):
     assert starts == {'default', 'partner'}
     assert all(s['converged'] for s in entry['start_loop_starts'])
     assert entry['start_loop_kept'] in starts
+    # a start kept by the jitter of G alone is S0's solution, not flagged
+    G = {s['start']: s['G'] for s in entry['start_loop_starts']}
     assert (('walk_start_non_default' in entry['flags'])
-            == (entry['start_loop_kept'] != 'default'))
+            == (G['default'] - G['partner'] > 1e-5))
 
 
 def test_without_the_option_the_walk_is_nudged_off_the_s0_minimum(tmp_path, monkeypatch):
@@ -153,6 +161,34 @@ def test_without_the_option_the_walk_is_nudged_off_the_s0_minimum(tmp_path, monk
     assert np.allclose(seen['at'], molecule(ATOMS).atom_coords(), atol=1e-12)
     assert seen['nudge'] == START_NUDGE_BOHR
     assert entry['walk_start'] == 'S0 minimum' and 'start_loop_starts' not in entry
+
+
+@pytest.mark.parametrize('charges', [None, [0.1, -0.2]])
+@pytest.mark.parametrize('kept,lower,caveat', [
+    ('partner', 1e-3, True), ('partner', 1e-7, False), ('own', 0.0, False)])
+def test_the_emission_starts_from_the_walks_charges(tmp_path, monkeypatch, charges,
+                                                    kept, lower, caveat):
+    asked, own = {}, 'default' if charges is None else 'walk'
+
+    def vertical(make_field, make_state, kind, m, loop_kw, **kw):
+        asked.update(kw)
+        G = -1.0 - 5e-5
+        loop = SimpleNamespace(
+            start=own if kept == 'own' else kept, converged=True, energy=G,
+            starts=[dict(start=own, G=G + lower, converged=True),
+                    dict(start='partner', G=G if kept == 'partner' else -0.9, converged=True)])
+        return dict(emission=0.1, G={'eq_state': G}, loops={'eq_state': loop},
+                    flags={'eq_state': ['solvation_starts_disagree']})
+    monkeypatch.setattr(solvated, 'vertical', vertical)
+    args = _args(tmp_path)
+    geometry = [[a, list(np.asarray(xyz) / BOHR_TO_ANGSTROM)] for a, xyz in ATOMS]
+    monkeypatch.setattr(solvated, '_mol_of', lambda *a: molecule(ATOMS))
+    X = {'minimum': dict(geometry=geometry, G=-1.0, flags=[],
+                         **({} if charges is None else {'loop_charges': charges}))}
+    solvated._emission(args, {}, {'S0': {'G': -1.1, 'flags': []}}, X, 'triplet', None, None,
+                       dict(numerics=solvated.adc2_numerics(args)))
+    assert asked['starts'] == (None if charges is None else {'walk': charges})
+    assert ('solvation_starts_disagree' in X['adiabatic_flags']) is caveat
 
 
 if __name__ == '__main__':

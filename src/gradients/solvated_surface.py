@@ -45,7 +45,9 @@ surface runs
 S0's loop there first (`make_ground`, the same loop settings) and starts
 from its charges; on a cavity that kept some sites and gained others, the
 kept sites start from the carried charges and the gained ones from S0's
-loop there; without make_ground the loop refuses a model whose first
+loop there, which stops at LOOP_FILL_Q where the model's surface is frozen
+already (a surface still to be frozen is frozen in converged charges);
+without make_ground the loop refuses a model whose first
 call would freeze its surface. Such a model must stay on that one
 surface: make_state then moves the first model
 (`reference.at(mol, make_scf, field.transition_environment())`)
@@ -69,7 +71,10 @@ refreeze=1)`): a model on a surface of its own is rebuilt at `mol` by its
 `mol` in S0's equilibrium charges there, exactly as the model of a
 vertical energy there is), and the new surface moves that model to every
 later geometry. It starts its first loop from S0's charges at `mol`, as a
-vertical's loop does, and carries the followed root (ADC(2)'s `y_follow`) over. A surface whose model
+vertical's loop does, and carries the followed root (ADC(2)'s `y_follow`) over.
+A surface built on given start charges (`kept_start`: a branch of the loop
+S0's charges do not lead to) starts it from its own last charges instead, or
+the refrozen surface would fall back to the other branch. A surface whose model
 carries no `surface_key` -- HF, MP2 and ADC(2), which freeze nothing (an
 ADC(2) root followed by overlap is matched at every geometry, not frozen),
 and the GW-BSE reference -- is its own refreeze.
@@ -145,7 +150,8 @@ field), the ground chain of S0's own models with its orbitals where they
 freeze one (`ground_surface`), the fit frames and pair layout of the models'
 SCFs (`SurfaceFrames`), and what the loop carries from
 one geometry to the next (the start charges with their site keys, the gradient
-scale and kappa), the followed root and the roots' fold start of an ADC(2)
+scale and kappa), whether the surface was built on given start charges
+(`kept_start`), the followed root and the roots' fold start of an ADC(2)
 model (`follow`).
 A surface built afresh and handed that record (`restore`) takes all of it in
 at its first evaluation, so a resumed walk goes on on the surface it stood
@@ -169,7 +175,7 @@ import numpy as np
 from src.Base.factorization.isdf_jk import FrozenFrames
 from src.Base.geometry.geometry import molecule_at
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import LOOP_TIED_Q_FLOOR
+from src.Base.numerics.constants import LOOP_FILL_Q, LOOP_TIED_Q_FLOOR
 from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import record_class, record_hash
 from src.Base.utils.timing import stage as timed_stage
@@ -184,9 +190,10 @@ class SolvatedSurface(PotentialEnergySurface):
     the ground state's model (its loop seeds a frozen model's first loop);
     noneq: G_neq(X | S0) in place of G_eq, which needs make_ground;
     start_charges: the first loop's start (a branch a loop from several starts
-    chose at the start geometry, `solvation_loop.equilibrate_starts`), on
-    the sites of mol0's cavity, used at mol0 only; None: the default start;
-    checkpoint: a path, the loop checkpoint of the first evaluation (module
+    chose, `solvation_loop.equilibrate_starts`); start_keys: the site keys
+    they were found on (None: the sites of mol0's cavity), by which they are
+    carried to the first geometry evaluated, a walk's start displaced from
+    mol0 as a rule; None: the default start; checkpoint: a path, the loop checkpoint of the first evaluation (module
     docstring, A loop checkpoint); None: none."""
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
@@ -194,7 +201,8 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def __init__(self, mol0, make_field, make_state, label='solvated state',
                  make_ground=None, final_grad_max=None, noneq=False,
-                 start_charges=None, checkpoint=None, rebuild=None, **loop_kw):
+                 start_charges=None, start_keys=None, checkpoint=None,
+                 rebuild=None, **loop_kw):
         self.mol0 = mol0
         # () -> this surface as it was built, on state models of its own
         # (`unevaluated_twin`)
@@ -219,7 +227,10 @@ class SolvatedSurface(PotentialEnergySurface):
         self.loop_log = []
         self._q = None if start_charges is None else np.array(start_charges, float)
         # the site keys the carried charges stand on (None: mol0's own sites)
-        self._q_keys = None
+        self._q_keys = _keys(start_keys)
+        #: Whether this surface was built on given start charges, whose branch
+        #: a refreeze keeps (module docstring, Refreeze).
+        self.kept_start = start_charges is not None
         self.y_follow = None
         # an ADC(2) model's last roots, the next geometry's fold start
         self.fold_start = None
@@ -245,15 +256,19 @@ class SolvatedSurface(PotentialEnergySurface):
         self._follow_held = None
     def _carried(self, mol, field, fill):
         """The carried charges on `field`'s sites (`solvation_loop.carried`),
-        S0's charges `fill` on the sites the cavity gained; start charges
-        given for mol0 are used at mol0 alone, and only on a cavity of their
-        size."""
+        S0's charges `fill` on the sites the cavity gained. Start charges
+        given with no site keys stand on mol0's cavity: they are taken as
+        they are at mol0, and by its site keys anywhere else; those of another
+        size are left out."""
         if self._q is None:
             return None
-        if self._q_keys is None and not (
-                np.array_equal(mol.atom_coords(), self.mol0.atom_coords())
-                and self._q.size == field.nsites):
-            return None
+        if self._q_keys is None:
+            here = np.array_equal(mol.atom_coords(), self.mol0.atom_coords())
+            found_on = field if here else self.make_field(self.mol0)
+            if self._q.size != found_on.nsites:
+                return None
+            if not here:
+                self._q_keys = found_on.site_keys()
         return sl.carried(self._q, self._q_keys, field, fill=fill)
 
     def _gains_sites(self, field):
@@ -397,8 +412,13 @@ class SolvatedSurface(PotentialEnergySurface):
             # S0's equilibrium charges here (module docstring): the start, or
             # the start on the sites the cavity gained
             model = self._ground_model(mol, field)
-            seed = sl.equilibrate(model, field, **kept(ground_path),
-                                  **self.loop_kw)
+            # start charges alone, on a surface frozen before: loosely; not
+            # on an untied twin, whose every loop is full, and a loop that
+            # keeps a checkpoint takes no criterion of its caller
+            fills = (gained and ground_path is None and not self._untied
+                     and not getattr(state, 'freezes_on_first_call', False))
+            seed = sl.equilibrate(model, field, stop=_filled if fills else None,
+                                  **kept(ground_path), **self.loop_kw)
             self._ground_key = getattr(model, 'surface_key', None)
             self._log_flags(mol, seed.flags)
             q0 = seed.q if q0 is None else self._carried(mol, field, seed.q)
@@ -610,6 +630,8 @@ class SolvatedSurface(PotentialEnergySurface):
                               label=self._label, make_ground=self.make_ground,
                               final_grad_max=self.final_grad_max,
                               noneq=self.noneq, **self.loop_kw)
+        if self.kept_start:
+            out._q, out._q_keys, out.kept_start = self._q, self._q_keys, True
         out.y_follow = self.y_follow
         # a refreeze keeps S0's models, so a record of them not taken in yet
         # goes with them
@@ -652,7 +674,8 @@ class SolvatedSurface(PotentialEnergySurface):
                      'q_ground': (None if self._q_ground is None
                                   else np.array(self._q_ground, float)),
                      'q_ground_keys': _keys(self._q_ground_keys),
-                     'scale': self._scale, 'kappa': self._kappa}}
+                     'scale': self._scale, 'kappa': self._kappa,
+                     **({'kept_start': True} if self.kept_start else {})}}
         if follow is not None:
             record['follow'] = follow
         identify = getattr(state, 'identity', None)
@@ -702,6 +725,7 @@ class SolvatedSurface(PotentialEnergySurface):
                           else np.array(loop['q_ground'], float))
         self._q_ground_keys = _keys(loop['q_ground_keys'])
         self._scale, self._kappa = loop['scale'], loop['kappa']
+        self.kept_start = bool(loop.get('kept_start', False))
         self._follow_held = record.get('follow')
         ground = {'frames': record.get('ground_frames'),
                   'surface': record.get('ground_surface')}
@@ -835,6 +859,12 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def label(self):
         return self._label
+
+
+def _filled(cycle, q, q_new, r):
+    """The criterion of an S0 loop that gives start charges alone
+    (LOOP_FILL_Q)."""
+    return float(np.max(np.abs(q_new - q))) <= LOOP_FILL_Q
 
 
 def kept(path):

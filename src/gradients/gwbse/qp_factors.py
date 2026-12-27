@@ -68,10 +68,13 @@ class SeparableFactors:
     alone and whole and sliced factors give the serial bits at every rank
     count. Off, the whole-factor kernels run: their sums are associated
     otherwise, a few ulp apart, which the pole model's fit carries into its
-    roots and adjoints some thousand times larger."""
+    roots and adjoints some thousand times larger. `half_pairs`: the
+    self-energy is built from half of the tile pairs
+    (`self_energy_tau_points`), the same matrices to rounding."""
 
     tile_gb = None
     on_tiles = False
+    half_pairs = False
 
     def __init__(self, X, D):
         self.X_in, self.D_in = X, D
@@ -240,7 +243,7 @@ class SeparableFactors:
         """This rank's (k, Sigma^<, Sigma^>), whole MO matrices: the one
         self-energy build per tau point."""
         return self_energy_tau_points(self.grid_tiles(eps, nocc, mu, comm),
-                                      Wt, tau_points)
+                                      Wt, tau_points, half=self.half_pairs)
 
     def self_energy_backward(self, bars, Wt, eps, nocc, tau_points, mu, seeds,
                              rows_block, comm=None):
@@ -423,13 +426,15 @@ class DensityFittedFactors:
         return bars[0], None
 
 
-def read_on_tiles(factors, numerics):
+def read_on_tiles(factors, numerics, half_pairs=False):
     """The separable factors read in the grid tiles of the run's `numerics`,
-    on every rank count (`SeparableFactors.on_tiles`); the density-fitted
-    factor has none."""
+    on every rank count (`SeparableFactors.on_tiles`, `half_pairs`); the
+    density-fitted factor has none. A continued self-energy keeps every
+    pair: its fit magnifies the rounding the half sum moves."""
     if isinstance(factors, SeparableFactors):
         factors.tile_gb = layout_tile_gb(numerics)
         factors.on_tiles = True
+        factors.half_pairs = half_pairs
 
 
 def axis_screening(factors, eps, nocc, grid, comm=None):

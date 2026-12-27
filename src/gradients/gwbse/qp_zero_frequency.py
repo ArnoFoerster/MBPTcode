@@ -32,6 +32,28 @@ explicit set, no root to follow and no orbital to match between two
 geometries, and H does not depend on how a degenerate pair of orbitals is
 rotated into itself.
 
+In a polarizable continuum the self-energy is screened with the bare
+interaction, and the reaction field's static term is added to the finished H
+(`QuasiparticleSet.zero_frequency_solve`), outside M^(-1/2), as every other
+route adds it to its roots: Eq. (18) on the diagonal, and an element between
+two orbitals only where they are near-degenerate in the mean field
+(`near_degenerate_weights`). Eq. (18) is the self-polarization of single
+orbitals and no one-body operator: its element between two orbitals of
+different symmetry need not vanish, so coupling every pair by it would mix
+them. Within a near-degenerate pair it makes H follow a rotation of the two
+to first order at best: Eq. (18) is of fourth order in the orbitals. Under a
+four-fold axis, proper or improper (allene), the two levels of a degenerate
+pair move together with the rotation, which the coupling cannot undo: there
+they depend on the orbitals the mean field happened to return. A three-fold
+axis has no such term. The energy also has a small kink where a degenerate pair
+splits: for S1 of
+ammonia in water (PBE0/cc-pVDZ) a central difference misses the force by
+2.3e-5 Ha/Bohr at C3v and by 1.6e-6 with one H moved by 0.005 Angstrom. A
+Hessian from finite differences across a degenerate geometry inherits the
+kink. Where only the exchange of the BSE answers to the continuum (the
+solvation loop, `split_equilibrium.LinearResponseOnly`) the reaction field's
+term is zero, and the solvent reaches H through the mean field in the charges.
+
 mu is the mid-gap energy of the mean field with the Kohn-Sham switch
 (`qp_window.mid_gap`), smooth where two orbitals cross at the edge of the gap.
 It enters the adjoint like any other quantity. The two grids are taken once,
@@ -59,7 +81,8 @@ from src.SingleReference.GW.imaginary_time import self_energy_at_zero
 from src.SingleReference.GW.space_time import space_time_grids
 from src.gradients.gwbse.qp_factors import (axis_screening, qp_factors,
                                             read_on_tiles, self_energy_adjoint)
-from src.gradients.gwbse.qp_ks_block import sqrt_and_kernel, sqrt_backward
+from src.gradients.gwbse.qp_ks_block import (ks_gap_weight, sqrt_and_kernel,
+                                             sqrt_backward)
 from src.gradients.gwbse.qp_set import QPHamiltonian
 from src.gradients.gwbse.qp_window import mid_gap, mid_gap_weights
 
@@ -124,6 +147,9 @@ class ZeroFrequencyHamiltonian(QPHamiltonian):
     of one side is coupled."""
 
     nocc: int = 0
+    # the reaction field between every two orbitals of one side, unweighted
+    # (`offdiagonal_reaction_field_matrix`); None where no pair takes it
+    reaction: np.ndarray = None
 
     def coupled_pairs(self):
         side = np.arange(len(self.h)) < self.nocc
@@ -150,6 +176,23 @@ class ZeroFrequencyHamiltonian(QPHamiltonian):
         return [(members, *np.linalg.eigh(
             np.diag(np.asarray(eps_qp, float)[members])
             + self.h[np.ix_(members, members)]))]
+
+
+def near_degenerate_weights(eps, nocc, rule):
+    """(s, ds) of every two orbitals on one side of the gap, (norb, norb):
+    s_pq the Kohn-Sham switch of their gap (`qp_ks_block.ks_gap_weight`,
+    `rule` = (Delta1, Delta2)), 1 below Delta1 and 0 above Delta2, and
+    ds_pq = d s_pq / d eps_p. The diagonal is zero."""
+    eps = np.asarray(eps, float)
+    gap = eps[:, None] - eps[None, :]
+    side = np.arange(len(eps)) < nocc
+    close = (np.abs(gap) < rule[1]) & (side[:, None] == side[None, :])
+    np.fill_diagonal(close, False)
+    s, ds = np.zeros_like(gap), np.zeros_like(gap)
+    for p, q in np.argwhere(close):
+        s[p, q], slope = ks_gap_weight(gap[p, q], *rule)
+        ds[p, q] = slope * np.sign(gap[p, q])
+    return s, ds
 
 
 @dataclass(eq=False)
@@ -224,7 +267,7 @@ def zero_frequency_hamiltonian(x_mo, d, eps, nocc, static, scheme, grid,
     eps = np.array(eps, float)
     norb = len(eps)
     factors = qp_factors(x_mo, d)
-    read_on_tiles(factors, numerics)
+    read_on_tiles(factors, numerics, half_pairs=True)
     mu = mid_gap(eps, nocc, rule)
     screened, w_tau = axis_screening(factors, eps, nocc, grid, comm)
     sigma0, m = self_energy_at_zero(

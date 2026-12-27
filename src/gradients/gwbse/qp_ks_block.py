@@ -55,7 +55,7 @@ would move as two of its orbitals rotate into each other. The diagonal
 correction rides on H's diagonal (`QPHamiltonian.h`), beside each root on
 the BSE's.
 
-A coupled group of the quasiparticle Hamiltonian (two orbitals merged at a
+A coupled group of the quasiparticle Hamiltonian (orbitals merged at a
 tie, `QuasiparticleSet._solved_tied`) that has a third orbital inside the
 rule's range joins that orbital's cluster whole (`KSGroupPair`, `GroupLink`):
 the group alone keeps the H it was solved to, and as the third orbital's gap
@@ -401,9 +401,8 @@ class KSGroupPair(KSBlockPair):
     """A pair of the rule one or both of whose orbitals sit in a coupled
     group. groups: ((index, `QPGroup`) or None) of p and of q; a grouped
     orbital's root is the diagonal of its group's H, its model the group's
-    (`GroupElement`), and its entry of dsdw the slopes on the energies the
-    group shows the switch (an array). It has no block of its own: it always
-    chains three orbitals or more, so it is only read by its `KSCluster`."""
+    (`GroupElement`). It has no block of its own: it always chains three
+    orbitals or more, so it is only read by its `KSCluster`."""
 
     def forward(self):
         self.gated()
@@ -444,16 +443,6 @@ class GroupLink:
 
     def raw_at(self, w):
         return self.off.e0 + self.off.value(w)
-
-
-def seed_unit(w_seed, out, orbital, group, slope, c):
-    """c times a pair's slope of s on one unit's energies: on a lone
-    orbital's own (w_seed), or on a group's (`KSBlockAdjoint.units`)."""
-    if group is None:
-        w_seed[orbital] += c * slope
-    else:
-        k = group[0]
-        out.units[k] = out.units.get(k, 0.0) + c * np.asarray(slope, float)
 
 
 def linked_components(pairs):
@@ -749,8 +738,8 @@ class KSCluster:
                 continue
             if pr.switched:
                 spurious = chi * off_a * pr.full / pr.s
-                for x, g, slope in zip((pr.p, pr.q), pr.groups, pr.dsdw):
-                    seed_unit(w_seed, out, x, g, slope, -spurious)
+                for x, slope in zip((pr.p, pr.q), pr.dsdw):
+                    w_seed[x] -= spurious * slope
             # h_bar of the mode B element, as for a pair (`KSBlock.backward`)
             h_bar[pr.p, pr.q] = h_bar[pr.q, pr.p] = 0.5 * full_bar[l] / pr.s
         # ebar_x = (E_x + sum_y nu_xy E_y) / (1 + sum_y nu_xy)
@@ -787,8 +776,8 @@ class KSCluster:
             out.eps[q] += bb * pr.s * pr.g * pr.db * sign
             out.eps[p] -= bb * pr.s * pr.g * pr.db * sign
             if pr.switched:
-                for x, g, slope in zip((p, q), pr.groups, pr.dsdw):
-                    seed_unit(w_seed, out, x, g, slope, bb * pr.b * pr.g)
+                for x, slope in zip((p, q), pr.dsdw):
+                    w_seed[x] += bb * pr.b * pr.g * slope
             if pr.g < 1.0:
                 # g on the pair's own M = 1 - Sigma'(its mean root)
                 gbar = -bb * pr.b * pr.s * pr.dg
@@ -1039,10 +1028,8 @@ class KSBlockAdjoint:
     diag: list = field(default_factory=list)
     wc: dict = field(default_factory=dict)
     route: dict = field(default_factory=dict)
-    # {group index: `GroupSeed`} and {group index: seeds on the energies the
-    # group shows the switch} of the coupled groups inside a cluster
+    # {group index: `GroupSeed`} of the coupled groups inside a cluster
     groups: dict = field(default_factory=dict)
-    units: dict = field(default_factory=dict)
 
     def of_group(self, k, group):
         """The `GroupSeed` of group k, zeroed where it has none yet."""

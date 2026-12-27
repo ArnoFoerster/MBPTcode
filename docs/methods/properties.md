@@ -547,10 +547,10 @@ aug-cc-pVDZ on C and O only. `solvated` below takes `--basis-for` the same
 way; there `--auxbasis` and `--jk-auxbasis` are left out under a map, which
 pairs them atom by atom.
 
-`python -m src.photophysics solvated` gives the absorption, emission and
-adiabatic S1 and T1 energies of one molecule in the gas phase and in a
-continuum, with ADC(2) (the default) or GW-BSE (`--method gwbse`), as one
-JSON record that a rerun continues:
+`python -m src.photophysics solvated` gives the ADC(2) absorption, emission
+and adiabatic S1 and T1 energies of one molecule in the gas phase and in a
+continuum, as one JSON record that a rerun continues. The same energies with
+GW-BSE come from the stages ([Photophysics](photophysics.md#energies-in-a-solvent)):
 
 ```bash
 python -m src.photophysics solvated --xyz formaldehyde.xyz --basis cc-pvdz \

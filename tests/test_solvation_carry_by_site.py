@@ -19,7 +19,8 @@ reported G 150 Ha off. Carried by key, every charge stays on its site.
     the fill (S0's charges there) or zero; nothing shared carries nothing;
   * SolvatedSurface starts its next loop from the keyed charges, never from
     the charges by position; a model that freezes its surface starts the
-    sites the cavity gained from S0's loop there.
+    sites the cavity gained from S0's loop there, which stops early only
+    where the surface is frozen already.
 
 Run: python -m pytest -q tests/test_solvation_carry_by_site.py
 """
@@ -33,6 +34,7 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.numerics.constants import LOOP_FILL_Q
 from src.Base.numerics.numerics import Numerics
 from src.environments import solvation_loop as sl
 from src.environments.medium import parse as parse_medium
@@ -226,6 +228,49 @@ def test_a_frozen_surface_starts_the_gained_sites_from_s0(walk, monkeypatch):
     with pytest.raises(Stop):
         surface._solve(b)
     assert np.array_equal(seen[0], on_sites(fb))
+
+
+@pytest.mark.parametrize('case, early', [
+    ('gained', True), ('unfrozen', False), ('checkpoint', False),
+    ('untied', False), ('first', False)])
+def test_s0_loop_stops_early_only_where_it_fills_sites(walk, tmp_path,
+                                                       monkeypatch, case, early):
+    """At LOOP_FILL_Q on a surface frozen before; to its tolerances where
+    the state's first call still freezes the surface in these charges, where
+    the loop keeps a checkpoint, on the twin a finite-difference Hessian takes
+    its forces on, and at a surface's first geometry."""
+    a, b, fa, fb = walk
+    fields = {id(a): fa, id(b): fb}
+    ground = object()
+    state = types.SimpleNamespace(lr_environment=None, surface_key='chain',
+                                  numerics=None,
+                                  freezes_on_first_call=case == 'unfrozen')
+    surface = SolvatedSurface(a, lambda m: fields[id(m)], lambda m, f: state,
+                              final_grad_max=3e-4, numerics=Numerics(),
+                              make_ground=lambda m, f: ground)
+    surface._surface_key = 'chain'
+    if case != 'first':
+        surface._q, surface._q_keys = on_sites(fa), fa.site_keys()
+    if case == 'checkpoint':
+        surface._checkpoint = str(tmp_path / 'loop.json')
+    if case == 'untied':
+        surface = surface.untied()
+    seen = []
+
+    def equilibrate(model, field, stop=None, **kw):
+        assert model is ground
+        seen.append(stop)
+        raise Stop
+    monkeypatch.setattr(solvated_surface.sl, 'equilibrate', equilibrate)
+    with pytest.raises(Stop):
+        surface._solve(b)
+    stop, = seen
+    assert (stop is not None) == early
+    if early:
+        q = np.zeros(4)
+        for change, ends in ((0.5, True), (1.0, True), (1.5, False)):
+            q_new = q + np.array([0.0, -change * LOOP_FILL_Q, 0.0, 0.0])
+            assert stop(1, q, q_new, None) is ends
 
 
 if __name__ == '__main__':

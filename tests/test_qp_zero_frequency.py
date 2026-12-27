@@ -16,6 +16,11 @@ density-fitted factor and the G1 separable factors.
   * 2 and 3 simulated ranks give the same energies as each other, and the
     energies and adjoints of one rank to rounding; each tau point's
     self-energy is built once;
+  * on grid tiles of unequal size the self-energy built from half of the
+    tile pairs is the one of all of them and of the untiled formula, and its
+    reverse pass the derivative of that formula, on 1, 2 and 3 ranks;
+  * the sums over the tau points are the serial ones to the bit at 1 to 8
+    ranks, and no rank is sent another rank's matrices whole;
   * the total gradient of S1 and T1 is the central difference of the total
     energy, Tamm-Dancoff and full BSE, on both factorizations;
   * several states off one forward have the energies and forces of the
@@ -27,6 +32,7 @@ density-fitted factor and the G1 separable factors.
   * what the route cannot carry is refused by name.
 """
 import json
+import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -37,10 +43,12 @@ from src.Base.declaration import Excitation, GroundState
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 from src.Base.numerics.numerics import (QP_SCHEME_LINEARIZED, QP_SCHEME_STATIC,
                                         Numerics, qp_scheme_name)
-from src.Base.utils.parallel.mpi_grid import distributed
-from src.Base.utils.parallel.simulated_comm import run_simulated
+from src.Base.utils.parallel.mpi_grid import contiguous_block, distributed
+from src.Base.utils.parallel.simulated_comm import SimulatedComm, run_simulated
 from src.SingleReference.GW import imaginary_time as it
 from src.SingleReference.GW.space_time import separable_factors
+from src.SingleReference.LinearResponse.space_time import (ProjRows,
+                                                           grid_factor_tiles)
 from src.gradients.gwbse.qp_factors import DensityFittedFactors
 from src.gradients.gwbse.qp_window import mid_gap
 from src.gradients.gwbse.qp_zero_frequency import (ZeroFrequencyGrid,
@@ -49,6 +57,7 @@ from src.gradients.gwbse.qp_zero_frequency import (ZeroFrequencyGrid,
 from src.gradients.gwbse.state_manifold import StateManifold
 from src.gradients.gwbse.static_correction import qp_xc_correction_matrix
 from src.gradients.gwbse.surface_factory import potential_energy_surface
+from src.gradients.rpa.space_time_adjoint import self_energy_backward_tiles
 from src.photophysics import cli
 from tests.isdf_test_grid import g1
 from tests.molecules import WATER
@@ -214,6 +223,84 @@ def test_the_adjoints_are_directional_differences(kind, scheme):
         assert abs(fd - analytic) < 1e-6 * max(1.0, abs(fd)), name
 
 
+def untiled_self_energy(x, d, w, eps, nocc, tau):
+    """(Sigma^<, Sigma^>) of one time point, X^T ((D W D^T) * G) X on the
+    whole grid; analytic in every argument."""
+    zt = d @ w @ d.T
+    xo, xv = x[:, :nocc], x[:, nocc:]
+    lesser = (xo * np.exp(eps[:nocc] * tau)) @ xo.T
+    greater = (xv * np.exp(-eps[nocc:] * tau)) @ xv.T
+    return x.T @ (zt * lesser) @ x, -(x.T @ (zt * greater) @ x)
+
+
+@pytest.mark.parametrize('size', [1, 2, 3])
+def test_half_of_the_tile_pairs_give_the_whole_self_energy(size):
+    npts, nmo, nocc, naux, block = 23, 7, 3, 6, 5       # tiles 5 5 5 5 3
+    tau = np.array([0.1, 0.4, 1.1, 2.5])
+    rng = np.random.default_rng(11)
+    x, d = rng.normal(size=(npts, nmo)), rng.normal(size=(npts, naux))
+    eps = np.concatenate([-0.3 - rng.random(nocc),
+                          0.3 + rng.random(nmo - nocc)])
+
+    def symmetric(n):
+        a = rng.normal(size=(len(tau), n, n))
+        return a + a.transpose(0, 2, 1)
+    w, a_l, a_g = symmetric(naux), symmetric(nmo), symmetric(nmo)
+    dx, dd = rng.normal(size=x.shape), rng.normal(size=d.shape)
+    de, dw = rng.normal(size=nmo), symmetric(naux)
+
+    def run(comm):
+        rank, n = (0, 1) if comm is None else (comm.Get_rank(), size)
+        r0, r1 = contiguous_block(naux, rank, n)
+        rows = ProjRows(w[:, r0:r1].copy(), naux, comm)
+        tiled = grid_factor_tiles(x, d, eps, nocc, mu=0.0, comm=comm,
+                                  block=block)
+        sizes = [b - a for a, b in tiled.tiles.bounds]
+        whole, half = ({k: (s_l, s_g) for k, s_l, s_g in
+                        it.self_energy_tau_points(tiled, rows, tau, half=h)}
+                       for h in (False, True))
+        e_bar, x_bar, d_bar, w_bar = self_energy_backward_tiles(
+            tiled, rows, tau, lambda k: (a_l[k], a_g[k]), comm)
+        w_bar = np.stack([a.copy() for _, a in
+                          w_bar.gather_slices(range(len(tau)))])
+        return (sizes, whole, half,
+                (x_bar.gather(), d_bar.gather(), e_bar, w_bar))
+    if size == 1:
+        with distributed(None):
+            out = [run(None)]
+    else:
+        out = run_simulated(run, size)
+    assert all(got[0] == [5, 5, 5, 5, 3] for got in out)
+    seen = []
+    for _, whole, half, _ in out:
+        assert sorted(whole) == sorted(half)
+        for k in half:
+            seen.append(k)
+            exact = untiled_self_energy(x, d, w[k], eps, nocc, tau[k])
+            for a, b, c in zip(half[k], whole[k], exact):
+                bar = 1e-12 * np.abs(c).max()
+                assert np.abs(a - c).max() < bar
+                assert np.abs(a - b).max() < bar
+                assert np.array_equal(a, a.T)
+    assert sorted(seen) == list(range(len(tau)))
+
+    # the derivative along one direction in each argument, by a complex step
+    h = 1e-30
+
+    def slope(tx=0.0, td=0.0, te=0.0, tw=0.0):
+        total = 0.0
+        for k, t in enumerate(tau):
+            s_l, s_g = untiled_self_energy(
+                x + 1j * h * tx * dx, d + 1j * h * td * dd,
+                w[k] + 1j * h * tw * dw[k], eps + 1j * h * te * de, nocc, t)
+            total += np.sum(a_l[k] * s_l) + np.sum(a_g[k] * s_g)
+        return total.imag / h
+    exact = [slope(tx=1.0), slope(td=1.0), slope(te=1.0), slope(tw=1.0)]
+    for *_, bars in out:
+        for bar, step, value in zip(bars, (dx, dd, de, dw), exact):
+            assert abs(np.sum(bar * step) - value) < 1e-10 * abs(value)
+
+
 @pytest.mark.parametrize('scheme', SCHEMES)
 def test_ranks_agree_and_build_each_self_energy_once(scheme):
     x, d, eps, nocc, static = case(WATER, 'isdf')
@@ -244,6 +331,58 @@ def test_ranks_agree_and_build_each_self_energy_once(scheme):
         forward[size] = out[0][:2]
     for a, b in zip(forward[2], forward[3]):
         assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize('ntau', [3, 7, 8])
+def test_the_tau_points_are_summed_round_by_round(ntau, monkeypatch):
+    """One round of terms at a time, asked for by every rank together, and
+    nothing larger than a few counts through the object `allgather`, whose
+    message passes 2^31 bytes at a few thousand orbitals."""
+    rng, nmo = np.random.default_rng(11), 9
+    weights, tau = rng.uniform(0.1, 1.0, ntau), rng.uniform(0.1, 5.0, ntau)
+    sigma = rng.normal(size=(ntau, 2, nmo, nmo))
+    sigma += sigma.transpose(0, 1, 3, 2)
+    sums = np.zeros((2, nmo, nmo))
+    for w, t, (s_l, s_g) in zip(weights, tau, sigma):
+        sums += np.stack([-w * (s_g + s_l), w * t * (s_g - s_l)])
+    want = [0.5 * (a + a.T) for a in sums]
+    want[1][np.diag_indices(nmo)] += 1.0
+
+    gathered, plain = [], SimulatedComm.allgather
+    exchange = SimulatedComm.alltoall_blocks
+
+    def allgather(comm, obj):
+        gathered.append(len(pickle.dumps(obj)))
+        return plain(comm, obj)
+
+    def alltoall_blocks(comm, blocks):
+        comm.exchanges = getattr(comm, 'exchanges', 0) + 1
+        return exchange(comm, blocks)
+    monkeypatch.setattr(SimulatedComm, 'allgather', allgather)
+    monkeypatch.setattr(SimulatedComm, 'alltoall_blocks', alltoall_blocks)
+
+    def run(comm):
+        size, rank = ((1, 0) if comm is None
+                      else (comm.Get_size(), comm.Get_rank()))
+        met = []
+
+        def points():
+            for k0 in range(0, ntau, size):
+                # every earlier round is added before this one is built
+                assert getattr(comm, 'exchanges', 0) == (
+                    0 if comm is None else k0 // size)
+                # stands for the round's sweep, a collective of every rank
+                met.append(k0 if comm is None else comm.bcast(k0, root=0))
+                if k0 + rank < ntau:
+                    yield (k0 + rank, *sigma[k0 + rank])
+        got = it.self_energy_at_zero(points(), weights, tau, nmo, comm)
+        assert met == list(range(0, ntau, size))
+        return got
+    for size in (1, 2, 3, 5, 8):
+        for got in ([run(None)] if size == 1 else run_simulated(run, size)):
+            for a, b in zip(got, want):
+                assert np.array_equal(a, b)
+    assert max(gathered) < 8 * nmo * nmo
 
 
 def surface(atom, scheme, factorization='isdf', spin='singlet',

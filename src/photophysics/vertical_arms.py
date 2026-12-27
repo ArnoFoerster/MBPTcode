@@ -58,6 +58,7 @@ from src.Base.numerics.constants import (CONTINUATION_ROUTE, HARTREE_TO_EV,
 from src.Base.declaration import Excitation, QPStates
 from src.Base.orbital_spaces import occupied_count
 from src.Base.factorization.separable_ri import UnrepresentedOrbitals
+from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse.state_manifold import StateEvaluation, StateManifold
 from src.photophysics import chain
 from src.photophysics.records import log
@@ -314,6 +315,7 @@ def vertical_arm(declaration, arm, max_memory):
     t0 = time.time()
     excited = surface_of(spec, Excitation('singlet', root=1, kernel=d.kernel),
                          mol, factory, mf=mf)
+    check_vertical_roots(excited)
     man = StateManifold(excited, states=states)
     mol, mf = man.mean_field(mol, mf)
     walls['chain'] = time.time() - t0

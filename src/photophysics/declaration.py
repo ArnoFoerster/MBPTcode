@@ -225,6 +225,10 @@ class Policies:
         again while the drift exceeds REFREEZE_TOL_MEV (`refreeze_pass`).
     saddle_check: difference the state's force into its Hessian at each
         excited minimum and leave a saddle along its negative mode.
+    s0_saddle_check: the same at the ground-state minimum the s0 stage walks
+        to, before any stage is built on it; refused where that stage walks
+        nothing (r0 'input'). Off by default: the hess stage flags a saddle
+        there but stays on it.
     df_check: after vert, s1 and t1, the ISDF-vs-DF acceptance check at the
         stage's geometry (`df_check.check_stage`); the rate refuses a failed
         one.
@@ -302,6 +306,7 @@ class Policies:
     restart_from: Optional[RestartRecord] = None
     point_states: Optional[tuple] = None
     span_kept: Optional[int] = None
+    s0_saddle_check: bool = False
 
 
 @dataclass(frozen=True)
@@ -526,6 +531,9 @@ class Declaration:
         # and the span counted at the input geometry
         if out['policies'].get('span_kept') is None:
             out['policies'].pop('span_kept', None)
+        # and a ground-state minimum no saddle check looks at
+        if not out['policies'].get('s0_saddle_check'):
+            out['policies'].pop('s0_saddle_check', None)
         out['numerics'] = self.numerics.identity()
         out['hessian_numerics'] = (None if self.hessian_numerics is None
                                    else self.hessian_numerics.identity())
@@ -748,6 +756,11 @@ def refuse_choices(d):
             'policies.hold_point_group with the saddle check: a held walk '
             'cannot leave its point group along the negative mode the check '
             'escapes on; run the check without the hold')
+    if p.s0_saddle_check and p.r0 == 'input':
+        raise DeclarationRefused(
+            "policies.s0_saddle_check with r0 'input': the check tests the "
+            'minimum the s0 stage walks to, and the input geometry is taken '
+            'as it is')
 
 
 def refuse_states(d):

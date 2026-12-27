@@ -14,8 +14,8 @@ pair PAIR (HOMO-1 and HOMO) absorbed as tied, THIRD (HOMO-2) outside it:
     member leaves the excitation energy where it is, as it does where nothing
     is tied (without the rule it moves by 19 to 20 meV), also with a further
     orbital on the switch's ramp;
-  * with one member alone in the rule's range of THIRD the force is still the
-    derivative;
+  * with one member alone in the rule's range of THIRD, and of the orbital
+    below it, the force is still the derivative;
   * with the rule widened so that THIRD and the orbital below it lie on its
     ramp, the force is the derivative of the energy: with the switched pairs,
     with the off-diagonal window, in a solvent, and with a second tied pair
@@ -47,9 +47,10 @@ from src.gradients.gwbse.qp_ks_block import (DiagonalModel, GroupElement,
                                               KSGroupPair, OffModel,
                                               ks_gap_weight)
 from src.gradients.gwbse.qp_space_time import WindowColumns
-from src.gradients.gwbse.qp_switch import (SwitchedCoupling, unit_energy_blend,
+from src.gradients.gwbse.qp_switch import (SwitchedCoupling, ks_energy_blend,
                                            unit_links)
 from src.gradients.gwbse.qp_window import WindowUnit, attach_amplitudes
+from src.gradients.gwbse.reverse_fold import ReversePass
 from src.gradients.gwbse.sum_over_poles_adjoint import (
     subspace_hamiltonian_backward, subspace_residues_backward)
 from src.gradients.rpa.chain_settings import with_setting
@@ -136,8 +137,13 @@ def test_the_surface_does_not_follow_a_third_orbital_into_the_pair(member,
     assert np.ptp(energies) < TURN_TOL, energies
 
 
-ARMS = {'switched': {}, 'window': {'offdiagonal': WINDOW, 'switch': None},
-        'solvent': {}, 'two groups': {'pairs': (SECOND, PAIR)}}
+# WIDE draws each orbital's shown energy towards its neighbours', by which
+# THIRD and PAIR[0] stand 0.10 Ha apart: at the end of the default switch,
+# where the pair has no weight. RAMP is as wide as the rule.
+ARMS = {'switched': {'switch': RAMP},
+        'window': {'offdiagonal': WINDOW, 'switch': None},
+        'solvent': {'switch': RAMP},
+        'two groups': {'pairs': (SECOND, PAIR), 'switch': RAMP}}
 
 
 @pytest.mark.parametrize('arm', list(ARMS))
@@ -149,7 +155,9 @@ def test_the_force_with_a_third_orbital_near_is_the_derivative(arm):
             == list(ARMS[arm].get('pairs', (PAIR,))))
     weights = [(pr.p, pr.q, pr.beta) for pr in qp_h.ks_block.pairs]
     assert group_pairs(qp_h) and qp_h.ks_block.clusters, weights
-    assert any(0.0 < b < 1.0 for _, _, b in weights), weights
+    outside = group_pairs(qp_h)
+    assert any(1e-2 < b < 1.0 for p, q, b in weights if (p, q) in outside), \
+        weights
     grad = ch.excitation_gradient()[0]
     for atom, axis in COORDINATES:
         fd = (ch.excitation(displaced(ch.mol0, atom, axis, FD_STEP))
@@ -160,15 +168,23 @@ def test_the_force_with_a_third_orbital_near_is_the_derivative(arm):
 
 
 def test_the_force_with_one_member_in_range_is_the_derivative():
-    """THIRD crosses the edge of the range: one member inside, one outside."""
+    """The edge of the rule's range lies between THIRD's distances to the two
+    members: PAIR[0] is inside, PAIR[1] outside, for THIRD and for the
+    orbital below it.
+
+    The switch has to be as wide as the rule. With the default one no pair is
+    left, with the two members joined or alone: each orbital shows the switch
+    its own energy, and those of THIRD and PAIR[0] are 0.11 Ha apart, beyond
+    its end at 0.1 Ha.
+    """
     warnings.simplefilter('ignore')
     ch = chain()
     e = ch.mf0.mo_energy
     # the edge between THIRD's distances to the two members
     near, far = e[PAIR[0]] - e[THIRD], e[PAIR[1]] - e[THIRD]
-    ch = tied(ch, ks_block=(WIDE[0], 0.5 * (near + far)))
+    ch = tied(ch, ks_block=(WIDE[0], 0.5 * (near + far)), switch=RAMP)
     qp_h = coupling(ch)
-    assert group_pairs(qp_h) == [(THIRD, PAIR[0])]
+    assert group_pairs(qp_h) == [(THIRD - 1, PAIR[0]), (THIRD, PAIR[0])]
     assert THIRD in qp_h.ks_block.clusters[0].members
     grad = ch.excitation_gradient()[0]
     for atom, axis in COORDINATES:
@@ -224,7 +240,7 @@ def synthetic(near_pole, levels='all'):
 
 def synthetic_block(x):
     """(KSBlock, H, group, switched coupling) of the synthetic pairs, with
-    the switch on the units' shared energies as the chain has it."""
+    the switch on the orbitals' shared energies as the chain has it."""
     eps, cols = x['eps'], WindowColumns(NORB)
     amp = subspace_residues({(i, j): x[f'wc{p}{q}'] for i, p in ((0, A), (1, B))
                              for j, q in ((0, A), (1, B)) if i <= j}, POLES, NU)
@@ -241,22 +257,16 @@ def synthetic_block(x):
     attach_amplitudes(units, {pq: x[f'wc{pq[0]}{pq[1]}'] for pq in CROSS},
                       NOCC, partners)
     unit_of = {p: (u, i) for u in units for i, p in enumerate(u.orbitals)}
-    e, vectors = np.linalg.eigh(h)
-    own = [e, x['roots'][:1], x['roots'][1:]]
-    raw = [(o, w) for o, w in zip(partners, own)]
-    blend = unit_energy_blend(raw, [0, 1, 2], eps, NOCC, QP_KS_BLOCK_SWITCH)
-    shown = [(o, w) for o, w in zip(partners, blend.apply(own))]
-    links = unit_links(shown, NOCC, *SWITCH, blend)
+    own = dict(zip((A, B, C, D), (*np.diag(h), *x['roots'])))
+    blend = ks_energy_blend(own, eps, NOCC, QP_KS_BLOCK_SWITCH)
+    tilde = blend.apply(own)
+    shown = [((p,), np.array([tilde.get(p, w)])) for p, w in own.items()]
+    links = [l for l in unit_links(shown, NOCC, *SWITCH) if l[:2] != (0, 1)]
     full = dict(zip(CROSS, x['full']))
-    switched = SwitchedCoupling(shown, [vectors, np.ones((1, 1)),
-                                        np.ones((1, 1))], links, full,
-                                unit_blend=blend, own_energies=own)
-    slopes = {}
-    for i, j, s, gi, gj in links:
-        for p in shown[i][0]:
-            for q in shown[j][0]:
-                slopes[(p, q)] = (s, *(g if len(shown[k][0]) > 1 else float(g[0])
-                                       for k, g in ((i, gi), (j, gj))))
+    switched = SwitchedCoupling(shown, [np.ones((1, 1))] * 4, links, full,
+                                energy_blend=blend, roots=own)
+    slopes = {(A + i, A + j): (s, float(gi[0]), float(gj[0]))
+              for i, j, s, gi, gj in links}
     mu = 0.5 * (eps[NOCC - 1] + eps[NOCC])
     hmat = np.zeros((NORB, NORB))
     hmat[A, B] = hmat[B, A] = h[0, 1]
@@ -298,16 +308,14 @@ def synthetic_adjoint(x, g):
     h_bar, w_seed, out = block.backward(g)
     eqp_bar += w_seed
     before = h_bar.copy()
-    h_bar, m = switched.seeds(h_bar, w_seed, out)
+    h_bar, m = switched.seeds(h_bar)
     eqp_bar += np.diag(m)
-    # an element the switch has turned off is no element of H
-    on = switched.scale()
-    grad = {'full': np.array([h_bar[p, q] + h_bar[q, p] if (p, q) in on
-                              else 0.0 for p, q in CROSS]),
+    ReversePass._energy_blend_backward(switched, m, w_seed, eqp_bar, out, NORB)
+    grad = {'full': np.array([h_bar[p, q] + h_bar[q, p] for p, q in CROSS]),
             'eps': out.eps + out.eps_cols,
             'roots': eqp_bar[[C, D]] + [out.roots.get(C, 0.0),
                                         out.roots.get(D, 0.0)]}
-    seed = before[np.ix_([A, B], [A, B])] + m[np.ix_([A, B], [A, B])]
+    seed = before[np.ix_([A, B], [A, B])]
     np.fill_diagonal(seed, eqp_bar[[A, B]])
     of = out.of_group(0, group)
     e0_bar, amp_bar, d_bar = subspace_hamiltonian_backward(
@@ -341,6 +349,9 @@ def test_the_adjoint_of_a_group_in_a_cluster(near_pole, levels):
     g[A:, A:] = rng.normal(size=(4, 4))
     g = g + g.T
     block, grad = synthetic_adjoint(x, g)
+    # the switch's own backward has to zero the elements it holds at s = 0
+    off = set(CROSS) - set(synthetic_block(x)[3].scale())
+    assert levels != 'one link' or {(A, D), (B, D)} <= off, off
     assert [c.members for c in block.clusters] == [
         [A, B, C, D] if levels == 'all' else [A, B, C]]
     assert len(block.pairs) == (4 if levels == 'all' else 1)

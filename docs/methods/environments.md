@@ -123,7 +123,9 @@ geometry: the chain fixes its orbital conventions there, and diffuse frontier
 orbitals that rotate in the reaction field stay matched to them. The force reads the relaxed density the loop
 already converged, and a GW-BSE state model asked again at the same geometry
 and field returns its stored answer instead of solving again. `python -m
-src.photophysics solvated` runs all of this for one molecule
+src.photophysics` with `--solvent-scheme scheme-b-eq` runs all of this for one
+molecule ([photophysics](photophysics.md#energies-in-a-solvent)); `python -m
+src.photophysics solvated` takes the same energies with ADC(2) states
 ([properties](properties.md)).
 
 An explicit polarizable first shell inside the continuum is
