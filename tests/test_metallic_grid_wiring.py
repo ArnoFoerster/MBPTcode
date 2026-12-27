@@ -371,15 +371,16 @@ def check_metallic_rpa_runs(cell, mf):
                'RPA Ec of a metal runs on the thermal grid and is negative',
                f'{ec_th:.8f} Ha')
 
-    # The naive route -- integer window, no temperature -- runs too, and gives
-    # a different number. That is the silent failure this package removes.
-    ec_naive = ri_rpa_ecorr_from_dfints(dfints, nw=16, mo_occ=None)
-    ok &= check(np.isfinite(ec_naive),
-                'the naive integer-window route also runs, without complaint',
-                f'{ec_naive:.8f} Ha')
-    ok &= check(abs(ec_th - ec_naive) > 1e-6,
-                'and the two disagree, so the grid scale is not a detail',
-                f'{100 * abs(ec_th / ec_naive - 1):.2f}% apart')
+    ec = ri_rpa_ecorr_from_dfints(dfints, nw=16)
+    ok &= check(abs(ec - ec_th) < 1e-12,
+                'without a beta the temperature is that of the mean field',
+                f'{ec:.8f} Ha')
+    # beta=0 scales the grid by the smallest transition, far below pi/beta
+    ec_unfloored = ri_rpa_ecorr_from_dfints(dfints, nw=16, beta=0)
+    ok &= check(abs(ec_th - ec_unfloored) > 1e-6,
+                'and the grid without a temperature gives another number, so the '
+                'grid scale is not a detail',
+                f'{100 * abs(ec_th / ec_unfloored - 1):.2f}% apart')
 
     # Convergence, not a fixed spread, is the honest claim here. A metal on a
     # thermal grid has structure all the way down to pi/beta, so it needs more

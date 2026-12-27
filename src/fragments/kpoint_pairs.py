@@ -43,6 +43,7 @@ from scipy.linalg import block_diag
 from src.Base.numerics.constants import (FRAGMENT_PHASE_SEED,
                                          KPOINT_TIME_REVERSAL_TOL)
 from src.Base.utils.linear_algebra.krylov import root_driven_solve
+from src.Base.utils.linear_algebra.orthogonalization import real_span
 from src.Base.utils.parallel.mpi_grid import lockstep
 
 from .kpoint_localization import KPointFragmentOrbitals
@@ -242,16 +243,8 @@ def _columns(localized, k, space):
 
 
 def _real_rotation(c, u, s):
-    """The rotation c -> real orbitals that span c @ u, at a point k = -k.
-
-    The span is its own conjugate, so it has a real orthonormal basis R, and
-    W = c @ u = R G with G unitary. The Gram matrix of [Re W, Im W] is then
-    [Re G, Im G]^T [Re G, Im G], a projector of rank n: its eigenvectors of
-    eigenvalue 1 combine the columns into n real orthonormal orbitals."""
-    w = c @ u
-    parts = np.hstack([w.real, w.imag])
-    _, q = np.linalg.eigh(parts.T @ s.real @ parts)
-    return c.conj().T @ s @ (parts @ q[:, w.shape[1]:])
+    """The rotation c -> real orbitals that span c @ u, at a point k = -k."""
+    return c.conj().T @ s @ real_span(c @ u, s)
 
 
 def _unitary_part(u, k):

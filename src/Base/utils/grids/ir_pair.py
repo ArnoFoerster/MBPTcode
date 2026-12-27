@@ -9,7 +9,7 @@ fermionic and bosonic functions alike; only their transforms uhat_l differ.
 """
 import numpy as np
 
-from src.Base.utils.grids.matsubara import matsubara_frequencies
+from src.Base.utils.grids.matsubara import IRBasis, matsubara_frequencies
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm
 
 # largest difference of the two statistics' u_l at which they count as one basis
@@ -25,8 +25,10 @@ class IRPair:
         to_tau(f, stat)         Matsubara values (n >= 0) -> tau values
         reflect(f)              f(tau) -> f(beta - tau)
         at_beta(f)              f(tau) -> f(beta^-)
+        product_sum(trace)      (1/beta) sum_n Tr[a(iw_n) b(iw_n)] of two fermionic a, b
         tau_map(t, stat)        the matrix to values at any t in (-beta, beta)
         resample(n, f, stat)    values at the Matsubara indices n -> at this grid's
+        from_tau(tau, f)        values at other tau points -> at this grid's
 
     The coefficients follow `IRBasis`: f(tau) = sum_l g_l u_l(x) with tau =
     beta (x + 1) / 2, and f(iw_n) = (beta/2) sum_l g_l uhat_l(n).
@@ -63,15 +65,43 @@ class IRPair:
              'boson': np.asarray(grid_b.meta['n_matsubara'])}
         if n['boson'][0] != 0:
             raise RuntimeError('IRPair: the bosonic sampling set lacks Omega = 0')
+        return IRPair._maps(beta, omega_max, basis, n, np.asarray(grid_f.tau_points))
 
-        x = 2.0 * np.asarray(grid_f.tau_points) / beta - 1.0
+    @classmethod
+    def with_tail_sampling(cls, beta, omega_max, eps):
+        """The pair of one beta and omega_max on the Matsubara points of
+        `IRBasis.tail_matsubara_sampling`, for a cycle that feeds G(tau) back; built on
+        rank 0 of a distributed calculation, as the constructor does."""
+        comm = current_comm()
+        state = None
+        if comm is None or comm.Get_rank() == 0:
+            basis = {stat: IRBasis(beta * omega_max, eps=eps, statistics=stat)
+                     for stat in ('fermion', 'boson')}
+            if not np.allclose(basis['fermion'].u, basis['boson'].u, rtol=0,
+                               atol=SHARED_BASIS_TOL):
+                raise RuntimeError('IRPair: the fermionic and bosonic bases do not share their '
+                                   'tau functions, so one tau axis cannot carry both')
+            tau = 0.5 * beta * (basis['fermion'].default_tau_sampling() + 1.0)
+            state = cls._maps(float(beta), float(omega_max), basis,
+                              {stat: b.tail_matsubara_sampling() for stat, b in basis.items()}, tau)
+        pair = cls.__new__(cls)
+        pair.__dict__.update(broadcast(state, comm))
+        return pair
+
+    @staticmethod
+    def _maps(beta, omega_max, basis, n, tau):
+        fb = basis['fermion']
+        x = 2.0 * tau / beta - 1.0
         U = fb.u_at(x).T                                         # (ntau, L)
         fit_tau = np.linalg.pinv(U)                              # (L, ntau)
         state = {'beta': beta, 'omega_max': omega_max, 'basis': basis, 'n': n,
-                 'tau': np.asarray(grid_f.tau_points), 'iw': {}, 'to_iw': {}, '_from_iw': {},
+                 'tau': tau, 'iw': {}, 'to_iw': {}, '_from_iw': {},
                  '_u_tau': U, '_fit_tau': fit_tau,
                  'reflect_matrix': fb.u_at(-x).T @ fit_tau,
                  'beta_row': (fb.u_at(np.array([1.0])).T @ fit_tau)[0]}
+        # int_{-1}^{1} u_l(x) u_m(-x) dx on the basis's own quadrature
+        overlap = (fb.u * fb.wx) @ fb.u_at(-fb.x).T
+        state['_product'] = -0.5 * beta * fit_tau.T @ overlap @ fit_tau
         for stat, b in basis.items():
             A = b.uhat(n[stat]).T                                # (nw, L)
             state['iw'][stat] = matsubara_frequencies(n[stat], beta, stat)
@@ -123,11 +153,28 @@ class IRPair:
         g = np.tensordot(_stacked_fit(A), np.concatenate([f_iw.real, f_iw.imag]), axes=1)
         return np.tensordot(self.basis[stat].uhat(self.n[stat]).T, g, axes=1)
 
+    def from_tau(self, tau, f_tau):
+        """Values given at the tau points of another sampling of this basis -> at this grid's;
+        the data itself where the points agree."""
+        tau = np.asarray(tau)
+        if np.array_equal(tau, self.tau):
+            return f_tau
+        U = self.basis['fermion'].u_at(2.0 * tau / self.beta - 1.0).T
+        return np.tensordot(self._u_tau @ np.linalg.pinv(U), f_tau, axes=1)
+
     def reflect(self, f_tau):
         return np.tensordot(self.reflect_matrix, f_tau, axes=1)
 
     def at_beta(self, f_tau):
         return np.tensordot(self.beta_row, f_tau, axes=1)
+
+    def product_sum(self, trace):
+        """(1/beta) sum_n Tr[a(iw_n) b(iw_n)] = -int_0^beta dtau Tr[a(beta - tau) b(tau)] of two
+        fermionic functions, from trace[k, m] = Tr[a(tau_k) b(tau_m)].
+
+        The integral is exact for any two functions the basis holds. Their product need not be
+        one of them, so a sum over the sampling points fitted back to tau is not."""
+        return float(np.einsum('km,km->', self._product, trace).real)
 
     def __repr__(self):
         return (f'IRPair(beta={self.beta:g}, omega_max={self.omega_max:.4g}, '

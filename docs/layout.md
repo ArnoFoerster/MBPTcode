@@ -198,6 +198,8 @@ src/EffectiveHamiltonian/
 src/fragments/                 fragment-localized orbitals and the fragment
                                partition of any Hermitian singles operator
                                (GW-BSE, ADC(2): diabats, A_eff(Omega_0)),
+                               spectral_fold.py (the same fold as a function
+                               of energy, for pairs that form a continuum),
                                transfer.py (site-site couplings, triplet
                                transfer) and tta_coupling.py (the
                                charge-transfer-mediated triplet-pair

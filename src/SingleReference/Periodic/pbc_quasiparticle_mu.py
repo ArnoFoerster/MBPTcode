@@ -1,0 +1,355 @@
+"""The Fermi level of the quasiparticles of a metal in one-shot G0W0, and levels relative to it.
+
+`qp_energy_thc` and `qp_energy_g0w0` give energies on an absolute scale. Their distance from the Fermi level mu0 of the mean
+field is no physical quantity: the Fermi surface has a quasiparticle shift of its own, Delta, of some eV on usual k-meshes
+(bulk Al, PBE, exchange without the Madelung constant: 4.3 eV on 2x2x2, 2.0 eV on 5x5x5), most of it the missing q -> 0 term
+of exchange and screening.
+
+Delta belongs into G. With all its levels moved by Delta, W stays as it is, Sigma_c(w) becomes Sigma_c(w - Delta), and a level
+e with the static part s = Sigma_x - v_xc has the energy
+
+    E = x + Delta,    x = e + s - Delta + Sigma_c(x).
+
+Delta is the shift for which the levels x hold the electrons of the mean field at mu0 and at its temperature. Then
+
+    mu = mu0 + Delta,    E - mu = x - mu0,
+
+and a constant in s or Sigma_c drops out of E - mu. Subtracting Delta from the energies of a run without it leaves
+(Z - Z_F) Delta, 0.1 to 0.2 eV in Al, because each root carries the constant times its own pole strength Z.
+
+To first order Delta is the mean of the on-shell shift D = s + Re Sigma_c(e) over the Fermi surface. The spread of D over it
+says how well Delta is known on a mesh.
+
+WHAT STAYS WITHOUT THE q -> 0 TERM OF A METAL. Its largest part is one constant for every filling and cancels in E - mu. What
+does not cancel grows with x - e. That is small in a bulk metal: 0.02 eV within 3 eV of mu in Al, against a model of the term.
+For a level of an ADSORBATE it is not, since x - e is several eV there: on small slab cells such a level stays off by some
+tenths of an eV, besides the image term, until a slab has its average of W over the cell around q = 0. mu itself, and with it
+a work function, is no converged number on one mesh.
+"""
+import warnings
+from dataclasses import dataclass
+from functools import partial
+
+import numpy as np
+from pyscf.pbc.tools import madelung
+from scipy.optimize import brentq
+from scipy.special import expit
+
+from src.Base.numerical_flags import collecting, flag
+from src.Base.numerics.constants import (HARTREE_TO_EV, PBC_DLIN_SAME_LEVEL_TOL,
+                                         PBC_OCCUPATION_THRESHOLD, PBC_QP_MU_SPREAD, PBC_QP_MU_WINDOW)
+from src.Base.utils.grids.analytic_continuation import PadeFit
+from src.Base.utils.grids.matsubara import IRBasis, beta_from_mf, matsubara_frequencies, self_energy_range
+from src.SingleReference.Periodic.pbc_casida import warn_of_missing_head
+from src.SingleReference.Periodic.pbc_damped_integrals import build_dfintegrals_coulG
+from src.SingleReference.Periodic.pbc_head import exact_exchange_share
+from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals, get_momentum_transfer_map
+from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
+from src.SingleReference.Periodic.pbc_isdf_gw import (continuation_spread, matsubara_polarizability,
+                                                      self_energy_fit_ranges_k, self_energy_range_k,
+                                                      sigma_c_matsubara_levels, warn_of_continuation)
+from src.SingleReference.Periodic.pbc_isdf_rpa import chemical_potential_from_mf
+from src.SingleReference.Periodic.pbc_occupations import has_fermi_surface, stacked_Lw, transition_pairs
+from src.SingleReference.Periodic.pbc_rpa import check_reference_filling
+from src.SingleReference.Periodic.pbc_rpa_damping import kmesh_from_kpts
+from src.SingleReference.Periodic.pbc_self_energy import (GW_WITHOUT_HEAD, as_exchange_correction, fermi_surface_change,
+                                                          get_exchange_minus_vxc, sigma_c_from_parts, solve_rpa_all_q)
+from src.Solvers.qp_equation import SampledEquation, find_qp_root
+
+
+class FermiLevelUncertain(RuntimeWarning):
+    """The Fermi surface of this mean field, mesh and smearing does not determine the Fermi level of the quasiparticles
+    well; the message says why."""
+
+
+class FermiLevelInGap(RuntimeWarning):
+    """The system has no Fermi surface; the midgap of the quasiparticles stands for their Fermi level."""
+
+
+@dataclass(frozen=True)
+class QuasiparticleLevels:
+    """Energies in Ha. `energies` (E - mu) and `weights` (pole strengths) belong to `levels`, the list of (k, n) asked for,
+    and so does `continuation`, how far each energy hangs on the continuation from the imaginary axis at the shift found
+    (`pbc_isdf_gw.continuation_spread`).
+
+    mu: Fermi level of the quasiparticles, on the scale of `qp_energy_thc`. mu_mean_field: that of the mean field.
+    shift: Delta, what the poles of G moved by; `ExchangeCorrection.aligned(shift)` hands it to the other functions.
+    temperature: the smearing width of the mean field.
+    spread: standard deviation of the on-shell shift over the Fermi surface; stars: the number of different energies that
+    make it up, each counted by its weight -df/de. Both nan without a Fermi surface.
+    surface: the levels (k, n) whose electrons were counted to find Delta, empty for a gap or where the nearest
+    levels gave it. numerical_flags: what was flagged on the way."""
+    levels: list
+    energies: np.ndarray
+    weights: np.ndarray
+    continuation: np.ndarray
+    mu: float
+    shift: float
+    mu_mean_field: float
+    temperature: float
+    spread: float
+    stars: float
+    surface: list
+    numerical_flags: list
+
+
+def _root(e, static, sigma, label=''):
+    """The quasiparticle root of x = e + static + sigma(x), sigma a real function of an array of energies."""
+    return find_qp_root(SampledEquation(lambda x: x - e - static - sigma(x), vectorized=True), e, label=label)
+
+
+def fermi_surface_shift(levels, occupations, width, mu, static, sigma):
+    """(Delta, D, off): the shift for which the roots of x = e + static - Delta + sigma(x) hold the electrons `occupations` at
+    the Fermi level mu and the temperature `width`, the on-shell shifts D = static + sigma(e), and the electrons that are
+    too many at Delta, zero unless a root jumps there.
+
+    levels, occupations, static: arrays over the levels near mu, all others keeping their filling; sigma: one real function
+    of an array of energies for each. A root lies below its level for a Delta above its D and above it for one below, so
+    Delta lies between the smallest and the largest D."""
+    e, f = np.asarray(levels, dtype=float), np.asarray(occupations, dtype=float)
+    D = np.array([s + g(np.array([x]))[0] for x, s, g in zip(e, static, sigma)])
+
+    def excess(shift):
+        x = np.array([_root(a, s - shift, g).w for a, s, g in zip(e, static, sigma)])
+        x = np.where(np.isfinite(x), x, e)              # no root, which `find_qp_root` flags: the filling is kept
+        return float(2.0 * expit(-(x - mu) / width).sum() - f.sum())
+
+    low, high = float(D.min()), float(D.max())
+    if excess(low) < 0.0 < excess(high):
+        shift = float(brentq(excess, low, high, xtol=1e-10))
+    else:                                               # one shift for all levels, to rounding, or roots that jump
+        shift = float(np.average(D, weights=f * (2.0 - f) + np.finfo(float).tiny))
+    return shift, D, excess(shift)
+
+
+@dataclass(frozen=True)
+class Alignment:
+    """What `align` found. shift: Delta. D: the on-shell shifts of all levels. counted: mask of the levels whose electrons were
+    counted at their quasiparticle energy, the others keeping their filling. filling: the electrons of all levels at their
+    quasiparticle energies. off: electrons too many at Delta. sampled: whether the mean field has levels at its Fermi level.
+    unresolved: mask of levels whose filling would change, but whose root is no quasiparticle."""
+    shift: float
+    D: np.ndarray
+    counted: np.ndarray
+    filling: np.ndarray
+    off: float
+    sampled: bool
+    unresolved: np.ndarray
+
+
+def is_metal(levels, occupations, mu, width):
+    """Whether the levels (nk, nmo) are those of a metal: the number filled with more than one electron changes with k, or a
+    level lies within PBC_QP_MU_WINDOW smearing widths of mu. A narrow smearing on a coarse mesh leaves a metal without
+    any level at its Fermi surface; the changing number still tells it from an insulator."""
+    filled = (np.asarray(occupations) > 1.0).sum(axis=1)
+    return bool(np.ptp(filled) > 0 or np.abs(np.asarray(levels) - mu).min() < PBC_QP_MU_WINDOW * width)
+
+
+def align(levels, occupations, width, mu, static, sigma):
+    """`Alignment` of all levels of a metal (1D arrays; sigma: one function each).
+
+    The levels within PBC_QP_MU_WINDOW widths of mu are counted (`fermi_surface_shift`). Then all levels are solved with that
+    shift: one from farther away whose electrons change, because its self-energy differs from that of the Fermi surface, is
+    counted as well, and the shift found again, until no filling changes. Where the mean field has no level at mu, thermal
+    tails are no count: the shift is read at mu from a line through D of the nearest levels on both sides, unless a level
+    crosses mu with it."""
+    e, f = np.asarray(levels, dtype=float), np.asarray(occupations, dtype=float)
+    static = np.asarray(static, dtype=float)
+    D = np.array([s + g(np.array([x]))[0] for x, s, g in zip(e, static, sigma)])
+    window, sampled = np.abs(e - mu) < PBC_QP_MU_WINDOW * width, has_fermi_surface(f)
+    counted = window & sampled
+    while True:
+        if counted.any():
+            at = np.flatnonzero(counted)
+            shift, _, off = fermi_surface_shift(e[at], f[at], width, mu, static[at], [sigma[i] for i in at])
+        else:
+            shift, off = _between_neighbours(e, f, D, mu), 0.0
+        roots = [_root(a, s - shift, g) for a, s, g in zip(e, static, sigma)]
+        x = np.array([r.w for r in roots])
+        filling = np.where(np.isfinite(x), 2.0 * expit(-(np.where(np.isfinite(x), x, mu) - mu) / width), f)
+        changed = ~counted & (np.abs(filling - f) > (PBC_OCCUPATION_THRESHOLD if counted.any() else 1.0))
+        found = changed & np.array([r.quasiparticle for r in roots])
+        if not found.any():
+            return Alignment(shift, D, counted, np.where(changed, f, filling), off, sampled, changed)
+        counted = counted | found | window
+
+
+def _between_neighbours(e, f, D, mu):
+    """D at mu on the line through the highest filled and the lowest empty level, each the mean over its equivalents."""
+    full = f > 1.0
+    low, high = e[full].max(), e[~full].min()
+    below = D[full & (e > low - PBC_DLIN_SAME_LEVEL_TOL)].mean()
+    above = D[~full & (e < high + PBC_DLIN_SAME_LEVEL_TOL)].mean()
+    return float(below + (above - below) * np.clip((mu - low) / (high - low), 0.0, 1.0))
+
+
+def _sigma_thc(mf, levels, beta, mu, coulG_fn, points):
+    """(Sigma_c, w): Sigma_c of the levels at mu + i w, w of both signs, over interpolation points."""
+    cell, kpts, e, f = mf.cell, np.asarray(mf.kpts), np.asarray(mf.mo_energy), np.asarray(mf.mo_occ)
+    X, V, _ = build_isdf_kpts(cell, [np.asarray(c) for c in mf.mo_coeff], kpts, coulG_fn=coulG_fn, **points)
+    reach = self_energy_range_k(e, f, self_energy_fit_ranges_k(e, f, mu)[0][1], mu)
+    Pi = matsubara_polarizability(X, e, f, get_momentum_transfer_map(cell, kpts), beta, reach)
+    return sigma_c_matsubara_levels(X, V, Pi, e, f, kmesh_from_kpts(cell, kpts), beta, reach, levels, mu=mu)
+
+
+def _sigma_gdf(mf, levels, beta, mu, coulG_fn, points):
+    """The same from the poles of the random-phase approximation over density-fitted integrals. One sum over all transfers
+    for each level, so slow: the reference for `_sigma_thc`."""
+    if points:
+        raise ValueError(f"{sorted(points)} belong to the interpolation points of route='thc'")
+    d = PBCDFIntegrals.from_scf(mf.cell, mf) if coulG_fn is None else build_dfintegrals_coulG(mf, coulG_fn)
+    states = solve_rpa_all_q(d)
+    rho = [stacked_Lw(d, kconserv)[0] @ (X + Y) for kconserv, (_, X, Y) in zip(d.kconserv_pair, states)]
+    change = fermi_surface_change(d, states, rho, d.mo_occ, partial(transition_pairs, d.mo_energy, d.mo_occ))
+    top = max(float(Omega.real.max()) for Omega, _, _ in states if len(Omega))
+    grid = IRBasis(beta * self_energy_range(np.asarray(mf.mo_energy), mu, top), statistics='fermion')
+    w = matsubara_frequencies(grid.default_matsubara_sampling(positive_only=False), beta, 'fermion')
+    return np.array([sigma_c_from_parts(d, states, rho, k, n, mu + 1j * w, None, None, 0.0, change)
+                     for k, n in levels]), w
+
+
+ROUTES = {'thc': _sigma_thc, 'gdf': _sigma_gdf}
+
+
+def quasiparticle_levels(mf, states=None, route='thc', exchange_minus_vxc=None, coulG_fn=None, **points):
+    """`QuasiparticleLevels` of the Fermi-smeared mean field `mf`: the Fermi level mu of its G0W0 quasiparticles, and E - mu
+    and the pole strength of the levels asked for.
+
+    states: {k: [n, ...]}; None asks for mu alone.
+    route: 'thc', interpolation points, for which `points` takes npoints or alpha, mesh or ke_cutoff as `qp_energy_thc` does;
+    'gdf', density fitting, the slower reference.
+    exchange_minus_vxc: what `get_exchange_minus_vxc(mf)` returns, whole, plus any further static term; made here if None,
+    with exxdiv=None, the treatment that goes with a screened interaction without its q -> 0 term.
+    coulG_fn: the Coulomb kernel of exchange and correlation; a slab needs one.
+
+    All levels of all k-points are solved (`align`), those of an adsorbate among them, and those whose electrons change are
+    counted to find mu. The flag 'pbc_qp_mu_uncertain' says what leaves mu open by more than PBC_QP_MU_SPREAD: a mean field
+    with exact exchange and an exxdiv, which puts part of the Madelung constant into its levels by their filling; a mesh and
+    a smearing that leave no level at the Fermi surface; a shift that differs too much over it.
+
+    The flag 'pbc_qp_continuation' names the levels asked for whose energy hangs on the continuation by more than
+    PBC_QP_CONTINUATION_SPREAD, and what mu takes from it is not in it.
+
+    A system is a metal by `is_metal`, whatever the smearing. For one with a gap mu is the midgap of the quasiparticles,
+    flagged 'pbc_qp_mu_in_gap', and the levels are those of `qp_energy_thc`.
+
+    Read the module docstring for what the missing q -> 0 term of a metal leaves in E - mu: adsorbate levels on small slab
+    cells are not usable yet."""
+    if route not in ROUTES:
+        raise ValueError(f'route={route!r}: one of {sorted(ROUTES)}')
+    beta = beta_from_mf(mf)
+    if beta is None:
+        raise ValueError('the Fermi level of quasiparticles needs a mean field with Fermi smearing '
+                         '(pyscf.pbc.scf.addons.smearing_). In an insulator any energy in the gap is one: use qp_energy_thc.')
+    e, f = np.asarray(mf.mo_energy, dtype=float), np.asarray(mf.mo_occ, dtype=float)
+    asked = [(int(k), int(n)) for k, ns in (states or {}).items() for n in np.atleast_1d(ns)]
+    flags = []
+    with collecting(flags):
+        check_reference_filling(e, f, mf.cell, np.asarray(mf.kpts))
+        warn_of_missing_head('pbc_gw_no_head', mf.cell, np.asarray(mf.kpts), coulG_fn, GW_WITHOUT_HEAD)
+        mu0 = chemical_potential_from_mf(mf, beta)
+        metal = is_metal(e, f, mu0, 1.0 / beta)
+        levels = [(k, n) for k in range(len(e)) for n in range(e.shape[1])]
+        place = {level: i for i, level in enumerate(levels)}
+        if exchange_minus_vxc is None:
+            exchange_minus_vxc = get_exchange_minus_vxc(mf, coulG_fn=coulG_fn, mesh=points.get('mesh'))
+        x = as_exchange_correction(exchange_minus_vxc, mf)
+        static, c, bare, filling = (x.value - x.shift).ravel(), x.shift.ravel(), e.ravel(), f.ravel()
+
+        sigma, w = ROUTES[route](mf, levels, beta, mu0, coulG_fn, points)
+        fits = []
+        for level, values in zip(bare, sigma):          # the half of the axis on the side of mu0 where the level lies
+            keep = (w < 0.0) if level < mu0 else (w > 0.0)
+            fits.append(PadeFit(mu0 + 1j * w[keep], values[keep]))
+        real = [lambda energy, fit=fit: fit(np.asarray(energy, dtype=complex)).real for fit in fits]
+
+        shift, spread, stars, surface = 0.0, np.nan, np.nan, []
+        before = len(flags)
+        with warnings.catch_warnings():                 # what is said of levels nobody asked for is dropped
+            warnings.simplefilter('ignore')
+            if metal:
+                got = align(bare, filling, 1.0 / beta, mu0, static, real)
+            else:
+                roots = [_root(a, s, g) for a, s, g in zip(bare, static, real)]
+        del flags[before:]
+        if metal:
+            shift, surface = got.shift, [levels[i] for i in np.flatnonzero(got.counted)]
+            weight = got.filling * (2.0 - got.filling)
+            if not surface or weight.max() < PBC_OCCUPATION_THRESHOLD:  # no quasiparticle at mu: the nearest levels
+                full = filling > 1.0
+                weight = ((full & (bare > bare[full].max() - PBC_DLIN_SAME_LEVEL_TOL))
+                          | (~full & (bare < bare[~full].min() + PBC_DLIN_SAME_LEVEL_TOL))).astype(float)
+            spread, stars = _over_the_surface(got.D, bare, weight)
+            mu = mu0 + shift + float(np.average(c, weights=weight))
+            reasons = _what_leaves_it_open(
+                mf, got, spread, stars, _over_the_surface(c, bare, weight)[0],
+                # electrons over the density of levels, -df/de = f (2 - f)/(2 T), are an energy
+                2.0 * abs(got.off) / (beta * weight.sum()))
+        else:
+            E = np.array([r.w if r.quasiparticle else np.nan for r in roots]) + c
+            top, bottom = np.nanmax(E[filling > 1.0]), np.nanmin(E[filling <= 1.0])
+            mu, reasons = 0.5 * float(top + bottom), []
+            if top < bottom:
+                flag('pbc_qp_mu_in_gap', 'the same number of levels is filled at every k-point and none lies near the Fermi '
+                     'level: the system has a gap on this mesh. Any energy in it is a Fermi level of the quasiparticles, and the '
+                     'middle of the gap is returned.', FermiLevelInGap)
+            else:
+                reasons = ['the mean field has a gap and its quasiparticles have none, they overlap by '
+                           f'{(top - bottom) * HARTREE_TO_EV:.3f} eV: the filling of the mean field is not theirs']
+        if reasons:
+            flag('pbc_qp_mu_uncertain', 'the Fermi level of the quasiparticles is not determined to '
+                 f'{PBC_QP_MU_SPREAD * HARTREE_TO_EV:.2f} eV: {"; ".join(reasons)}.', FermiLevelUncertain)
+        roots = {}                                       # once more, so that what is flagged names the level
+        for i in sorted({place[level] for level in asked + surface}):
+            roots[i] = _root(bare[i], static[i] - shift, real[i], label=f'level {levels[i][1]} at k-point {levels[i][0]}')
+        wanted = [place[level] for level in asked]
+        spreads = []
+        for i in wanted:
+            def level(z, values, i=i):
+                fit = PadeFit(z, values)
+                return _root(bare[i], static[i] - shift, lambda energy: fit(np.asarray(energy, dtype=complex)).real).w
+
+            spreads.append(continuation_spread(fits[i].z, fits[i].f, level, roots[i].w))
+        warn_of_continuation(asked, spreads)
+    return QuasiparticleLevels(
+        levels=asked, energies=np.array([roots[i].w + shift + c[i] for i in wanted], dtype=float) - mu,
+        weights=np.array([roots[i].z for i in wanted], dtype=float), continuation=np.array(spreads), mu=mu, shift=shift,
+        mu_mean_field=float(mu0), temperature=1.0 / beta, spread=spread, stars=stars, surface=surface,
+        numerical_flags=list({(entry['flag'], entry['message']): entry for entry in flags}.values()))
+
+
+def _over_the_surface(values, levels, weight):
+    """(standard deviation of `values` with the weights `weight`, effective number of different `levels`): equivalent
+    k-points have one energy and count as one sample."""
+    mean = np.average(values, weights=weight)
+    order = np.argsort(levels)
+    new = np.flatnonzero(np.diff(levels[order]) > PBC_DLIN_SAME_LEVEL_TOL) + 1
+    share = np.array([part.sum() for part in np.split(weight[order], new)])
+    return (float(np.sqrt(np.average((values - mean) ** 2, weights=weight))), float(share.sum() ** 2 / (share ** 2).sum()))
+
+
+def _what_leaves_it_open(mf, got, spread, stars, mixed, missed):
+    """The reasons, in words, why the Fermi surface leaves the `Alignment` open by more than PBC_QP_MU_SPREAD: `spread` and
+    `stars` of `_over_the_surface`, the spread `mixed` of the shift that the exchange itself brings, the energy `missed` that
+    stands for electrons not met, and what the mean field and the alignment say of themselves."""
+    reasons, share, exxdiv = [], exact_exchange_share(mf), getattr(mf, 'exxdiv', None)
+    if share != 0.0 and exxdiv is not None:
+        reasons.append(f'the mean field holds exact exchange with exxdiv={exxdiv!r}, which lowers its levels by their filling, up to '
+                       f'{abs(share) * madelung(mf.cell, mf.kpts) * HARTREE_TO_EV:.2f} eV, so that no single shift moves its Fermi '
+                       'surface; use a functional without exact exchange, or exxdiv=None')
+    elif mixed > PBC_QP_MU_SPREAD:
+        reasons.append(f'the exchange moves the levels at the Fermi surface by amounts that differ by {mixed * HARTREE_TO_EV:.3f} eV')
+    if not got.sampled:
+        reasons.append('k-mesh and smearing leave no level at the Fermi surface, and the shift comes from the nearest levels, '
+                       f'with a standard deviation of {spread * HARTREE_TO_EV:.3f} eV; use a finer k-mesh or a wider smearing')
+    elif stars < 1.5:
+        reasons.append('a single energy makes up the Fermi surface, so that the spread of the shift is unknown; use a finer k-mesh')
+    elif spread / np.sqrt(stars) > PBC_QP_MU_SPREAD:
+        reasons.append(f'the quasiparticle shift has a standard deviation of {spread * HARTREE_TO_EV:.3f} eV over {stars:.1f} '
+                       'energies; use a finer k-mesh')
+    if missed > PBC_QP_MU_SPREAD:
+        reasons.append(f'the electron number is met to {missed * HARTREE_TO_EV:.3f} eV only, since a root jumps')
+    if got.unresolved.any():
+        reasons.append(f'{int(got.unresolved.sum())} levels have their strongest root on the other side of the Fermi level, but no '
+                       'quasiparticle there; they were counted with the filling of the mean field')
+    return reasons

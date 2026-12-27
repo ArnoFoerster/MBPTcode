@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from pyscf.pbc import dft, gto, scf
+from pyscf.pbc import dft, gto, scf, tools
 from pyscf.pbc.scf import addons
 from scipy.special import expit
 
@@ -33,10 +33,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.Base.utils.grids.matsubara import IRBasis, beta_from_mf
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
+from src.SingleReference.Periodic import pbc_isdf
 from src.SingleReference.Periodic import pbc_isdf_gw as thcgw
 from src.SingleReference.Periodic import pbc_isdf_rpa as thcrpa
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
+from src.SingleReference.Periodic.pbc_smallq import make_coulG_constant_head
 from src.SingleReference.Periodic.pbc_occupations import (fermi_level_from_mf,
                                                           transition_window)
 
@@ -156,11 +158,12 @@ def test_a_nonpositive_determinant_is_warned_and_flagged():
     assert abs(acc - expected) < 1e-14
 
 
-#: `pbc_rpa.ri_rpa_ecorr(mf, nw=32)` on the KMESH fixture above. Pinned
+#: `pbc_rpa.ri_rpa_ecorr(mf, nw=32)` on the KMESH fixture above, with the default fitting basis
+#: (-0.11677862 with 'weigend', 2.2e-5 lower). Pinned
 #: rather than recomputed: the RI-V reference rebuilds ft_aopair over the full
 #: 47^3 G-grid for every k-pair, orders of magnitude slower than the whole THC
 #: route including the factorization.
-RI_V_ECORR = -0.11677862
+RI_V_ECORR = -0.11675672
 
 
 def test_ecorr_matches_ri_v(thc):
@@ -231,6 +234,70 @@ def test_time_route_refuses_a_mismatched_kmesh():
     with pytest.raises(ValueError, match='does not match'):
         thcrpa.rpa_ecorr_thc(cell, mf, npts, kmesh=[2, 2, 2], route='time',
                              ntau=18)
+
+
+def _reordered(cell, mf, kpts, order):
+    """The mean field `mf` with its k-points listed as `kpts`, point i being its point
+    order[i] up to a reciprocal vector: the orbitals are the same functions."""
+    move = (cell.get_scaled_kpts(kpts) - cell.get_scaled_kpts(np.asarray(mf.kpts))[order])
+    assert abs(move - np.round(move)).max() < 1e-10
+    return SimpleNamespace(cell=cell, kpts=kpts, sigma=None,
+                           **{name: np.asarray(getattr(mf, name))[order]
+                              for name in ('mo_coeff', 'mo_energy', 'mo_occ')})
+
+
+def _no_symmetry():
+    """Atoms at general positions, so that no two grid points tie in the pivot choice."""
+    return gto.M(atom='H 0.1 0.2 0.3; H 0.2 0.35 1.05; He 1.7 1.4 2.1', a=np.eye(3) * 3.2,
+                 basis='gth-szv', pseudo='gth-pade', mesh=[15, 15, 15], verbose=0)
+
+
+def test_energy_does_not_depend_on_the_first_k_point():
+    """-1/3, 0, 1/3 is the Gamma mesh 0, 1/3, 2/3 listed from another point. The
+    transfers are the same, and so is every number, on each route."""
+    cell = _no_symmetry()
+    mf = scf.KRHF(cell, cell.make_kpts([3, 1, 1]), exxdiv=None).density_fit()
+    mf.kernel()
+    moved = _reordered(cell, mf, cell.make_kpts([3, 1, 1], with_gamma_point=False), [2, 0, 1])
+    for route in ('frequency', 'time'):
+        ref, _ = thcrpa.rpa_ecorr_thc(cell, mf, alpha=8, nw=16, route=route)
+        e_c, _ = thcrpa.rpa_ecorr_thc(cell, moved, alpha=8, nw=16, route=route)
+        print(f'{route}: from -1/3 {e_c:.10f}, from Gamma {ref:.10f}')
+        assert abs(e_c - ref) < 1e-6 * abs(ref)
+    ref = thcrpa.rpa_ecorr_thc_streaming(cell, mf, alpha=8, nw=16)
+    assert abs(thcrpa.rpa_ecorr_thc_streaming(cell, moved, alpha=8, nw=16) - ref) < 1e-6 * abs(ref)
+
+
+def test_k_points_in_another_order():
+    """The time routes transform over the list and refuse it; the frequency route
+    follows the index maps and gives the same energy."""
+    cell = _no_symmetry()
+    mf = scf.KRHF(cell, cell.make_kpts([4, 1, 1]), exxdiv=None).density_fit()
+    mf.kernel()
+    order = [0, 2, 1, 3]
+    shuffled = _reordered(cell, mf, np.asarray(mf.kpts)[order], order)
+    with pytest.raises(ValueError, match='order of cell.make_kpts'):
+        thcrpa.rpa_ecorr_thc(cell, shuffled, alpha=8, route='time')
+    with pytest.raises(ValueError, match='order of cell.make_kpts'):
+        thcgw.qp_energy_thc(cell, shuffled, alpha=8)
+    ref, _ = thcrpa.rpa_ecorr_thc(cell, mf, alpha=8, nw=16)
+    e_c, _ = thcrpa.rpa_ecorr_thc(cell, shuffled, alpha=8, nw=16)
+    assert abs(e_c - ref) < 1e-6 * abs(ref)
+
+
+def test_a_mesh_without_the_inverse_points_is_refused():
+    cell = _no_symmetry()
+    kpts = cell.make_kpts([3, 1, 1], scaled_center=[0.1, 0.0, 0.0])
+    nmo = cell.nao_nr()
+    twisted = SimpleNamespace(cell=cell, kpts=kpts, mo_coeff=np.tile(np.eye(nmo), (3, 1, 1)),
+                              mo_energy=np.tile(np.arange(nmo, dtype=float), (3, 1)),
+                              mo_occ=np.tile([2.0, 2.0, 0.0], (3, 1)))
+    for run in (lambda: thcrpa.rpa_ecorr_thc(cell, twisted, alpha=8, route='frequency'),
+                lambda: thcrpa.rpa_ecorr_thc(cell, twisted, alpha=8, route='time'),
+                lambda: thcrpa.rpa_ecorr_thc_streaming(cell, twisted, alpha=8),
+                lambda: thcgw.qp_energy_thc(cell, twisted, alpha=8)):
+        with pytest.raises(ValueError, match='-k for every k'):
+            run()
 
 
 def test_streaming_route_is_bit_identical_to_the_all_q_route():
@@ -313,7 +380,7 @@ def test_a_stale_checkpoint_is_refused(tmp_path):
 
     The result would look converged and be a blend, which no downstream check
     could detect -- so the signature covers the rank, the frequency grid, the
-    mesh, the k-count, and the mean field's spectrum, and a mismatch raises.
+    mesh, the k-points and the mean field, and a mismatch raises.
     """
     cell = _diamond()
     mf = scf.KRHF(cell, kpts=cell.make_kpts(KMESH)).density_fit()
@@ -324,6 +391,61 @@ def test_a_stale_checkpoint_is_refused(tmp_path):
         with pytest.raises(ValueError, match='DIFFERENT calculation'):
             thcrpa.rpa_ecorr_thc_streaming(cell, mf, checkpoint_dir=ck,
                                            **changed)
+
+
+def _bare(factor):
+    return lambda c, q, G: factor * tools.get_coulG(c, k=q, mesh=c.mesh, Gv=G)
+
+
+@pytest.mark.parametrize('first, other', [
+    (dict(coulG_fn=_bare(1.0)), dict(coulG_fn=_bare(0.5))),
+    (dict(coulG_fn=make_coulG_constant_head(_bare(1.0), 0.3)),
+     dict(coulG_fn=make_coulG_constant_head(_bare(1.0), 0.4))),
+    ({}, dict(threshold=1e-2)),
+    ({}, 'rotated orbitals')], ids=['kernel', 'head', 'threshold', 'orbitals'])
+def test_a_checkpoint_of_another_run_is_refused(tmp_path, first, other):
+    """None of these changes the frequency grid or the levels: two kernels of one name,
+    two reference momenta of the constant head, another occupation threshold, other
+    orbitals at the same energies. The run that wrote the file still resumes."""
+    cell = _no_symmetry()
+    mf = scf.KRHF(cell, cell.make_kpts([2, 1, 1]), exxdiv=None).density_fit()
+    mf.kernel()
+
+    def run(mf=mf, **kw):
+        return thcrpa.rpa_ecorr_thc_streaming(cell, mf, alpha=6, nw=8,
+                                              checkpoint_dir=str(tmp_path), **kw)
+
+    e_c = run(**first)
+    assert run(**first) == e_c
+    if other == 'rotated orbitals':
+        turn = np.array([[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]])
+        other = dict(mf=SimpleNamespace(
+            cell=cell, kpts=mf.kpts, sigma=None, mo_energy=mf.mo_energy, mo_occ=mf.mo_occ,
+            mo_coeff=np.asarray(mf.mo_coeff) @ turn))
+    with pytest.raises(ValueError, match='DIFFERENT calculation'):
+        run(**other)
+
+
+@pytest.mark.parametrize('with_gamma', [True, False])
+def test_a_checkpoint_on_other_points_is_refused(tmp_path, monkeypatch, with_gamma):
+    """A file written when the points of every mesh were those of zero transfer: a mesh without
+    Gamma has others now, and one with Gamma goes on from its file."""
+    cell = _no_symmetry()
+    mf = scf.KRHF(cell, cell.make_kpts([2, 1, 1], with_gamma_point=with_gamma), exxdiv=None).density_fit()
+    mf.kernel()
+
+    def run(**kw):
+        return thcrpa.rpa_ecorr_thc_streaming(cell, mf, alpha=6, nw=8, checkpoint_dir=str(tmp_path), **kw)
+
+    with monkeypatch.context() as before:
+        for module in (pbc_isdf, thcrpa):
+            before.setattr(module, 'has_own_inverse', lambda cell, kpts: True)
+        run(q_list=[0])
+    if with_gamma:
+        assert run() == pytest.approx(thcrpa.rpa_ecorr_thc_streaming(cell, mf, alpha=6, nw=8), abs=1e-12)
+    else:
+        with pytest.raises(ValueError, match='DIFFERENT calculation'):
+            run()
 
 
 def test_checkpoint_write_survives_a_shared_path(tmp_path):
@@ -813,7 +935,8 @@ def _filled(method, sigma=0.02):
     (thcrpa, lambda cell, mf, beta: thcrpa.rpa_ecorr_thc(
         cell, mf, alpha=12, route='time', beta=beta)),
     (thcgw, lambda cell, mf, beta: thcgw.qp_energy_thc(
-        cell, mf, alpha=12, states=[1], beta=beta, exchange_minus_vxc=[0.0])),
+        cell, mf, alpha=12, states=[1], beta=beta,
+        exchange_minus_vxc=thcgw.as_exchange_correction([0.0], None))),
 ], ids=['rpa', 'gw'])
 def test_occupations_of_another_smearing_are_refused_before_the_factorization(
         module, run, monkeypatch):

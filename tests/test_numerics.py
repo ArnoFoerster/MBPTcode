@@ -136,6 +136,14 @@ def test_every_choice_moves_the_identity(section, name):
         other = 'dense'
     if (section, name) == ('scgw_vertex', 'pair_tol'):
         other = 1e-3
+    if (section, name) == ('pbc_scgw', 'omega_max'):
+        other = 10.0
+    if (section, name) == ('pbc_scgw', 'vertex_solver'):
+        other = 'tau'
+    if section == 'pbc_dlin' and name in ('per_orbital', 'points_per_orbital', 'time_points'):
+        other = {'per_orbital': 8.0, 'points_per_orbital': 12.0, 'time_points': (0.0, 1.0)}[name]
+        if name == 'points_per_orbital':
+            base = base.derive('a subspace', pbc_dlin={'per_orbital': 8.0})
     if section == 'gwdensity':
         other = {'nfreq': 24, 'grid': 'gauss_legendre', 'w0_gl': 0.3}[name]
         if name == 'w0_gl':

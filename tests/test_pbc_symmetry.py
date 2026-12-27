@@ -28,8 +28,8 @@ import src.SingleReference.Periodic.pbc_symmetry as pbc_symmetry
 from src.Base.numerical_flags import collecting
 from src.Base.numerics.constants import KMESH_SYMMETRY_TOL
 from src.Base.utils.parallel.simulated_comm import run_simulated
-from src.SingleReference.Periodic.pbc_symmetry import (KMeshSymmetry, KMeshSymmetryReduced, closed_group, crystal_operations,
-                                                       kmesh_symmetry)
+from src.SingleReference.Periodic.pbc_symmetry import (KMeshSymmetry, KMeshSymmetryReduced, OrbitalStars, closed_group,
+                                                       crystal_operations, kmesh_symmetry)
 
 SI_LATTICE = np.array([[0.0, 2.715, 2.715], [2.715, 0.0, 2.715],
                        [2.715, 2.715, 0.0]])
@@ -243,6 +243,14 @@ def test_a_wrong_rotation_of_the_orbitals_is_refused(monkeypatch, where, fault):
     assert planted
 
 
+def test_orbitals_that_are_not_numbers_are_refused():
+    cell = gto.M(a=4.0 * np.eye(3), atom='He 0 0 0', basis='gth-dzvp', pseudo='gth-pade', verbose=0)
+    kpts, n = cell.make_kpts([1, 1, 2]), cell.nao_nr()
+    S = np.asarray(cell.pbc_intor('int1e_ovlp', hermi=1, kpts=kpts))
+    with pytest.raises(ValueError, match='breaks the symmetry'):
+        OrbitalStars(KMeshSymmetry.time_reversal_only(cell, kpts), np.full((2, n, n), np.nan), np.zeros((2, n)), [1, 1], S, np.inf)
+
+
 def test_the_operations_make_a_group():
     """A quarter turn without its square is left out. The tilt of 5e-8 is inside the tolerance once and outside it twice, so
     the search meets that case: a quarter turn changes the angle to the third vector by it and a half turn by twice as much.
@@ -296,6 +304,16 @@ def test_a_shifted_mesh_is_refused():
                  basis='gth-szv', pseudo='gth-pade', verbose=0)
     with pytest.raises(ValueError, match='Gamma-centred'):
         KMeshSymmetry(cell, cell.make_kpts([2, 2, 2], scaled_center=[0.25, 0.25, 0.25]))
+
+
+def test_time_reversal_of_a_mesh_without_gamma():
+    """k = -3/8, -1/8, 1/8, 3/8 and the transfers 0, 1/4, 1/2, 3/4."""
+    cell = gto.M(a=SI_LATTICE, atom='Si 0 0 0; Si 1.3575 1.3575 1.3575',
+                 basis='gth-szv', pseudo='gth-pade', verbose=0)
+    sym = KMeshSymmetry.time_reversal_only(cell, cell.make_kpts([1, 1, 4], with_gamma_point=False))
+    assert sym.image[1].tolist() == [3, 2, 1, 0]
+    assert sym.transfer_image[1].tolist() == [0, 3, 2, 1]
+    assert sym.irreducible.tolist() == [0, 1] and sym.transfer_irreducible.tolist() == [0, 1, 2]
 
 
 @pytest.mark.parametrize('inner', [(5,), (2,), ()], ids=['tau5', 'tau2', 'no-tau'])

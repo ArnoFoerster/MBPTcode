@@ -118,6 +118,54 @@ def test_symmetry_adapted_eri_matches_the_plain_route(symfix):
     assert worst < 1e-5, f"symmetry-adapted vs plain: {worst:.3e}"
 
 
+def test_operations_of_a_mesh_without_gamma():
+    """The half-step 2x2x2 mesh of an fcc crystal keeps the 6 operations that permute
+    the reciprocal vectors, the Gamma mesh all 24: 1/4 of b1 + b2 + b3 goes to -1/4 of
+    b3 under the others, which is no point of the mesh. The transfers of both meshes
+    are the same, so they cannot tell."""
+    cell = _diamond()
+    R = isdf.cartesian_rotations(cell)
+    kpts = cell.make_kpts([2, 2, 2], with_gamma_point=False)
+    assert len(isdf.mesh_invariant_operations(cell, cell.make_kpts([2, 2, 2]), R)) == len(R) == 24
+    keep = isdf.mesh_invariant_operations(cell, kpts, R)
+    assert len(keep) == 6
+    binv = np.linalg.inv(cell.reciprocal_vectors())
+    for s in keep:
+        d = ((kpts @ R[s].T)[:, None] - kpts[None]) @ binv
+        assert (abs(np.round(d) - d) < 1e-8).all(-1).any(-1).all()
+
+
+@pytest.mark.parametrize('kmesh', [[2, 2, 1], [3, 1, 1]], ids=['221', '311'])
+def test_symmetry_on_a_mesh_without_gamma(kmesh):
+    """k = -1/4, 1/4 along two axes and k = -1/3, 0, 1/3 along one: the stars are those
+    of the transfers kpts[q] - kpts[0], three on either mesh, and give the integrals
+    of the plain route, once both fits are complete. On the 2x2x1 mesh zero transfer has 128 products and
+    (1/2, 1/2, 0) has 144 (`points_of_every_transfer`). That transfer is a star of its own, so the two
+    routes share its fit: its error shows against FFTDF alone (test_pbc_isdf_kpts.py)."""
+    cell = _diamond()
+    kpts = cell.make_kpts(kmesh, with_gamma_point=False)
+    mf = scf.KRHF(cell, kpts=kpts, exxdiv=None).density_fit()
+    mf.kernel()
+    mo = [np.asarray(c) for c in mf.mo_coeff]
+    npts = 2 * ALPHA * mo[0].shape[1]
+    X, V, i1 = isdf.build_isdf_kpts(cell, mo, kpts, npts)
+    Xs, Vs, i2 = isdf.build_isdf_kpts_symm(cell, mo, kpts, npts)
+    assert np.array_equal(i1['points'], i2['points'])
+    worst = 0.0
+    for key in _quads(cell, kpts):
+        a = isdf.thc_eri_kpts(X, V, i1['kminus'], *key)
+        b = isdf.thc_eri_kpts_symm(Xs, Vs, i2, *key)
+        worst = np.maximum(worst, abs(a - b).max() / abs(a).max())
+    print(f'  {kmesh}: {len(i1["points"])} points of {npts}, symmetry-adapted vs plain {worst:.1e}')
+    assert worst < 1e-5
+    assert len(i2['ibz']) == 3
+    transfers = kpts - kpts[0]
+    binv = np.linalg.inv(cell.reciprocal_vectors())
+    for q in range(len(kpts)):
+        d = (i2['R_cart'][i2['op'][q]] @ transfers[i2['ibz'][i2['rep'][q]]] - transfers[q]) @ binv
+        assert abs(d - np.round(d)).max() < 1e-8
+
+
 def test_degenerate_block_guard(symfix):
     """An orbital window that cuts a degenerate shell breaks eq 9
     silently, and degeneracies live at exactly the high-symmetry k-points the

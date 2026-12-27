@@ -59,8 +59,11 @@ pbc_self_energy.
 import numpy as np
 
 from src.Base.numerics.constants import (INTEGER_OCCUPATION_TOL,
-                                         PBC_OCCUPATION_THRESHOLD)
+                                         PBC_OCCUPATION_THRESHOLD,
+                                         PBC_THERMAL_BOSON_RATIO)
 
+# orbital energies above this are the placeholders pyscf pads a pruned spectrum with (Ha)
+PLACEHOLDER_ENERGY = 1e20
 
 
 def fermi_level(mo_energy, sigma, nelectron, nkpts=None, method='fermi'):
@@ -172,6 +175,78 @@ def is_integer_occupation(mo_occ, tol=INTEGER_OCCUPATION_TOL):
     return bool(np.all((np.abs(f) < tol) | (np.abs(f - 2.0) < tol)))
 
 
+def has_fermi_surface(mo_occ):
+    """Whether a level is partly filled by more than a smearing tail.
+
+    Such a level makes pairs of equal filling and no energy, with itself at zero
+    transfer and with a degenerate one at others, which `transition_pairs` leaves
+    out. A pair m -> n of excitation energy Omega has n_B(Omega) (f_m - f_n)/2 of
+    thermal weight, and that is (f_n/2)(1 - f_m/2) also where the two factors are
+    infinity and zero. The bar is what a full pair has at PBC_THERMAL_BOSON_RATIO
+    widths, n_B there."""
+    f = 0.5 * np.asarray(mo_occ, dtype=float)
+    return bool((f * (1.0 - f)).max() * np.expm1(PBC_THERMAL_BOSON_RATIO) > 1.0)
+
+
+def smearing_width(mo_energy, mo_occ):
+    """The width (Ha) of the Fermi function that `mo_occ` takes at `mo_energy`, from
+    ln(2/f - 1) = (e - mu)/width at the lowest and the highest partly filled level.
+    nan where fewer than two different levels are partly filled."""
+    e, f = (np.asarray(x, dtype=float).ravel() for x in (mo_energy, mo_occ))
+    partly = (f > INTEGER_OCCUPATION_TOL) & (f < 2.0 - INTEGER_OCCUPATION_TOL)
+    if not partly.any():
+        return float('nan')
+    e, x = e[partly], np.log(2.0 / f[partly] - 1.0)
+    low, high = np.argmin(e), np.argmax(e)
+    if x[high] <= x[low]:
+        return float('nan')
+    return float((e[high] - e[low]) / (x[high] - x[low]))
+
+
+def fermi_width(mo_energy, mo_occ, mf=None):
+    """The temperature (Ha) whose Fermi function of `mo_energy` the occupations are: 0
+    for occupations of 2 and 0, nan where they are no Fermi function, to within
+    PBC_OCCUPATION_THRESHOLD. A mean field `mf` that names its smearing is believed:
+    a Fermi width is the temperature, any other smearing has none, however well a
+    Fermi function fits the few levels it leaves partly filled. Without such a mean
+    field the width is read from the occupations (`smearing_width`)."""
+    if is_integer_occupation(mo_occ):
+        return 0.0
+    e, f = (np.asarray(x, dtype=float).ravel() for x in (mo_energy, mo_occ))
+    named = getattr(mf, 'sigma', None)
+    if named and not is_fermi_smearing(mf):
+        return float('nan')
+    width = float(named) if named else smearing_width(e, f)
+    if not width > 0.0:
+        return float('nan')
+    middle = np.argmin(np.abs(f - 1.0))
+    x = np.log(2.0 / f[middle] - 1.0) + (e - e[middle]) / width
+    off = np.abs(f - 2.0 / (1.0 + np.exp(np.clip(x, -700.0, 700.0)))).max()
+    return width if off <= PBC_OCCUPATION_THRESHOLD else float('nan')
+
+
+def kept_orbitals(mf):
+    """(mo_energy, mo_coeff, mo_occ) of a restricted k-point mean field, one array per k-point,
+    without the placeholders of a pruned spectrum. In a near-linearly-dependent basis pyscf may
+    keep a different number of orbitals at each k-point: before 2.13 the arrays then differ in
+    length, later they are padded with levels above PLACEHOLDER_ENERGY and zero orbitals."""
+    if np.ndim(mf.mo_energy[0]) != 1:
+        raise ValueError('a restricted k-point reference (KRHF/KRKS) is required')
+    keep = [np.abs(e) < PLACEHOLDER_ENERGY for e in mf.mo_energy]
+    return ([np.asarray(e)[m] for e, m in zip(mf.mo_energy, keep)],
+            [np.asarray(c)[:, m] for c, m in zip(mf.mo_coeff, keep)],
+            [np.asarray(f)[m] for f, m in zip(mf.mo_occ, keep)])
+
+
+def occupied_counts(mo_occ):
+    """Occupied count per k of a closed-shell insulator whose occupied orbitals come first."""
+    mo_occ = np.asarray(mo_occ)
+    nocc = (mo_occ > 1.0).sum(axis=1)
+    if any(np.abs(occ - 2.0 * (np.arange(len(occ)) < n)).max() > 0 for occ, n in zip(mo_occ, nocc)):
+        raise ValueError('occupations must be 2 then 0 at every k-point (closed-shell insulator)')
+    return nocc
+
+
 def check_occupation_monotonic(mo_energy, mo_occ, tol=1e-9, raise_on_fail=True):
     """Verify f is a non-increasing function of e over the whole k-set.
 
@@ -227,6 +302,54 @@ def transition_pairs(mo_energy, mo_occ, ki, ka,
     return m_idx, n_idx, w[keep], gap[keep]
 
 
+def fermi_surface_pairs(mo_energy, mo_occ, ki, ka, width, transitions):
+    """The ordered pairs (m @ ki, n @ ka) that are a transition in neither direction,
+    equally filled to within the threshold of `transition_pairs`, with their static
+    response.
+
+    transitions(k1, k2) lists the pairs that the response at hand counts from k1 to k2,
+    as `transition_pairs` does. What it lists is left out here, so that no pair is
+    counted twice or missed, whatever threshold the lists were made with.
+
+    Returns (m_idx, n_idx, g), g = (f_m - f_n)/(e_n - e_m), which is -df/de =
+    f (2 - f)/(2 T) for equal energies; T = `width` is that of the Fermi function that
+    the occupations are (`fermi_width`). At a frequency nu != 0 such a pair has
+    g D^2/(nu^2 + D^2), D its energy, and is left out for good; at nu = 0 it has g.
+    A level pairs with itself at zero transfer. Every pair stands in both orders, at
+    ki and at another k-point, so a sum over all ki counts each once per order. Two
+    full or two empty levels have g = 0 and are not listed.
+
+    With h = f/2 and x = |D|/T the difference is h(lower) (1 - h(upper)) (1 - e^-x),
+    which loses no digits."""
+    e, h = np.asarray(mo_energy, dtype=float), 0.5 * np.asarray(mo_occ, dtype=float)
+    equal = np.ones((h.shape[1], h.shape[1]), dtype=bool)
+    m_idx, n_idx = transitions(ki, ka)[:2]
+    equal[m_idx, n_idx] = False
+    n_idx, m_idx = transitions(ka, ki)[:2]
+    equal[m_idx, n_idx] = False
+    D = e[ka][None, :] - e[ki][:, None]
+    room = np.where(D >= 0.0, h[ki][:, None] * (1.0 - h[ka][None, :]), h[ka][None, :] * (1.0 - h[ki][:, None]))
+    m_idx, n_idx = np.nonzero(equal & (room > np.finfo(float).eps))
+    x = np.abs(D[m_idx, n_idx]) / width
+    small = x < 1e-12
+    slope = np.where(small, 1.0, -np.expm1(-x) / np.where(small, 1.0, x))
+    return m_idx, n_idx, 2.0 * room[m_idx, n_idx] * slope / width
+
+
+def stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transitions):
+    """S[L, t] = sqrt(g_t) L^{ki,ka}[L, m, n] over the `fermi_surface_pairs` of all
+    ki; the static response of the pairs is -S S^H / nk. None without such pairs, as
+    for occupations of 2 and 0, or without a temperature."""
+    if not width > 0.0:
+        return None
+    out = []
+    for ki in range(dfints.nkpts):
+        m, n, g = fermi_surface_pairs(mo_energy, mo_occ, ki, kconserv[ki], width, transitions)
+        if len(m):
+            out.append(dfints.Lblock(ki, kconserv[ki])[:, m, n] * np.sqrt(g))
+    return np.concatenate(out, axis=1) if out else None
+
+
 def transition_layout(dfints, kconserv, mo_energy=None, mo_occ=None,
                       threshold=PBC_OCCUPATION_THRESHOLD):
     """Per-k transition lists and flat offsets for one momentum transfer.
@@ -253,14 +376,15 @@ def transition_layout(dfints, kconserv, mo_energy=None, mo_occ=None,
 
 
 def stacked_Lw(dfints, kconserv, mo_energy=None, mo_occ=None,
-               threshold=PBC_OCCUPATION_THRESHOLD, sqrt_weight=True):
-    """Mtilde[L, t] = sqrt(f_m - f_n) L^{ki,ka}[L, m, n], stacked over k.
+               threshold=PBC_OCCUPATION_THRESHOLD, weight_unit=1.0):
+    """Mtilde[L, t] = sqrt((f_m - f_n) / weight_unit) L^{ki,ka}[L, m, n],
+    stacked over k.
 
-    Folding sqrt(w) into the three-center factor is what makes the whole
-    occupation weighting invisible downstream: Mtilde^H Mtilde is then the
-    weight-scaled coupling that the Casida blocks want, and Mtilde with the
-    plain weight is what the polarizability wants. `sqrt_weight=False` folds in
-    w rather than sqrt(w), for the latter.
+    Folding the root of the weight into the three-center factor makes the
+    occupation weighting invisible downstream: Mtilde^H Mtilde is the
+    weight-scaled coupling of the Casida blocks. weight_unit 1 is the RPA's,
+    whose prefactor is then 1/nk. weight_unit 2 is the BSE's, with 2/nk: the
+    root is exactly 1 for a pair 2 -> 0, so a gap keeps its numbers.
 
     Returns (Mtilde, pairs, offsets, N, weight, gap) with `weight` and `gap`
     flattened over the same layout.
@@ -276,11 +400,41 @@ def stacked_Lw(dfints, kconserv, mo_energy=None, mo_occ=None,
         if not len(m_idx):
             continue
         L = dfints.Lblock(ki, kconserv[ki])           # (naux, nmo, nmo)
-        scale = np.sqrt(w) if sqrt_weight else w
+        scale = np.sqrt(w / weight_unit)
         M[:, offsets[ki]:offsets[ki + 1]] = L[:, m_idx, n_idx] * scale[None, :]
         weight[offsets[ki]:offsets[ki + 1]] = w
         gap[offsets[ki]:offsets[ki + 1]] = g
     return M, pairs, offsets, N, weight, gap
+
+
+class PairBlock:
+    """The pairs (m, n) of one k-point inside the smallest rectangle of levels
+    that holds them all: the slices `holes` and `electrons`, the position
+    `index` of each pair in the rectangle flattened with n fastest, and
+    `scale` = sqrt((f_m - f_n) / 2). With occupations of 2 and 0 the rectangle
+    is occupied x virtual, `index` counts it through and `scale` is 1."""
+
+    def __init__(self, m_idx, n_idx, weight):
+        self.holes = slice(int(m_idx.min()), int(m_idx.max()) + 1)
+        self.electrons = slice(int(n_idx.min()), int(n_idx.max()) + 1)
+        self.shape = (self.holes.stop - self.holes.start,
+                      self.electrons.stop - self.electrons.start)
+        self.index = ((m_idx - self.holes.start) * self.shape[1]
+                      + n_idx - self.electrons.start)
+        self.scale = np.sqrt(weight / 2.0)
+
+    def amplitudes(self, V):
+        """scale V on the rectangle, (holes, electrons, state), zero off the pairs,
+        for the rows V (pair, state) of this k-point."""
+        out = np.zeros_like(V, shape=(self.shape[0] * self.shape[1], V.shape[1]))
+        out[self.index] = self.scale[:, None] * V
+        return out.reshape(self.shape + (V.shape[1],))
+
+
+def pair_blocks(pairs):
+    """The `PairBlock` of every k-point of a `transition_layout`, None where no
+    pair starts."""
+    return [PairBlock(m, n, w) if len(m) else None for m, n, w, _ in pairs]
 
 
 def split_transition_window(mo_energy, occupied):

@@ -58,6 +58,7 @@ from src.SingleReference.Periodic.pbc_bse_operator import (KPointBSE, _without_e
                                                            zero_transfer)
 from src.SingleReference.Periodic.pbc_gdf_build import DistributedGDF
 from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals
+from src.SingleReference.Periodic.pbc_occupations import stacked_Lw
 
 NK = 3
 FRAGMENTS = [[0, 1], [2, 3]]
@@ -244,7 +245,7 @@ def test_the_blocks_have_the_eigenvalues_of_the_canonical_matrix(mesh, spin):
     dfints, q = mesh.dfints, zero_transfer(mesh.dfints)
     a = _canonical(mesh, q)
     if spin == 'triplet':
-        m = pbc_casida.stacked_Lov(dfints, dfints.kconserv_pair[q])[0]
+        m = stacked_Lw(dfints, dfints.kconserv_pair[q], weight_unit=2.0)[0]
         a = a - (2.0 / NK) * m.conj().T @ m
     np.testing.assert_allclose(np.linalg.eigvalsh(_operator(mesh, spin).dense),
                                np.linalg.eigvalsh(a), atol=1e-9)

@@ -1,7 +1,6 @@
 """
 Point-group and time-reversal symmetry of a Gamma-centred k-mesh, for every
-k-point route that sums over momentum transfers. No driver uses it yet; its
-tests are its only users.
+k-point route that sums over momentum transfers (`pbc_scgw`, `pbc_dlin`).
 
 An operation S = {R|t} of the crystal (or R followed by time reversal) maps
 the Bloch AOs at k onto those at Sk by a unitary U(S, k), so a one-body
@@ -30,15 +29,19 @@ a crystal has only nearly, as a relaxed structure printed to a few decimals,
 fails it and is left out with a flag, and the others are used as far as they
 make a group. One that fails on a crystal that has it is an error.
 
-The group acts on transfers as on k-points, which a Gamma-centred mesh shares
-with its transfers (`get_momentum_transfer_map`). The trivial group (identity
-only) makes every symmetric route its plain form.
+The transfers are the k-points relative to the first one
+(`get_momentum_transfer_map`). On a Gamma-centred mesh they are the k-points,
+and the group acts on both alike. Time reversal alone (`time_reversal_only`)
+also serves a mesh without Gamma, where the index of -q among the transfers is
+not that of -k among the k-points. The trivial group (identity only) makes
+every symmetric route its plain form.
 """
 from itertools import product
 
 import numpy as np
 
 from pyscf.pbc.lib.kpts import map_k_points_fast
+from pyscf.pbc.lib.kpts_helper import conj_mapping
 from pyscf.pbc.symm.space_group import SYMPREC, SPGElement
 from pyscf.pbc.symm.symmetry import _get_phase, _get_rotation_mat, make_Dmats
 
@@ -49,6 +52,12 @@ from src.Base.utils.parallel.mpi_grid import allgather_rows, contiguous_block, c
 
 class KMeshSymmetryReduced(RuntimeWarning):
     """A crystal has some symmetry operations only nearly, and the k-mesh group does without them."""
+
+
+def minus_transfer(cell, kpts):
+    """The index of -q for every transfer q = kpts[i] - kpts[0]."""
+    kpts = np.asarray(kpts)
+    return conj_mapping(cell, kpts - kpts[0])
 
 
 def closed_group(R):
@@ -74,9 +83,9 @@ def closed_group(R):
     return R[[tuple(r) in kept for r in R.reshape(-1, 9)]]
 
 
-def operations_to_tolerance(cell):
+def operations_to_tolerance(cell, translations=False):
     """(n, 3, 3) the rotations R of the crystal as integer matrices on fractional coordinates, in the order of pyscf's
-    `SPGElement`: those that are operations without a translation.
+    `SPGElement`: those that are operations by themselves, or with `translations` also those that need a translation.
 
     R leaves the metric of the lattice as it is, takes every atom to one of its kind and leaves an axis without periodicity
     alone. An operation that reverses all magnetic moments of the cell counts. Lengths agree to SYMPREC (bohr), and so do angles
@@ -100,19 +109,24 @@ def operations_to_tolerance(cell):
     symbol, moment = np.array([cell.atom_symbol(i) for i in range(cell.natm)]), np.asarray(cell.magmom)
     alike = symbol[:, None] == symbol
     kinds = [alike & (moment[:, None] == sign * moment) for sign in (1, -1)]
+    first = np.argmin(alike.sum(axis=1))                                       # of the rarest kind: the fewest translations
 
     def keeps_the_atoms(r):
-        off = (x @ r.T)[:, None] - x
-        off[..., periodic] -= np.round(off[..., periodic])
-        on = np.abs(off @ a).max(axis=2) <= SYMPREC
-        return any((on & kind).any(axis=1).all() for kind in kinds)
+        image = x @ r.T
+        for shift in (x[alike[first]] - image[first] if translations else np.zeros((1, 3))):
+            off = (image + shift)[:, None] - x
+            off[..., periodic] -= np.round(off[..., periodic])
+            on = np.abs(off @ a).max(axis=2) <= SYMPREC
+            if any((on & kind).any(axis=1).all() for kind in kinds):
+                return True
+        return False
 
     return np.array([op.rot for op in sorted(SPGElement(r) for r in R if keeps_the_atoms(r))])
 
 
-def crystal_operations(cell):
+def crystal_operations(cell, translations=False):
     """The operations of `operations_to_tolerance` that make a group (`closed_group`)."""
-    return closed_group(operations_to_tolerance(cell))
+    return closed_group(operations_to_tolerance(cell, translations))
 
 
 def carried_by_pyscf(cell, op):
@@ -177,6 +191,8 @@ class KMeshSymmetry:
     image[s, k]: index of S_s k. time_reversal[s]: S_s includes time reversal.
     irreducible: one k-point per star, the lowest index; rep[k]: the
     irreducible k-point of k's star; star_size[k]: size of k's star.
+    transfer_image, transfer_rep, transfer_irreducible: the same for the
+    transfers, equal to those of the k-points on a Gamma-centred mesh.
     """
 
     def __init__(self, cell, kpts):
@@ -239,17 +255,35 @@ class KMeshSymmetry:
         self._index_stars()
         return self
 
+    @classmethod
+    def time_reversal_only(cls, cell, kpts):
+        """The identity and time reversal, k -> -k, for orbitals of any symmetry, on every mesh that holds -k with k."""
+        self = cls.__new__(cls)
+        self.cell, self.kpts, self.nk = cell, np.asarray(kpts), len(kpts)
+        self.time_reversal = np.array([False, True])
+        self.image = np.stack([np.arange(self.nk), conj_mapping(cell, self.kpts)])
+        self._block = [np.eye(cell.nao_nr())] * 2
+        self._atom_of_ao = np.zeros(cell.nao_nr(), dtype=int)
+        self._phase = np.ones((2, self.nk, 1))
+        self._index_stars(np.stack([np.arange(self.nk), minus_transfer(cell, self.kpts)]))
+        return self
+
     @property
     def nop(self):
         return len(self.image)
 
-    def _index_stars(self):
-        self.rep = -np.ones(self.nk, dtype=int)
-        for k in range(self.nk):
-            if self.rep[k] < 0:
-                self.rep[self.image[:, k]] = k
-        self.irreducible = np.flatnonzero(self.rep == np.arange(self.nk))
+    def _index_stars(self, transfer_image=None):
+        def stars(image):
+            rep = -np.ones(self.nk, dtype=int)
+            for k in range(self.nk):
+                if rep[k] < 0:
+                    rep[image[:, k]] = k
+            return rep, np.flatnonzero(rep == np.arange(self.nk))
+
+        self.rep, self.irreducible = stars(self.image)
         self.star_size = np.bincount(self.rep, minlength=self.nk)[self.rep]
+        self.transfer_image = self.image if transfer_image is None else transfer_image
+        self.transfer_rep, self.transfer_irreducible = stars(self.transfer_image)
 
     def rotation(self, s, k):
         """U(S_s, k): Bloch AOs at k onto those at S_s k, (nao, nao)."""
@@ -327,3 +361,73 @@ class KMeshSymmetry:
 def kmesh_symmetry(cell, kpts, use_symmetry):
     """KMeshSymmetry of the mesh, or the trivial group."""
     return KMeshSymmetry(cell, kpts) if use_symmetry else KMeshSymmetry.trivial(len(kpts))
+
+
+class OrbitalStars:
+    """A mesh group acting on the orbitals C (nk, nao, nmo) of a symmetric determinant with energies e.
+
+    The image of the orbitals at k under S is C(Sk) R(S, k) with R unitary (C(k) conjugated under time reversal), so a
+    one-body matrix over the orbitals obeys A^{Sk} = R A^k R^dagger, and a pole amplitude a_p of the self-energy at k with
+    transfer q, up to a unitary among the states the poles sum over, a^{Sk,Sq} = R a^{k,q} (a and A conjugated for time
+    reversal). One pair (k, q) per orbit of the group therefore gives every pair.
+
+    leak: the largest element of an R between occupied and virtual orbitals; split: the largest difference between the
+    energies of a level and of its image. Both vanish for a symmetric determinant; the integration grid of a functional and
+    the fitted integrals leave a few 1e-5, which the results carry over at first order. Above `allowed` they are refused.
+    """
+
+    def __init__(self, symmetry, C, e, nocc, overlap, allowed):
+        self.symmetry = symmetry
+        self._half = [c.conj().T @ s for c, s in zip(C, overlap)]        # C(k)^dagger S(k)
+        self._C = C
+        self._source = np.argsort(symmetry.image, axis=1)                # S^-1 k
+        leak, split = [0.0], [0.0]
+        for s in range(symmetry.nop):
+            for k in symmetry.irreducible:
+                R, n, sk = self.rotation(s, k), nocc[k], symmetry.image[s, k]
+                if nocc[sk] != n:
+                    raise ValueError('the occupations differ between k-points of one star')
+                leak += [np.abs(R[:n, n:]).max(), np.abs(R[n:, :n]).max()]
+                split.append(np.abs(R.conj().T @ (e[sk][:, None] * R) - np.diag(e[k])).max())
+        self.leak, self.split = float(np.max(leak)), float(np.max(split))           # nan if one of them is
+        if not (self.leak <= allowed and self.split <= allowed):
+            raise ValueError(f'the determinant breaks the symmetry of the k-mesh: occupied-virtual mixing {self.leak:.1e}, '
+                             f'energies {self.split:.1e} Ha (bar {allowed:.0e})')
+
+    def rotation(self, s, k):
+        """R(S_s, k), (nmo, nmo)."""
+        sym = self.symmetry
+        image = sym.rotation(s, k) @ self._C[k]
+        return self._half[sym.image[s, k]] @ (image.conj() if sym.time_reversal[s] else image)
+
+    def matrix(self, s, k, A):
+        """The one-body matrix A over the orbitals at k carried to S_s k."""
+        R = self.rotation(s, k)
+        return R @ (A.conj() if self.symmetry.time_reversal[s] else A) @ R.conj().T
+
+    def amplitudes(self, s, k, a, T):
+        """sum_p a^{Sk}_Kp T_pj of the pole amplitudes a (K, p) at k."""
+        T = self.rotation(s, k).T @ T
+        return (a.conj() if self.symmetry.time_reversal[s] else a) @ T
+
+    def source(self, k, q):
+        """(s, k0, q0) with S_s (k0, q0) = (k, q) and (k0, q0) the first pair of the orbit: q0 irreducible, k0 lowest."""
+        q0 = self.symmetry.transfer_rep[q]
+        ops = np.flatnonzero(self.symmetry.transfer_image[:, q0] == q)
+        s = ops[np.argmin(self._source[ops, k])]
+        return int(s), int(self._source[s, k]), int(q0)
+
+    def pairs(self):
+        """The first pair (k0, q0) of every orbit."""
+        nk = self.symmetry.nk
+        return sorted({self.source(k, q)[1:] for k in self.symmetry.irreducible for q in range(nk)},
+                      key=lambda kq: kq[::-1])
+
+    def unfold(self, field):
+        """{k: A^k} at the irreducible k-points as the list of A at every k-point."""
+        out = [None] * self.symmetry.nk
+        for s in range(self.symmetry.nop):
+            for k in self.symmetry.irreducible:
+                if out[self.symmetry.image[s, k]] is None:
+                    out[self.symmetry.image[s, k]] = self.matrix(s, k, field[k])
+        return out

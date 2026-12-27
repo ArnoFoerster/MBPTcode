@@ -68,10 +68,11 @@ from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (IR_EPS, PBC_OCCUPATION_THRESHOLD,
                                          PBC_RPA_NFREQ)
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
-from src.Base.utils.grids.matsubara import beta_from_mf, thermal_e_min
+from src.Base.utils.grids.matsubara import thermal_e_min
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import (build_isdf_kpts,
+                                                   has_own_inverse,
                                                    isdf_prepare, isdf_vq,
                                                    resolve_grid,
                                                    resolve_npoints)
@@ -79,7 +80,10 @@ from src.SingleReference.Periodic.pbc_occupations import (
     fermi_level_from_mf, is_fermi_smearing, is_integer_occupation,
     split_transition_window, transition_pairs, transition_window)
 from src.SingleReference.LinearResponse.space_time import dielectric_log_determinant
-from src.SingleReference.Periodic.pbc_rpa_damping import kmesh_from_kpts
+from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling, fermi_beta_from_mf,
+                                                 warn_if_grid_misses_window)
+from src.SingleReference.Periodic.pbc_rpa_damping import (kmesh_from_kpts,
+                                                         require_inverse_kpts)
 
 
 def require_integer_occupation(mo_occ, who='THC-RPA'):
@@ -341,7 +345,8 @@ def _write_checkpoint(checkpoint_dir, q, ec_q, signature):
     write_json_atomic(path, {'q': int(q), 'ec_q': float(ec_q), 'signature': signature})
 
 
-def _run_signature(npoints, freqs, mesh, nkpts, mo_energy, mo_occ, coulG_fn):
+def _run_signature(cell, kpts, mo, mo_energy, mo_occ, npoints, freqs, mesh, occ_cut,
+                   coulG_fn):
     """A fingerprint of everything a per-q E_c depends on.
 
     Checkpoints exist to let a long run resume or a job array merge, and the
@@ -350,15 +355,35 @@ def _run_signature(npoints, freqs, mesh, nkpts, mo_energy, mo_occ, coulG_fn):
     calculations. So each file carries this, and a mismatch RAISES.
 
     Covers the rank, the frequency grid (which encodes nw and the transition
-    window, hence the mean field's spectrum), the real-space mesh, the k-point
-    count, the orbital energies and occupations, and the kernel's identity.
+    window), the real-space mesh, the crystal and its k-points, the orbitals,
+    their energies and occupations, the occupation threshold `occ_cut` and the kernel: its
+    name and tags, and its values at some q+G, since two kernels of a caller may
+    share a name. The orbitals enter bit for bit, so the tasks of a job array
+    have to read one saved mean field.
+
+    The interpolation points follow from these and from the rule that selects them. They are not
+    known here, since a run whose transfers are all on file builds nothing. So the rule enters where
+    it is not that of zero transfer alone, on a mesh without a k-point that is its own inverse
+    (`pbc_isdf.select_points_kpts`); a change of either rule has to change this.
     """
     h = hashlib.sha256()
-    for a in (np.asarray(npoints), np.asarray(freqs), np.asarray(mesh),
-              np.asarray(nkpts), np.asarray(mo_energy), np.asarray(mo_occ)):
+    occ_cut = PBC_OCCUPATION_THRESHOLD if occ_cut is None else occ_cut
+    for a in (npoints, freqs, mesh, mo_energy, mo_occ, occ_cut, kpts,
+              cell.lattice_vectors(), cell.atom_coords()):
         h.update(np.ascontiguousarray(a, dtype=np.float64).tobytes())
-    tag = getattr(coulG_fn, 'damping', None) or getattr(coulG_fn, 'head_2d', None)
-    h.update(repr((getattr(coulG_fn, '__name__', None), tag)).encode())
+    for c in mo:
+        h.update(np.ascontiguousarray(c, dtype=np.complex128).tobytes())
+    tags = [getattr(coulG_fn, name, None) for name in
+            ('__name__', 'damping', 'slab_constant', 'constant_head_q')]
+    h.update(repr(tags).encode())
+    if not has_own_inverse(cell, kpts):
+        h.update(b'points of every transfer')
+    if coulG_fn is not None:
+        Gv = np.array(list(np.ndindex(3, 3, 3)), dtype=float) @ cell.reciprocal_vectors()
+        for q in (0.0 * kpts[0], kpts[-1] - kpts[0]):
+            v = np.asarray(coulG_fn(cell, q, Gv), dtype=float)
+            # ten digits: the last ones differ between the machines of a job array
+            h.update(' '.join(f'{x:.9e}' for x in v).encode())
     return h.hexdigest()[:32]
 
 
@@ -391,12 +416,13 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
     (`rpa_ecorr_thc`). The molecular counterpart (`GW/space_time.py`) measures
     its equivalent exact to 6e-15.
 
-    flags: a dict that receives the numerical flags (`ecorr_q_from_pi`).
+    flags: a dict that receives the numerical flags, as in `pbc_rpa.ri_rpa_ecorr`.
     """
     kpts = np.asarray(mf.kpts)
     mo = [np.asarray(c) for c in mf.mo_coeff]
     mo_energy = np.asarray(mf.mo_energy)
     mo_occ = np.asarray(mf.mo_occ)
+    require_inverse_kpts(cell, kpts)
     kplus = get_momentum_transfer_map(cell, kpts)
     kw = {} if threshold is None else {'threshold': threshold}
 
@@ -405,9 +431,10 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
     # `ri_rpa_ecorr` does. An unsmeared mf leaves this None and keeps its T = 0
     # grid; beta=0 forces the old unfloored grid.
     if beta is None:
-        beta = beta_from_mf(mf)
-    freqs, wts, _, _ = frequency_grid(mo_energy, mo_occ, nw,
-                                          beta=beta, threshold=threshold)
+        beta = fermi_beta_from_mf(mf)
+    check_reference_filling(mo_energy, mo_occ, cell, kpts, flags)
+    freqs, wts, _, _ = frequency_grid(mo_energy, mo_occ, nw, beta=beta,
+                                      threshold=threshold, flags=flags)
     nq = len(kpts)
     q_list = list(range(nq)) if q_list is None else list(q_list)
     blk = nw if freq_block is None else int(freq_block)
@@ -423,8 +450,8 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
     per_q, todo = {}, list(q_list)
     if checkpoint_dir is not None:
         os.makedirs(checkpoint_dir, exist_ok=True)
-        sig = _run_signature(npoints, freqs, mesh, len(kpts), mo_energy,
-                             mo_occ, coulG_fn)
+        sig = _run_signature(cell, kpts, mo, mo_energy, mo_occ, npoints, freqs, mesh,
+                             threshold, coulG_fn)
         todo = []
         for q in q_list:
             rec = _read_checkpoint(checkpoint_dir, q)
@@ -499,7 +526,9 @@ def rpa_ecorr_thc(cell, mf, npoints=None, nw=PBC_RPA_NFREQ, kmesh=None, mesh=Non
     `kmesh` is DERIVED from mf.kpts, not taken on trust: the time route feeds it
     to a lattice FFT, so a mesh that disagrees with the k-points it is indexing
     would reorder the transform silently. It stays in the signature only so an
-    explicit value can be CHECKED; passing a wrong one raises.
+    explicit value can be CHECKED; passing a wrong one raises, and so do k-points
+    in another order than `cell.make_kpts` (`kmesh_from_kpts`). The frequency route
+    takes any order. Both need -k on the mesh for every k.
 
     Returns (E_c, diagnostics); diagnostics['numerical_flags']['nonpositive_det']
     lists the (q, w) whose det(1 - V Pi) was not positive (warned, not refused).
@@ -513,13 +542,15 @@ def rpa_ecorr_thc(cell, mf, npoints=None, nw=PBC_RPA_NFREQ, kmesh=None, mesh=Non
     kplus = get_momentum_transfer_map(cell, kpts)
     kw = {} if threshold is None else {'threshold': threshold}
 
-    derived = kmesh_from_kpts(cell, kpts)
-    if kmesh is not None and tuple(int(n) for n in kmesh) != derived:
-        raise ValueError(
-            f"kmesh={tuple(kmesh)} does not match the {derived} mesh behind "
-            f"mf.kpts. The time route FFTs over this mesh, so a mismatch would "
-            f"reorder the transform rather than fail.")
-    kmesh = derived
+    require_inverse_kpts(cell, kpts)
+    if route == 'time' or kmesh is not None:
+        derived = kmesh_from_kpts(cell, kpts)
+        if kmesh is not None and tuple(int(n) for n in kmesh) != derived:
+            raise ValueError(
+                f"kmesh={tuple(kmesh)} does not match the {derived} mesh behind "
+                f"mf.kpts. The time route FFTs over this mesh, so a mismatch would "
+                f"reorder the transform rather than fail.")
+        kmesh = derived
 
     if route not in ('frequency', 'time'):
         raise ValueError(f"route={route!r}; choose 'frequency' or 'time'.")
@@ -527,14 +558,15 @@ def rpa_ecorr_thc(cell, mf, npoints=None, nw=PBC_RPA_NFREQ, kmesh=None, mesh=Non
     # grid regardless of smearing is undefined for a metal. beta=0 asks
     # for the T = 0 grid.
     if beta is None:
-        beta = beta_from_mf(mf)
+        beta = fermi_beta_from_mf(mf)
+    flags = {'nonpositive_det': []}
+    check_reference_filling(mo_energy, mo_occ, cell, kpts, flags)
     if route == 'time' and beta:
         mu = chemical_potential_from_mf(mf, beta)
 
     X, V, info = build_isdf_kpts(cell, mo, kpts, npoints, mesh=mesh,
                                  coulG_fn=coulG_fn, ke_cutoff=ke_cutoff,
                                  alpha=alpha)
-    flags = {'nonpositive_det': []}
     diag = {'npoints': len(info['points']), 'info': info, 'numerical_flags': flags}
 
     if route == 'time' and beta:
@@ -548,7 +580,7 @@ def rpa_ecorr_thc(cell, mf, npoints=None, nw=PBC_RPA_NFREQ, kmesh=None, mesh=Non
 
     if route == 'frequency':
         freqs, wts, e_min, e_max = frequency_grid(
-            mo_energy, mo_occ, nw, beta=beta, threshold=threshold)
+            mo_energy, mo_occ, nw, beta=beta, threshold=threshold, flags=flags)
         Pi = [polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q,
                                              freqs, **kw)
               for q in range(len(kpts))]
@@ -602,17 +634,19 @@ def rpa_ecorr_thc(cell, mf, npoints=None, nw=PBC_RPA_NFREQ, kmesh=None, mesh=Non
 
 
 def pair_factor_q(X, mo_energy, mo_occ, kplus, q, k,
-                  threshold=PBC_OCCUPATION_THRESHOLD):
+                  threshold=PBC_OCCUPATION_THRESHOLD, plane_wave=None):
     """(B, gap) for one (q, k): B[mu, t] = sqrt(f_m - f_n) X^{k*}_{m mu} X^{k+q}_{n mu}.
 
     Folding sqrt(f_m - f_n) into the pair factor is what keeps the weighting
     invisible downstream -- Pi's formula, its conjugation convention and the
     k -> R FFT identity are all unchanged. Same move as
-    `pbc_occupations.stacked_Lw(..., sqrt_weight=True)`.
+    `pbc_occupations.stacked_Lw`.
 
     The pair list is ragged and ORDERED so that f_m > f_n, which makes the
     weight positive by construction and (given monotonicity of f in e, which
     Fermi-Dirac at one chemical potential gives identically) makes gap > 0.
+
+    plane_wave (nk, nmo, nmo): the elements <m k|e^{-iqr}|n k+q>, one row more in B.
     """
     kq = kplus[q, k]
     m_idx, n_idx, w, gap = transition_pairs(mo_energy, mo_occ, k, kq,
@@ -620,11 +654,13 @@ def pair_factor_q(X, mo_energy, mo_occ, kplus, q, k,
     if not len(m_idx):
         return None, None
     B = (X[k][:, m_idx].conj() * X[kq][:, n_idx]) * np.sqrt(w)[None, :]
+    if plane_wave is not None:
+        B = np.vstack([B, plane_wave[k][m_idx, n_idx] * np.sqrt(w)])
     return B, gap
 
 
 def polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, freqs,
-                                   threshold=PBC_OCCUPATION_THRESHOLD):
+                                   threshold=PBC_OCCUPATION_THRESHOLD, plane_wave=None):
     """Pi^q(i.omega) by the definition, shape (nfreq, npts, npts),
     occupation-weighted. Right for a gap, and for a metal at every frequency but
     zero: at omega = 0 the static Fermi-surface term is missing (module
@@ -632,11 +668,13 @@ def polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, freqs,
     occupation difference.
 
     kplus[q, k] = index of k + q (pbc_integrals.get_momentum_transfer_map).
+    plane_wave: that of `pair_factor_q`, which makes the G = 0 plane wave the last of
+    npts + 1 functions.
     """
-    nkpts, npts = len(X), X[0].shape[0]
+    nkpts, npts = len(X), X[0].shape[0] + (plane_wave is not None)
     Pi = np.zeros((len(freqs), npts, npts), dtype=np.complex128)
     for k in range(nkpts):
-        B, gap = pair_factor_q(X, mo_energy, mo_occ, kplus, q, k, threshold)
+        B, gap = pair_factor_q(X, mo_energy, mo_occ, kplus, q, k, threshold, plane_wave)
         if B is None:
             continue
         for w, omega in enumerate(freqs):
@@ -645,7 +683,7 @@ def polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, freqs,
     return Pi
 
 
-def frequency_grid(mo_energy, mo_occ, nw, beta=None, threshold=None):
+def frequency_grid(mo_energy, mo_occ, nw, beta=None, threshold=None, flags=None):
     """Gauss-Legendre frequency grid scaled by the occupation-weighted window.
 
     The scale is floored at the first Matsubara frequency, pi/beta, whenever
@@ -657,12 +695,18 @@ def frequency_grid(mo_energy, mo_occ, nw, beta=None, threshold=None):
     gapped system's grid bit-identical.
 
     beta=0 selects the unfloored grid, since `thermal_e_min` rejects it.
+
+    Warns when the grid is too narrow for the transitions, as
+    `pbc_rpa.build_freq_grid` does (`flags`: `warn_if_grid_misses_window`).
     """
     kw = {} if threshold is None else {'threshold': threshold}
     e_min, e_max = transition_window(mo_energy, mo_occ, **kw)
+    smallest = e_min
     if beta is not None and beta > 0:
         e_min = thermal_e_min(beta, e_min)
     freqs, wts = gauss_legendre_grid(nw, w0=gap_scaled_w0(gap=e_min))
+    warn_if_grid_misses_window(freqs, wts, smallest if is_integer_occupation(mo_occ) else e_min,
+                               e_max, flags)
     return freqs, wts, e_min, e_max
 
 

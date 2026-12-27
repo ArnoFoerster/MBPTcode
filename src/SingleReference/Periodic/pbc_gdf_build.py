@@ -36,7 +36,7 @@ from pyscf.pbc.df.df import make_modrho_basis
 from pyscf.pbc.df.rsdf_builder import _RSGDFBuilder
 
 from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, exchange_blocks
-from src.SingleReference.Periodic.pbc_integrals import gdf_pair_factors
+from src.SingleReference.Periodic.pbc_integrals import build_every_pair, gdf_pair_factors, warn_of_small_fit
 
 
 class FileGDF:
@@ -48,9 +48,7 @@ class FileGDF:
 
     def __call__(self, kpts, kplus, owned):
         mydf = self.mydf
-        if getattr(mydf, '_cderi', None) is None or getattr(mydf, '_j_only', False):
-            mydf._cderi = None              # build(j_only=False) is a no-op otherwise
-            mydf.build(j_only=False)
+        build_every_pair(mydf)
         nk = len(kpts)
         out = {}
         pairs = [(k, kplus[q, k]) for q in owned for k in range(nk)]
@@ -75,6 +73,7 @@ class DistributedGDF:
         self.ranks_per_node = ranks_per_node
 
     def __call__(self, kpts, kplus, owned):
+        warn_of_small_fit(self.mydf)
         comm = current_comm()
         rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
         cell, mydf, nk = self.mydf.cell, self.mydf, len(kpts)

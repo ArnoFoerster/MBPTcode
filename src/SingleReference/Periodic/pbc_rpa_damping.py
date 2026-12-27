@@ -37,6 +37,9 @@ eventually violated by refining the k-mesh alone -- e.g. for MgO(001) with
 Check it per k-mesh; do not assume a vacuum chosen for a coarse grid still works.
 """
 import numpy as np
+from pyscf.data import elements, radii
+from pyscf.pbc.lib.kpts_helper import KPointSymmetryError, conj_mapping
+
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 
 
@@ -50,13 +53,37 @@ def damping_support(r0, beta, tol=1e-3):
     return r0 + np.log(1.0 / tol - 1.0) / beta
 
 
+def vdw_radii(cell):
+    """Van der Waals radius of every atom in bohr, by its element: atom_charges()
+    is the number of valence electrons where the cell has pseudopotentials."""
+    return np.array([radii.VDW[elements.charge(cell.atom_symbol(i))]
+                     for i in range(cell.natm)])
+
+
+def empty_height(cell, axis):
+    """The longest stretch along lattice direction `axis` (bohr, normal to the other
+    two) that no van der Waals sphere of an atom reaches into: the vacuum between a
+    slab and its image, wherever the slab sits in the cell."""
+    b = np.asarray(cell.reciprocal_vectors())[axis]
+    height = 2.0 * np.pi / np.linalg.norm(b)
+    centre = np.mod(cell.atom_coords() @ b / np.linalg.norm(b), height)
+    radius = vdw_radii(cell)
+    order = np.argsort(centre - radius)
+    lower, upper = (centre - radius)[order], (centre + radius)[order]
+    reach = np.maximum(np.maximum.accumulate(upper), upper.max() - height)
+    return max(0.0, float((np.append(lower[1:], lower[0] + height) - reach).max()))
+
+
 def check_low_dim_support(cell, kmesh, r0, beta, tol=1e-3, raise_on_fail=True):
     """Verify the damped kernel's support fits the cell along non-sampled directions.
 
     For every NON-PERIODIC direction (the vacuum of a slab or wire: axis index
     >= cell.dimension, which pyscf always samples at one k-point), the spherical
-    damping must have decayed to `tol` within HALF the cell length, so that the
-    periodic images implied by the G-space kernel do not overlap. Returns a list
+    damping must have decayed to `tol` within the vacuum: two charges of
+    neighbouring images are as close as the cell length minus the thickness of
+    the slab. Its thickness includes the van der Waals radii of the outer atoms
+    (`empty_height`). Half the cell length is an upper limit, which leaves a thin
+    slab more room than it needs. Returns a list
     of (axis, need, have) for the failing directions; raises by default, since
     the resulting error is silent and looks like poor k-convergence.
 
@@ -78,17 +105,20 @@ def check_low_dim_support(cell, kmesh, r0, beta, tol=1e-3, raise_on_fail=True):
             continue                              # sampled: Rc already accounts for it
         if i < getattr(cell, 'dimension', 3):
             continue                              # periodic: images are physical
-        half = 0.5 * np.linalg.norm(a[i])
-        if half < R:
-            bad.append((i, R * BOHR, half * BOHR))
+        room = min(0.5 * np.linalg.norm(a[i]), empty_height(cell, i))
+        if room < R:
+            bad.append((i, R * BOHR, room * BOHR))
     if bad and raise_on_fail:
-        msg = "; ".join(f"axis {i}: damping reaches {need:.1f} A but half the cell "
-                        f"is only {have:.1f} A" for i, need, have in bad)
+        msg = "; ".join(f"axis {i}: the damping reaches {need:.1f} A, the empty height "
+                        f"beside the slab is {empty_height(cell, i) * BOHR:.1f} A and "
+                        f"half the cell {0.5 * np.linalg.norm(a[i]) * BOHR:.1f} A"
+                        for i, need, _ in bad)
         raise ValueError(
             f"damped Coulomb kernel wraps around the cell ({msg}). The spherical "
             f"damping is self-truncating ONLY if its support fits the cell along "
-            f"non-periodic directions. Increase the vacuum to > "
-            f"{2 * R * BOHR:.1f} A, or coarsen the k-grid (r0 grows with it).")
+            f"non-periodic directions: it needs an empty height of {R * BOHR:.1f} A "
+            f"in a cell of at least {2 * R * BOHR:.1f} A. Increase the vacuum, or "
+            f"coarsen the k-grid (r0 grows with it).")
     return bad
 
 
@@ -119,14 +149,8 @@ def nyquist_params(cell, kmesh, frac_r0=0.5, tail_frac=1.3, tail_level=1e-3):
     return r0, beta, Rc
 
 
-def kmesh_from_kpts(cell, kpts):
-    """The Monkhorst-Pack mesh behind a k-point list, as a 3-tuple.
-
-    check_low_dim_support and nyquist_params are both phrased in terms of the
-    mesh, but the integral builders are handed kpts, so wiring the check into
-    them needs this inverse. Raises on anything that is not a regular grid --
-    a silent wrong mesh here would defeat the check it feeds.
-    """
+def points_per_axis(cell, kpts):
+    """The number of k-points along each axis of a regular mesh, in any order."""
     scaled = cell.get_scaled_kpts(np.asarray(kpts))
     mesh = []
     for i in range(3):
@@ -138,6 +162,45 @@ def kmesh_from_kpts(cell, kpts):
             f"not factor as {mesh[0]}x{mesh[1]}x{mesh[2]}. Pass the mesh "
             f"explicitly to check_low_dim_support.")
     return tuple(mesh)
+
+
+def kmesh_from_kpts(cell, kpts):
+    """The Monkhorst-Pack mesh behind a k-point list, as a 3-tuple, for the
+    routes that Fourier transform over it: the points have to come in the order
+    of `cell.make_kpts`, shifted or not, and to hold -k for every k. Raises
+    otherwise: the transform pairs points by their place in the list.
+    """
+    mesh = points_per_axis(cell, kpts)
+    scaled = cell.get_scaled_kpts(np.asarray(kpts))
+    steps = (scaled - scaled[0]) * mesh
+    index = np.round(steps)
+    if np.abs(steps - index).max() > 1e-6:
+        raise ValueError(f"kpts is not a regular Monkhorst-Pack grid: its {len(kpts)} "
+                         f"points are not evenly spaced along the axes.")
+    place = np.ravel_multi_index(tuple((index.astype(int) % mesh).T), mesh)
+    if not np.array_equal(place, np.arange(len(kpts))):
+        raise ValueError(
+            f"the k-points of the {mesh[0]}x{mesh[1]}x{mesh[2]} mesh are not in the "
+            f"order of cell.make_kpts, last axis fastest, which the Fourier transform "
+            f"over the mesh needs. Run the mean field on cell.make_kpts(...).")
+    require_inverse_kpts(cell, kpts)
+    return mesh
+
+
+def require_inverse_kpts(cell, kpts):
+    """Refuse a k-point list without -k (up to a reciprocal vector) for every k.
+
+    The polarizability counts each transition once and takes the reversed one from
+    time reversal, C(-k) = C(k)^*, at the k-point -(k+q). `cell.make_kpts` with or
+    without Gamma has these points; a mesh with a `scaled_center` or a twist lacks
+    them in general."""
+    try:
+        conj_mapping(cell, np.asarray(kpts))
+    except KPointSymmetryError as exc:
+        raise ValueError(
+            "the k-mesh does not hold -k for every k, which this route needs: it "
+            "takes half of the transitions from time reversal. Use cell.make_kpts "
+            "without scaled_center.") from exc
 
 
 def assert_damping_fits(cell, kpts, coulG_fn, tol=1e-3):
@@ -155,7 +218,7 @@ def assert_damping_fits(cell, kpts, coulG_fn, tol=1e-3):
     if damping is None:
         return None
     r0, beta = damping
-    return check_low_dim_support(cell, kmesh_from_kpts(cell, kpts), r0, beta, tol=tol)
+    return check_low_dim_support(cell, points_per_axis(cell, kpts), r0, beta, tol=tol)
 
 
 def make_coulG_damped(r0, beta, nk_tab=4000, nr=20000):

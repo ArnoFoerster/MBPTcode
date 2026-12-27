@@ -2707,6 +2707,11 @@ PBC_QP_ROOT_TOL = 1e-10
 # Periodic GW and RPA (Periodic/):
 # PBC_RPA_NFREQ: Gauss-Legendre points of the periodic dRPA frequency
 #   quadrature (RI-V and THC routes).
+# PBC_RPA_WINDOW_ERROR: a frequency grid that integrates the response of a
+#   transition inside the transition window with a larger relative error than
+#   this is warned about. The error of the default grid rises steeply where
+#   e_max/e_min passes 300 to 400; gapped systems of light atoms, all electrons
+#   included, stay below 250.
 # PBC_ISDF_CHOLESKY_STOP: the pivoted Cholesky point selection stops once the
 #   largest Schur-complement diagonal falls to this times the first.
 # PBC_ISDF_REGULARIZATION: ridge on the ISDF normal equations, relative to
@@ -2719,9 +2724,24 @@ PBC_QP_ROOT_TOL = 1e-10
 # PBC_METRIC_EIG_FLOOR: an eigenvalue of the RI-V Coulomb metric below -this
 #   times the largest is negative and refused; one below +this times the
 #   largest is a linear dependency of the auxiliary basis and is dropped.
-# PBC_K_HEAD_TOL: |k| below which the 2pi/k head is replaced by its
-#   Brillouin-zone-cell average.
+# PBC_CAVITY_LEAK_WARN, PBC_CAVITY_LEAK_MAX: the fraction of the electron density
+#   outside the cavity of a slab's environment (`pbc_solvent_screening`), which the
+#   reaction field leaves out, that is flagged and that is refused. For a layer of H2
+#   between water, 1% misses about 0.03 of 1.1 eV of the HOMO's own reaction energy and
+#   0.1 eV of the LUMO's, what G0W0 levels are asked to be good to; 10% misses a fifth
+#   of the HOMO's and two fifths of the LUMO's, so that the levels are no longer
+#   those of this environment.
+# PBC_FITTING_RATIO: the ratio between neighbouring exponents of the even-tempered
+#   fitting basis made from the orbital basis (`pbc_rpa.even_tempered_fitting_basis`).
+# PBC_K_HEAD_TOL: |k| below which a momentum counts as zero, where the 2pi/k of
+#   a slab is replaced by what the sum over the k-mesh misses.
+# PBC_SLAB_SUM_CUT: the sum over the k-mesh and the integral behind the kernel
+#   of a slab at zero momentum (`pbc_slab_limit`) end smoothly at this over
+#   sqrt(N A), N in-plane k-points of a cell of area A. At 70 the images in real
+#   space, where the two differ, are smeared by 1/70 of their distance.
 PBC_RPA_NFREQ = 32
+
+PBC_RPA_WINDOW_ERROR = 0.2
 
 PBC_ISDF_CHOLESKY_STOP = 1e-10
 
@@ -2731,7 +2751,14 @@ PBC_KERNEL_NEGATIVE_TOL = 1e-10
 
 PBC_METRIC_EIG_FLOOR = 1e-10
 
+PBC_CAVITY_LEAK_WARN = 0.01
+PBC_CAVITY_LEAK_MAX = 0.1
+
+PBC_FITTING_RATIO = 2.0
+
 PBC_K_HEAD_TOL = 1e-8
+
+PBC_SLAB_SUM_CUT = 70.0
 
 # Occupation-weighted response (`pbc_occupations`): pairs whose occupation
 # difference falls below PBC_OCCUPATION_THRESHOLD carry no useful weight and
@@ -2741,6 +2768,24 @@ PBC_K_HEAD_TOL = 1e-8
 PBC_OCCUPATION_THRESHOLD = 1e-4
 
 INTEGER_OCCUPATION_TOL = 1e-8
+
+# The self-energies of `pbc_self_energy` with partly filled levels that are no Fermi function leave out the Bose function
+# n_B(Omega) beside f/2 and 1 - f/2, and warn unless the lowest Omega exceeds this many smearing widths: n_B is
+# 5e-5 at 10 widths and 0.6 at one. That n_B is also the bar above which a partly filled level counts as more than a
+# smearing tail (`pbc_occupations.has_fermi_surface`).
+PBC_THERMAL_BOSON_RATIO = 10.0
+
+# The Fermi level of the quasiparticles of a metal (`pbc_quasiparticle_mu`): the levels within this many smearing widths
+# of the mean field's Fermi level are counted to find it, with any other whose filling changes, and it is flagged where the spread of the quasiparticle shift over
+# the Fermi surface leaves it open by more than this (Ha, 0.05 eV). A quasiparticle lies closer to the Fermi level than its
+# level by the pole strength Z: at Z = 0.7 one from the edge holds 4e-4 electrons or holes.
+PBC_QP_MU_WINDOW = 12.0
+PBC_QP_MU_SPREAD = 0.05 / HARTREE_TO_EV
+
+# A periodic quasiparticle energy from imaginary frequencies (`pbc_isdf_gw.continuation_spread`) is flagged where the fits
+# on all of them, on the even and on the odd ones give energies that differ by more than this (Ha, 0.05 eV). In bulk Al the
+# levels 1.7 to 4.3 eV above the Fermi level differ by 0.3 to 2.4 eV, the one next to it by 0.03 eV.
+PBC_QP_CONTINUATION_SPREAD = 0.05 / HARTREE_TO_EV
 
 # k-mesh symmetry (pbc_symmetry): an operation is used only if its AO rotation
 # carries every overlap S^k onto S^{Sk} to this; Si gth-dzvp meets it at 4e-11,
@@ -4446,6 +4491,22 @@ QB_Z_PRECONDITIONER_FLOOR = 1e-10
 FRAGMENT_DAVIDSON_MAX_CYCLE = 500
 FRAGMENT_CG_MAX_ITER = 2000
 FRAGMENT_POLE_NEWTON_STEPS = 30
+# The fold of the pairs as a function of energy (`src.fragments.spectral_fold`): its block-Lanczos run looks at A(z)
+# first after FIRST_CHECK blocks and then each time the basis is CHECK_GROWTH times longer, ends when nothing moved by
+# more than CONV_TOL (Ha) between two looks, and after MAX_BLOCKS blocks at the latest. A new vector with less than
+# DEPENDENT_TOL of its length left after orthogonalization is dropped; it would couple to A(z) by the square of that.
+# Diabats whose overlap in the metric is off the unit matrix by more than NORM_TOL are refused.
+# J at a diabat that changes by more than BROADENING_BAR (relative) when its broadening is doubled is flagged; evenly
+# spaced pairs reach it at a broadening of 0.4 to 0.5 times their spacing. Diabats within SAME_DIABAT (Ha) of each other
+# are tested as one block: wide enough for a degeneracy that fits and lattice sums split.
+SPECTRAL_FOLD_FIRST_CHECK = 10
+SPECTRAL_FOLD_CHECK_GROWTH = 1.25
+SPECTRAL_FOLD_CONV_TOL = 1e-9
+SPECTRAL_FOLD_MAX_BLOCKS = 2000
+SPECTRAL_FOLD_DEPENDENT_TOL = 1e-10
+SPECTRAL_FOLD_NORM_TOL = 1e-8
+SPECTRAL_FOLD_BROADENING_BAR = 0.1
+SPECTRAL_FOLD_SAME_DIABAT = 1e-5
 FESHBACH_ROOT_TOL = 1e-13
 FESHBACH_ROOT_MAX_ITER = 100
 
@@ -4955,10 +5016,90 @@ DLR_RUNNING_BLOCK = 2 ** 19
 # matrix from a unitary one, and how large (Ha) the imaginary part of the BSE matrix may be in the basis that is real
 # under time reversal (fragments.kpoint_pairs). What is dropped is antisymmetric, so it moves an eigenvalue by its
 # square over a gap; a mean field that broke time reversal, or orbitals and integrals of two different runs, miss by
-# orders of magnitude more.
+# orders of magnitude more. Also how far the span of the orbitals at a k-point equal to its own inverse may be from one
+# closed under complex conjugation (linear_algebra.orthogonalization.real_span).
 KPOINT_TIME_REVERSAL_TOL = 1e-6
 # How far (Ha) the interactions (pp|rr) of zero momentum transfer in a set of k-point integrals may be from those of the
 # mean field's own Gaussian fit for the integrals to count as that fit (Periodic.pbc_bse_operator). Two builds of one fit
 # agree to the precision of the lattice sums, 1e-8 by default; a constant c per k-point moves them by N_k c, for a
 # Madelung constant some tenths of a Ha.
 GAUSSIAN_FIT_MATCH_TOL = 1e-6
+# Self-consistent GW with k-points (Periodic.pbc_scgw); defaults of Numerics.pbc_scgw, which a run overrides.
+# Inverse temperature in Ha^-1: at 1000 a 0.1 Ha gap keeps exp(-50) of thermal weight
+PBC_SCGW_BETA = 1000.0
+PBC_SCGW_MAX_CYCLE = 50
+# Convergence on the Galitskii-Migdal energy (Ha per cell) and on max |delta D| in Lowdin-orthonormal orbitals
+PBC_SCGW_ENERGY_TOL = 1e-7
+PBC_SCGW_DENSITY_TOL = 1e-6
+# mu is held while the electron count at it is off by less than this: every mu in a gap is the same fixed point up to
+# the gauge e^{mu tau} of G(tau), and DIIS cannot mix two gauges
+PBC_SCGW_COUNT_TOL = 1e-8
+# Overlap eigenvectors at or below this eigenvalue carry no Green's function, pyscf's k-point SCF rule: such a
+# direction carries the density-fitting error of every integral times the inverse eigenvalue
+PBC_SCGW_LINDEP_TOL = 1e-6
+# Shells of smallest nonzero |q| in the fit a + b|q|^2 of the inverse dielectric head to q -> 0, the fewest where it needs more
+PBC_SCGW_HEAD_SHELLS = 2
+# The fit (Periodic.pbc_head_limit), which in a crystal that is not cubic also resolves the direction of q, takes more shells
+# until the absolute weights of a coefficient add up to no more than this; the two shells of a face-centred cubic mesh give 7
+PBC_HEAD_AMPLIFICATION_MAX = 8.0
+# Transfers whose lengths differ by less than this part of them are one shell. Far above the split of a star in a crystal that
+# is symmetric to a few decimals (1e-5 bohr of 8: 1e-6), far below the step between the shells of a cubic mesh, 1/(2 n) for
+# the n-th possible square of a length
+PBC_HEAD_SHELL_TOL = 1e-4
+# Relative strain of the dielectric tensor in the four-point derivative of its Madelung constant: the error of the step
+# (1e-6 of the constant) and that of the Ewald sums over the step (1e-8 / 0.02) are both far below the fit's
+PBC_HEAD_STRAIN_STEP = 0.02
+# Two transfers are one up to a reciprocal lattice vector when their fractional coordinates agree to this
+PBC_HEAD_IMAGE_TOL = 1e-6
+# Empty stretch (bohr, 5 Angstrom) beside the van der Waals spheres of the atoms, along one or two lattice directions, beyond which
+# a three-dimensional cell is taken for a slab or a wire with vacuum, and its q -> 0 head for that of a stack
+PBC_HEAD_VACUUM_MAX = 9.45
+
+# The largest weight Z a quasiparticle root of one-shot G0W0 with the q -> 0 head is accepted with. The fit behind the head has
+# weights of both signs, so Sigma_c has poles of negative residue and Z can come out above 1. Such a root is taken only where
+# none of Z in (0.5, 1] is found (`z_max` of `Solvers.qp_equation.SampledEquation`), before any satellite.
+PBC_HEAD_Z_MAX = 2.0
+# DIIS on (F, Sigma_c(tau)): kept iterates, and plain steps before it starts
+PBC_SCGW_DIIS_SIZE = 8
+PBC_SCGW_DIIS_START = 2
+# Band edges: the lowest fermionic points the continuation is fitted on; the eigenvectors of F it is made in on each
+# side of mu; the broadening and step (Ha) of the scan for spectral peaks and the least weight of one
+PBC_SCGW_NPADE = 30
+PBC_SCGW_PEAK_WINDOW = 8
+PBC_SCGW_PEAK_ETA = 2e-3
+PBC_SCGW_PEAK_STEP = 5e-4
+PBC_SCGW_PEAK_MIN_WEIGHT = 0.05
+# The nested vertex cycle: max |change| (Ha) of a rebuilt correction at which it ends, and the most builds
+PBC_SCGW_CORRECTION_TOL = 1e-6
+PBC_SCGW_MAX_BUILDS = 30
+# The route of its BSE, one of SCGW_VERTEX_SOLVERS
+PBC_SCGW_VERTEX_SOLVER = 'dense'
+# One-shot GWGammaInf with k-points (Periodic.pbc_dlin); defaults of Numerics.pbc_dlin, which a run overrides.
+# Newton step (Ha) at which a quasiparticle root is converged, and the most steps
+PBC_DLIN_ROOT_TOL = 1e-11
+PBC_DLIN_ROOT_STEPS = 100
+# eigenvalues of the quasiparticle matrix this close to a root (Ha) are one level
+PBC_DLIN_SAME_LEVEL_TOL = 1e-6
+# The second start of that Newton iteration solves the diagonal equation on its strongest poles, at most this many. Worst
+# case, residues of both signs and no root of weight above 0.5: all N intervals between poles are solved, twice, with some
+# 50 evaluations of N terms each, 100 N^2 = 4e8 terms and 2e5 array operations, some seconds per level (counted, not timed)
+PBC_DLIN_START_POLES = 2000
+# Ha; the poles left out enter as R d / (d^2 + this^2), d their distance from the level: at most R / (2 this) for one pole
+PBC_DLIN_START_BROADENING = 1e-2
+# The mesh symmetry is refused for a mean field that breaks it by more: energies of a level and of its image (Ha), and
+# occupied-virtual elements of an operation. Integration grids and fitted integrals leave a few 1e-5
+PBC_DLIN_SYMMETRY_BREAK_MAX = 1e-4
+# The space-time subspace of the BSE: imaginary times in units of the inverse gap, candidate points (Bohr apart), rows of
+# the random sketch over the dimension, its seed, and the smallest relative pivot of independent vectors
+PBC_DLIN_TIME_POINTS = (0.0, 0.5, 1.0, 2.0, 4.0)
+PBC_DLIN_SUBSPACE_SPACING = 0.6
+PBC_DLIN_SKETCH_OVERSAMPLE = 1.25
+PBC_DLIN_SKETCH_SEED = 7
+PBC_DLIN_DEPENDENCE_MIN = 1e-12
+# The screened exchange on points: candidates (Bohr apart), relative eigenvalue cutoff of the fit, working set (GB)
+PBC_DLIN_EXCHANGE_SPACING = 0.4
+PBC_DLIN_FIT_CUTOFF = 1e-12
+# The largest relative error of the fitted factors that is not flagged. Measured on LiH 1x1x3 and Si 2x2x1, fit errors 3e-4 to
+# 7e-2: the band edges move by 0.1 to 0.5 eV times the error of the fit, so by up to 5 meV here
+PBC_DLIN_FIT_ERROR_MAX = 1e-2
+PBC_DLIN_CONVOLUTION_GB = 8.0

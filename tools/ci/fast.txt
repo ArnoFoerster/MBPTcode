@@ -208,6 +208,8 @@ pytest test_pivot_points_per_atom.py
 pytest test_pivot_threshold.py
 pytest test_pivot_rule_identity.py
 pytest test_pbc_2d_head.py
+pytest test_pbc_head_limit.py
+pytest test_pbc_slab_limit.py
 script test_pbc_amplitudes.py
 script test_pbc_bse.py
 script test_pbc_casida.py
@@ -215,6 +217,7 @@ script test_pbc_df_integrals.py
 pytest test_pbc_isdf_kindex.py
 pytest test_pbc_kpath.py
 pytest test_kpoint_localization.py
+pytest test_spectral_fold.py
 script test_pbc_rpa_damping.py
 script test_pbc_sigma_folding.py
 pytest test_pbc_smallq.py

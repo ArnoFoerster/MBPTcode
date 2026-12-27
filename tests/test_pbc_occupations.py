@@ -42,6 +42,7 @@ Checks:
      BCC Li shows it where a pointwise unit test does not, so it gets a check
      of its own.
 """
+import functools
 import os
 import sys
 from types import SimpleNamespace
@@ -65,7 +66,7 @@ from src.SingleReference.Periodic.pbc_isdf_rpa import (chemical_potential,
                                                        chemical_potential_from_mf)
 from src.Base.numerics.constants import PBC_OCCUPATION_THRESHOLD
 from src.SingleReference.Periodic.pbc_occupations import (
-    fermi_level, fermi_level_from_mf, frontier_states,
+    fermi_level, fermi_level_from_mf, fermi_width, frontier_states,
     is_integer_occupation,
     check_occupation_monotonic, transition_pairs, transition_layout)
 from src.SingleReference.Periodic.pbc_casida import (
@@ -380,7 +381,10 @@ def test_the_gapped_case(dfints_gapped):
             worst_chi = max(worst_chi,
                             np.abs(a - b).max() / max(np.abs(a).max(), 1e-30))
         # the occupied-virtual Casida blocks: D + (2/nk) M^H M and (2/nk) M^H M
-        M, offsets, N, nocc, nvirt = pc.stacked_Lov(dfints_gapped, kc)
+        nocc = dfints_gapped.nocc
+        M = np.concatenate([dfints_gapped.Lblock(k, kc[k])[:, :nocc[k], nocc[kc[k]]:]
+                            .reshape(len(dfints_gapped.Lblock(k, kc[k])), -1) for k in range(nk)],
+                           axis=1)
         D = np.concatenate([(e[kc[k], nocc[kc[k]]:][None, :]
                              - e[k, :nocc[k]][:, None]).ravel() for k in range(nk)])
         B0 = (2.0 / nk) * M.conj().T @ M
@@ -408,10 +412,10 @@ def test_the_gapped_case(dfints_gapped):
 
     def amp2(q, X, Y):
         rho = project_XpY(dfints_gapped, dfints_gapped.kconserv_pair[q], X, Y)
-        return np.abs(get_chi_a(dfints_gapped, q, rho, 0)[:, nocc - 1, :]) ** 2
+        num = np.abs(get_chi_a(dfints_gapped, q, rho, 0)[:, nocc - 1, :]) ** 2
+        return num, num
 
-    old = pse.spectral_sigma(dfints_gapped, eig, 0, freqs, amp2,
-                             pse.integer_hole_weight(dfints_gapped))
+    old = pse.spectral_sigma(dfints_gapped, eig, 0, freqs, amp2)
     new = sigma_c_diag(dfints_gapped, eig, 0, nocc - 1, freqs)
     ok &= check(np.abs(old - new).max() < 1e-13,
                 'and the diagonal self-energy is the occupied-virtual sum',
@@ -461,7 +465,7 @@ def test_integer_collapse_costs(dfints_metal):
     f = np.asarray(dfints_metal.mo_occ, dtype=float)
     nocc = (f > 1e-8).sum(axis=1)
     kc = dfints_metal.kconserv_pair[0]
-    n_int = pc.ov_layout(dfints_metal, kc)[1]
+    n_int = int(np.sum(nocc * (dfints_metal.nmo - nocc[kc])))
     _, _, n_occ = transition_layout(dfints_metal, kc)
 
     dead = int((nocc >= dfints_metal.nmo).sum())
@@ -495,6 +499,10 @@ def test_spectral_w_matches_inversion(dfints_metal):
     ok = True
     for omega in (0.0, 0.5, 2.0):
         Wsp = build_W_aux_spectral(dfints_metal, Omega, rho, omega=omega)
+        if omega == 0.0:                # the pairs of equally filled levels, which are no RPA states
+            e, f = dfints_metal.mo_energy, dfints_metal.mo_occ
+            Wsp = pc.with_fermi_surface(dfints_metal, kc, Wsp, e, f, fermi_width(e, f, dfints_metal.mf),
+                                        functools.partial(transition_pairs, e, f))
         Pi = build_chi0_aux(dfints_metal, kc, omega)
         Wdir = np.linalg.inv(np.eye(Pi.shape[0]) - Pi)
         rel = np.abs(Wsp - Wdir).max() / np.abs(Wdir).max()

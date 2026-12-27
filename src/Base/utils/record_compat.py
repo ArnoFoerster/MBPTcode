@@ -48,7 +48,8 @@ from src.Base.numerics.constants import (ISDF_DUCHEMIN_BLASE, QP_MODE_A_RESUMED,
 #: without one reads its defaults, and one at its defaults leaves the identity
 #: what it was before the section existed.
 NUMERICS_LATER_SECTIONS = ('evgw', 'qsgw', 'imagfreq', 'gwdensity', 'adc', 'properties',
-                           'downfolding', 'ucc', 'cc3', 'ccsdt', 'scgw_vertex')
+                           'downfolding', 'ucc', 'cc3', 'ccsdt', 'scgw_vertex',
+                           'pbc_scgw', 'pbc_dlin')
 
 #: Later sections whose default is not what a record written without them was
 #: computed with: such a record reads these values, the rest at the defaults.

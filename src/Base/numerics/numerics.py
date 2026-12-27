@@ -36,6 +36,10 @@ The fields:
     cc3         the density-fitted EE-CC3 ground states and frozen natural virtuals
     scgw_vertex the vertex correction of self-consistent GW: solver, tolerances,
                 truncations and the nested cycle
+    pbc_scgw    self-consistent GW with k-points: temperature, tolerances, DIIS,
+                the head fit and the search for the band edges
+    pbc_dlin    one-shot GWGammaInf with k-points: the subspace of its BSE, the
+                screened exchange on points and the quasiparticle roots
 
 The excited-state chain and the composed surfaces hold one and read every
 setting from it (`chain_settings.chain_setting`); the drivers build it
@@ -102,6 +106,25 @@ from src.Base.numerics.constants import (ISDF_TILE_GB, SCGW_BSE_SCREENING_MAX_CY
                                          SCGW_VERTEX_MAX_BUILDS, SCGW_VERTEX_QUAD_POINTS,
                                          SCGW_VERTEX_QUAD_RATIO, SCGW_VERTEX_RANK_TOL,
                                          SCGW_VERTEX_SOLVERS)
+from src.Base.numerics.constants import (PBC_DLIN_CONVOLUTION_GB,
+                                         PBC_DLIN_DEPENDENCE_MIN,
+                                         PBC_DLIN_EXCHANGE_SPACING,
+                                         PBC_DLIN_FIT_CUTOFF,
+                                         PBC_DLIN_ROOT_STEPS,
+                                         PBC_DLIN_ROOT_TOL,
+                                         PBC_DLIN_SKETCH_OVERSAMPLE,
+                                         PBC_DLIN_SKETCH_SEED,
+                                         PBC_DLIN_SUBSPACE_SPACING,
+                                         PBC_DLIN_SYMMETRY_BREAK_MAX,
+                                         PBC_DLIN_TIME_POINTS)
+from src.Base.numerics.constants import (IR_EPS, PBC_SCGW_BETA, PBC_SCGW_CORRECTION_TOL,
+                                         PBC_SCGW_COUNT_TOL, PBC_SCGW_DENSITY_TOL,
+                                         PBC_SCGW_DIIS_SIZE, PBC_SCGW_DIIS_START,
+                                         PBC_SCGW_ENERGY_TOL, PBC_SCGW_HEAD_SHELLS,
+                                         PBC_SCGW_LINDEP_TOL, PBC_SCGW_MAX_BUILDS,
+                                         PBC_SCGW_MAX_CYCLE, PBC_SCGW_NPADE, PBC_SCGW_PEAK_ETA,
+                                         PBC_SCGW_PEAK_MIN_WEIGHT, PBC_SCGW_PEAK_STEP,
+                                         PBC_SCGW_PEAK_WINDOW, PBC_SCGW_VERTEX_SOLVER)
 from src.Base.numerics.constants import (ISDF_AO_PRODUCTS, ISDF_GRID_PIVOTS_PER_ATOM,
                                          ISDF_PIVOT_FRACTION, ISDF_PIVOT_PARENT_FACTOR,
                                          ISDF_PIVOT_POINTS_PER_ATOM)
@@ -1215,6 +1238,118 @@ class ScGWVertexNumerics:
 
 
 @dataclass(frozen=True)
+class PeriodicScGWNumerics:
+    """Self-consistent GW with k-points (`Periodic.pbc_scgw`).
+
+    beta: inverse temperature, Ha^-1. omega_max: the IR bandwidth, Ha (None: from the spread of
+        the reference's orbital energies). ir_eps: the truncation of the IR basis.
+    max_cycle, energy_tol (Ha per cell), density_tol: the GW cycle ends when the energy and the
+        density in Lowdin orbitals change by less.
+    count_tol: mu is held while the electron count is right to this.
+    lindep_tol: overlap eigenvalues at or below it are left out.
+    head_shells: the shells of smallest |q| in the fit of the head to q -> 0; a crystal that is not cubic takes
+        more where these do not determine it (`Periodic.pbc_head_limit`).
+    diis_size, diis_start: kept iterates, and plain steps before the extrapolation.
+    npade, peak_window, peak_eta, peak_step, peak_min_weight: the continuation behind the band
+        edges and the scan of the spectral function (Ha).
+    correction_tol (Ha), max_builds: the nested vertex cycle.
+    vertex_solver: 'dense', one solve in the pair space of a momentum sector per bosonic
+        frequency, or 'tau', rows of the BSE solution by GMRES with L0 applied in imaginary
+        time, without a matrix in the pair space; they agree to vertex_gmres_tol.
+    vertex_gmres_tol, vertex_memory_gb: of 'tau', the relative residual and the working set of
+        one block of rows on a rank.
+    """
+    beta: float = PBC_SCGW_BETA
+    omega_max: Optional[float] = None
+    ir_eps: float = IR_EPS
+    max_cycle: int = PBC_SCGW_MAX_CYCLE
+    energy_tol: float = PBC_SCGW_ENERGY_TOL
+    density_tol: float = PBC_SCGW_DENSITY_TOL
+    count_tol: float = PBC_SCGW_COUNT_TOL
+    lindep_tol: float = PBC_SCGW_LINDEP_TOL
+    head_shells: int = PBC_SCGW_HEAD_SHELLS
+    diis_size: int = PBC_SCGW_DIIS_SIZE
+    diis_start: int = PBC_SCGW_DIIS_START
+    npade: int = PBC_SCGW_NPADE
+    peak_window: int = PBC_SCGW_PEAK_WINDOW
+    peak_eta: float = PBC_SCGW_PEAK_ETA
+    peak_step: float = PBC_SCGW_PEAK_STEP
+    peak_min_weight: float = PBC_SCGW_PEAK_MIN_WEIGHT
+    correction_tol: float = PBC_SCGW_CORRECTION_TOL
+    max_builds: int = PBC_SCGW_MAX_BUILDS
+    vertex_solver: str = PBC_SCGW_VERTEX_SOLVER
+    vertex_gmres_tol: float = SCGW_VERTEX_GMRES_TOL
+    vertex_memory_gb: float = ISDF_TILE_GB
+
+    def __post_init__(self):
+        if self.vertex_solver not in SCGW_VERTEX_SOLVERS:
+            raise ValueError(f'vertex_solver={self.vertex_solver!r} not in {SCGW_VERTEX_SOLVERS}')
+        for name in ('beta', 'ir_eps', 'energy_tol', 'density_tol', 'count_tol', 'lindep_tol',
+                     'peak_eta', 'peak_step', 'peak_min_weight', 'correction_tol',
+                     'vertex_gmres_tol', 'vertex_memory_gb'):
+            if not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number')
+        if self.omega_max is not None and not self.omega_max > 0:
+            raise ValueError(f'omega_max={self.omega_max!r}: a positive energy (Ha), or None')
+        for name, least in (('max_cycle', 1), ('head_shells', 1), ('diis_size', 1),
+                            ('diis_start', 0), ('npade', 2), ('peak_window', 1),
+                            ('max_builds', 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < least:
+                raise ValueError(f'{name}={value!r}: an integer, at least {least}')
+
+
+@dataclass(frozen=True)
+class PeriodicDlinNumerics:
+    """One-shot GWGammaInf with k-points (`Periodic.pbc_dlin`).
+
+    per_orbital: vectors per orbital of the space-time subspace the BSE is solved in (None: the
+        whole pair space).
+    points_per_orbital: interpolation points per orbital of the screened exchange (None: the
+        density-fitted integrals of every pair of k-points); needs per_orbital.
+    root_tol (Ha), root_steps: Newton iteration of a quasiparticle root.
+    symmetry_break_max: the largest asymmetry of a mean field on which the mesh symmetry is used.
+    time_points, subspace_spacing (Bohr), sketch_oversample, sketch_seed, dependence_min: the
+        choice of the space-time vectors.
+    exchange_spacing (Bohr), fit_cutoff, convolution_gb: the fit on points and the working set of
+        its convolutions.
+    """
+    per_orbital: Optional[float] = None
+    points_per_orbital: Optional[float] = None
+    root_tol: float = PBC_DLIN_ROOT_TOL
+    root_steps: int = PBC_DLIN_ROOT_STEPS
+    symmetry_break_max: float = PBC_DLIN_SYMMETRY_BREAK_MAX
+    time_points: Tuple[float, ...] = PBC_DLIN_TIME_POINTS
+    subspace_spacing: float = PBC_DLIN_SUBSPACE_SPACING
+    sketch_oversample: float = PBC_DLIN_SKETCH_OVERSAMPLE
+    sketch_seed: int = PBC_DLIN_SKETCH_SEED
+    dependence_min: float = PBC_DLIN_DEPENDENCE_MIN
+    exchange_spacing: float = PBC_DLIN_EXCHANGE_SPACING
+    fit_cutoff: float = PBC_DLIN_FIT_CUTOFF
+    convolution_gb: float = PBC_DLIN_CONVOLUTION_GB
+
+    def __post_init__(self):
+        object.__setattr__(self, 'time_points', tuple(float(t) for t in self.time_points))
+        if not self.time_points or min(self.time_points) < 0:
+            raise ValueError(f'time_points={self.time_points!r}: nonnegative times')
+        for name in ('per_orbital', 'points_per_orbital'):
+            if getattr(self, name) is not None and not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number, or None')
+        if self.points_per_orbital is not None and self.per_orbital is None:
+            raise ValueError('points_per_orbital needs per_orbital')
+        for name in ('root_tol', 'symmetry_break_max', 'subspace_spacing', 'dependence_min',
+                     'exchange_spacing', 'fit_cutoff', 'convolution_gb'):
+            if not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number')
+        if not self.sketch_oversample >= 1:
+            raise ValueError(f'sketch_oversample={self.sketch_oversample!r}: at least 1')
+        for name, least in (('root_steps', 1), ('sketch_seed', 0)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < least:
+                raise ValueError(f'{name}={value!r}: an integer, at least {least}')
+
+
+@dataclass(frozen=True)
 class DownfoldingNumerics:
     """The static environment self-energy of the RPA downfolding
     (`EffectiveHamiltonian.Downfolding.methods.rpa.environment_self_energy`):
@@ -1733,7 +1868,8 @@ SECTIONS = {'isdf': IsdfNumerics, 'scf': ScfNumerics, 'span': SpanNumerics,
             'properties': PropertiesNumerics,
             'downfolding': DownfoldingNumerics, 'ucc': UCCNumerics,
             'cc3': CC3Numerics, 'ccsdt': CCSDTNumerics,
-            'scgw_vertex': ScGWVertexNumerics}
+            'scgw_vertex': ScGWVertexNumerics, 'pbc_scgw': PeriodicScGWNumerics,
+            'pbc_dlin': PeriodicDlinNumerics}
 
 #: The chain's flat setting names (the keywords a `SurfaceSpec` row and the
 #: chain's attributes use) and the field of `Numerics` each one is.
@@ -2035,6 +2171,8 @@ class Numerics:
     cc3: CC3Numerics = field(default_factory=CC3Numerics)
     ccsdt: CCSDTNumerics = field(default_factory=CCSDTNumerics)
     scgw_vertex: ScGWVertexNumerics = field(default_factory=ScGWVertexNumerics)
+    pbc_scgw: PeriodicScGWNumerics = field(default_factory=PeriodicScGWNumerics)
+    pbc_dlin: PeriodicDlinNumerics = field(default_factory=PeriodicDlinNumerics)
     parent: Optional[str] = None
     change: tuple = ()
     reason: Optional[str] = None

@@ -452,6 +452,28 @@ def _casida_davidson(apply, diag, n, m, tol,
     return om, np.vstack([x, y]), float(res.max())
 
 
+class DiabatProjector:
+    """The projector on Q, the complement of the diabats orthogonal in the
+    metric: Pi = 1 - P (S P)^+ projects on it along P, and P^+ S P = 1 makes
+    Pi idempotent.
+
+    p: (dim, n_p) vectors with P^+ S P = 1, of any origin and in any basis;
+    metric: (dim,) the diagonal of S in that basis. Real or complex.
+    """
+
+    def __init__(self, p, metric):
+        self.p = p
+        self.sp = metric[:, None] * p
+
+    def project(self, x):
+        """Pi x: the part of a vector in Q."""
+        return x - self.p @ (self.sp.conj().T @ x)
+
+    def project_t(self, x):
+        """Pi^+ x: the same for what K or S makes of a vector."""
+        return x - self.sp @ (self.p.conj().T @ x)
+
+
 @dataclass
 class FragmentPartition:
     """Diabats, A_eff(Omega_0), and the vectors its derivative needs.
@@ -611,15 +633,9 @@ class FragmentPartition:
             omega0 = float(np.mean([e[0] for name, e in block_energies
                                     if name.startswith('site')]))
 
-        # Q is the complement orthogonal in the metric: Pi = 1 - p (S p)^T
-        # projects on it along P, and P^T S p = 1 makes Pi idempotent
-        sp = sig[:, None] * p
-
-        def proj(x):
-            return x - p @ (sp.T @ x)
-
-        def proj_t(x):
-            return x - sp @ (p.T @ x)
+        # Q is the complement of the diabats orthogonal in the metric
+        q_space = DiabatProjector(p, sig)
+        sp, proj, proj_t = q_space.sp, q_space.project, q_space.project_t
 
         def shifted(x, om):
             """Pi^T (K - om S) Pi x: the Q block of the pencil at om."""

@@ -21,8 +21,8 @@ reads the integrals at zero transfer, and whatever constant their G = 0 element
 carries has to be in the exchange part of the occupied energies too: otherwise
 every level of K moves by the difference. The Gaussian fit of pyscf holds none,
 while a mean field with exxdiv='ewald', pyscf's default, has the Madelung
-constant in its occupied levels. For a slab `pbc_smallq.make_coulG_2d_head` with
-shape='lattice' puts that same constant into the integrals. The default energies
+constant in its occupied levels. For a slab `pbc_slab_limit.make_coulG_slab` puts
+that same constant into the integrals. The default energies
 follow the integrals (`mean_field_levels`), so K does not depend on which of the
 two is chosen; integrals whose constant is not known are refused. Energies given
 by the caller are taken as they are.
@@ -30,6 +30,22 @@ by the caller are taken as they are.
 The screened interaction keeps the mean field's own levels in either case: the
 random-phase response has no electron-hole attraction for the constant to cancel
 against, and a W that changed with the integrals' constant would change K.
+
+THE q -> 0 HEAD OF W, head=True, for a three-dimensional insulator. It adds the
+constant of the screened interaction to the attraction of every pair, and the
+default energies are then those of the mean field with its exxdiv='ewald', which
+hold the constant of the bare one. Where nothing screens the two cancel, and K is
+that of the default without the head.
+
+In a slab with a gap, on the integrals of `make_coulG_slab` or of
+`build_dfintegrals_screened`, W holds the constant of the bare interaction already and
+gains the screening of it (`pbc_slab_limit.SlabHeadLimit`): every excitation goes up.
+Beside a reaction field the energies are the caller's, which has to hold it.
+
+The exchange v has no G = 0 term, so the exciton is the transverse one, which light
+excites. It is one term at the total momentum and no sum over the k-mesh, so
+no constant belongs to it. In a slab it reads factors of its own, with the limit of the
+kernel at zero momentum (`pbc_casida.exchange_factors`).
 """
 import copy
 import os
@@ -44,10 +60,19 @@ from src.Base.numerics.constants import (GAUSSIAN_FIT_MATCH_TOL,
                                          PBC_K_HEAD_TOL)
 from src.Base.utils.linear_algebra.krylov import root_driven_solve
 from src.Base.utils.parallel.mpi_grid import lockstep
-from src.SingleReference.Periodic.pbc_casida import (build_bse_matrices,
+from src.SingleReference.Periodic.pbc_casida import (BSE_WITHOUT_HEAD,
+                                                     build_bse_matrices,
                                                      build_static_W_all_Q,
-                                                     stacked_Lov)
-from src.SingleReference.Periodic.pbc_integrals import gdf_pair_factors
+                                                     exchange_factors,
+                                                     slab_or_own_kernel,
+                                                     warn_of_missing_head)
+from src.SingleReference.Periodic.pbc_head import (one_shot_head,
+                                                   with_static_head)
+from src.SingleReference.Periodic.pbc_integrals import (gdf_pair_factors,
+                                                        zero_transfer)
+from src.SingleReference.Periodic.pbc_occupations import is_integer_occupation
+from src.SingleReference.Periodic.pbc_self_energy import fresh_rsjk
+from src.SingleReference.Periodic.pbc_slab_limit import refuse_other_cell
 
 
 class KPointBSE:
@@ -75,13 +100,17 @@ class KPointBSE:
 
     @classmethod
     def from_integrals(cls, dfints, pairs, energies=None, spin='singlet',
-                       screening=None):
+                       screening=None, head=False, numerics=None):
         """From the integrals of the mean field the pairs were localized from.
 
         energies: (nkpts, nmo) quasiparticle energies, with the constant of
         the integrals (module docstring), default `mean_field_levels`.
         screening: the static W of every transfer, default the random-phase one
         of the mean field's own levels.
+        head: add the q -> 0 head of W (module docstring), of the mean field's own
+        levels as W is, so `screening` is refused beside it. Energies of the caller's
+        then hold the constant of the exchange, as G0W0 with its head has it. The fit of
+        the head takes pbc_scgw.head_shells of `numerics`.
 
         Rank 0 alone compares, builds and refuses, from its own arguments, and
         every rank gets its energies and matrix: the integrals of two ranks
@@ -92,7 +121,7 @@ class KPointBSE:
         built = []
 
         def build(_):
-            levels, k = cls._real_matrix(dfints, pairs, energies, spin, screening)
+            levels, k = cls._real_matrix(dfints, pairs, energies, spin, screening, head, numerics)
             built.append(k)
             return levels
 
@@ -101,22 +130,36 @@ class KPointBSE:
         return cls(pairs, levels, lockstep(dense), spin=spin)
 
     @staticmethod
-    def _real_matrix(dfints, pairs, energies, spin, screening):
+    def _real_matrix(dfints, pairs, energies, spin, screening, head=False, numerics=None):
         """(energies, K over the real pair vectors), on one rank."""
+        if not is_integer_occupation(dfints.mo_occ):
+            raise ValueError('the fragment pairs join occupied and virtual '
+                             'orbitals; the mean field has partly filled levels')
         shapes = [(int(no), dfints.nmo - int(no)) for no in dfints.nocc]
         if shapes != pairs.shapes or (dfints.mf is not None and not all(
                 np.array_equal(a, b) for a, b in zip(dfints.mf.mo_coeff,
                                                      pairs.mo_coeff))):
             raise ValueError('the integrals and the pairs belong to different '
                              'orbitals')
-        energies = np.asarray(mean_field_levels(dfints) if energies is None
-                              else energies, float)
-        if screening is None:
+        if head and screening is not None:
+            raise ValueError('the q -> 0 head is made for the screening of the mean field\'s own levels: leave `screening` out')
+        if energies is None:
+            bare = getattr(dfints, 'coulG_fn', 'fitted') is not None
+            energies = dfints.mo_energy if head and bare else mean_field_levels(dfints)
+        energies = np.asarray(energies, float)
+        if head:
+            term = one_shot_head(dfints, 'ewald', numerics)
+            dfints, screening, _ = with_static_head(dfints, build_static_W_all_Q(dfints), term)
+        elif screening is None:
             screening = build_static_W_all_Q(dfints)
+            warn_of_missing_head(
+                'pbc_bse_no_head', dfints.cell, dfints.kpts, slab_or_own_kernel(dfints), BSE_WITHOUT_HEAD +
+                ' The default levels of a Hartree-Fock reference are without the constant. That is right where nothing '
+                'screens (eps = 1), as for an exciton of a molecule on a weakly screening slab, and wrong in a solid.')
         zero = zero_transfer(dfints)
         a = build_bse_matrices(dfints, zero, screening, mo_energy=energies)[0]
         if spin == 'triplet':
-            m = stacked_Lov(dfints, dfints.kconserv_pair[zero])[0]
+            m = exchange_factors(dfints, zero)[0]
             a = a - (2.0 / dfints.nkpts) * m.conj().T @ m
         return energies, pairs.real_matrix(a)
 
@@ -154,7 +197,7 @@ def _without_exxdiv(mf):
     if mf.exxdiv == 'ewald' and omega == 0 and mf.cell.dimension != 0:
         return (0.5 * fraction * tools.madelung(mf.cell, mf.kpts)
                 * np.asarray(mf.mo_occ))
-    with lib.temporary_env(mf, exxdiv=None):
+    with lib.temporary_env(mf, exxdiv=None), fresh_rsjk(mf):
         dm = mf.make_rdm1()
         fock = mf.get_fock(vhf=mf.get_veff(mf.cell, dm), dm=dm)
     return np.array([np.einsum('pi,pq,qi->i', c.conj(), f, c, optimize=True).real
@@ -172,7 +215,8 @@ def zero_transfer_constant(dfints):
     say nothing are taken for the Gaussian fit of their mean field, constant
     zero, once their numbers have been compared with that fit. Everything else
     is refused, also a kernel that differs from the bare one elsewhere (a damped
-    one): no constant describes it."""
+    one): no constant describes it. That of a slab (`pbc_slab_limit`) differs at every
+    G_z as well, by terms that vanish faster with the k-mesh, and names its constant."""
     if not hasattr(dfints, 'coulG_fn'):
         _refuse_unless_gaussian_fit(dfints)
         return 0.0
@@ -181,6 +225,9 @@ def zero_transfer_constant(dfints):
         raise ValueError("the integrals hold more than one Coulomb kernel (the "
                          "reaction field of an environment), which the mean "
                          "field's energies do not contain: pass `energies`")
+    if getattr(kernel, 'slab_constant', None) is not None:
+        refuse_other_cell(kernel, cell, dfints.kpts)
+        return kernel.slab_constant
     g, constant = cell.get_Gv(cell.mesh), None
     for q in dfints.kpts - dfints.kpts[0]:
         own = np.asarray(kernel(cell, q, g), float)
@@ -240,9 +287,3 @@ def _fit_of_one_kpoint(fit, kpt):
     one.auxcell, one._cderi, one._rsh_df = None, None, {}
     one._cderi_to_save = tempfile.NamedTemporaryFile(dir=lib.param.TMPDIR)
     return one.build(j_only=True)
-
-
-def zero_transfer(dfints):
-    """The index of the transfer that leaves every k-point where it is."""
-    here = np.arange(dfints.nkpts)
-    return int(np.flatnonzero((dfints.kconserv_pair == here).all(axis=1))[0])

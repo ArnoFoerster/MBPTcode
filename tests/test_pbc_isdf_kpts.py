@@ -17,6 +17,7 @@ Oracle is FFTDF, not GDF -- see test_pbc_isdf_gamma.test_gdf_is_not_an_exact_ora
 import itertools
 import os
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -24,12 +25,14 @@ from pyscf.pbc import df, gto, scf
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from src.Base.numerical_flags import collecting
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
 from src.Base.numerics.constants import (PBC_ISDF_CHOLESKY_STOP,
                                          PBC_ISDF_REGULARIZATION)
 from src.SingleReference.Periodic.pbc_isdf import (build_isdf_kpts,
                                                    collocation_kpts,
                                                    coulomb_matrix_q,
+                                                   has_own_inverse,
                                                    interpolating_vectors_q,
                                                    isdf_prepare,
                                                    kpoint_minus_map,
@@ -71,7 +74,7 @@ def build_isdf_kpts_per_q(cell, mo_coeff, kpts, npoints, mesh=None,
         zeta = interpolating_vectors_q(Phi, kminus, q, pts, regularization)
         X_by_q.append([P[pts] for P in Phi])
         V.append(coulomb_matrix_q(ctx['cell'], zeta, ctx['coords'],
-                                  ctx['weight'], ctx['kpts'][q],
+                                  ctx['weight'], ctx['kpts'][q] - ctx['kpts'][0],
                                   coulG_fn=coulG_fn, mesh=ctx['mesh'],
                                   check_kernel=check_kernel))
         counts.append(len(pts))
@@ -145,6 +148,23 @@ def kscf():
     return cell, kpts, mo, nmo, quads, ref
 
 
+def test_the_pivots_of_a_complex_matrix():
+    """A complex Hermitian matrix of rank 6: the residuals are the largest diagonal elements of its Schur
+    complements, and six pivots reproduce it."""
+    rng = np.random.default_rng(3)
+    B = rng.normal(size=(30, 6)) + 1j * rng.normal(size=(30, 6))
+    S = B @ B.conj().T
+    points, residuals = pivoted_cholesky(np.diag(S).real.copy(), lambda p: S[:, p], 10, 1e-10, np.complex128)
+    assert len(points) == 6
+    for k in range(7):
+        P = points[:k]
+        rest = S - S[:, P] @ np.linalg.solve(S[np.ix_(P, P)], S[P])
+        largest = np.diag(rest).real.max()
+        if k < 6:
+            assert residuals[k] == pytest.approx(largest, rel=1e-8)
+    assert np.abs(rest).max() < 1e-10 * np.abs(S).max()
+
+
 def test_kpoint_minus_map_inverts_the_transfer_map(kscf):
     cell, kpts, *_ = kscf
     kplus = get_momentum_transfer_map(cell, kpts)
@@ -188,6 +208,53 @@ def test_eri_matches_fftdf_over_all_quadruples(kscf):
     worst = max(abs(thc_eri_kpts(X, V, info['kminus'], *k) - ref[k]).max()
                 for k in quads)
     assert worst < 1e-5, f"max ERI deviation {worst:.3e} over {len(quads)} quadruples"
+
+
+@pytest.mark.parametrize('kmesh', [[2, 1, 1], [2, 2, 1]], ids=['211', '221'])
+def test_eri_matches_fftdf_on_a_mesh_without_gamma(kmesh):
+    """k = -1/4 and 1/4 along one axis or two: transfer q is kpts[q] - kpts[0], and no
+    k-point of the mesh. Zero transfer has N n^2/2 products and the transfer with 1/2 along each of
+    these axes N n/2 more: its integrals show whether the points know them."""
+    cell = _diamond()
+    kpts = cell.make_kpts(kmesh, with_gamma_point=False)
+    assert abs(cell.get_scaled_kpts(kpts)[0]).max() > 0.2
+    mf = scf.KRHF(cell, kpts=kpts, exxdiv=None).density_fit()
+    mf.kernel()
+    mo = [np.asarray(c) for c in mf.mo_coeff]
+    nk, nmo = len(kpts), mo[0].shape[1]
+    fftdf = df.FFTDF(cell, kpts)
+    keys = [key for key in _quadruples(cell, kpts) if nk == 2 or key[0] == 0]
+    ref = {key: fftdf.ao2mo([mo[i] for i in key], kpts=[kpts[i] for i in key],
+                            compact=False).reshape([nmo] * 4) for key in keys}
+    at_zero, largest = nk * nmo ** 2 // 2, nk * nmo * (nmo + 1) // 2
+
+    def fitted(npoints):
+        flags = []
+        with collecting(flags), warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            X, V, info = build_isdf_kpts(cell, mo, kpts, npoints)
+        off = max(abs(thc_eri_kpts(X, V, info['kminus'], *key) - ref[key]).max() for key in keys)
+        print(f'  {kmesh}: {len(info["points"])} points of {npoints}, largest deviation {off:.1e} Ha')
+        return off, len(info['points']), [entry['flag'] for entry in flags]
+
+    coords, _ = uniform_grid(cell)
+    Phi = collocation_kpts(cell, coords, mo, kpts)
+    assert len(select_points_cholesky_kpts(Phi, 3 * largest)[0]) <= at_zero
+    off, count, flags = fitted(3 * largest)
+    assert off < 1e-5 and largest <= count < 3 * largest and flags == []
+    few, count, flags = fitted(at_zero)
+    assert few > 1e-5 and count == at_zero and flags == ['pbc_isdf_points_incomplete']
+    assert fitted(4 * nmo)[2] == []
+
+
+def test_a_mesh_with_gamma_keeps_the_points_of_zero_transfer(kscf):
+    cell, kpts, mo, nmo, *_ = kscf
+    coords, _ = uniform_grid(cell)
+    points, residuals = select_points_cholesky_kpts(collocation_kpts(cell, coords, mo, kpts), 16 * nmo)
+    info = isdf_prepare(cell, mo, kpts, npoints=16 * nmo)['info']
+    assert np.array_equal(info['points'], points) and np.array_equal(info['residuals'], residuals)
+    assert has_own_inverse(cell, kpts) and has_own_inverse(cell, cell.make_kpts([3, 1, 1], with_gamma_point=False))
+    assert not has_own_inverse(cell, cell.make_kpts([2, 3, 1], with_gamma_point=False))
 
 
 def test_eri_error_decreases_with_rank(kscf):

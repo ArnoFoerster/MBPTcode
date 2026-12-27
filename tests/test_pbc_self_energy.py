@@ -92,9 +92,7 @@ if __name__ == '__main__':
 
     # ---- 3. FINITE-q G0W0@HF QP vs pyscf krgw_ac (fc=False), 1x1x2 mesh ----
     # Both omit the q->0 head correction, so they agree at the analytic-
-    # continuation level (~few x10 meV). Occupied require the pyscf-computed
-    # Sigma_x - v_xc term (get_exchange_minus_vxc); without it they are off by
-    # the Madelung constant. This exercises chi_a's finite-q momentum against
+    # continuation level. This exercises chi_a's finite-q momentum against
     # independent pyscf code.
     from pyscf.pbc.gw import krgw_ac
     cell2 = gto.Cell()
@@ -106,6 +104,10 @@ if __name__ == '__main__':
     cell2.build()
     kpts2 = cell2.make_kpts([1, 1, 2])
     nk2 = len(kpts2)
+    # krgw_ac reads Sigma_c of an 'ewald' start one Madelung constant away from
+    # its poles; a correction without a shift asks the same of this route. A start
+    # with exxdiv=None has no such difference, but a gap of 0.02 Ha on this mesh,
+    # for which the frequency grid and the continuation of krgw_ac are too coarse.
     mf2 = scf.KRHF(cell2, kpts2, exxdiv='ewald').density_fit()
     mf2.kernel()
     gw = krgw_ac.KRGWAC(mf2)
@@ -123,16 +125,16 @@ if __name__ == '__main__':
     for kn in range(nk2):
         for n in (nocc2 - 1, nocc2):
             mine = pse.qp_energy_g0w0(df2, eig2, kn, n, mo_energy=e2,
-                                      exchange_minus_vxc=vxc2[kn, n])['qp']
+                                      exchange_minus_vxc=pse.ExchangeCorrection(vxc2.value[kn, n], 0.0))['qp']
             max_gw = max(max_gw, abs(mine - qp_ref[kn, n]))
-    # 5 meV, NOT 0.05 Ha: a 0.05 Ha tolerance passes at 36.7 meV while Sigma_c
+    # 5 mHa, NOT 0.05 Ha: a 0.05 Ha tolerance passes at 36.7 mHa while Sigma_c
     # is too large by a factor of nkpts, the residual being misread as
-    # analytic-continuation error. With the nkpts normalization this lands at
-    # ~0.65 meV, which IS the AC level, so the tolerance is tight enough to
-    # catch a wrong normalization.
+    # analytic-continuation error. With the nkpts normalization this lands below
+    # 1 mHa, which IS the AC level, so the tolerance is tight enough to catch a
+    # wrong normalization.
     ok = max_gw < 0.005
     print(f"3. finite-q G0W0@HF QP (HOMO/LUMO, 1x1x2) vs krgw_ac fc=False: "
-          f"max diff={max_gw*1e3:.1f} meV {'OK' if ok else 'FAIL'} (AC-limited)")
+          f"max diff={max_gw*1e3:.4f} mHa {'OK' if ok else 'FAIL'} (AC-limited)")
     all_ok &= ok
 
     # ---- 4. VERTEX self-energy (GWGammaInf, PSD1) q=0 vs molecular ----

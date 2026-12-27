@@ -83,6 +83,10 @@ _COND_MAX = 1e6
 _COND_WARN = 1e8
 
 
+#: `tail_matsubara_sampling` looks for sign changes up to n = 2 ** this.
+_TAIL_AXIS_BITS = 35
+
+
 def thermal_e_min(beta, gap=0.0, statistics='fermion'):
     """The e_min a T = 0 quadrature should be given at temperature 1/beta.
 
@@ -215,7 +219,7 @@ class IRBasis:
         self.last_fit = None
         self.statistics = statistics
 
-        self._order = order
+        self._order, self._n_extra = order, n_extra
         self.x, self.wx, self._xc, self._xh = _composite_gauss_legendre(
             _tau_edges(lambda_, n_extra=n_extra), order)
         self.y, self.wy, _, _ = _composite_gauss_legendre(
@@ -461,6 +465,64 @@ class IRBasis:
             f"(functions used, points, rows, cond): {tried}. Raise "
             f"n_max_factor to widen the axis, or loosen eps so the basis stops "
             f"at functions the quadrature still resolves.")
+
+    def tail_matsubara_sampling(self):
+        """Sparse sampling indices n >= 0 that also measure the tail: the sign
+        changes of uhat_L, the first function PAST the truncation (Li et al.,
+        PRB 101, 035144 (2020); Wallerberger et al., SoftwareX 21, 101266
+        (2023)).
+
+        They interleave with the structure of every retained function, as Gauss
+        points do, and the outermost lie near n ~ 10 Lambda / (2 pi), where the
+        slow 1/(i omega) tail of a Green's function is measured. The set of
+        `default_matsubara_sampling` ends at the axis it is given and is taken
+        as soon as its condition number is below _COND_MAX: enough for one
+        transform, but a self-consistent cycle that reads its electron count
+        off the fit repeats the same error at every step.
+
+        uhat_L comes from a basis truncated deeper, whose leading functions are
+        this one's. Its index is L or L + 1, whichever gives a fermionic set an
+        even and a bosonic set an odd number of sign changes, so that the count
+        reaches L. A bosonic set always holds Omega = 0, without which the fit
+        is singular. The set is for the stacked real fit of `fit_matsubara`.
+        """
+        zeta = _ZETA[self.statistics]
+        wanted = self.size + (1 if (self.size % 2 == 1) == (zeta == 1) else 0)
+        deeper, eps = self, self.eps
+        while deeper.size <= wanted:
+            eps *= 1e-2
+            deeper = IRBasis(self.lambda_, eps=eps, statistics=self.statistics,
+                             order=self._order, n_extra=self._n_extra)
+        axis = np.unique(np.concatenate([
+            np.arange(2 ** 6),
+            (2 ** np.linspace(6, _TAIL_AXIS_BITS, 16 * (_TAIL_AXIS_BITS - 6) + 1)).astype(np.int64)]))
+        row = deeper.uhat(axis)[wanted]
+        # one of the two parts is the truncation floor (`_sampling_part`)
+        use_real = np.abs(row.real).max() > np.abs(row.imag).max()
+
+        def part(values):
+            return values.real if use_real else values.imag
+
+        f = part(row)
+        change = np.signbit(f[:-1]) != np.signbit(f[1:])
+        lo, hi, f_lo = axis[:-1][change], axis[1:][change], f[:-1][change]
+        while np.any(hi - lo > 1):
+            mid = (lo + hi) // 2
+            f_mid = part(deeper.uhat(mid)[wanted])
+            left = np.signbit(f_lo) != np.signbit(f_mid)
+            lo, f_lo = np.where(left, lo, mid), np.where(left, f_lo, f_mid)
+            hi = np.where(left, mid, hi)
+        n = np.unique(lo)
+        if zeta == 0:
+            n = np.unique(np.concatenate([[0], n]))
+        ok, nrows, cond = self.sampling_is_determined(n)
+        if not ok:
+            raise RuntimeError(
+                f"tail_matsubara_sampling: the {len(n)} sign changes of "
+                f"uhat_{wanted} give {nrows} rows at cond {cond:.1e} for the "
+                f"{self.size} coefficients of {self!r}; loosen eps so the basis "
+                f"stops at functions the quadrature still resolves.")
+        return n
 
     def fit_matsubara(self, n, values, rcond=1e-12, real=True):
         """Least-squares IR coefficients from values sampled at Matsubara n.

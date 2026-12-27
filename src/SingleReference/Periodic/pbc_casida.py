@@ -25,58 +25,87 @@ occupied-virtual pairs with f_m - f_n = 2.
   which on a gap is A = D + (2/nkpts) V_dir with V_dir[(ki,ia),(kj,jb)] =
   (a_ka i_ki | j_kj b_kb), and the molecular A = D + 2 V_iajb at nkpts=1.
 
-The full BSE below keeps the integer occupied-virtual rectangle (`ov_layout`,
-`stacked_Lov`): its screened direct term is built per (occupied, virtual) block
-and is defined for a gap only. `kconserv` is passed in directly
+- build_bse_matrices: the full BSE on the same pairs, with sqrt((f_m - f_n)/2)
+  on either side of the exchange and of the screened direct term.
+
+`kconserv` is passed in directly
 (dfints.kconserv_pair[q] in production), so this code is agnostic to the
 q-labeling convention -- Lblock resolves the k-pairs.
 """
+import copy
+from functools import partial
+
 import numpy as np
 from pyscf.pbc.lib.kpts_helper import conj_mapping
+from pyscf.pbc.tools import madelung
 from src.SingleReference.LinearResponse.casida import CasidaSolver
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import PBC_OCCUPATION_THRESHOLD
+from src.SingleReference.Periodic.pbc_head_limit import PeriodicHeadMissing
+from src.SingleReference.Periodic.pbc_integrals import zero_transfer
 from src.SingleReference.Periodic.pbc_occupations import (
-    check_occupation_monotonic, stacked_Lw)
+    check_occupation_monotonic, fermi_width, has_fermi_surface,
+    is_integer_occupation, pair_blocks, stacked_fermi_surface, stacked_Lw,
+    transition_layout, transition_pairs)
 
 
-def ov_layout(dfints, kconserv):
-    """(offsets, N, nocc, nvirt) for the (ki,i,a) flattened occupied-virtual
-    transition space of the BSE."""
-    nk = dfints.nkpts
-    nocc = dfints.nocc
-    nvirt = dfints.nmo - nocc
-    sizes = [int(nocc[ki] * nvirt[ki]) for ki in range(nk)]
-    offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(int)
-    return offsets, int(offsets[-1]), nocc, nvirt
+class FermiSurfaceTermMissing(RuntimeWarning):
+    """The response of pairs of equally filled levels at zero frequency is left out."""
 
 
-def stacked_Lov(dfints, kconserv):
-    """M[L, (ki,i,a)]: occ-virt DF factor stacked over ki, and the flat layout.
+def warn_of_missing_head(name, cell, kpts, coulG_fn, text):
+    """Raises the flag `name` with `text` for a three-dimensional cell whose Coulomb
+    kernel has no term at q + G = 0, as pyscf's: coulG_fn None, or one that is zero
+    there. A finite value stands for the mean over the cell around q = 0. For a slab with
+    the kernel of `pbc_slab_limit.make_coulG_slab`, which holds the term of the bare interaction,
+    the text is that of `SLAB_WITHOUT_HEAD`."""
+    if cell is None:
+        return
+    xi = getattr(coulG_fn, 'slab_constant', None)
+    if cell.dimension == 2 and xi is not None:
+        flag(name, f'{SLAB_WITHOUT_HEAD[name]} xi = {xi:.4g} Ha on this k-mesh; on a fine one the error falls as one over the '
+                   'number of k-points.', PeriodicHeadMissing, stacklevel=3)
+        return
+    if cell.dimension != 3:
+        return
+    if coulG_fn is not None and np.any(coulG_fn(cell, np.zeros(3), np.zeros((1, 3)))):
+        return
+    flag(name, f'{text} xi = {madelung(cell, kpts):.4g} Ha is the Madelung constant of the k-mesh and eps the dielectric '
+               'constant; the error falls as one over the cube root of the number of k-points.',
+         PeriodicHeadMissing, stacklevel=3)
 
-    M is the bra-conjugated occ-virt block so that V_dir = M^H M reproduces the
-    direct Coulomb (a_ka i_ki | j_kj b_kb).
-    """
-    offsets, N, nocc, nvirt = ov_layout(dfints, kconserv)
-    # naux from the blocks actually used at THIS transfer, not from L[0]: naux
-    # can differ between momentum transfers in GDF, so L[0] need not carry the
-    # right auxiliary momentum.
-    naux = dfints.Lblock(0, kconserv[0]).shape[0]
-    M = np.zeros((naux, N), dtype=np.complex128)
-    for ki in range(dfints.nkpts):
-        ka = kconserv[ki]
-        Lov = dfints.Lblock(ki, ka)[:, :nocc[ki], nocc[ka]:]     # (naux, no, nv)
-        M[:, offsets[ki]:offsets[ki + 1]] = Lov.reshape(naux, -1)
-    return M, offsets, N, nocc, nvirt
+
+BSE_WITHOUT_HEAD = (
+    "Bethe-Salpeter equation without the q -> 0 term of the screened interaction: every excitation is too high by xi/eps "
+    "if the levels are those of Kohn-Sham or hold the Madelung constant of exxdiv='ewald', and too low by xi (1 - 1/eps) if "
+    "they are Hartree-Fock levels without it. G0W0 levels made with exxdiv=None have about the opposite error, and most of it "
+    "cancels. Neither error is left with the head in both, in G0W0 (head=True) and here (head=True of KPointBSE, "
+    "pbc_head.with_static_head).")
 
 
-def _diag_energies(dfints, kconserv, mo_energy):
-    offsets, N, nocc, nvirt = ov_layout(dfints, kconserv)
-    d = np.zeros(N)
-    for ki in range(dfints.nkpts):
-        ka = kconserv[ki]
-        dia = (mo_energy[ka, nocc[ka]:][None, :] - mo_energy[ki, :nocc[ki]][:, None])
-        d[offsets[ki]:offsets[ki + 1]] = dia.ravel()
-    return d
+#: for a slab: the kernel holds xi, the diverging part of the bare interaction, and nothing screens it
+SLAB_WITHOUT_HEAD = {
+    'pbc_gw_no_head':
+        "G0W0 of a slab without the screening of the diverging part of the Coulomb interaction. The exchange holds that part, "
+        "xi, and the correlation does not screen it: occupied levels are too low, empty ones too high, and the gap is too large "
+        "by up to xi. For a slab with a gap head=True of pbc_isdf_gw.qp_energy_thc adds the screening; the spectral route has "
+        "no such term.",
+    'pbc_bse_no_head':
+        "Bethe-Salpeter equation of a slab without the screening of the diverging part of the Coulomb interaction. W holds that "
+        "part, xi, unscreened: every excitation is too low by up to xi if the levels have it screened, as those of G0W0 with "
+        "head=True. G0W0 levels made without it have about the opposite error, and most of it cancels. For a slab with a gap "
+        "head=True of KPointBSE adds the screening, and pbc_head.with_static_head for solve_bse_all_q."}
+
+
+def slab_or_own_kernel(dfints):
+    """The Coulomb kernel that the integrals say they hold; beside a reaction field that of the slab alone."""
+    return getattr(dfints, 'slab_kernel', None) or getattr(dfints, 'coulG_fn', None)
+
+
+def pair_energies(dfints, kconserv, mo_energy):
+    """e_n - e_m of the pairs of `transition_layout`."""
+    pairs = transition_layout(dfints, kconserv, mo_energy)[0]
+    return np.concatenate([gap for _, _, _, gap in pairs])
 
 
 def build_chi0_aux(dfints, kconserv, omega, mo_energy=None, mo_occ=None,
@@ -93,9 +122,20 @@ def build_chi0_aux(dfints, kconserv, omega, mo_energy=None, mo_occ=None,
     g is d/(omega^2 + d^2) on the imaginary axis with d = e_m - e_n = -gap
     (negative), or the real-axis 1/(omega - d + i eta) - 1/(omega + d + i eta).
     Hermitian (imaginary axis) / complex (real axis).
+
+    At omega = 0 on the imaginary axis the pairs of equally filled levels are added,
+    -(1/nk) sum_t (-df/de) L_t L_t^* over all of them (`fermi_surface_pairs`), for
+    occupations that are a Fermi function: the static Fermi-surface term of a metal.
     """
     M, pairs, offsets, N, weight, gap = stacked_Lw(
-        dfints, kconserv, mo_energy, mo_occ, threshold, sqrt_weight=True)
+        dfints, kconserv, mo_energy, mo_occ, threshold)
+    if imaginary and omega == 0:
+        e, f = dfints.mo_energy if mo_energy is None else mo_energy, dfints.mo_occ if mo_occ is None else mo_occ
+        S = stacked_fermi_surface(dfints, kconserv, e, f, fermi_width(e, f, dfints.mf),
+                                  partial(transition_pairs, e, f, threshold=threshold))
+        if S is not None:
+            pairs_only = -(2.0 / dfints.nkpts) * (M / gap[None]) @ M.conj().T
+            return pairs_only - S @ S.conj().T / dfints.nkpts
     if N == 0:
         naux = dfints.Lblock(0, kconserv[0]).shape[0]
         return np.zeros((naux, naux), dtype=np.complex128)
@@ -108,6 +148,21 @@ def build_chi0_aux(dfints, kconserv, omega, mo_energy=None, mo_occ=None,
     return (2.0 / dfints.nkpts) * (M * g[None]) @ M.conj().T
 
 
+def _casida_blocks(gap, V):
+    """A = diag(gap) + V and B = V."""
+    return np.diag(gap).astype(np.complex128) + V, V
+
+
+def solve_pairs(A, B, tda=False):
+    """(Omega, X, Y) of `CasidaSolver` for the blocks of one transfer. Where no two
+    levels joined by the transfer are filled differently there is no pair, and so
+    no state: the transfer screens nothing and adds nothing to a self-energy."""
+    if len(A) == 0:
+        none = np.zeros((0, 0), dtype=np.complex128)
+        return np.zeros(0), none, none
+    return CasidaSolver(A, B).solve(tda=tda)
+
+
 def build_rpa_matrices(dfints, kconserv, mo_energy=None, mo_occ=None,
                        threshold=PBC_OCCUPATION_THRESHOLD,
                        check_monotonic=True):
@@ -118,7 +173,7 @@ def build_rpa_matrices(dfints, kconserv, mo_energy=None, mo_occ=None,
     with Mtilde carrying sqrt(f_m - f_n). A - B = diag(e_n - e_m) stays
     diagonal and, by the monotonicity `check_occupation_monotonic` checks,
     positive -- so the CasidaSolver squaring trick applies (Kresse Sec. II.D).
-    Feed straight to CasidaSolver(A, B).solve().
+    Feed straight to `solve_pairs`.
     """
     if mo_energy is None:
         mo_energy = dfints.mo_energy
@@ -127,11 +182,8 @@ def build_rpa_matrices(dfints, kconserv, mo_energy=None, mo_occ=None,
     if check_monotonic:
         check_occupation_monotonic(mo_energy, mo_occ)
     M, pairs, offsets, N, weight, gap = stacked_Lw(
-        dfints, kconserv, mo_energy, mo_occ, threshold, sqrt_weight=True)
-    V = M.conj().T @ M
-    A = np.diag(gap).astype(np.complex128) + V / dfints.nkpts
-    B = V / dfints.nkpts
-    return A, B
+        dfints, kconserv, mo_energy, mo_occ, threshold)
+    return _casida_blocks(gap, M.conj().T @ M / dfints.nkpts)
 
 
 def solve_rpa_spectral(dfints, kconserv, mo_energy=None, mo_occ=None,
@@ -144,10 +196,10 @@ def solve_rpa_spectral(dfints, kconserv, mo_energy=None, mo_occ=None,
     constant 2/nk.
     """
     M, pairs, offsets, N, weight, gap = stacked_Lw(
-        dfints, kconserv, mo_energy, mo_occ, threshold, sqrt_weight=True)
+        dfints, kconserv, mo_energy, mo_occ, threshold)
     A, B = build_rpa_matrices(dfints, kconserv, mo_energy, mo_occ,
                               threshold=threshold)
-    Omega, X, Y = CasidaSolver(A, B).solve()
+    Omega, X, Y = solve_pairs(A, B)
     return Omega, M @ (X + Y)
 
 
@@ -182,26 +234,52 @@ def build_W_aux_spectral(dfints, Omega, rho, omega=0.0, imaginary=True, eta=0.0)
 # ---------------------------------------------------------------------------
 # Full BSE per momentum transfer q
 # ---------------------------------------------------------------------------
-#
-# Integer occupations only (the occupied-virtual rectangle). No driver calls it
-# yet: `pbc_self_energy`'s vertex self-energy and the tests are its users.
 
-def build_static_W_all_Q(dfints, mo_energy=None):
+def with_fermi_surface(dfints, kconserv, W, mo_energy, mo_occ, width, transitions):
+    """The static W of a transfer with the response of its pairs of equally filled
+    levels, (W^-1 + S S^H/nk)^-1 (`stacked_fermi_surface`); W itself without any.
+    transitions(k1, k2) lists the pairs that W has already (`fermi_surface_pairs`)."""
+    S = stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transitions)
+    if S is None:
+        return W
+    out = np.linalg.solve(np.eye(len(W)) + W @ (S @ S.conj().T) / dfints.nkpts, W)
+    return 0.5 * (out + out.conj().T)
+
+
+def build_static_W_all_Q(dfints, mo_energy=None, mo_occ=None):
     """Static screened interaction W^Q in the aux basis for every momentum
     transfer Q, as a list indexed by Q (= dfints.kconserv_pair row index).
 
     W^Q[P,P'] is what screens the BSE direct term at internal transfer Q =
-    k - k'. Built from the Kresse RPA eigenpairs at omega=0 (imaginary axis
-    static limit), so W^Q is Hermitian in the aux basis at momentum Q, shared
-    with every L-block of a k-pair at that transfer.
+    k - k'. W^Q = (1 - Pi0^Q)^-1 with the static Pi0 of `build_chi0_aux`, Hermitian
+    in the aux basis at momentum Q, shared with every L-block of a k-pair at that
+    transfer. The RPA eigenpairs give the same through `build_W_aux_spectral`, except
+    in a metal with a narrow smearing: a pair of levels closer than about 1e-6 Ha is
+    below what `CasidaSolver` resolves, and has its full static response here.
+
+    Pairs of equally filled levels are no transitions, but at omega = 0 they
+    respond with -df/de: the static Fermi-surface term of a metal, added where
+    the occupations are a Fermi function (`stacked_fermi_surface`). Other
+    occupations have no temperature, and `FermiSurfaceTermMissing` warns.
     """
     if mo_energy is None:
         mo_energy = dfints.mo_energy
+    if mo_occ is None:
+        mo_occ = dfints.mo_occ
     mo_energy = np.asarray(mo_energy)
+    check_occupation_monotonic(mo_energy, mo_occ)
+    width = fermi_width(mo_energy, mo_occ, dfints.mf)
+    if np.isnan(width) and has_fermi_surface(mo_occ):
+        flag('pbc_fermi_surface_term_missing',
+             'static screened interaction with partly filled levels that are no Fermi function of the levels: the static '
+             'Fermi-surface term is left out, the response -df/de of pairs of equally filled levels at zero frequency. The '
+             'screening is too weak, and Bethe-Salpeter energies are not reliable without it. Use Fermi smearing.',
+             FermiSurfaceTermMissing)
     W_all = []
     for Q in range(dfints.nkpts):
-        Omega, rho = solve_rpa_spectral(dfints, dfints.kconserv_pair[Q], mo_energy=mo_energy)
-        W_all.append(build_W_aux_spectral(dfints, Omega, rho, omega=0.0, imaginary=True))
+        Pi0 = build_chi0_aux(dfints, dfints.kconserv_pair[Q], 0.0, mo_energy=mo_energy, mo_occ=mo_occ)
+        W = np.linalg.inv(np.eye(len(Pi0)) - Pi0)
+        W_all.append(0.5 * (W + W.conj().T))
     return W_all
 
 
@@ -222,7 +300,51 @@ def screened_block(dfints, W_all, k1, k2, k3, k4, s1, s2, s3, s4):
     return np.einsum('Ppq,PR,Rrs->pqrs', L12, W_all[Q].conj(), L34, optimize=True)
 
 
-def build_bse_matrices(dfints, q, W_all, mo_energy=None):
+def _weighted_pairs(rectangle, K, J):
+    """s_K R[K, J] s_J for the pairs of the `PairBlock`s K and J, from the integrals
+    R[i, a, j, b] over their rectangles."""
+    flat = rectangle.reshape(K.shape[0] * K.shape[1], -1)
+    return K.scale[:, None] * flat[np.ix_(K.index, J.index)] * J.scale
+
+
+def screened_direct_blocks(dfints, q, W_all, mo_occ=None):
+    """Yield (ki, kj, A_scr, B_scr), the screened direct integrals of `build_bse_matrices` at
+    transfer q between the pairs K = (i @ ki, a @ ki+q) and J = (j @ kj, b @ kj+q) of
+    `transition_layout`, with s_K s_J, s = sqrt((f_i - f_a)/2), and without the factor 1/nk.
+    k-points without pairs are left out.
+
+    B takes the levels of J at -kj and -(kj+q), where they are filled as at kj and kj+q."""
+    kconserv = dfints.kconserv_pair[q]
+    cmap = conj_mapping(dfints.cell, dfints.kpts)     # index of -k
+    blocks = pair_blocks(transition_layout(dfints, kconserv, mo_occ=mo_occ)[0])
+    filled = [k for k, block in enumerate(blocks) if block is not None]
+    for ki in filled:
+        ka, K = kconserv[ki], blocks[ki]
+        for kj in filled:
+            kb, J = kconserv[kj], blocks[kj]
+            # A: (a b|W|j i), aux momentum kb-ka = kj-ki, -> [i,a,j,b]
+            Wd = screened_block(dfints, W_all, ka, kb, kj, ki, K.electrons, J.electrons,
+                                J.holes, K.holes).transpose(3, 0, 2, 1)
+            # B (Fig 2d): antiresonant J at time-reversed momenta, (a j~|W|b~ i) -> [i,a,j,b]
+            kbb, kjb = cmap[kb], cmap[kj]
+            Ws = screened_block(dfints, W_all, ka, kjb, kbb, ki, K.electrons, J.holes,
+                                J.electrons, K.holes).transpose(3, 0, 1, 2)
+            yield ki, kj, _weighted_pairs(Wd, K, J), _weighted_pairs(Ws, K, J)
+
+
+def exchange_factors(dfints, q, mo_energy=None, mo_occ=None):
+    """`stacked_Lw` for the electron-hole exchange 2v of the BSE at total momentum q. That is
+    one transfer and no sum over the k-mesh. The factors of a slab at zero transfer are made
+    for such sums, so there the exchange reads `dfints.zero_exchange`, with the limit of the
+    kernel (`pbc_slab_limit`); integrals without it have one set for both."""
+    own = getattr(dfints, 'zero_exchange', None)
+    if own is not None and q == zero_transfer(dfints):
+        dfints = copy.copy(dfints)
+        dfints.L = [own if p == q else L for p, L in enumerate(dfints.L)]
+    return stacked_Lw(dfints, dfints.kconserv_pair[q], mo_energy, mo_occ, weight_unit=2.0)
+
+
+def build_bse_matrices(dfints, q, W_all, mo_energy=None, mo_occ=None):
     """Full (non-TDA) BSE Casida blocks A(q), B(q) at momentum transfer q, in
     the Kresse time-reversal-adapted basis (both complex Hermitian).
 
@@ -230,12 +352,18 @@ def build_bse_matrices(dfints, q, W_all, mo_energy=None):
     LinearResponse._build_block_df's lBSE branch:
 
         A[K,J] = delta (e_a,ka - e_i,ki)
-                 + (2/nk) (a_ka i_ki | j_kj b_kb)          [e-h exchange, v^q]
-                 - (1/nk) (a_ka b_kb | W | j_kj i_ki)       [screened direct, Fig 2(c)]
-        B[K,J] = (2/nk) (a_ka i_ki | j_kj b_kb)
-                 - (1/nk) (a_ka j~ | W | b~ i_ki)           [screened, Fig 2(d)]
+                 + (2/nk) s_K (a_ka i_ki | j_kj b_kb) s_J      [e-h exchange, v^q]
+                 - (1/nk) s_K (a_ka b_kb | W | j_kj i_ki) s_J  [screened direct, Fig 2(c)]
+        B[K,J] = (2/nk) s_K (a_ka i_ki | j_kj b_kb) s_J
+                 - (1/nk) s_K (a_ka j~ | W | b~ i_ki) s_J      [screened, Fig 2(d)]
 
-    with K=(i,a,ki), J=(j,b,kj), ka=kconserv[ki], kb=kconserv[kj]. The exchange
+    with K=(i,a,ki), J=(j,b,kj), ka=kconserv[ki], kb=kconserv[kj] over the pairs
+    with f_i > f_a and s_K = sqrt((f_i - f_a)/2), which is 1 on a gap. W is
+    static, so both kernels act on the change of the density matrix, whose
+    elements carry f_i - f_a. A level that is partly filled is i in some pairs
+    and a in others; pairs of equally filled levels do not respond. A - B is not
+    diagonal, and the occupations do not guarantee that it is positive; where it
+    is not, `CasidaSolver` raises `CasidaInstability`. The exchange
     (Hartree) carries the BSE transfer q and is the SAME Hermitian block in A
     and B (Kresse Eq. 57). The screened direct term of A carries internal
     transfer kj-ki. For B, the antiresonant partner J sits at time-reversed
@@ -250,49 +378,24 @@ def build_bse_matrices(dfints, q, W_all, mo_energy=None):
     a mesh where every q equals -q, so the folding check needs a 3-point mesh
     (tests/test_pbc_bse.py).
 
-    W_all: static W^Q for all Q from build_static_W_all_Q.
+    W_all: static W^Q for all Q from build_static_W_all_Q. mo_occ: the
+    occupations that belong to mo_energy; partly filled ones have to fall with
+    the energy (`check_occupation_monotonic`).
     """
     if mo_energy is None:
         mo_energy = dfints.mo_energy
-    mo_energy = np.asarray(mo_energy)
-    nk = dfints.nkpts
-    kconserv = dfints.kconserv_pair[q]
-    cmap = conj_mapping(dfints.cell, dfints.kpts)     # kbar = index of -k
-    w = 1.0 / nk
+    if mo_occ is None:
+        mo_occ = dfints.mo_occ
+    if not is_integer_occupation(mo_occ):
+        check_occupation_monotonic(mo_energy, mo_occ)
+    w = 1.0 / dfints.nkpts
 
-    # e-h exchange v^q = (a_ka i_ki | j_kj b_kb) = M^H M, in (ki,i,a) layout
-    M, offsets, N, nocc, nvirt = stacked_Lov(dfints, kconserv)
-    V_dir = M.conj().T @ M
-    d_all = _diag_energies(dfints, kconserv, mo_energy)
+    # e-h exchange v^q = s_K (a_ka i_ki | j_kj b_kb) s_J = M^H M
+    M, pairs, offsets, N, weight, gap = exchange_factors(dfints, q, mo_energy, mo_occ)
+    A, B = _casida_blocks(gap, 2.0 * w * (M.conj().T @ M))
 
-    A = np.diag(d_all).astype(np.complex128) + 2.0 * w * V_dir
-    B = 2.0 * w * V_dir.copy()
-
-    def occ(k):
-        return slice(0, nocc[k])
-
-    def vir(k):
-        return slice(nocc[k], dfints.nmo)
-
-    for ki in range(nk):
-        ka = kconserv[ki]
-        sl_i = slice(offsets[ki], offsets[ki + 1])
-        for kj in range(nk):
-            kb = kconserv[kj]
-            sl_j = slice(offsets[kj], offsets[kj + 1])
-
-            # A screened direct: (a b|W|j i), aux momentum kb-ka = kj-ki, -> [i,a,j,b]
-            Wd = screened_block(dfints, W_all, ka, kb, kj, ki,
-                                 vir(ka), vir(kb), occ(kj), occ(ki))
-            A_scr = Wd.transpose(3, 0, 2, 1)
-            A[sl_i, sl_j] -= w * A_scr.reshape(A_scr.shape[0] * A_scr.shape[1], -1)
-
-            # B screened (Fig 2d): antiresonant J at time-reversed momenta,
-            # (a j~|W|b~ i) with b~=conj(kb), j~=conj(kj), -> [i,a,j,b]
-            kbb, kjb = cmap[kb], cmap[kj]
-            Ws = screened_block(dfints, W_all, ka, kjb, kbb, ki,
-                                 vir(ka), occ(kjb), vir(kbb), occ(ki))
-            B_scr = Ws.transpose(3, 0, 1, 2)
-            B[sl_i, sl_j] -= w * B_scr.reshape(B_scr.shape[0] * B_scr.shape[1], -1)
-
+    for ki, kj, A_scr, B_scr in screened_direct_blocks(dfints, q, W_all, mo_occ):
+        block = slice(offsets[ki], offsets[ki + 1]), slice(offsets[kj], offsets[kj + 1])
+        A[block] -= w * A_scr
+        B[block] -= w * B_scr
     return A, B

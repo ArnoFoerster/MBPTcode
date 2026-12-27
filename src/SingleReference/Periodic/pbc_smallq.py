@@ -1,6 +1,7 @@
 """Small-q limits of the screened interaction for a SLAB.
 
-No driver calls this module yet: `pbc_wav` and the tests are its users.
+`pbc_slab_limit`, the Coulomb kernel of a slab, takes its bare constant from here; the
+forms for a metal have no driver yet.
 
 The long-wavelength limit is where a two-dimensional system stops resembling a
 three-dimensional one, and it is the accuracy-limiting step for a metallic
@@ -49,51 +50,6 @@ a 3D volume element. For a slab the domain is this 2D disc and the divergence
 structure differs, so the spherical expression must not be ported: it would
 look like a principled correction and be wrong. `sphere_average_3d` is provided
 only so a test can pin that the two differ.
-
-What is measured, and what it means for `head_value`
-----------------------------------------------------
-pbc_solvent_screening drops the single in-plane channel with q_par + G_par = 0
-(`head_value=0.0`), because the reaction field vtilde is negative and a head
-that is too large drives the whitened metric J + dJ indefinite. That ceiling is
-real and it is GEOMETRIC, not a discretization artifact: measured on the H2
-slab (gth-szv, dimension=2, water above and a metal electrode below, cavity
-half-width 4 bohr), the largest admissible head is 6.07 and it is unchanged --
-along with the head channel's whole contribution, |d(dJ)/d(head)| = 14.7716 --
-as the z-mesh goes 72 -> 108 -> 144 -> 216 points. (The module docstring there
-attributed the over-screening to "roughly the number of G_z points"; the G-space
-quadrature weight already carries the 1/nGz, so the channel is converged in the
-z-mesh and that is not the mechanism.) The ceiling instead tracks the reaction
-field's strength: 13.94 for water alone, 6.07 once a conductor sits below, and
-it falls with the cavity width (7.92 / 6.07 / 5.63 / 5.56 at half-widths
-3/4/5/6 bohr).
-
-Set against that ceiling, on a 2x2x1 mesh:
-
-    head treatment                     value    value/ceiling
-    dropped                            0.00     0.00   (current default)
-    2pi/q_min   (constant approx.)    15.12     2.49   INDEFINITE
-    <2pi/q>     mini-BZ, bare         53.30     8.78   INDEFINITE
-    <2pi/(q+kappa)>, kappa = 2         2.91     0.48   admissible
-
-(mini-BZ averages over the true square cell; the equal-area disc gives 53.59
-and 2.92, a 0.55% and 0.12% difference -- see slab_head_value.)
-
-**So the head becomes admissible exactly when metallic screening is included.**
-The bare and constant-approximation heads are inadmissible not because of a
-bug but because they describe an UNSCREENED long-wavelength interaction, which
-a slab reaction field cannot support. That tracks the physics rather than being
-numerology: a two-dimensional INSULATOR has eps -> 1 as q -> 0 (its
-polarizability enters as 1 + 2 pi alpha q), so its head genuinely diverges like
-the bare 2pi/q and there is nothing finite to put there; only a metal's
-eps = 1 + kappa/q saturates W at 2pi/kappa. Note the test slab is itself an H2
-layer, i.e. gapped -- the metallic kappa there probes ADMISSIBILITY, not that
-slab's own screening. Refining the k-mesh does not rescue them
--- the bare head grows as 1/R ~ N_k while the ceiling grows more slowly (6.07 /
-11.92 / 18.58 at 2x2/3x3/4x4, so the ratio only falls 8.8 -> 6.7 -> 5.8) -- and
-the part of that growth which does help comes from the AUTO-damped v(0) ~ r0^2
-rising with the grid, which is itself a Gamma over-screening. The screened head
-instead saturates at 2pi/kappa and so becomes MORE comfortably admissible as
-the mesh is refined (0.48 / 0.25 / 0.16 of the ceiling).
 
 Scope
 -----
@@ -227,20 +183,17 @@ def _wigner_seitz_2d(c1, c2, nmax):
     return _sort_ccw(np.array(poly))
 
 
-def clip_halfplane(poly, normal, offset, tol=0.0):
-    """Sutherland-Hodgman clip of a convex polygon to {x : x . normal <= offset}.
-
-    A vertex within `tol` of the line counts as inside, and an edge is cut only
-    where its ends lie more than `tol` on either side."""
+def clip_halfplane(poly, normal, offset):
+    """Sutherland-Hodgman clip of a convex polygon to {x : x . normal <= offset}."""
     out = []
     n = len(poly)
     for i in range(n):
         p, q = poly[i], poly[(i + 1) % n]
         dp = float(p @ normal) - offset
         dq = float(q @ normal) - offset
-        if dp <= tol:
+        if dp <= 0:
             out.append(p)
-        if (dp < -tol and tol < dq) or (dq < -tol and tol < dp):
+        if dp < 0 < dq or dq < 0 < dp:
             out.append(p + (q - p) * (dp / (dp - dq)))
     return out
 
@@ -335,68 +288,57 @@ def sphere_average_3d(radius):
     return 12.0 * np.pi / R ** 2
 
 
-def polygon_radial_moments(vertices, g, nang=24, nrad=24):
-    """(I0, I1) = (int_P g(|k|) d^2k, int_P k g(|k|) d^2k) over ANY simple polygon.
+def triangulate(vertices):
+    """Fan-triangulate a convex polygon from its centroid.
 
-    `head_average_polygon` assumes the origin is inside the polygon, which is
-    true only of the mini-BZ cell at Gamma. Every other cell of the transfer
-    grid sits away from the origin, and W-av needs the same integrals there, so
-    this generalizes by SIGNED TRIANGLES: the polygon equals the signed sum of
-    the triangles (0, a_i, b_i) over its edges, whichever side of it the origin
-    lies on, exactly as the shoelace formula does for the area.
-
-    Within one triangle the boundary distance is rho(phi) = d/cos(phi - phi_n)
-    with d the origin's distance to the edge line, so the integrals reduce to
-
-        I0 = sum_edges int dphi int_0^rho g(k) k dk ,
-        I1 = sum_edges int dphi (cos phi, sin phi) int_0^rho g(k) k^2 dk ,
-
-    the sweep's sign carrying the orientation. The radial integrand carries the
-    2D measure factor k, which is what makes an integrable 1/k singularity
-    harmless, so Gauss-Legendre in both directions is accurate with no special
-    case at the origin. `g` is called with a flat array of |k|.
-
-    Returns I0 (float) and I1 (2-vector), both UNNORMALIZED -- divide by the
-    polygon area for an average, and note I1/area is the g-weighted centroid.
+    The centroid fan (rather than a fan from vertex 0) keeps every triangle
+    well-shaped, which matters because the quadrature below is mapped through a
+    Duffy transform whose accuracy degrades on slivers.
     """
     v = np.asarray(vertices, dtype=float)
     if v.ndim != 2 or v.shape[1] != 2 or len(v) < 3:
         raise ValueError("need at least three 2D vertices")
-    an, aw = np.polynomial.legendre.leggauss(int(nang))
-    rn, rw = np.polynomial.legendre.leggauss(int(nrad))
+    c = v.mean(axis=0)
+    return [(c, v[i], v[(i + 1) % len(v)]) for i in range(len(v))]
 
-    I0 = 0.0
-    I1 = np.zeros(2)
-    for i in range(len(v)):
-        a, b = v[i], v[(i + 1) % len(v)]
-        if abs(float(a[0] * b[1] - a[1] * b[0])) < 1e-14:
-            continue                       # origin on the line: degenerate
-        edge = b - a
-        normal = np.array([edge[1], -edge[0]])
-        normal = normal / np.linalg.norm(normal)
-        d = float(a @ normal)
-        if d < 0:
-            normal, d = -normal, -d
-        if d < 1e-14:
-            continue
-        phi_n = np.arctan2(normal[1], normal[0])
-        phi_a = np.arctan2(a[1], a[0])
-        phi_b = np.arctan2(b[1], b[0])
-        sweep = (phi_b - phi_a + np.pi) % (2 * np.pi) - np.pi     # into (-pi, pi]
-        lo, hi = phi_a, phi_a + sweep
-        phi = 0.5 * (hi - lo) * an + 0.5 * (hi + lo)
-        wphi = 0.5 * (hi - lo) * aw
-        rho = d / np.cos(phi - phi_n)
 
-        k = 0.5 * rho[:, None] * (rn[None, :] + 1.0)
-        wk = 0.5 * rho[:, None] * rw[None, :]
-        gk = np.asarray(g(k.ravel()), dtype=float).reshape(k.shape)
-        m1 = np.sum(wk * gk * k, axis=1)              # int_0^rho g k dk
-        m2 = np.sum(wk * gk * k ** 2, axis=1)         # int_0^rho g k^2 dk
-        I0 += float(np.dot(wphi, m1))
-        I1 += np.array([float(np.dot(wphi * np.cos(phi), m2)),
-                        float(np.dot(wphi * np.sin(phi), m2))])
-    return I0, I1
+def polygon_quadrature(vertices, order=8):
+    """(points, weights) integrating any smooth function over a convex polygon.
+
+    Each triangle is mapped from the unit square by the Duffy transform
+        x(s,t) = p0 + s (p1 - p0) + s t (p2 - p1),   |J| = 2 A s ,
+    so a tensor-product Gauss-Legendre rule in (s, t) converges spectrally for a
+    smooth integrand instead of at the fixed order a symmetric triangle rule
+    would give. `order` is the number of Gauss points per direction per
+    triangle; the weights sum to the polygon's area.
+    """
+    nodes, gw = np.polynomial.legendre.leggauss(int(order))
+    s = 0.5 * (nodes + 1.0)
+    ws = 0.5 * gw
+    S, T = np.meshgrid(s, s, indexing='ij')
+    W = np.outer(ws, ws)
+
+    pts, wts = [], []
+    for p0, p1, p2 in triangulate(vertices):
+        area2 = float(np.cross(p1 - p0, p2 - p0))          # 2 * signed area
+        xy = (p0[None, None, :] + S[..., None] * (p1 - p0)[None, None, :]
+              + (S * T)[..., None] * (p2 - p1)[None, None, :])
+        pts.append(xy.reshape(-1, 2))
+        wts.append((W * S * abs(area2)).ravel())
+    return np.concatenate(pts), np.concatenate(wts)
+
+
+def minibz_quadrature(cell, kmesh, order=8):
+    """(offsets, weights) averaging over one mini-BZ cell; weights sum to 1.
+
+    The offsets are in-plane displacements about the cell centre, so the same
+    set applies around EVERY grid point -- which is the property that keeps the
+    grid uniform and introduces no region-dependent parameter.
+    """
+    poly = minibz_polygon(cell, kmesh)
+    centre = poly.mean(axis=0)
+    pts, wts = polygon_quadrature(poly, order=order)
+    return pts - centre, wts / wts.sum()
 
 
 def thomas_fermi_kappa_2d(dos_ef):
@@ -486,14 +428,12 @@ def plasmon_frequency_2d(q, n2d, mass=1.0):
 
 
 def slab_head_value(cell, kmesh, kappa=None, shape='cell'):
-    """The number to pass as `head_value` to build_dfintegrals_screened.
+    """The mini-BZ average of the 2D head 2pi/(q + kappa).
 
-    The mini-BZ average of the 2D head at the given screening wavevector.
-    `kappa=None` gives the BARE average, which is the measure-correct value for
-    an unscreened head and is MEASURED TO BE INADMISSIBLE on every mesh tried
-    (module docstring) -- it is available so that fact stays reproducible, not
-    because it should be used. Pass the metallic kappa for a metallic slab;
-    kappa may be a callable kappa(phi) when `shape='cell'`.
+    `kappa=None` gives the BARE average. kappa screens a head by the slab's own
+    electrons: it belongs to a screened interaction, and in a Coulomb kernel or a
+    reaction field it would count a response that the polarizability holds
+    already. It may be a callable kappa(phi) when `shape='cell'`.
 
     shape='cell' (default) averages over the true mini-BZ polygon; 'disc' uses
     the equal-area disc, which is isotropic and has a closed form. Measured
@@ -571,11 +511,7 @@ def sa_head_normalization(cell):
     cell of height L has its 3D Fourier coefficient scaled by 1/L. Measured:
     `[v_SA(q) + pi L^2/2] * q / (2 pi L) -> 1.0000000086` at q = 1e-5.
 
-    So the value the Gamma term actually stands for is
-
-        coulG[G=0]  =  L * <2 pi / q>_miniBZ  -  pi L^2 / 2
-
-    which is what `make_coulG_2d_head` substitutes.
+    `pbc_slab_limit` puts the head back, with the elements G_z != 0 that belong to it.
     """
     a = cell.lattice_vectors()
     if abs(a[2, 0]) > 1e-10 or abs(a[2, 1]) > 1e-10:
@@ -583,72 +519,6 @@ def sa_head_normalization(cell):
                          f"got a3 = {a[2]}.")
     L = float(a[2, 2])
     return L, -np.pi * L ** 2 / 2.0
-
-
-def make_coulG_2d_head(cell, kmesh, kappa=0.0, shape='cell', base_coulG_fn=None):
-    """pyscf's 2D kernel with the mini-BZ-averaged head RESTORED at G = 0.
-
-    The point: pyscf discards a divergence rather than integrating it, and the
-    leftover finite part is negative, which is what makes the RI-V metric
-    indefinite and is the only reason the AUTO spherical damping was adopted
-    for slabs. Damping fixes it at a price -- its real-space support must fit
-    inside half the cell height, so refining the in-plane k-mesh FORCES a taller
-    vacuum (measured: MoS2 needs 24.7 A at 12x12 and 61.6 A at 30x30), and
-    since the z FFT mesh grows with L_z the grid-touching steps then scale as
-    N_k^3 in-plane instead of N_k^2. Restoring the head instead removes the
-    reason for damping, and with it that coupling.
-
-    NOT UNCONDITIONALLY POSITIVE, and the condition is worth knowing because it
-    runs OPPOSITE to damping's. The substituted value is positive iff
-
-        <2 pi/q> * L  >  pi L^2 / 2   <=>   R < 8 / L     (bare head, disc)
-
-    with R the mini-BZ radius -- i.e. this route wants the mesh FINE relative
-    to the vacuum, where damping wants the vacuum TALL relative to the mesh.
-    Production wants fine meshes, so the trade is favourable, but a coarse mesh
-    on a tall cell still fails: measured, graphene in 24 A of vacuum is
-    negative at 4x4 (-449) and positive from 6x6 (+942). It raises there rather
-    than handing back an indefinite metric.
-
-    `kappa > 0` uses the metal-screened head <2pi/(q+kappa)>, since a slab head
-    is admissible only when metal-screened (module docstring); `shape='cell'`
-    integrates the exact mini-BZ polygon, `'disc'` its equal-area disc, and
-    `'lattice'` takes the value pyscf's exxdiv='ewald' puts into the exchange
-    (`lattice_head`): the one to use where the integrals meet such an exchange,
-    as in a BSE for an insulating slab.
-    """
-    L, finite = sa_head_normalization(cell)
-    head = slab_head_value(cell, kmesh, kappa=kappa, shape=shape)
-    value = L * head + finite
-    if value <= 0.0:
-        R = minibz_disc_radius(cell, kmesh)
-        if shape == 'lattice':
-            raise ValueError(
-                f"the lattice head still leaves v(G=0) = {value:.4g} <= 0: the "
-                f"cell height {L:.4g} must be below {2.0 * head / np.pi:.4g} "
-                f"bohr for this k-mesh. Refine the in-plane mesh or shorten the "
-                f"vacuum.")
-        raise ValueError(
-            f"restoring the 2D head still leaves v(G=0) = {value:.4g} <= 0 "
-            f"(L<2pi/q> = {L * head:.4g}, finite part = {finite:.4g}). The "
-            f"mini-BZ is too large for this vacuum: R = {R:.4g} against the "
-            f"R < 8/L = {8.0 / L:.4g} this needs. Refine the in-plane k-mesh, "
-            f"or shorten the vacuum -- note this is the OPPOSITE of what the "
-            f"damped kernel would ask for.")
-
-    def coulG_2d_head(cell_, q, Gv):
-        Gv = np.asarray(Gv)
-        base = (tools.get_coulG(cell_, k=np.asarray(q), Gv=Gv)
-                if base_coulG_fn is None else base_coulG_fn(cell_, q, Gv))
-        v = np.array(base, dtype=float, copy=True)
-        at_gamma = np.linalg.norm(Gv + np.asarray(q), axis=1) < 1e-8
-        if at_gamma.any():
-            v[at_gamma] = value
-        return v
-
-    coulG_2d_head.head_2d = (float(head), float(value), tuple(kmesh), shape)
-    coulG_2d_head.singular_law = None
-    return coulG_2d_head
 
 
 def make_coulG_constant_head(coulG_fn, q_ref):

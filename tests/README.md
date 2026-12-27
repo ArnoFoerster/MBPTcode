@@ -175,6 +175,7 @@ optional third-party one.
 | the fragment population callback answers pyscf's full-tensor and `mode='pop'` (2.14) calls with the same localization cost | `test_population_tensor_pyscf_modes` |
 | the fragment partition of the periodic BSE: one k-point is the molecule, a 3-point mesh is the supercell, the blocks are complete | `test_kpoint_partition` |
 | the same over ranks: mean fields apart by rounding and phases give rank 0's pairs, matrix and diabats | `test_kpoint_partition_ranks` |
+| the fold of the pairs into the diabats as a function of energy: a level on a half-infinite chain, sum rules, the static fold below all pairs, the dense resolvent of real, complex and full-BSE matrices, no dependence on the window | `test_spectral_fold` |
 | the fragment partition's checkpoint over ranks: rank 0 reads, every rank gets its verdict and arrays bit for bit | `test_fragment_checkpoint_ranks` (thread-ranks under pytest; `mpirun -n 2` as a script) |
 | the triplet fragment partition (GW-BSE and ADC(2)) and the triplet-triplet (Dexter) coupling with its gradient | `test_fragment_triplet_transfer` |
 | triplet-triplet annihilation: the triplet-pair configuration model against full CI; golden-rule transfer rates between molecules | `test_tta_coupling`, `test_transfer_rates` |
@@ -188,9 +189,15 @@ optional third-party one.
 | MPI: a solvated chain on the row fit and sliced factors, the solvated SCF over ranks | `test_solvated_row_fit`, `test_solvated_sliced_energy`, `test_solvated_scf_ranks`, `test_adaptive_solvated_ranks`, `test_tadf_rank_paths` |
 | MPI: surfaces and the optimizer over ranks | `test_surface_comm`, `test_optimize_under_ranks` |
 | periodic: GDF integrals, response, W, BSE, self-energy | `test_pbc_df_integrals`, `test_pbc_casida`, `test_pbc_w`, `test_pbc_bse`, `test_pbc_amplitudes`, `test_pbc_self_energy`, `test_pbc_sigma_folding`, `test_pbc_rpa`, `test_pbc_kpath`, `test_pbc_gdf_build` (factors from one open file, and built over ranks), `test_pbc_symmetry` (k-mesh point group) |
+| periodic: self-consistent GW, its static vertex and the head of W; its fixed point against the molecular scGW and a supercell | `test_pbc_scgw`, `test_pbc_scgw_vertex_tau`, `test_pbc_scgw_outside` |
+| periodic: the q -> 0 head from the transfers of a mesh, by lattice sums | `test_pbc_head_limit` |
+| periodic: one-shot GWGammaInf on its linearized density matrix | `test_pbc_dlin*`, `test_pbc_head`, `test_pbc_riccati`, `test_pbc_exchange_grid` |
 | periodic: ISDF / THC | `test_pbc_isdf_gamma`, `test_pbc_isdf_kpts`, `test_pbc_isdf_kindex`, `test_pbc_isdf_symm`, `test_pbc_isdf_rpa`, `test_pbc_isdf_gw`, `test_pbc_isdf_2d`, `test_thc_rank_grids`, `test_thc_metallic_frequency_grid` |
-| periodic: metals | `test_pbc_occupations`, `test_metallic_grid_wiring` |
-| periodic: slabs | `test_pbc_rpa_damping`, `test_pbc_low_dim_support_wiring`, `test_pbc_2d_head`, `test_pbc_lattice_head`, `test_pbc_smallq`, `test_pbc_wav`, `test_pbc_solvent_screening` |
+| periodic: the Fermi level of the quasiparticles of a metal | `test_pbc_quasiparticle_mu` |
+| periodic: exchange, levels and missing q -> 0 term of one-shot G0W0 | `test_pbc_g0w0_conventions` |
+| periodic: the q -> 0 head of W in one-shot G0W0 and in the BSE | `test_pbc_head_one_shot` |
+| periodic: metals | `test_pbc_occupations`, `test_pbc_fractional_bse` (the BSE with partly filled levels against the linearized equation of motion of the density matrix, and its vertex self-energy), `test_metallic_grid_wiring` |
+| periodic: slabs | `test_pbc_rpa_damping`, `test_pbc_low_dim_support_wiring`, `test_pbc_slab_limit`, `test_pbc_slab_head`, `test_pbc_2d_head`, `test_pbc_lattice_head`, `test_pbc_smallq`, `test_pbc_solvent_screening` |
 
 The periodic tests run the same way (`python tests/test_pbc_isdf_gw.py`); the
 pytest-style ones hand themselves to `pytest.main` and return its exit code.

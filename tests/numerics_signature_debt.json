@@ -893,9 +893,6 @@
  "src/SingleReference/Periodic/pbc_rpa_damping.py::assert_damping_fits": [
   "tol"
  ],
- "src/SingleReference/Periodic/pbc_smallq.py::clip_halfplane": [
-  "tol"
- ],
  "src/fragments/localization.py::_newton_polish": [
   "tol"
  ],

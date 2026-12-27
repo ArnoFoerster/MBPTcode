@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from src.Base.utils.grids.grids import gauss_legendre_grid, minimax_time_grid
 from src.Base.utils.grids.matsubara import beta_from_mf
+from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
 from src.SingleReference.GW.qp_solve import (imaginary_axis_sample_points,
                                              solve_qp_from_imaginary_axis)
 from src.SingleReference.Periodic import pbc_isdf_gw as gw
@@ -109,7 +110,7 @@ def test_qp_energies_match_the_gdf_spectral_oracle(gwfix):
                                       iw, f['tau'], mu=f['mu'],
                                       ranges=(f['rW'], f['rS']))[0]
             qp = solve_qp_from_imaginary_axis(f['mo_energy'][kn], n,
-                                              xmv[kn, n], z_fit, sig)
+                                              xmv.value[kn, n], z_fit, sig)
             worst = max(worst, abs(qp - qp_ref) * HARTREE_TO_EV)
     assert worst < 2e-3, f"worst QP deviation {worst:.4f} eV"
 
@@ -206,6 +207,19 @@ def test_driver_defaults_to_homo_and_lumo(gwfix):
     # HOMO below LUMO, and both shifted off the mean-field eigenvalues.
     assert qp[0] < qp[1]
     assert diag['rS'][1] > diag['rW'][1]
+    # in a gap the energies do not hang on which frequencies are continued
+    print('spreads (meV)', diag['continuation_spread'] * HARTREE_TO_EV * 1e3)
+    assert diag['continuation_spread'].shape == (2,)
+    assert 'pbc_qp_continuation' not in diag.get('numerical_flags', {})
+
+
+def test_driver_runs_with_a_single_frequency(gwfix):
+    """One frequency gives an energy, without a second fit to compare it with."""
+    f = gwfix
+    with pytest.warns(gw.ContinuationUncertain, match='no root from a fit on half of the frequencies'):
+        qp, diag = gw.qp_energy_thc(f['cell'], f['mf'], f['V'][0].shape[0], kn=0, ntau=NTAU, nw_sigma=1, exxdiv=None,
+                                    return_diagnostics=True)
+    assert np.isfinite(qp).all() and np.isinf(diag['continuation_spread']).all()
 
 
 # --- metallic route: fermionic IR (Matsubara) grid --------------------------
@@ -371,6 +385,50 @@ def _sigma_from_poles(dfi, eig, kn, n, z, beta):
     return out
 
 
+def test_the_static_term_is_that_of_the_time_route():
+    """Pi at zero frequency from transitions and equally filled pairs, against the imaginary-time route, whose Green's
+    functions run over all levels: one partly filled level of the same energy at both k-points."""
+    rng, beta, mu = np.random.default_rng(0), 100.0, -0.005
+    e = np.array([[-0.50, -0.01, 0.40], [-0.45, -0.01, 0.50]])
+    X, occ, kplus = [rng.normal(size=(4, 3)) for _ in range(2)], 2.0 * expit(-beta * (e - mu)), np.array([[0, 1], [1, 0]])
+    grid = TimeFrequencyGrid.ir(beta, 1.5, statistics='boson')
+    at = int(np.argmin(grid.omega_points))
+    assert grid.omega_points[at] == 0.0
+    Pi = rpa.polarizability_all_q_imaginary_time(X, e, occ, grid, [2, 1, 1], mu=mu)[:, at]
+    for q in range(2):
+        without = rpa.polarizability_q_frequency(X, e, occ, kplus, q, [0.0])[0]
+        got = without + gw.fermi_surface_polarizability_q(X, e, occ, kplus, q, beta)
+        assert abs(got - Pi[q]).max() < 1e-7 * abs(Pi[q]).max()
+        assert abs(without - Pi[q]).max() > 0.1 * abs(Pi[q]).max()
+
+
+def _sigma_of_equal_pairs(dfi, kn, n, z, beta):
+    """What pairs filled alike to within 1e-4 add to Sigma_c^{n,kn}(z), from sums over all pairs of levels one by one:
+    their response -df/de changes W at zero frequency, a single term of the Matsubara sum."""
+    e, f, nk = np.asarray(dfi.mo_energy), np.asarray(dfi.mo_occ), dfi.nkpts
+    out = np.zeros(len(z), dtype=complex)
+    for q in range(nk):
+        transitions, every = np.zeros((2,) + (dfi.L[q][0].shape[0],) * 2, dtype=complex)
+        for k in range(nk):
+            kc = dfi.kconserv_pair[q][k]
+            for a in range(dfi.nmo):
+                for b in range(dfi.nmo):
+                    D, w = e[kc, b] - e[k, a], f[k, a] - f[kc, b]
+                    g = w / D if abs(D) > 1e-5 else 0.5 * beta * f[k, a] * (2.0 - f[kc, b])
+                    v = dfi.Lblock(k, kc)[:, a, b]
+                    part = -g / nk * np.outer(v, v.conj())
+                    every += part
+                    if abs(w) > 1e-4:
+                        transitions += part
+        one = np.eye(len(every))
+        change = np.linalg.inv(one - every) - np.linalg.inv(one - transitions)
+        km = dfi.kpoint_minus_q(q, kn)
+        for m in range(dfi.nmo):
+            v = dfi.Lblock(kn, km)[:, n, m]
+            out -= (v @ change @ v.conj()).real / (beta * nk) / (z - e[km, m])
+    return out
+
+
 def test_driver_on_a_smeared_metal_matches_the_gdf_pole_sum(monkeypatch):
     """fcc Al on 5x1x1: 15 electrons on the mesh, of which pyscf makes 16, and
     k-points that are not their own inverse. The levels at k and -k are equal, so
@@ -413,9 +471,10 @@ def test_driver_on_a_smeared_metal_matches_the_gdf_pole_sum(monkeypatch):
     dfi = PBCDFIntegrals.from_scf(cell, mf)
     eig = pse.solve_rpa_all_q(dfi)
     z = diag['mu'] + 1j * seen['omega']
-    worst = max(abs(seen['sigma'][i] - _sigma_from_poles(dfi, eig, kn, n, z, beta)).max()
+    static = [_sigma_of_equal_pairs(dfi, kn, n, z, beta) for n in states]
+    worst = max(abs(seen['sigma'][i] - _sigma_from_poles(dfi, eig, kn, n, z, beta) - static[i]).max()
                 for i, n in enumerate(states)) * HARTREE_TO_EV
-    print(f'Sigma_c, THC - GDF: {worst:.5f} eV at most')
+    print(f'Sigma_c, THC - GDF: {worst:.5f} eV at most; pairs of equal filling {abs(np.array(static)).max() * HARTREE_TO_EV:.5f} eV')
     assert worst < 5e-3, f"worst Sigma_c deviation {worst:.4f} eV"
     fermi = 2.0 * expit(-beta * (np.asarray(mf.mo_energy) - diag['mu']))
     assert abs(fermi - occ).max() < 1e-8
@@ -445,7 +504,8 @@ def test_default_states_of_a_gap_with_a_smearing_tail(method, ratio):
     assert mf.converged
     assert 1e-8 < mf.mo_occ[kn][nocc] < 1e-4, mf.mo_occ[kn]
 
-    kw = dict(alpha=ALPHA, kn=kn, exchange_minus_vxc=[0.0, 0.0], return_diagnostics=True,
+    own = pse.ExchangeCorrection(np.zeros(2), np.zeros(2))                # the exchange of the start
+    kw = dict(alpha=ALPHA, kn=kn, exchange_minus_vxc=own, return_diagnostics=True,
               beta=ratio / half if method == 'Fermi' else 20.0 / half)
     ref, ref_diag = gw.qp_energy_thc(cell, plain, **kw)
     qp, diag = gw.qp_energy_thc(cell, mf, **kw)

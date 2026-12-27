@@ -42,11 +42,17 @@ guessable -- fitting the tau grid on the screening range instead of the
 self-energy range is a silent accuracy loss, not an error. The driver owns
 them, and dispatches between the two routes on `beta`.
 """
+import contextvars
+import warnings
+from functools import partial
 
 import numpy as np
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import DEFAULT_TAU_TARGET, IR_EPS
+from src.Base.numerics.constants import (DEFAULT_TAU_TARGET, HARTREE_TO_EV, IR_EPS, PBC_HEAD_Z_MAX,
+                                         PBC_QP_CONTINUATION_SPREAD)
+from src.Base.numerics.numerics import numerics_or_default
+from src.Base.utils.grids.analytic_continuation import PadeFit
 from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid, minimax_time_grid
 from src.Base.utils.grids.matsubara import (IRBasis, matsubara_frequencies,
                                             self_energy_range)
@@ -56,17 +62,26 @@ from src.Base.utils.grids.time_frequency import (COSINE_TW, COSINE_WT, SINE_TW,
                                                  self_energy_fit_ranges_from_window)
 from src.SingleReference.GW.qp_solve import (imaginary_axis_sample_points,
                                              solve_qp_from_imaginary_axis)
+from src.SingleReference.Periodic.pbc_casida import warn_of_missing_head
+from src.SingleReference.Periodic.pbc_head import (is_slab, polarizability_head, refuse_head,
+                                                   refuse_slab_head)
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
 from src.SingleReference.Periodic.pbc_isdf_rpa import (
     chemical_potential, chemical_potential_from_mf, green_function_tau_matsubara,
     green_functions_tau, polarizability_q_frequency, polarizability_tau_all_q_fft,
     require_fermi_occupation, require_integer_occupation)
-from src.SingleReference.Periodic.pbc_occupations import (frontier_states,
-                                                          split_transition_window,
+from src.SingleReference.Periodic.pbc_occupations import (fermi_surface_pairs,
+                                                          frontier_states,
+                                                          split_transition_window, transition_pairs,
                                                           transition_window)
+from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling,
+                                                 warn_if_grid_misses_window)
 from src.SingleReference.Periodic.pbc_rpa_damping import kmesh_from_kpts
-from src.SingleReference.Periodic.pbc_self_energy import get_exchange_minus_vxc
+from src.SingleReference.Periodic.pbc_self_energy import (GW_WITHOUT_HEAD, as_exchange_correction,
+                                                          get_exchange_minus_vxc,
+                                                          refuse_two_heads)
+from src.Solvers.qp_equation import SampledEquation, find_qp_root
 
 
 def self_energy_fit_ranges_k(mo_energy, mo_occ, mu=None):
@@ -112,6 +127,16 @@ def _pi_at(Pi, q):
     return Pi(q) if callable(Pi) else Pi[q]
 
 
+def _screened_and_head(Vq, Pi_q, q, head):
+    """(Wt^q, the `share` of transfer q in the q -> 0 head) at every frequency, the share
+    None without one or for a transfer it does not use. With one Pi_q has the plane
+    wave as its last function."""
+    if head is None or head.plane_wave(q) is None:
+        return screened_interaction_tilde_q(Vq, Pi_q), None
+    Wt = screened_interaction_tilde_q(Vq, Pi_q[:, :-1, :-1])
+    return Wt, head.share(q, Pi_q, Vq, Wt)
+
+
 def self_energy_tau_direct(G, Wt, kplus, k):
     """sum_q G^{k+q} * Wt^q at one k, by the direct q-sum. Reference only."""
     return sum(G[kplus[q, k]] * Wt[q] for q in range(len(Wt)))
@@ -119,7 +144,7 @@ def self_energy_tau_direct(G, Wt, kplus, k):
 
 def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
                      omega_in, omega_out, tau_points, mu=None, ranges=None,
-                     kplus=None, use_fft=True):
+                     kplus=None, use_fft=True, head=None):
     """Sigma_c^{n,kn}(i.omega) for a window of states, shape (nstates, nfreq).
 
     The periodic form of the molecular tau route
@@ -143,6 +168,10 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     T = 0 ONLY -- a fractional or k-ragged occupation is refused. Use
     `sigma_c_matsubara_thc` for a metal; the half-line grid there is wrong for
     the same three reasons it is wrong for the polarizability.
+
+    head: a `pbc_head.PolarizabilityHead`, whose h(i.omega) is added to Wt between
+    each level and itself, G_nn(tau) h(tau); its transfers' Pi then have the plane wave
+    as their last function.
     """
     require_integer_occupation(mo_occ, who='sigma_c_diag_thc')
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
@@ -164,10 +193,15 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
                                        warn=False)
     Wt_tau = np.empty((len(V), len(tau_points), V[0].shape[0], V[0].shape[0]),
                       dtype=np.complex128)
+    h = 0.0
     for q in range(len(V)):
-        Wq = screened_interaction_tilde_q(V[q], _pi_at(Pi, q))   # (nfreq, M, M)
+        Wq, part = _screened_and_head(V[q], _pi_at(Pi, q), q, head)   # (nfreq, M, M)
         Wt_tau[q] = np.tensordot(Ctw, Wq, axes=(1, 0))
+        if part is not None:
+            h += part
         del Wq
+    if head is not None:
+        h_tau = Ctw @ head.total(h)
 
     states = np.atleast_1d(states)
     ntau, nq = len(tau_points), len(V)
@@ -189,6 +223,11 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
             Sg = self_energy_tau_direct(G_g, Wt_t, kplus, kn)
         sig_l[t] = np.einsum('mp,mp->p', Xn.conj(), (Sl / nq) @ Xn, optimize=True)
         sig_g[t] = np.einsum('mp,mp->p', Xn.conj(), (Sg / nq) @ Xn, optimize=True)
+        if head is not None:
+            # the same G of the levels themselves
+            own = green_functions_tau([np.eye(len(mo_occ[kn]))], mo_energy[kn:kn + 1], mo_occ[kn:kn + 1], tau, mu)
+            sig_l[t] += 0.5 * np.diag(own[0][0])[states] * h_tau[t]
+            sig_g[t] -= 0.5 * np.diag(own[1][0])[states] * h_tau[t]
 
     C, _ = minimax_transform_weights(COSINE_TW, tau_points, omega_out, *rS,
                                      warn=False)
@@ -251,9 +290,22 @@ def self_energy_range_k(mo_energy, mo_occ, screening_max, mu=None):
 
 
 def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
-                          omega_max, kn, states, mu=None, eps_ir=IR_EPS,
-                          use_fft=True, kplus=None, return_diagnostics=False):
-    """Sigma_c^{n,kn}(i.omega_n) on a FERMIONIC Matsubara grid. Metals included.
+                          omega_max, kn, states, **kw):
+    """`sigma_c_matsubara_levels` for `states` of the one k-point kn."""
+    return sigma_c_matsubara_levels(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta, omega_max,
+                                    [(kn, n) for n in np.atleast_1d(states)], **kw)
+
+
+def sigma_c_matsubara_levels(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
+                             omega_max, levels, mu=None, eps_ir=IR_EPS,
+                             use_fft=True, kplus=None, return_diagnostics=False,
+                             head=None):
+    """Sigma_c^{n,k}(i.omega_n) of `levels`, a list of (k, n), on a FERMIONIC
+    Matsubara grid. Metals included.
+
+    The lattice transform gives Sigma at every k-point at once, so levels at many
+    k-points cost little more than at one: projecting on all levels of all k-points
+    takes as many operations per time as building G, nk npts^2 nmo.
 
     `Pi_bosonic[q]` must already be evaluated at the BOSONIC sampling
     frequencies this routine derives -- use `bosonic_sampling(beta, omega_max)`
@@ -262,7 +314,9 @@ def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
     The occupations must be the Fermi function of `beta` and `mu`
     (`require_fermi_occupation`).
 
-    Returns (sigma, omega_fermionic) with sigma of shape (nstates, nfreq) and
+    head: that of `sigma_c_diag_thc`, for an insulator.
+
+    Returns (sigma, omega_fermionic) with sigma of shape (len(levels), nfreq) and
     omega SIGNED.
     """
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
@@ -284,14 +338,16 @@ def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
     U_bos = bB.u_at(xF).T                                # (ntau, L_B)
     nq, M = len(V), V[0].shape[0]
     Wt_tau = np.empty((nq, len(tau), M, M), dtype=np.complex128)
-    resid = 0.0
+    resid, h = 0.0, 0.0
     for q in range(nq):
         # ONE transfer at a time, and Pi_bosonic may be a callable so the
         # caller need not hold it for every q either. Building Wt(i.omega) for
         # all q first would put a third (nq, nfreq, M, M) tensor alongside Pi
         # and Wt(tau).
-        flat = screened_interaction_tilde_q(
-            V[q], _pi_at(Pi_bosonic, q)).reshape(len(nB), -1)
+        Wq, part = _screened_and_head(V[q], _pi_at(Pi_bosonic, q), q, head)
+        flat = Wq.reshape(len(nB), -1)
+        if part is not None:
+            h += part
         # (2/beta) is the INVERSE dtau/dx Jacobian, and fit_matsubara does not
         # carry it: uhat_l integrates over the dimensionless x in [-1, 1], not
         # over tau in [0, beta]. Omitting it makes Wt(tau) -- and so Sigma --
@@ -305,16 +361,26 @@ def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
         resid = max(resid, float(np.abs(back - flat).max()
                                  / max(np.abs(flat).max(), 1e-300)))
         Wt_tau[q] = (U_bos @ cB).reshape(len(tau), M, M)
+    if head is not None:
+        h_tau = (U_bos @ ((2.0 / beta) * bB.fit_matsubara(nB, head.total(h)[:, None].astype(complex), real=False)))[:, 0]
 
-    states = np.atleast_1d(states)
-    Xn = np.ascontiguousarray(X[kn][:, states])
-    sig_tau = np.empty((len(tau), len(states)), dtype=np.complex128)
+    at_k = {}                                            # k: (places in `levels`, states)
+    for i, (k, n) in enumerate(levels):
+        at_k.setdefault(int(k), ([], []))
+        at_k[int(k)][0].append(i)
+        at_k[int(k)][1].append(int(n))
+    Xk = {k: np.ascontiguousarray(X[k][:, states]) for k, (_, states) in at_k.items()}
+    sig_tau = np.empty((len(tau), len(levels)), dtype=np.complex128)
     for t, tt in enumerate(tau):
         G = green_function_tau_matsubara(X, mo_energy, mo_occ, tt, beta, mu)
         Wt_t = np.ascontiguousarray(Wt_tau[:, t])
-        S = (polarizability_tau_all_q_fft(Wt_t, G, kmesh)[kn] if use_fft else
-             self_energy_tau_direct(G, Wt_t, kplus, kn))
-        sig_tau[t] = np.einsum('mp,mp->p', Xn.conj(), (S / nq) @ Xn, optimize=True)
+        S_all = polarizability_tau_all_q_fft(Wt_t, G, kmesh) if use_fft else None
+        for k, (places, states) in at_k.items():
+            S = S_all[k] if use_fft else self_energy_tau_direct(G, Wt_t, kplus, k)
+            sig_tau[t, places] = np.einsum('mp,mp->p', Xk[k].conj(), (S / nq) @ Xk[k], optimize=True)
+            if head is not None:
+                own = green_function_tau_matsubara([np.eye(len(mo_occ[k]))], mo_energy[k:k + 1], mo_occ[k:k + 1], tt, beta, mu)
+                sig_tau[t, places] += np.diag(own[0])[states] * h_tau[t]
     sig_tau = -sig_tau                                   # Sigma(tau) = -G Wt
 
     # tau -> fermionic Matsubara. No parity split: uhat carries complex Sigma.
@@ -325,6 +391,40 @@ def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
                            'wt_fit_residual': resid,
                            'cond_bos': bB.condition_number(nB, real=False)}
     return sigma, wF
+
+
+def fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, **kw):
+    """What `polarizability_q_frequency` lacks at zero frequency for a metal, shape
+    (npts, npts): the response of the pairs of equally filled levels at the
+    temperature 1/beta, which `pbc_occupations.fermi_surface_pairs` lists."""
+    transitions = partial(transition_pairs, mo_energy, mo_occ, **kw)
+    out = np.zeros((X[0].shape[0],) * 2, dtype=np.complex128)
+    for k in range(len(X)):
+        m, n, g = fermi_surface_pairs(mo_energy, mo_occ, k, kplus[q, k], 1.0 / beta, transitions)
+        B = (X[k][:, m].conj() * X[kplus[q, k]][:, n]) * np.sqrt(g)
+        out -= B.conj() @ B.T / len(X)
+    return out
+
+
+def matsubara_polarizability(X, mo_energy, mo_occ, kplus, beta, omega_max, plane_wave=None, **kw):
+    """Pi(q), the function that `sigma_c_matsubara_levels` takes: Pi^q at the bosonic
+    frequencies of beta and omega_max, with the static term of a metal's equally
+    filled pairs; with `plane_wave`, a function of q, the row of the q -> 0 head of an
+    insulator instead, which has no such pairs.
+
+    A function, not a list: Pi of every transfer is nq * nfreq * M^2, the single
+    largest object in the route. Each q is visited once, so nothing is computed
+    twice."""
+    nu = bosonic_sampling(beta, omega_max)
+
+    def Pi(q):
+        out = polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, nu,
+                                         plane_wave=None if plane_wave is None else plane_wave(q), **kw)
+        if plane_wave is None:
+            out[nu == 0.0] += fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, **kw)
+        return out
+
+    return Pi
 
 
 def bosonic_sampling(beta, omega_max, eps_ir=IR_EPS):
@@ -386,12 +486,68 @@ class MinimaxGridShort(RuntimeWarning):
     """No tabulated minimax grid reaches the asked tau-fit accuracy."""
 
 
+class ContinuationUncertain(RuntimeWarning):
+    """Quasiparticle energies that depend on which imaginary frequencies are continued to the real axis."""
+
+
+def continuation_spread(z, sigma, level, energy):
+    """How far a quasiparticle energy hangs on the continuation (Ha): the largest difference between `energy`, the root of
+    the fit through all points (z, sigma), and the roots of two more fits, on the even and on the odd frequencies.
+    level(z, sigma): the root for a set of points. Infinite where a half has no points, cannot be fitted, or its fit has
+    no root: then there is nothing to compare with.
+
+    All three are compared, since the two halves can agree with each other and not with the whole. A sign of the
+    error and no bound on it: an error of sigma itself that all points share is not seen, and close to the Fermi level
+    of a metal the energy can be off by some times the spread."""
+    order = np.argsort(np.abs(np.imag(z)))
+    found = [energy]
+
+    def halves():
+        for half in (order[::2], order[1::2]):
+            try:
+                found.append(level(z[half], sigma[half]) if len(half) else np.nan)
+            except FloatingPointError:                   # `greedy_pade_order`: no further node can be added
+                found.append(np.nan)
+
+    with warnings.catch_warnings():                      # what is said of a half is dropped, and in a context of
+        warnings.simplefilter('ignore')                  # its own it reaches no list of flags
+        contextvars.Context().run(halves)
+    return float(np.ptp(found)) if np.isfinite(found).all() else np.inf
+
+
+def warn_of_continuation(levels, spreads, stacklevel=2):
+    """{(k, n): spread} of the levels whose `continuation_spread` exceeds PBC_QP_CONTINUATION_SPREAD, named with it in
+    one flag 'pbc_qp_continuation'."""
+    open_ = {level: spread for level, spread in zip(levels, spreads) if spread > PBC_QP_CONTINUATION_SPREAD}
+    if open_:
+        named = '; '.join(f'level {n} at k-point {k}: ' + (f'{spread * HARTREE_TO_EV:.2f} eV' if np.isfinite(spread) else
+                                                           'no root from a fit on half of the frequencies') for (k, n), spread in open_.items())
+        flag('pbc_qp_continuation',
+             'the self-energy is continued from the imaginary axis, and fits on all frequencies, on the even and on the odd '
+             f'ones give quasiparticle energies that differ by more than {PBC_QP_CONTINUATION_SPREAD * HARTREE_TO_EV:.2f} eV, '
+             f'or could not be compared. {named}. The energies returned are those of all frequencies; the poles of `pbc_self_energy.qp_energy_g0w0` '
+             'need no continuation.', ContinuationUncertain, stacklevel=stacklevel + 1)
+    return open_
+
+
+def _level_with_head(eps, n, static, z_fit, sigma):
+    """`solve_qp_from_imaginary_axis` for a self-energy with the q -> 0 head, whose
+    poles of negative residue can lift the weight of a quasiparticle above 1: such a
+    root is kept before any satellite, up to PBC_HEAD_Z_MAX."""
+    fit = PadeFit(z_fit, sigma)
+
+    def residual(w):
+        return w - eps[n] - static - fit(np.array([w], dtype=complex))[0].real
+
+    return find_qp_root(SampledEquation(residual, z_max=PBC_HEAD_Z_MAX), eps[n], label=f'level {n}').w
+
+
 def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
                   nw_screening=64, nw_sigma=16, mesh=None, coulG_fn=None,
                   beta=None, mu=None, exchange_minus_vxc=None, exxdiv=None,
                   threshold=None, ke_cutoff=None,
                   alpha=None, tau_target=DEFAULT_TAU_TARGET,
-                  return_diagnostics=False):
+                  return_diagnostics=False, head=False, numerics=None):
     """G0W0 quasiparticle energies through THC, from a converged KRHF/KRKS.
 
     The one entry point for the whole chain -- factorization, polarizability,
@@ -429,17 +585,75 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     `Solvers.qp_equation.solve_qp_equation_pole_strength`), never linearised,
     and must stay that way for a metal: a linearised solver returned Z = 0.45
     and Z = -0.18 on bulk Al.
+
+    head=True adds the q -> 0 term of the screened interaction
+    (`pbc_head.PolarizabilityHead`), for a three-dimensional insulator on a mesh of
+    more than one k-point, by either route, or a slab (below). The exchange then needs exxdiv='ewald', and
+    so does a mean field with exact exchange (`pbc_head.refuse_head`). The fit of the
+    head takes pbc_scgw.head_shells of `numerics`; its static eps^-1(q -> 0), averaged
+    over the directions, is diagnostics['eps_inverse'], and a mesh so coarse that it
+    leaves (0, 1) is refused. Without it the correlation has no
+    q -> 0 term in three dimensions, and with exxdiv=None neither has the exchange;
+    the flag 'pbc_gw_no_head' says what that does to the levels.
+
+    For a slab with a gap head=True goes with coulG_fn=pbc_slab_limit.make_coulG_slab(cell,
+    kmesh), which holds the head of the bare interaction in both exchange and correlation,
+    in the place of exxdiv. The term is then the screening of that head
+    (`pbc_slab_limit.SlabHeadLimit`), and 'eps_inverse' the screened over the bare one.
+    Without head=True the correlation of a slab lacks it, and 'pbc_gw_no_head' says so.
+
+    The filling of the mean field and, without `beta`, the reach of the frequency
+    grid are checked as in the RPA drivers (`pbc_rpa.check_reference_filling`,
+    `warn_if_grid_misses_window`); what they flag is in
+    diagnostics['numerical_flags'].
+
+    Every energy hangs on a continuation from the imaginary axis. diagnostics[
+    'continuation_spread'] says by how much, one number per state (Ha,
+    `continuation_spread`), and the flag 'pbc_qp_continuation' names the states
+    where it exceeds PBC_QP_CONTINUATION_SPREAD.
+
+    `coulG_fn` is the Coulomb kernel of the exchange and of the correlation, its
+    value at q + G = 0 included; it does not go with `exxdiv`. A slab needs one.
+    `exxdiv` is the convention of the Sigma_x made here; `exchange_minus_vxc`
+    replaces it: x[kn, states] of `get_exchange_minus_vxc`, plus any other static
+    term. Where the levels of `mf` hold exact exchange in another convention, the
+    quasiparticle equation is solved in that of the levels, on which the poles of
+    Sigma_c sit, and the root moves by the difference
+    (`pbc_self_energy.ExchangeCorrection`).
     """
+    refuse_two_heads(coulG_fn, exxdiv)
+    if exchange_minus_vxc is not None:
+        if exxdiv is not None:
+            raise ValueError(f'exxdiv={exxdiv!r} is for the exchange that this function makes; exchange_minus_vxc has its own '
+                             'already.')
+        exchange_minus_vxc = as_exchange_correction(exchange_minus_vxc, mf)
     kpts = np.asarray(mf.kpts)
+    if head:
+        if is_slab(cell):
+            refuse_slab_head(cell, kpts, mf, coulG_fn, 'slab' if exchange_minus_vxc is None else exchange_minus_vxc.exxdiv)
+        else:
+            refuse_head(mf, exxdiv if exchange_minus_vxc is None else exchange_minus_vxc.exxdiv, own_kernel=coulG_fn is not None)
+    else:
+        warn_of_missing_head('pbc_gw_no_head', cell, kpts, coulG_fn, GW_WITHOUT_HEAD)
     mo = [np.asarray(c) for c in mf.mo_coeff]
     mo_energy = np.asarray(mf.mo_energy)
     mo_occ = np.asarray(mf.mo_occ)
+    flags = {}
+    check_reference_filling(mo_energy, mo_occ, cell, kpts, flags)
     # the occupied count AT kn, by half filling: it differs between the k-points
     # of a metal, and a tail of the smearing in the LUMO does not count
     nocc = int((mo_occ[kn] > 1.0).sum())
     kmesh = kmesh_from_kpts(cell, kpts)
     kplus = get_momentum_transfer_map(cell, kpts)
     kw = {} if threshold is None else {'threshold': threshold}
+    term = None
+    if head:
+        term = polarizability_head(cell, kpts, mo, mo_occ, kplus, numerics_or_default(numerics).pbc_scgw.head_shells)
+    solve = _level_with_head if head else solve_qp_from_imaginary_axis
+
+    def plane_wave(q):
+        return None if term is None else term.plane_wave(q)
+
     if states is None:
         states = frontier_states(mo_occ[kn])
     states = [int(n) for n in np.atleast_1d(states)]
@@ -459,22 +673,32 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     X, V, info = build_isdf_kpts(cell, mo, kpts, npoints, mesh=mesh,
                                  coulG_fn=coulG_fn, ke_cutoff=ke_cutoff,
                                  alpha=alpha)
+    eps_inverse = None
+    if head:
+        eps_inverse = term.inverse_at_zero(lambda q: polarizability_q_frequency(
+            X, mo_energy, mo_occ, kplus, q, [0.0], plane_wave=term.plane_wave(q), **kw), V)
     rW, rS = self_energy_fit_ranges_k(mo_energy, mo_occ, mu)
 
     if exchange_minus_vxc is None:
-        # Sigma_x - v_xc is NOT assumed to vanish: on a KRHF start with
-        # exxdiv=None it is 2.6e-3 Ha on diamond, which is 70 meV of QP energy.
-        xmv_all = get_exchange_minus_vxc(mf, exxdiv=exxdiv)
-        xmv = [float(xmv_all[kn, n].real) for n in states]
-    else:
-        xmv = [float(x) for x in np.atleast_1d(exchange_minus_vxc)]
-        if len(xmv) != len(states):
-            raise ValueError(f"exchange_minus_vxc has {len(xmv)} entries for "
-                             f"{len(states)} states.")
+        exchange_minus_vxc = get_exchange_minus_vxc(mf, exxdiv=exxdiv, coulG_fn=coulG_fn, mesh=info['mesh'], kn=kn,
+                                                    states=states)[kn, states]
+    xmv, shift = (np.atleast_1d(x).astype(float) for x in (exchange_minus_vxc.value, exchange_minus_vxc.shift))
+    if len(xmv) != len(states) or len(shift) != len(states):
+        raise ValueError(f"exchange_minus_vxc has {len(xmv)} entries for "
+                         f"{len(states)} states.")
 
     diag = {'npoints': len(info['points']), 'alpha': info['alpha'], 'states': states,
-            'mu': mu, 'rW': rW, 'rS': rS,
+            'mu': mu, 'rW': rW, 'rS': rS, 'eps_inverse': eps_inverse,
             'kmesh': kmesh, 'route': 'matsubara' if beta is not None else 'minimax'}
+    qp, spreads = [], []
+
+    def continued(n, x, move, z, sigma):
+        def level(z, sigma):
+            return solve(mo_energy[kn], n, x - move, z, sigma)
+
+        energy = level(z, sigma)
+        spreads.append(continuation_spread(z, sigma, level, energy))
+        qp.append(energy + move)
 
     if beta is None:
         # 'auto' resolves ntau from the three ranges this route integrates,
@@ -501,50 +725,45 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
                 diag.setdefault('numerical_flags', {})[
                     'minimax_tau_target_missed'] = float(tau_err)
 
-        omega_in = gauss_legendre_grid(nw_screening, w0=gap_scaled_w0(gap=rW[0]))[0]
+        omega_in, weights = gauss_legendre_grid(nw_screening, w0=gap_scaled_w0(gap=rW[0]))
+        warn_if_grid_misses_window(omega_in, weights, *transition_window(mo_energy, mo_occ, **kw), flags)
 
         def Pi(q, _w=omega_in):
-            """Pi^q on demand -- see the note in the metallic branch below."""
+            """Pi^q on demand, for the reason `matsubara_polarizability` gives."""
             return polarizability_q_frequency(X, mo_energy, mo_occ, kplus,
-                                                  q, _w, **kw)
+                                                  q, _w, plane_wave=plane_wave(q), **kw)
 
         tau = 0.5 * minimax_time_grid(ntau, *rS)[0]
         diag.update(ntau=ntau, nw_screening=nw_screening, tau_fit_error=tau_err)
-        qp = []
-        for n, x in zip(states, xmv):
+        for n, x, move in zip(states, xmv, shift):
             z_fit, iw = imaginary_axis_sample_points(
                 gauss_legendre_grid(nw_sigma, w0=gap_scaled_w0(gap=rW[0]))[0], nocc, n, mu)
             sig = sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, [n],
-                                   omega_in, iw, tau, mu=mu, ranges=(rW, rS))[0]
-            qp.append(solve_qp_from_imaginary_axis(mo_energy[kn], n, x, z_fit,
-                                                   sig))
+                                   omega_in, iw, tau, mu=mu, ranges=(rW, rS), head=term)[0]
+            continued(n, x, move, z_fit, sig)
     else:
         omega_max = self_energy_range_k(mo_energy, mo_occ, rW[1], mu)
-        nuB = bosonic_sampling(beta, omega_max)
-
-        # A CLOSURE, not a list. Materializing Pi for every transfer is
-        # nq * nfreq * M^2, the single largest object in the route.
-        # Building it per q costs one recomputation of nothing (each q is
-        # visited once) and removes that tensor entirely.
-        def Pi(q, _w=nuB):
-            return polarizability_q_frequency(X, mo_energy, mo_occ, kplus,
-                                                  q, _w, **kw)
-
+        Pi = matsubara_polarizability(X, mo_energy, mo_occ, kplus, beta, omega_max,
+                                      plane_wave=None if term is None else term.plane_wave, **kw)
         sig, wF, sdiag = sigma_c_matsubara_thc(X, V, Pi, mo_energy, mo_occ,
                                                kmesh, beta, omega_max, kn,
                                                states, mu=mu,
-                                               return_diagnostics=True)
+                                               return_diagnostics=True, head=term)
         diag.update(beta=beta, omega_max=omega_max, **sdiag)
-        qp = []
-        for i, (n, x) in enumerate(zip(states, xmv)):
+        for i, (n, x, move) in enumerate(zip(states, xmv, shift)):
             # One branch only -- see the docstring. Sigma(-i w) = Sigma(i w)^*,
             # so the two halves are different data, not redundant samples. The
             # branch is the side of mu the level sits on: a count of occupied
             # states puts a smeared level above mu on the occupied side.
             sign = -1.0 if mo_energy[kn][n] < mu else 1.0
             keep = np.where(np.sign(wF) == sign)[0]
-            qp.append(solve_qp_from_imaginary_axis(
-                mo_energy[kn], n, x, mu + 1j * wF[keep], sig[i][keep]))
+            continued(n, x, move, mu + 1j * wF[keep], sig[i][keep])
 
     qp = np.asarray(qp, dtype=float)
+    diag['continuation_spread'] = np.array(spreads)
+    named = warn_of_continuation([(kn, n) for n in states], spreads)
+    if named:
+        flags['pbc_qp_continuation'] = named
+    if flags:
+        diag.setdefault('numerical_flags', {}).update(flags)
     return (qp, diag) if return_diagnostics else qp
