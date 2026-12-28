@@ -48,9 +48,10 @@ from src.Base.pyscf.dispersion import refuse_dispersion_under_rpa
 from src.Base.geometry.geometry import molecule_at
 from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
                                             OrbitalCapture)
-from src.gradients.mean_field_response import relaxed_multiplier
+from src.gradients.mean_field_response import (SummedMultiplier,
+                                               relaxed_multiplier)
 from src.gradients.rpa.exchange_double_counting import (
-    exx_double_counting_skeleton, exx_double_counting_Y,
+    double_counting_force, exx_double_counting_skeleton, exx_double_counting_Y,
     reference_skeleton_force, reference_skeleton_refusal)
 from src.gradients.rpa.solvated_energy import fold_bar_to_gauge
 from src.gradients.rpa.space_time_adjoint import rpa_energy_and_adjoint
@@ -229,6 +230,63 @@ class RPAGroundStateChain(ChainHessian, FactorChain, PotentialEnergySurface):
         e_hf = e0.terms['E_ref'] + e0.terms['E_x^HF - E_xc']
         return e0.total, e_hf, e0.terms['E_c^dRPA']
 
+    def correction(self, mol=None, mf=None):
+        """(F, E_c) in Hartree: F = E_0 - E_ref = E_c^dRPA + E_x^exact - E_xc
+        on the orbitals of `mf`, what the dRPA ground state adds to the mean
+        field's own energy. Charges held in the core Hamiltonian reach it
+        through the orbitals alone: their energy is in both members."""
+        terms = self.ground_state(mol, mf).terms
+        return terms['E_x^HF - E_xc'] + terms['E_c^dRPA'], terms['E_c^dRPA']
+
+    def correction_gradient(self, mol, mf, responding=None, adjoints=None):
+        """(dF/dR, diagnostics) of F (`correction`) on `mf`:
+        `correlation_gradient` with the double-counting skeleton left to the
+        fit adjoint of its own assembly (`double_counting_force`).
+
+        responding: a function of the mean field on this chain's orbital
+        count that gives the same orbitals as the self-consistent field they
+        follow the nuclei in, whose response kernel and Fock derivative the
+        multiplier and the skeleton take. None: that mean field itself, any
+        charges in its core Hamiltonian held fixed and their own derivative
+        left to the caller. The continuum's
+        (`state_models.HFState.in_continuum`): F with its charges following
+        the density. adjoints: the `correlation_adjoints` where the caller
+        has them."""
+        mol, mf = self.mean_field(mol, mf)
+        a = self.correlation_adjoints(mol, mf) if adjoints is None else adjoints
+        responding = mf if responding is None else responding(mf)
+        with self.one_fit_adjoint(responding):
+            with self.phase('ground_exx_skeleton'):
+                g_extra = double_counting_force(responding)
+            with self.phase('ground_assembly'):
+                return self.nuclear_gradient(
+                    mol, responding, a.auxmol, a.crd, a.x_mo, a.eps_bar,
+                    a.x_bar, a.d_bar, y_extra=a.y_extra, g_extra=g_extra,
+                    root_bar=a.root_bar, kernel_bar=a.kernel_bar)
+
+    def correction_response(self, mol, mf):
+        """(dF/dR, D) of F (`correction`) on `mf`, the charges in its core
+        Hamiltonian held fixed: `correction_gradient`, and D = dF/dh in the AO
+        basis, `correlation_density`'s, off one reverse pass and one multiplier
+        solve. The charges' own derivative, Tr[D dh/dR], is the caller's."""
+        mol, mf = self.mean_field(mol, mf)
+        a = self.correlation_adjoints(mol, mf)
+        capture = OrbitalCapture(density_only=True)
+        self._orbital_capture = capture
+        try:
+            self.nuclear_gradient(mol, mf, a.auxmol, a.crd, a.x_mo, a.eps_bar,
+                                  a.x_bar, a.d_bar, y_extra=a.y_extra)
+        finally:
+            self._orbital_capture = None
+        density, solved = self._relaxed_density(mf, capture)
+        # the same right-hand side, built again: judged by its residual
+        self._held_multiplier = SummedMultiplier((solved,), self.nocc)
+        try:
+            grad, _ = self.correction_gradient(mol, mf, adjoints=a)
+        finally:
+            self._held_multiplier = None
+        return grad, density
+
     def correlation_gradient(self, mol=None, mf=None):
         """(dE_c/dR, E_c, diagnostics). Nothing larger than three-index."""
         mol, mf = self.mean_field(mol, mf)
@@ -366,16 +424,21 @@ class RPAGroundStateChain(ChainHessian, FactorChain, PotentialEnergySurface):
             e_c = self.correlation_gradient(mol, mf)[1]
         finally:
             self._orbital_capture = None
+        # a force of E_0 + Omega on this mean field sums the multiplier with
+        # the excitation's held solve instead of solving (`SummedMultiplier`)
+        density, self._density_multiplier = self._relaxed_density(mf, capture)
+        return density, float(e_c)
+
+    def _relaxed_density(self, mf, capture):
+        """(D, its `SolvedMultiplier`): the AO density of the orbital branch's
+        inputs a reverse pass left in `capture`, in the charges held."""
         gammas = [np.diag(e) if e.ndim == 1 else e for e, _ in capture]
         gamma, solved = relaxed_multiplier(mf, sum(gammas), self.nocc,
                                            Y_extra=sum(y for _, y in capture),
                                            environment=False,
                                            numerics=self.settings)
-        # a force of E_0 + Omega on this mean field sums it with the
-        # excitation's held solve instead of solving (`SummedMultiplier`)
-        self._density_multiplier = solved
         C = np.asarray(mf.mo_coeff, float)
-        return C @ (gamma + solved.lam) @ C.T, float(e_c)
+        return C @ (gamma + solved.lam) @ C.T, solved
 
     def total_gradient(self, mol=None, mf=None):
         """(dE/dR, E, diagnostics): d E_HF[D]/dR at fixed coefficients

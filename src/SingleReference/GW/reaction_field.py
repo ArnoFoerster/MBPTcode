@@ -73,7 +73,8 @@ def bare_gauge_transform(auxmol, environment, V=None):
 
 
 def bare_screening(w_dressed, transform):
-    """[1 - chi~_bare]^-1 from its dressed partner, by congruence.
+    """[1 - chi~_bare]^-1 from its dressed partner, by congruence; the same
+    step leads from the bare screening to a dressed one with the inverse map.
 
     chi0 is a property of the solute, so the two screenings differ only in the
     gauge their auxiliary index sits in; screening a second time from scratch

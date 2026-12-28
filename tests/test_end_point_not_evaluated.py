@@ -49,8 +49,9 @@ class LostManifold:
 
 
 def make_run(store, scheme_b):
-    d = SimpleNamespace(scheme_b=scheme_b, solvation='toluene',
-                        kernel='bse-tda', handover=False)
+    d = SimpleNamespace(scheme_b=scheme_b, one_shot=False,
+                        solvation='toluene', kernel='bse-tda',
+                        handover=False)
     return SimpleNamespace(
         declaration=d, s_key=('singlet', 0), t_key=('triplet', 0),
         saddle_checked=lambda stage, mol, info, root, final, t0: (

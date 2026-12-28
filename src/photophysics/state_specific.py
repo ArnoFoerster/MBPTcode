@@ -16,7 +16,8 @@ ADC(2) driver `solvated` take on their own states.
 field)`, the state model of `src.gradients.gwbse.state_model` at `mol` in the
 medium `field` (`src.environments.reaction_field`): the reference for 'S0'
 (on E_ref it freezes nothing; on the dRPA ground state, `ground` 'rpa', its
-first model's ground chain is the surface and moves with it), else the root `roots[kind]` of the spin (zero-based,
+first model's ground chain is the surface and moves with it), and with the
+kind 'reference' always on E_ref, else the root `roots[kind]` of the spin (zero-based,
 the lowest by default), on the chain `build_chain` builds where it is given
 (`GWBSEState`). Each call of
 `make_state` is one surface (for 'S0' too: every model's ISDF-K fit on the
@@ -83,21 +84,22 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
 
     def make_state(kind, check_roots=False):
         first = []
+        own = 'dft' if kind == 'reference' else ground
         # the reference's surface: its mean field's conventions (an ISDF-K
         # fit's frames) those of its first geometry
         frames = SurfaceFrames()
 
         def build(m, field):
-            if kind == 'S0':
-                if ground == 'rpa' and first:
+            if kind in ('S0', 'reference'):
+                if own == 'rpa' and first:
                     return first[0].at(m, make_scf)
                 model = GWBSEState(m, make_scf, numerics=numerics,
-                                   scf_frames=frames, ground=ground,
+                                   scf_frames=frames, ground=own,
                                    # the builder of its ground chain; an E_ref
                                    # reference builds none
-                                   build_chain=(build_chain if ground == 'rpa'
+                                   build_chain=(build_chain if own == 'rpa'
                                                 else None))
-                if ground == 'rpa':
+                if own == 'rpa':
                     first.append(model)
                 return model
             env = (field.transition_environment() if kind == 'singlet' and lr

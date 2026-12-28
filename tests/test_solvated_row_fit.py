@@ -40,7 +40,10 @@ split equilibrium (its static gauge a third factor on the one fit):
       line by line, forms no grid-by-width array beyond the adjoints handed
       in, its ledger at this rank's tiles;
   (d) the row-fit force against a central difference of its own energy
-      (ISDF-K G3, step 1e-3 Bohr, within 1e-6 Ha/Bohr).
+      (ISDF-K G3, step 1e-3 Bohr, within 1e-6 Ha/Bohr);
+  (f) ONE RANK, a gas-phase chain on the solvated chain's factorization and
+      mean field: its D is the solvated chain's bare one, the same array
+      beside the same X_mo and X_ao, whichever of the two is built first.
 
 What breaks the census of (e): `gauge_factor` also keeping the bare gauge's D
 whole on its rows (gathered) fails it at 2 ranks on every scan after the
@@ -69,6 +72,7 @@ from src.environments.split_equilibrium import SplitEquilibrium
 from src.Base.utils.parallel.mpi_grid import current_comm, distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.rpa.factor_chain import FrozenFactorization
+from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.isdf_derivatives import dfactor_adjoint_gauges, product_pairs
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint, point_chain
 from src.properties.excitations import SurfaceSpec, surface_of
@@ -248,6 +252,32 @@ def test_row_fit_is_the_replicated_chain_at_one_rank(mode):
     assert roots <= FIT_REALIZATION_OBSERVABLE_REL_TOL
     assert force <= FIT_REALIZATION_FORCE_TOL
     assert energy <= FIT_REALIZATION_ENERGY_TOL
+
+
+# ------------------------------------------------------------------- (f)
+@pytest.mark.parametrize('first', ['solvated', 'gas'])
+def test_one_rank_holds_one_bare_factor_whoever_builds_it(first):
+    """The bare gauge of a solvated chain and the factors of a gas-phase chain
+    on one factorization and mean field are one entry on one rank."""
+    mol = water()
+    numerics = numerics_of(dict(grid_accuracy='G1',
+                                test_set=DUCHEMIN_BLASE_FIT, **ROWS))
+    with distributed(None):
+        gas = RPAGroundStateChain(mol, factory, numerics=numerics)
+        solvated = RPAGroundStateChain(
+            mol, factory, numerics=numerics, environment=environment(mol),
+            factorization=gas.factorization)
+        mf = gas.mf0
+        if first == 'gas':
+            gas.factors_at(mol, mf)
+        x_mo, dressed, _, auxmol, crd, x_ao = solvated.factors_at(mol, mf)
+        bare = solvated.bare_factor(mol, auxmol, crd)
+        got = gas.factors_at(mol, mf)
+        assert got[1] is bare and got[1] is solvated.bare_factor(
+            mol, auxmol, crd)
+    assert bare.shape == dressed.shape == (len(crd), auxmol.nao_nr())
+    assert relative(got[0], x_mo) < 1e-12 and relative(got[5], x_ao) < 1e-12
+    assert relative(bare, dressed) > 1e-6
 
 
 # ------------------------------------------------------------ (c) and (e)

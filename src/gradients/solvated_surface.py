@@ -93,6 +93,19 @@ geometry from S0's equilibrium charges; the force is
 ground state's model freezes nothing, or on the dRPA ground state its ground
 chain at its first geometry; a refreeze rebuilds X's model only.
 
+The one-shot state-specific scheme (`one_shot=True`, with make_ground): the
+surface is the free energy of `gradients.gwbse.one_shot_solvation`, a GW-BSE
+state solved once in the equilibrium charges of S0 with the reaction field of
+its unrelaxed density added, or on the dRPA ground state G_0 itself. S0 is
+the reference on its own energy there (make_ground), whichever ground state the
+state's model stands on. Each geometry runs its equilibrium loop as out of
+equilibrium, at the loop's full tolerances (Omega is first order in the
+charges), and no loop on the state: the model answers `one_shot(ground, field,
+ground_loop, flags)`, the scheme's record, and `one_shot_force` of the same
+arguments, (F, info). The evaluation's `last['result']` is S0's loop with G as
+its energy and the record as its `info`, the force's under 'force'. Freezing,
+following, refreezing and the checkpoint are those of every surface here.
+
 A loop tied to the gradient. With `numerics.solvent.loop_force_fraction`
 set (f, 1/3 in production) a geometry's loop stops at the first cycle whose
 estimated force error is at most f times the current gradient (max |dG/dR|
@@ -197,6 +210,8 @@ class SolvatedSurface(PotentialEnergySurface):
     required when the loop is tied to the gradient; make_ground(mol, field):
     the ground state's model (its loop seeds a frozen model's first loop);
     noneq: G_neq(X | S0) in place of G_eq, which needs make_ground;
+    one_shot: the one-shot state-specific scheme in place of the state's loop,
+    which needs make_ground too;
     start_charges: the first loop's start (a branch a loop from several starts
     chose, `solvation_loop.equilibrate_starts`); start_keys: the site keys
     they were found on (None: the sites of mol0's cavity), by which they are
@@ -210,7 +225,7 @@ class SolvatedSurface(PotentialEnergySurface):
     def __init__(self, mol0, make_field, make_state, label='solvated state',
                  make_ground=None, final_grad_max=None, noneq=False,
                  start_charges=None, start_keys=None, checkpoint=None,
-                 rebuild=None, **loop_kw):
+                 rebuild=None, one_shot=False, **loop_kw):
         self.mol0 = mol0
         # () -> this surface as it was built, on state models of its own
         # (`unevaluated_twin`)
@@ -221,7 +236,11 @@ class SolvatedSurface(PotentialEnergySurface):
         if noneq and make_ground is None:
             raise ValueError(f'{label}: a surface out of equilibrium needs '
                              'make_ground, the ground state\'s model')
-        self.noneq = noneq
+        if one_shot and (noneq or make_ground is None):
+            raise ValueError(f'{label}: the one-shot scheme stands in the '
+                             "ground state's equilibrium charges: it needs "
+                             'make_ground and has no non-equilibrium surface')
+        self.noneq, self.one_shot = noneq, bool(one_shot)
         self._q_ground, self._q_ground_keys = None, None
         self.last_ground, self.last_slow = None, None
         self._label = label
@@ -360,6 +379,11 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def _force(self, state, field, r, flags):
         """The force of this surface's G at the loop `r` of `state`."""
+        if self.one_shot:
+            F, info = state.one_shot_force(self.last_ground['state'], field,
+                                           self.last_ground['result'], flags)
+            r.info['force'] = info
+            return F
         if not self.noneq:
             return sl.force(state, field, r, flags)
         return sl.force_neq(state, self.last_ground['state'], field, r,
@@ -378,6 +402,18 @@ class SolvatedSurface(PotentialEnergySurface):
         self.last_ground = dict(state=model, result=g)
         return sl.slow_charges(field, g.dm_eff), g.q
 
+    def _one_shot_loop(self, state, field):
+        """S0's loop of this geometry as the evaluation's result, G of the
+        one-shot scheme its energy (module docstring)."""
+        if not hasattr(state, 'one_shot'):
+            raise ValueError(f'{self._label}: the one-shot scheme is a GW-BSE '
+                             f"state's; {type(state).__name__} has none")
+        loop, flags = self.last_ground['result'], []
+        record = state.one_shot(self.last_ground['state'], field, loop, flags)
+        # S0's own flags are logged with its loop (`_ground_loop`)
+        return sl.LoopResult(**dict(vars(loop), info=record, flags=flags,
+                                    energy=record['equilibrium']['G']))
+
     def _solve(self, mol, calibrate=False):
         mol = self.mol0 if mol is None else mol
         # the last geometry's models and arrays are released before this one's
@@ -392,7 +428,7 @@ class SolvatedSurface(PotentialEnergySurface):
         ground_path = sl.start_checkpoint(path, 'ground')
         field = self.make_field(mol)
         slow, q_ground = (self._ground_loop(mol, field, ground_path)
-                          if self.noneq else (None, None))
+                          if self.noneq or self.one_shot else (None, None))
         state = self.make_state(mol, field)
         self._models.append(state)
         if self._restoring is not None:
@@ -418,6 +454,32 @@ class SolvatedSurface(PotentialEnergySurface):
             state.y_follow = self.y_follow
         if self.fold_start is not None and hasattr(state, 'fold_start'):
             state.fold_start = self.fold_start
+        if self.one_shot:
+            r, tie = self._one_shot_loop(state, field), None
+        else:
+            r, tie = self._state_loop(mol, field, state, slow, q_ground, path,
+                                      ground_path, calibrate)
+        self._log_flags(mol, r.flags)
+        self._q, self._q_keys = r.q, field.site_keys()
+        if getattr(state, 'y_follow', None) is not None:
+            self.y_follow = state.y_follow
+        if getattr(state, 'fold_start', None) is not None:
+            self.fold_start = state.fold_start
+        if self._surface_key is None:
+            self._surface_key = getattr(state, 'surface_key', None)
+            self._ground_half = getattr(state, 'ground_half', None)
+        self.last = dict(mol=mol, field=field, state=state, result=r, tie=tie,
+                         densities='not evaluated' if deferred else 'evaluated')
+        # S0's model that only gave start charges goes
+        self._models = [held['state'] for held in (self.last_ground, self.last)
+                        if held is not None]
+        return field, state, r
+
+    def _state_loop(self, mol, field, state, slow, q_ground, path, ground_path,
+                    calibrate):
+        """(result, tie to the gradient) of the state's own loop at `mol`, in
+        the slow charges `slow` of a surface out of equilibrium: its start, S0's
+        loop where one seeds it, and its stop criterion (module docstring)."""
         q0 = self._carried(mol, field, q_ground)
         if q0 is None:
             q0 = q_ground
@@ -463,21 +525,7 @@ class SolvatedSurface(PotentialEnergySurface):
                            refreeze=self._surface_key is None,
                            **kept(path), **self.loop_kw)
         self.last_slow = slow
-        self._log_flags(mol, r.flags)
-        self._q, self._q_keys = r.q, field.site_keys()
-        if getattr(state, 'y_follow', None) is not None:
-            self.y_follow = state.y_follow
-        if getattr(state, 'fold_start', None) is not None:
-            self.fold_start = state.fold_start
-        if self._surface_key is None:
-            self._surface_key = getattr(state, 'surface_key', None)
-            self._ground_half = getattr(state, 'ground_half', None)
-        self.last = dict(mol=mol, field=field, state=state, result=r, tie=tie,
-                         densities='not evaluated' if deferred else 'evaluated')
-        # S0's model that only gave start charges goes
-        self._models = [held['state'] for held in (self.last_ground, self.last)
-                        if held is not None]
-        return field, state, r
+        return r, tie
 
     def total_energy(self, mol=None, mf=None):
         return self._solve(mol)[2].energy
@@ -502,6 +550,13 @@ class SolvatedSurface(PotentialEnergySurface):
         diag = dict(cycles=len(r.history), polarization=r.polarization)
         if 'omega' in info:
             diag['omega'] = info['omega']
+        if 'force' in info:
+            diag['state_mixing'] = info['force']['mixing']
+            # the one-shot scheme on a dRPA ground state, in Hartree
+            diag.update({k: v for k, v in (
+                ('cross', info.get('cross')),
+                ('ground_polarization',
+                 info['force'].get('ground_polarization'))) if v is not None})
         return F, r.energy, diag
 
     def _tie_to(self, F, field, state, r, tie, flags):
@@ -670,7 +725,8 @@ class SolvatedSurface(PotentialEnergySurface):
         out = SolvatedSurface(self.mol0, self.make_field, make_state,
                               label=self._label, make_ground=self.make_ground,
                               final_grad_max=self.final_grad_max,
-                              noneq=self.noneq, **self.loop_kw)
+                              noneq=self.noneq, one_shot=self.one_shot,
+                              **self.loop_kw)
         if self.kept_start:
             out._q, out._q_keys, out.kept_start = self._q, self._q_keys, True
         out.y_follow = self.y_follow
@@ -871,8 +927,9 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def identity(self):
         """What a force of this surface is a force of (`surface_identity`):
-        its class, whether it is out of equilibrium, and the hash of its
-        model's identity with the frozen chain's (`_model_hash`). A surface
+        its class, whether it is out of equilibrium or of the one-shot
+        scheme, and the hash of its model's identity with the frozen chain's
+        (`_model_hash`). A surface
         handed a record answers that record's until its first evaluation, so
         a Hessian relaunched on its reference names its forces as the first
         run did. None before the first evaluation of a surface handed no
@@ -883,7 +940,8 @@ class SolvatedSurface(PotentialEnergySurface):
         if model is None:
             return None
         return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
-                'noneq': bool(self.noneq), 'model': model}
+                'noneq': bool(self.noneq), 'model': model,
+                **({'one_shot': True} if self.one_shot else {})}
 
     def _model_hash(self):
         """sha256 of what the model computes (its `identity`), of the chain

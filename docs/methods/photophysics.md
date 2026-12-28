@@ -99,6 +99,7 @@ single points (`s0`, `vert`) takes the recipe unless the run names
 | `scheme-a` | the linear-response (solvated BSE) screening of Duchemin et al.; the solvent answers the transition density |
 | `scheme-b-eq` | every state, S0 included, self-consistent with its own orbital-relaxed density in the continuum; each excited minimum carries the solvent relaxed around it |
 | `scheme-b-noneq` | the same states, with the slow part of the solvent left as the ground state had it |
+| `one-shot-ss` | S0 as in `scheme-b-eq`; an excited state is solved once in the surface charges of S0, and the solvent's answer to its change of density is added through the screened interaction ([Environments](environments.md)). With `--ground rpa` the charges are those of the Kohn-Sham or Hartree-Fock density. Stages `s0`, `s1` and `t1` only |
 
 Each scheme-B name also exists with a `-bare` suffix, which leaves out the
 singlets' linear response. In a continuum the option is required.
@@ -133,7 +134,7 @@ loop and its state models are described in [Environments](environments.md). Loop
 `--relaxed-solvation equilibrium` or `nonequilibrium` says where the relaxed
 states and their walks stand in a continuum. The vertical stage is
 non-equilibrium either way. Under scheme B the value has to agree with the
-scheme (`scheme-b-eq` is `equilibrium`, `scheme-b-noneq` is
+scheme (`scheme-b-eq` and `one-shot-ss` are `equilibrium`, `scheme-b-noneq` is
 `nonequilibrium`), and a run that disagrees is refused.
 
 ## Adiabatic energies without a rate table

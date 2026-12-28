@@ -47,7 +47,8 @@ from src.Base.numerics.constants import (CONTINUATION_ROUTE,
 from src.Base.basis.basis_map import atom_elements, basis_keys
 from src.Base.declaration import KERNELS, QPStates
 from src.Base.numerics.numerics import Numerics, solvated_window_refusal
-from src.environments.solvent_vocabulary import (GAS, SCHEME_B, SCHEME_B_BARE,
+from src.environments.solvent_vocabulary import (GAS, ONE_SHOT,
+                                                 SCHEME_B, SCHEME_B_BARE,
                                                  SOLVENT_SCHEMES)
 from src.Base.utils.record_io import record_hash
 from src.environments.medium import parse as parse_medium
@@ -104,6 +105,10 @@ if not set(RESIDUES) <= set(RESIDUE_ROUTES_ALL):
 #: Hessian and the vertical energies. Every other walks an excited state or
 #: reads a derivative the continuation has no adjoint for.
 CONTINUATION_STAGES = ('s0', 'hess', 'vert', 'point')
+#: The stages of a run in the one-shot state-specific scheme: the walks and
+#: the energies at their minima. The vertical and point stages take the loops
+#: of the excited states, and the rates read the vertical's record.
+ONE_SHOT_STAGES = ('s0', 's1', 't1')
 #: The states the point stage evaluates (`stages.point_energies`): the
 #: ground state, and the declared singlet and triplet.
 POINT_STATES = ('S0', 'S1', 'T1')
@@ -419,7 +424,9 @@ class Declaration:
         refuse_choices(self)
         refuse_restart(self)
         refuse_point_states(self)
-        if self.singlet_transition is not None and not self.scheme_b:
+        if self.singlet_transition is not None and (self.one_shot
+                                                    or not self.scheme_b):
+            # the vertical stage picks it, which the one-shot scheme has not
             raise DeclarationRefused(
                 'singlet_transition chooses the scheme-B singlet by its character; '
                 f'solvent scheme {self.solvent_scheme!r} takes it by index')
@@ -444,8 +451,15 @@ class Declaration:
 
     @property
     def scheme_b(self):
-        """Whether every state stands in the state-specific loop."""
+        """Whether every state stands in surface charges a loop outside the
+        chain holds: the state's own, or in the one-shot scheme S0's."""
         return self.solvent_scheme in SCHEME_B
+
+    @property
+    def one_shot(self):
+        """Whether an excited state is solved once in S0's charges, with no
+        loop of its own (`solvent_vocabulary.ONE_SHOT`)."""
+        return self.solvent_scheme == ONE_SHOT
 
     @property
     def scheme_b_noneq(self):
@@ -913,8 +927,9 @@ SCHEME_B_REFUSES = (
     (lambda d: d.policies.scf_finish != 'diis',
      'policies.scf_finish: the state model converges its SCF by DIIS'),
     (lambda d: d.policies.relaxed_solvation != SCHEME_B[d.solvent_scheme],
-     'policies.relaxed_solvation: scheme-b-eq(-bare) declares the relaxed '
-     'states in equilibrium, scheme-b-noneq(-bare) in non-equilibrium'),
+     'policies.relaxed_solvation: scheme-b-eq(-bare) and one-shot-ss declare '
+     'the relaxed states in equilibrium, scheme-b-noneq(-bare) in '
+     'non-equilibrium'),
     (lambda d: d.qp_states.kind == 'adaptive',
      'qp_states: the adaptive set is selected by its own chain, where each '
      'scheme-B surface (each vertical, each refreeze) builds one; the run '

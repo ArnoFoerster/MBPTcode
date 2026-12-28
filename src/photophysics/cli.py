@@ -50,7 +50,9 @@ al.; 'scheme-b-eq' or 'scheme-b-noneq' (each also '-bare', without the
 singlets' linear response), every state self-consistent with its
 own relaxed density in the state-specific loop, the excited minima's
 energies in their own equilibrium or in S0's slow charges (`stages` module
-docstring), whose loops converge to --loop-tol-q / --loop-tol-energy. A
+docstring), whose loops converge to --loop-tol-q / --loop-tol-energy; or
+'one-shot-ss', S0 in its loop and an excited state solved once in S0's
+charges with the reaction field of its density added (stages s0, s1, t1). A
 scheme-B run of the AO-product route:
 
     srun --mpi=pmi2 -n 8 python -m src.photophysics --xyz emitter.xyz \\
@@ -229,8 +231,9 @@ def add_system(ap):
                     choices=tuple(s for s in SOLVENT_SCHEMES if s != GAS),
                     help='in a continuum, required: how every state stands '
                          "in it ('scheme-a', 'scheme-b-eq' or "
-                         "'scheme-b-noneq', each also '-bare'); the gas phase "
-                         "takes none")
+                         "'scheme-b-noneq', each also '-bare', or "
+                         "'one-shot-ss', stages s0, s1 and t1 alone); the gas "
+                         "phase takes none")
 
 
 def add_policies(ap):
@@ -772,6 +775,7 @@ def scf_grid_of(args):
 
 def loop_numerics_of(args):
     """{'solvent': the loop's tolerances} under a scheme-b-* --solvent-scheme
+    or one-shot-ss, whose S0 runs that loop
     (omitted: PHOTOPHYSICS_LOOP_TOL_Q, and the larger of
     PHOTOPHYSICS_LOOP_TOL_ENERGY and the SCF's conv_tol; a walk's loop tied
     to its gradient by --loop-tolerance gradient-tied; several starts unless
@@ -784,7 +788,8 @@ def loop_numerics_of(args):
         if given:
             raise SystemExit(', '.join('--' + o.replace('_', '-')
                                        for o in given)
-                             + ' set the loop of a scheme-b-* solvent scheme')
+                             + ' set the loop of a scheme-b-* or one-shot-ss '
+                             'solvent scheme')
         return {}
     return {'solvent': {
         'loop_tol_q': (PHOTOPHYSICS_LOOP_TOL_Q if args.loop_tol_q is None
@@ -816,7 +821,7 @@ def solvent_scheme_of(args, environment):
         return GAS
     if args.solvent_scheme is None:
         raise SystemExit(f'--environment {environment} needs --solvent-scheme '
-                         f'(scheme-a or a scheme-b-* one)')
+                         f'(scheme-a, a scheme-b-* one or one-shot-ss)')
     return args.solvent_scheme
 
 

@@ -111,6 +111,100 @@ driver keeps one per loop of a stage, so a run stopped inside its vertical
 energies resumes the loop it stopped in. A loop that runs out of cycles
 keeps its last cycle, warns (`SolvationNotConverged`) and is flagged.
 
+**One-shot state-specific solvation.** The loop solves the excited state again
+in every cycle. `one_shot` (`src/gradients/gwbse/one_shot_solvation.py`,
+scheme name `one-shot-ss`) solves it once: the ground state is brought to
+equilibrium with the solvent, one GW-BSE runs in those charges, and the
+solvent's answer to the excitation's change of density is added afterwards,
+
+G = G_0 + Ω + ½ (ρ|ΔW(ε_static)|ρ) in equilibrium, and Ω + ½ (ρ|ΔW(ε∞)|ρ) for
+the vertical absorption.
+
+ρ is the density of the electron minus that of the hole, taken from the BSE
+amplitudes without orbital relaxation. ΔW is the static screened interaction
+with the solvent minus the one without it, so the molecule's own electrons
+relax and answer the solvent through W. For this reason the relaxed density
+must not be used with ΔW: it would count the relaxation twice. The relaxation
+in W is not the one of the loop's density, so the two differ even in a weakly
+polar solvent, by an amount that has to be tested for each kind of molecule.
+The result holds the term, its hole-hole, particle-particle and hole-particle
+parts, and the same energy without the molecule's response (`c2`), also from
+the fitted density (`c2_fit`): the term reads the density through the
+auxiliary basis, and `c2_fit` minus `c2` shows what that costs;
+`relaxed_density=True` adds the loop's first-order term (`c1`) and the
+combination that counts the relaxation twice (`c3`), and costs about one force.
+
+```python
+from pyscf import gto, scf
+
+from src.Base.numerics.numerics import Numerics
+from src.environments.medium import parse
+from src.environments.reaction_field import ContinuumField
+from src.gradients.gwbse.one_shot_solvation import one_shot
+from src.gradients.gwbse.state_model import GWBSEState
+
+mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
+            basis='cc-pvdz', verbose=0)
+field = ContinuumField.from_environment(parse('toluene').screening(mol))
+numerics = Numerics(isdf={'level': 'G1'})
+
+
+def make_scf(m):
+    mf = scf.RHF(m).density_fit()
+    mf.conv_tol, mf.conv_tol_grad = 1e-12, 1e-9
+    return mf
+
+
+ground = GWBSEState(mol, make_scf, numerics=numerics)
+s1 = GWBSEState(mol, make_scf, 'singlet', numerics=numerics,
+                lr_environment=field.transition_environment())
+r = one_shot(ground, s1, field)
+print(r['equilibrium']['G'], r['vertical']['excitation'])
+```
+
+A triplet takes no `lr_environment`. Both factorizations serve it, the
+density-fitted one on one rank; a density-fitted singlet with its
+linear-response term gives the energy but neither `c1` and `c3` nor a force.
+Open shells are refused.
+
+The ground state can be the direct-RPA one: give `ground='rpa'` to the excited
+state's model and leave the reference's as it is. The surface charges stay those
+of the reference's density, and G_0 is the reference's free energy plus the dRPA
+correction (correlation, and exact exchange in place of the functional's) on the
+orbitals in those charges. The result lists the parts under `ground`. The
+excitation moves the surface charges, and the correction feels that: its change
+in the moved charges is the cross term, `cross` in the result, and is part of
+every energy. It takes one more mean field and one more dRPA energy, and in the
+force one more reverse pass. Left out is the solvent's answer to the
+correction's own density, half of its potential times the charges it induces.
+At one geometry that piece is nearly the same for all states, and the force
+reports it (`ground_polarization` in the surface's diagnostics). The same
+G_0 is the ground state's own surface (`one_shot_ground`, a model without a spin
+and with `ground='rpa'`). An excited state hands its ground state the
+factorization it stands on. A model without a spin has none to hand on and takes
+the interpolated factors, so beside a density-fitted state give it a
+`build_chain` whose `build_ground` makes the density-fitted ground chain.
+
+The force (`src/gradients/gwbse/one_shot_force.py`) is the derivative of G.
+The ground state's part is stationary in the surface charges and in the
+orbitals. The rest, Ω plus the solvent term, is not: the charges follow the
+ground state's density as the atoms move, so the orbital response is solved
+with the solvent's own response in its kernel, and the solvent term also pulls
+on the BSE amplitudes, whose response adds one linear equation. All of it goes
+through one reverse pass, which costs about one gas-phase excited-state force.
+`SolvatedSurface(..., one_shot=True, make_ground=...)` is the surface a walk
+relaxes, and `python -m src.photophysics --solvent-scheme one-shot-ss --stages
+s0,s1,t1` runs the walks of a molecule.
+
+Two excited states of one spin that come close need care. The solvent of one
+state couples it to the other, and the loop would mix them; one shot does not.
+The force reports the weight of that mixing, the coupling divided by the
+distance in energy (`state_mixing` in the surface's diagnostics). A weight
+above 0.3 is flagged `one_shot_state_mixing`: the energy then misses the
+mixing and the force grows as the gap closes. In a molecule with two equal
+halves whose excitations are nearly degenerate, this is the case where the
+solvent wants to localize the excitation on one half. Use the loop there.
+
 Each state model also gives its nuclear force in the fixed field, so
 `SolvatedSurface` (`src/gradients/solvated_surface.py`) makes an
 equilibrium-solvated state a surface that `optimize.relax` can walk: the

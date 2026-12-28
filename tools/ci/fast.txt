@@ -339,6 +339,7 @@ pytest test_spin_orbit_ranks.py
 pytest test_spin_orbit_ri.py
 pytest test_spin_vibronic_model.py
 pytest test_soc_complete_derivative.py
+pytest test_one_shot_force_pieces.py
 pytest test_stage_announcements.py
 pytest test_stage_walls.py
 pytest test_stage_walls_cover.py

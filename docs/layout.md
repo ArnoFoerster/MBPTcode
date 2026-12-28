@@ -227,7 +227,10 @@ src/gradients/                 the method-neutral core: surface.py (the
                                amplitude response of an element between
                                two roots), the fragment BSE, and
                                surface_factory.py, the one entry point
-                               (potential_energy_surface)
+                               (potential_energy_surface); and
+                               one_shot_solvation.py, a state-specific
+                               solvent energy without a loop, with its
+                               force in one_shot_force.py
     adc/                       ADC(2) forces, the ADC(2) state model, the
                                ADC(2) spectrum of one geometry and the
                                derivative couplings between its roots

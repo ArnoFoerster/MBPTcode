@@ -4183,6 +4183,12 @@ COUPLING_GAP_MIN = 1e-4
 ELEMENT_RESPONSE_TOL = 1e-10
 ELEMENT_RESPONSE_MAX_ITER = 500
 ELEMENT_RESPONSE_PRECONDITIONER_FLOOR = 5e-2
+# The one-shot state-specific force (gradients.gwbse.one_shot_force): the weight
+# |V_mn / (Omega_m - Omega_n)| with which the medium mixes another root into the
+# state, to first order, above which the force is flagged
+# 'one_shot_state_mixing': the energy leaves that mixing out, an error of about
+# weight^2 times the gap, a tenth of the gap here.
+ONE_SHOT_MIXING_MAX = 0.3
 
 # Vibronic and rate models (`properties.vibronic`, `rates`, `spin_vibronic`):
 # every normal mode they read must be a vibration at least this many cm^-1.

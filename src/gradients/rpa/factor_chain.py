@@ -182,6 +182,8 @@ class GaugeRows:
     formed from `source`, the row fit's M^T tiles kept for that, with no
     second fit; on the replicated fit `source` is None and the whole fit is
     re-run for it. The X_mo and X_ao rows are the first gauge's, shared.
+    Every gauge is held as a chain reading it takes it (`cached_rows`):
+    `SlicedFactors`, on one rank the whole (X_mo, D, X_ao).
     `layout` is the communicator the rows were cut over (`slice_comm`), the
     entry's key beside the geometry, never one to reach the ranks through.
     `eigensystems`: the `separable_ri.MetricEigensystems` the row fit's
@@ -1305,7 +1307,7 @@ class FactorChain(ReferenceMeanField):
                              'them first (factors_at)')
         hit = entry.get(gauge)
         if hit is not None:
-            return hit
+            return hit if is_sliced(hit) else hit[1]
         comm = self.factorization.slice_comm()
         base = entry.first()
         if entry.source is not None:
@@ -1320,14 +1322,14 @@ class FactorChain(ReferenceMeanField):
                 r0, r1 = base.rows
                 d = d[r0:r1].copy()
         if comm is None:
-            rows = d
+            rows = base[0], d, base[2]
         elif entry.source is not None:
             rows = SlicedFactors.from_rows(base.X_mo, d, base.X_ao, crd, comm,
                                            fit_held=entry.source.held)
         else:
             rows = SlicedFactors(base.X_mo, d, base.X_ao, crd, comm)
         entry.put(gauge, rows)
-        return rows
+        return rows if is_sliced(rows) else d
 
     @staticmethod
     def zero_adjoint(factor, block=None):

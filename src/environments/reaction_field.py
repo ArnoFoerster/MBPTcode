@@ -35,6 +35,10 @@ The contract:
     response_matrix(response)      the dense Q (gates, first-order terms)
     response_solve(q, response)    Q^-1 q (the free energy's quadratic term),
                                    Q factorized once per field and response
+    interaction(response)          the medium at one response as a dressing of
+                                   the Coulomb interaction (v + vtilde,
+                                   `SolventScreening`), or None for a medium
+                                   that answers nothing
     transition_environment()       the object a method's linear-response term
                                    (the fast answer to a transition density)
                                    reads, or None when the method has none
@@ -47,7 +51,8 @@ The contract:
     charge_force(dm, q)            d/dR [q . V_tot(dm)] at fixed charges q and
                                    AO density dm (the sites moving with their
                                    atoms): the electrostatic force of given
-                                   charges, e.g. a loop's residual
+                                   charges, e.g. a loop's residual; nuclei
+                                   False: of the electrons of dm alone
     response_force(a, b, response) d/dR [a^T Q b] at fixed site vectors a, b:
                                    the medium's own geometry dependence
     scf_continuum()                the medium at eps_static as a solvated
@@ -135,6 +140,8 @@ class ReactionField(Protocol):
 
     def response_solve(self, q, response='static'): ...
 
+    def interaction(self, response='static'): ...
+
     def transition_environment(self): ...
 
     def identity(self): ...
@@ -143,7 +150,7 @@ class ReactionField(Protocol):
 
     def transition_force(self, dm, response='fast'): ...
 
-    def charge_force(self, dm, q): ...
+    def charge_force(self, dm, q, nuclei=True): ...
 
     def response_force(self, a, b, response='static'): ...
 
@@ -189,7 +196,8 @@ class ContinuumField:
     serially; no tile is kept between two calls."""
 
     def __init__(self, mol, eps_static, eps_inf, method='IEF-PCM',
-                 cavity=None, new_pcm=None, transition=None, differentiable=True):
+                 cavity=None, new_pcm=None, transition=None, differentiable=True,
+                 static_interaction=None):
         if eps_static < eps_inf:
             raise ValueError(f'eps_static {eps_static} below eps_inf {eps_inf}')
         self.mol = mol
@@ -198,6 +206,8 @@ class ContinuumField:
         self._cavity = dict(cavity or {})
         self._new_pcm = new_pcm or pyscf_pcm.PCM
         self._transition = transition
+        # builds the static response's `SolventScreening` when asked for it
+        self._static_interaction = static_interaction
         self.differentiable = bool(differentiable)
         self._pcm = {r: self._build(self.eps[r]) for r in RESPONSES}
         self._Q = {}
@@ -214,8 +224,11 @@ class ContinuumField:
             raise ValueError('the continuum has no eps_static: an equilibrium '
                              'reaction field needs one')
         return cls(mol, env.eps_static, env.eps_optical, env.method, _cavity_of(env),
-                   env.new_pcm, transition=_optical_only(env, mol),
-                   differentiable=env.differentiable)
+                   env.new_pcm,
+                   transition=_answering_at(env, mol, env.eps_optical),
+                   differentiable=env.differentiable,
+                   static_interaction=lambda: _answering_at(env, mol,
+                                                            env.eps_static))
 
     def _build(self, eps):
         p = self._new_pcm(self.mol)
@@ -280,6 +293,24 @@ class ContinuumField:
     def transition_environment(self):
         return self._transition
 
+    def interaction(self, response='static'):
+        """The `SolventScreening` of one response on this cavity (module
+        docstring): v + vtilde at eps_inf ('fast', the object the
+        linear-response term reads) or at eps_static, built on first use."""
+        if response not in RESPONSES:
+            raise ValueError(f'response={response!r}: one of {RESPONSES}')
+        if response == 'fast':
+            out = self._transition
+        else:
+            if callable(self._static_interaction):
+                self._static_interaction = self._static_interaction()
+            out = self._static_interaction
+        if out is None:
+            raise ValueError('this continuum was not built from a '
+                             'SolventScreening (`from_environment`), so it has '
+                             'no interaction to dress')
+        return out
+
     def identity(self):
         """What this medium is, for a checkpoint's key: the model, both
         dielectric constants, the cavity settings (a radius table of one's
@@ -330,19 +361,22 @@ class ContinuumField:
             p.v_grids_n = v_n
             p._intermediates.pop('dm', None)
 
-    def charge_force(self, dm, q):
+    def charge_force(self, dm, q, nuclei=True):
         """d/dR [q . V_tot(dm)] at fixed q and dm: the nuclei's and the
         electrons' interaction with the charges, the basis and the sites
-        moving (pyscf's `grad_nuc` and `grad_qv` with the charges given)."""
+        moving (pyscf's `grad_nuc` and `grad_qv` with the charges given).
+        nuclei False: of q . V_e(dm), the electrons' alone."""
         self._require_differentiable()
         p = self._pcm['static']
         q = np.asarray(q, float)
         dm = np.asarray(dm)
         p._intermediates.pop('dm', None)
+        # its cavity blocks over the ranks, the same bits at every rank count
         with _split_cavity(p):
-            out = (np.asarray(pcm_grad.grad_nuc(p, dm, q_sym=q))
-                   + potential_integral_gradient(p, dm, q_sym=q,
-                                                 comm=cavity_comm(p)))
+            out = potential_integral_gradient(p, dm, q_sym=q,
+                                              comm=cavity_comm(p))
+            if nuclei:
+                out = np.asarray(pcm_grad.grad_nuc(p, dm, q_sym=q)) + out
         p._intermediates.pop('dm', None)
         return out
 
@@ -397,6 +431,9 @@ class NoMedium:
     def transition_environment(self):
         return None
 
+    def interaction(self, response='static'):
+        return None
+
     def identity(self):
         return dict(medium='none')
 
@@ -406,7 +443,7 @@ class NoMedium:
     def transition_force(self, dm, response='fast'):
         return np.zeros((self.mol.natm, 3))
 
-    def charge_force(self, dm, q):
+    def charge_force(self, dm, q, nuclei=True):
         return np.zeros((self.mol.natm, 3))
 
     def response_force(self, a, b, response='static'):
@@ -416,10 +453,10 @@ class NoMedium:
         return None
 
 
-def _optical_only(env, mol):
-    """The SolventScreening of env's optical response alone (no eps_static):
-    what a method's LR term reads when the reaction field of its states is
-    handled by the loop and not by a solvated SCF."""
-    return SolventScreening(mol, eps=env.eps_optical, allow_static_eps=True,
+def _answering_at(env, mol, eps):
+    """The SolventScreening of env's cavity answering at `eps` alone (no
+    eps_static): at eps_inf, what a method's LR term reads when the reaction
+    field of its states is handled by the loop and not by a solvated SCF."""
+    return SolventScreening(mol, eps=eps, allow_static_eps=True,
                             method=env.method, cavity_atoms=env.cavity_atoms,
                             cavity_unit='Bohr', **_cavity_of(env))

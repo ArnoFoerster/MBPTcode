@@ -197,6 +197,10 @@ from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.rpa.factor_chain import FrozenFactorization, PivotsShort
 from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
 from src.gradients.gwbse.state_following import check_vertical_roots
+from src.gradients.gwbse import one_shot_force
+from src.gradients.gwbse.one_shot_solvation import one_shot, one_shot_ground
+from src.gradients.rpa.df_factorization import DFFactorization
+from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
@@ -419,6 +423,8 @@ class GWBSEState:
         self.mf = None
         # (h, e, result) of the last call, read back for the same operator
         self._last = None
+        # (q, mean field) of the last `ground_correction_in`
+        self.moved = None
 
     def _scf(self, h, e):
         r = self.reference(h, e)
@@ -521,7 +527,9 @@ class GWBSEState:
 
     def release_work(self):
         """Drop the arrays this model's chains keep of the geometries
-        evaluated (`ExcitedStateChain.release_work`)."""
+        evaluated (`ExcitedStateChain.release_work`), and the mean field in
+        the moved charges (`ground_correction_in`)."""
+        self.moved = None
         if self.chain is not None:
             self.chain.release_work()
         if self.ground_chain is not None:
@@ -814,7 +822,8 @@ class GWBSEState:
         """The dRPA ground chain (module docstring, The ground state): built
         on the first call's mean field `mf` at `mol`, by the chain builder
         where it builds one (`build_ground`, a declared ground row), else on
-        the excited chain's factorization where there is one."""
+        the excited chain's factorization where there is one, separable or
+        density fitted."""
         if self.ground_chain is None:
             build = getattr(self.build_chain, 'build_ground', None)
             if build is not None:
@@ -822,7 +831,10 @@ class GWBSEState:
             else:
                 factorization = (None if self.chain is None else
                                  getattr(self.chain, 'factorization', None))
-                self.ground_chain = RPAGroundStateChain(
+                kind = (DFRPAGroundStateChain
+                        if isinstance(factorization, DFFactorization)
+                        else RPAGroundStateChain)
+                self.ground_chain = kind(
                     mol, self._no_factory, numerics=self.numerics, mf=mf,
                     factorization=factorization)
         return self.ground_chain
@@ -852,10 +864,7 @@ class GWBSEState:
         chain = self._chain(mf)
         # the excited chain first: the ground chain reads its factorization
         e_0, d_0, info = self._ground_state(r, e)
-        omega = float(lockstep(np.array([chain.excitation(self.mol, mf)]))[0])
-        if self._transition is not None and self.picked is None:
-            # the root the named transition chose at the first evaluation
-            self.picked = int(followed_root(chain, self.mol))
+        omega = self._omega(chain)
         drho = lockstep(chain.excitation_density(
             self.mol, mf, relaxed=self.loop_density == 'relaxed',
             frozen_field=True))
@@ -865,6 +874,71 @@ class GWBSEState:
         return StateResult(e_0 + omega, d_0 + drho, dict(info, **{
             'omega': omega, 'delta_density': drho,
             'delta_dipole': dip, 'flags': flags}))
+
+    def _omega(self, chain):
+        """Omega of the followed root on this call's mean field, rank 0's."""
+        omega = float(lockstep(np.array([chain.excitation(self.mol,
+                                                          self.mf)]))[0])
+        if self._transition is not None and self.picked is None:
+            # the root the named transition chose at the first evaluation
+            self.picked = int(followed_root(chain, self.mol))
+        return omega
+
+    def excitation_in(self, h, e):
+        """(Omega, flags) of the excited state in the operator (h, e): this
+        model's call without the ground state's energy and without a density,
+        so no reverse pass runs. The chain and the mean field it was taken on
+        are `chain` and `mf`."""
+        if self.spin is None:
+            raise ValueError('the reference (spin None) has no excitation')
+        r = self._scf(np.asarray(h, float), e)
+        # the answer held for a repeated operator is another mean field's
+        self._last = None
+        return self._omega(self._chain(self.mf)), list(r.info['flags'])
+
+    def reference_in(self, h, e):
+        """The flags of the reference's mean field (`mf`) converged in the
+        operator (h, e): this model's call without a state and without the
+        ground state's energy."""
+        r = self._scf(np.asarray(h, float), e)
+        # as in `excitation_in`
+        self._last = None
+        return list(r.info['flags'])
+
+    def ground_correction(self):
+        """{'correction', 'e_c'}: E_0 - E_ref of the dRPA ground state and its
+        E_c^dRPA on the mean field of the last call
+        (`RPAGroundStateChain.correction`), rank 0's."""
+        if self.ground != 'rpa':
+            raise ValueError(f'E_0 is {self.ground!r}, the reference\'s own '
+                             'energy: it has no correction')
+        return self._correction_on(self.mf)
+
+    def ground_correction_in(self, field, q):
+        """(`ground_correction`'s record, flags) with the reference's mean
+        field converged in the charges `q` of `field` beside the last call's:
+        `mf` stays that call's, and the next SCF starts from its density.
+        (q, the mean field) is held as `moved`, what the force of it reads."""
+        warm = self.reference.checkpoint()
+        r = self.reference(*field.operator(q))
+        mf = self.reference.mf.copy()
+        self.reference.restore(warm)
+        self.moved = (np.array(q, float), mf)
+        return self._correction_on(mf), list(r.info['flags'])
+
+    def _correction_on(self, mf):
+        """`ground_correction`'s record on the mean field `mf`."""
+        value, e_c = lockstep(self._ground_chain(self.mol, mf).correction(
+            self.mol, mf))
+        return {'correction': float(value), 'e_c': float(e_c)}
+
+    def ground_correction_force(self, field):
+        """(natm, 3) d(E_0 - E_ref)/dR on the mean field of the last call,
+        taken in the reference's equilibrium charges in `field`, which follow
+        its density (`RPAGroundStateChain.correction_gradient`)."""
+        return np.asarray(self.ground_chain.correction_gradient(
+            self.mol, self.mf,
+            lambda mf: self.equilibrated_mean_field(mf, field))[0], float)
 
     @property
     def loop_density(self):
@@ -922,6 +996,25 @@ class GWBSEState:
         if self.ground == 'rpa':
             return self._drpa_loop_response(h, field, numerics)
         return self.reference.loop_response(h, field, numerics)
+
+    def one_shot(self, ground, field, ground_loop, flags=None):
+        """`one_shot_solvation.one_shot` of this state on the reference's
+        model `ground` and its loop `ground_loop` in `field`; of the dRPA
+        ground state itself `one_shot_ground`."""
+        scheme = one_shot_ground if self.spin is None else one_shot
+        return scheme(ground, self, field, ground_loop=ground_loop,
+                      flags=flags)
+
+    def one_shot_force(self, ground, field, ground_loop, flags=None):
+        """`one_shot_force.force` of this state after `one_shot` with the
+        same arguments."""
+        return one_shot_force.force(ground, self, field, ground_loop, flags)
+
+    def equilibrated_mean_field(self, mf, field):
+        """`mf`, the mean field the chain read in this model's last call, made
+        in the ground state's equilibrium charges in `field`, as the
+        self-consistent field of the continuum (`HFState.in_continuum`)."""
+        return self.reference.in_continuum(mf, field)
 
     def _drpa_loop_response(self, h, field, numerics):
         """Tr[h dD_0/dR] of the dRPA ground state's loop in `field`, this

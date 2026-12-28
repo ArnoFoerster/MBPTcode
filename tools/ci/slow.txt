@@ -217,6 +217,15 @@ pytest test_classical_state_specific.py
 script test_ee_adc_scs.py
 pytest test_solvation_loop.py
 pytest test_solvation_loop_ranks.py
+# the one-shot solvent energy and its force: water and formaldehyde in a continuum, several chains a file: 15 s to 5.5 minutes on a cluster node
+pytest test_one_shot_solvation.py
+pytest test_one_shot_weak_continuum.py
+pytest test_one_shot_realizations.py
+pytest test_one_shot_force.py
+pytest test_one_shot_force_ranks.py
+pytest test_one_shot_drpa_ground.py
+pytest test_one_shot_cross_term.py
+pytest test_one_shot_walks.py
 pytest test_diagram_adc_form.py
 pytest test_diagram_emitted.py
 pytest test_diagram_skeleton_enum.py

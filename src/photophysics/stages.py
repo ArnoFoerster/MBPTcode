@@ -174,6 +174,20 @@ gradient-tied, `SolvatedSurface`; every gradient's loop is in the record's
            declared Tamm-Dancoff T1 minimum (`tda_single_point`), flagged
     rate   the TADF table off these records
 
+THE ONE-SHOT SCHEME (`solvent_scheme` 'one-shot-ss',
+`gradients.gwbse.one_shot_solvation`) shares S0 on the reference's own energy,
+the medium, the chain and the walks' policies with scheme-b-eq. An excited
+state has no loop: it is solved once in S0's equilibrium charges, and the
+reaction field of its unrelaxed density difference is added in the solute's
+screened response. On the dRPA ground state the charges are still those of the
+reference's density, S0 walks G_0 = G_ref + E_0 - E_ref there, and an excited
+state's energies hold the cross term of E_0 - E_ref in the charges the
+excitation moves them to. The stages are
+s0, s1 and t1 (`refuse_one_shot_stages`). A minimum's record holds G there
+('G_eq'), S0's ('G_eq_S0'), the emission, the scheme's energies ('one_shot')
+and the properties in S0's equilibrium charges; it takes no vertical loop and
+no triplet above (`one_shot_minimum`).
+
 WHICH DENSITY EACH PROPERTY SEES (scheme B). A property is taken in the
 reaction field of ONE state, held fixed: at R0 the equilibrium charges of S0,
 at the S1 (T1) minimum those of S1 (T1), each the loop's converged answer to
@@ -263,7 +277,7 @@ import hashlib
 import pathlib
 import shutil
 import time
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -301,7 +315,8 @@ from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse.state_manifold import StateManifold
 from src.photophysics import chain, df_check, rate_models, state_specific, uisc, walk_policy
 from src.photophysics.declaration import (CONTINUATION_STAGES, ENERGY_STAGES,
-                                          POINT_STATES, scf_fit_record)
+                                          ONE_SHOT_STAGES, POINT_STATES,
+                                          scf_fit_record)
 from src.photophysics.rank_memory import (excited_step_estimate,
                                           require_excited_step_fits)
 from src.photophysics.rates import adiabatic_energies
@@ -711,7 +726,8 @@ class Run:
                      start_charges=None, check_roots=False):
         """The scheme-B surface of `kind` ('S0', 'singlet', 'triplet') whose
         first evaluation is at `mol`: G_eq, or for an excited state of a
-        non-equilibrium scheme G_neq(X | S0) (module docstring); `where`
+        non-equilibrium scheme G_neq(X | S0), or in the one-shot scheme G of
+        it, in the charges of the reference (module docstring); `where`
         names it in the log; absorbed: the orbital groups its first chain
         takes in (`vert_absorbed`); checkpoint: the path of the loop of its
         first evaluation, so a force taken directly on it resumes after a
@@ -729,11 +745,15 @@ class Run:
                                            'triplet': self.declaration.triplet - 1},
                                           {kind: absorbed})
         noneq = self.declaration.scheme_b_noneq and kind != 'S0'
+        one_shot = self.declaration.one_shot and (
+            kind != 'S0' or self.declaration.ground == 'rpa')
         return SolvatedSurface(mol, make_field,
                                make_state(kind, check_roots=check_roots),
                                label=f'{kind} {self.declaration.environment}'
                                      f' ({where})',
-                               make_ground=make_state('S0'), noneq=noneq,
+                               make_ground=make_state('reference' if one_shot
+                                                      else 'S0'), noneq=noneq,
+                               one_shot=one_shot,
                                final_grad_max=resolved_conv(None)['opt_grad_max'],
                                checkpoint=checkpoint,
                                rebuild=lambda: self.loop_surface(
@@ -2656,14 +2676,28 @@ def equilibrium_minimum_props(props, name, g_walk, vertical_g, emission):
     return out
 
 
-def scheme_b_minimum(run, stage, walked, t0, extra):
-    """`finish_minimum` under scheme B (module docstring): the saddle check
-    on the walk's surface, the loop again at the minimum on the surface the
-    last walk ran on (G_eq of the state, its charges and the model whose
-    chain followed it), the vertical energies on a chain built at the
-    minimum, and ONE evaluation of every property in the charges the scheme
-    takes (equilibrium: X's own; non-equilibrium: X in S0's slow charges,
-    the walk's own surface)."""
+@dataclass(eq=False)
+class LoopMinimum:
+    """The minimum of a scheme-B walk after its saddle check: the geometry
+    `mol`, the walk's `info` and `saddle` record, the surface `final` it ended
+    on, evaluated there again (`energy`, Ha), the `kind` and `key` of the state
+    and the `root` it follows, and in the charges it stands in the `manifold`
+    on its chain and the properties `props` of its one evaluation."""
+
+    mol: object
+    info: dict
+    saddle: object
+    final: object
+    energy: float
+    kind: str
+    key: tuple
+    root: int
+    manifold: object
+    props: dict
+
+
+def loop_minimum(run, stage, walked, t0):
+    """The `LoopMinimum` of `stage`."""
     d = run.declaration
     mol, info, _, final, saddle = run.saddle_checked(stage, *walked, t0)
     kind = stage_kind(stage)
@@ -2675,6 +2709,83 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
     man = run.manifold(s_key, t_key, chain=model.chain)
     couplings, elements, full = run.minimum_requests(s_key, t_key)
     ev = man.evaluate(mol, model.mf, couplings=couplings, elements=elements)
+    props = geometry_properties(ev, s_key, t_key, d.n_states,
+                                derivatives=full, spin_orbit=full,
+                                numerics=d.numerics)
+    return LoopMinimum(mol, info, saddle, final, g_walk, kind, key, root, man,
+                       props)
+
+
+def loop_minimum_record(run, at, props, t0, extra):
+    """The fields every scheme-B minimum's record has: `props` as the scheme
+    finished them, the root, the walk, the surface's conventions and flags,
+    each gradient's loop, and the stage's own `extra(info)`."""
+    d, man = run.declaration, at.manifold
+    partition = man.driven.resolved.qp_partition
+    fields = walk_fields(at.info)
+    fields['numerical_flags'] = merged_flags(fields['numerical_flags'],
+                                             loop_flags(at.final, at.mol))
+    return {'props': props, 'root_followed': at.root,
+            'solvation': d.solvation, 'solvent_scheme': d.solvent_scheme,
+            'qp_states': man.chain.realization.qp_states,
+            'factor_layout': chain.factor_layout(man),
+            'e_walk': at.info.get('energy'), 'seconds': time.time() - t0,
+            'saddle_check': at.saddle, **extra(at.info),
+            'method': GW_BSE, 'kernel': d.kernel,
+            'qp_bookkeeping': qp_bookkeeping(man.chain, at.mol),
+            'qp_partition': (None if partition is None
+                             else partition.as_record()),
+            'frame_turning': frame_turning_record(at.mol),
+            'restarted_from': at.info.get('restarted_from'),
+            # each gradient's loop: full, calibration or tied, its bar
+            'loop_log': at.final.loop_log, **fields}
+
+
+def one_shot_minimum(run, stage, walked, t0, extra):
+    """`finish_minimum` in the one-shot scheme (module docstring): the
+    scheme's energies of the state at the minimum come from the evaluation of
+    the walk's surface there, the emission among them, and the properties from
+    one evaluation in S0's charges, the ones the state was solved in."""
+    d = run.declaration
+    at = loop_minimum(run, stage, walked, t0)
+    energies = at.final.last['result'].info
+    # E_0 so that the state's omega is its emission, as the loop's minima
+    props = equilibrium_minimum_props(at.props, label(at.key), at.energy,
+                                      at.energy, energies['emission'])
+    record = {**loop_minimum_record(run, at, props, t0, extra),
+              'G_eq': at.energy, 'G_eq_S0': energies['G_0'],
+              'emission_eV': energies['emission'] * HARTREE_TO_EV,
+              'one_shot': energies}
+    run.write(stage, record)
+    run.store.write_xyz(f'{stage}.xyz', at.mol, f'{label(at.key)} minimum, '
+                        f'{d.environment} {d.solvent_scheme}')
+    report_properties(f'{stage} minimum ({label(at.key)}, in S0\'s '
+                      f'equilibrium charges)', props)
+    log(f'{stage}: {at.info.get("cycles")} cycles, residual '
+        f'{shown(at.info.get("opt_grad_max"), ".2e")}, G {at.energy:.9f} Ha, '
+        f'emission {record["emission_eV"]:.4f} eV'
+        + (f', cross term {energies["cross"] * HARTREE_TO_MEV:.3f} meV'
+           if 'cross' in energies else '')
+        + f'; {refreeze_summary(record)}', t0)
+    if record['numerical_flags']:
+        log(f'{stage}: FLAGGED {record["numerical_flags"]}')
+    return run.read(stage)
+
+
+def scheme_b_minimum(run, stage, walked, t0, extra):
+    """`finish_minimum` under scheme B (module docstring): the saddle check
+    on the walk's surface, the loop again at the minimum on the surface the
+    last walk ran on (G_eq of the state, its charges and the model whose
+    chain followed it), the vertical energies on a chain built at the
+    minimum, and ONE evaluation of every property in the charges the scheme
+    takes (equilibrium: X's own; non-equilibrium: X in S0's slow charges,
+    the walk's own surface). In the one-shot scheme `one_shot_minimum`."""
+    d = run.declaration
+    if d.one_shot:
+        return one_shot_minimum(run, stage, walked, t0, extra)
+    at = loop_minimum(run, stage, walked, t0)
+    mol, info, final, kind = at.mol, at.info, at.final, at.kind
+    g_walk, key = at.energy, at.key
     make_field, make_state, loop_kw = run.loop
     prefix = f'{stage}_vert'
     kept = run.loop_checkpoints(prefix)
@@ -2692,15 +2803,12 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
         e0, vertical_g = final.last_ground['result'].energy, r['G']['neq_state']
     else:
         e0, vertical_g = None, r['G']['eq_state']
-    props = geometry_properties(ev, s_key, t_key, d.n_states,
-                                derivatives=full, spin_orbit=full,
-                                numerics=d.numerics)
     # E_0 and the emission stand on one surface: the walk's own where the
     # ground state was its (non-equilibrium), the vertical chain's otherwise,
     # the other surface's difference being the flagged walk-vs-vertical gap
-    props = (free_energies(props, {label(key): g_walk}, e0)
+    props = (free_energies(at.props, {label(key): g_walk}, e0)
              if d.scheme_b_noneq else
-             equilibrium_minimum_props(props, label(key), g_walk, vertical_g,
+             equilibrium_minimum_props(at.props, label(key), g_walk, vertical_g,
                                        r['emission']))
     refrozen = relaxation_fields(info).get('refreeze') in ('measured',
                                                            'not converged')
@@ -2709,15 +2817,14 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
         d.numerics.solvent.loop_tol_energy)
     higher = ({} if kind != 'triplet' else
               triplets_above(run, mol, r, label(key), checkpoint_of=kept))
-    fields = walk_fields(info)
-    fields['numerical_flags'] = merged_flags(
-        fields['numerical_flags'], loop_flags(final, mol),
+    record = loop_minimum_record(run, at, props, t0, extra)
+    flags = merged_flags(
+        record['numerical_flags'],
         *flagged_loops('vertical', {state: v['flags']
                                     for state, v in higher.items()}),
         *flagged_loops('vertical', r['flags']),
         {'walk_vs_vertical': [f'{gap:.2e} Ha']} if gap_flagged else {})
-    record = {'props': props, 'root_followed': root,
-              'solvation': d.solvation, 'solvent_scheme': d.solvent_scheme,
+    record = {**record,
               # G_eq(X), or G_neq(X | S0) on a non-equilibrium walk with
               # G_eq(S0) of its ground loop there
               **({'G_eq': g_walk} if not d.scheme_b_noneq else
@@ -2728,19 +2835,7 @@ def scheme_b_minimum(run, stage, walked, t0, extra):
                  {'emission_loop_starts': r['starts']['eq_state']}),
               'walk_vs_vertical_G_Ha': gap,
               'walk_vs_vertical_flag': gap_flagged,
-              'qp_states': man.chain.realization.qp_states,
-              'factor_layout': chain.factor_layout(man),
-              'e_walk': info.get('energy'), 'seconds': time.time() - t0,
-              'saddle_check': saddle, **extra(info),
-              'method': GW_BSE, 'kernel': d.kernel,
-              'qp_bookkeeping': qp_bookkeeping(man.chain, mol),
-              'qp_partition': (None if man.driven.resolved.qp_partition is None
-                               else man.driven.resolved.qp_partition.as_record()),
-              'frame_turning': frame_turning_record(mol),
-              'restarted_from': info.get('restarted_from'),
-              # each gradient's loop: full, calibration or tied, its bar
-              'loop_log': final.loop_log,
-              'triplets_above': higher, **fields}
+              'triplets_above': higher, 'numerical_flags': flags}
     run.write(stage, record)
     run.drop_loop_checkpoints(prefix)
     run.store.write_xyz(f'{stage}.xyz', mol, f'{label(key)} minimum, '
@@ -3720,6 +3815,19 @@ def refuse_continuation_stages(declaration, stages):
             f'{",".join(CONTINUATION_STAGES)} on the continuation)')
 
 
+def refuse_one_shot_stages(declaration, stages):
+    """Refuse, before any SCF, a stage the one-shot scheme does not have
+    (ONE_SHOT_STAGES)."""
+    refused = [s for s in stages if s not in ONE_SHOT_STAGES]
+    if declaration.one_shot and refused:
+        raise StageRefused(
+            f'stages {refused} with solvent_scheme '
+            f'{declaration.solvent_scheme!r}: they take the excited states\' '
+            'own loops or read their record; the scheme gives the walks and '
+            f'the energies at their minima (--stages '
+            f'{",".join(ONE_SHOT_STAGES)})')
+
+
 def refuse_energy_stages(declaration, stages):
     """Refuse, before any SCF, a stage outside ENERGY_STAGES under
     policies.properties 'energies': the promoting modes and the rates read
@@ -3781,6 +3889,7 @@ def run_tadf(declaration, store, *, max_memory, stages=None, dry_run=False,
         raise ValueError(f'stages {sorted(unknown)} not in {STAGE_ORDER}')
     declaration = resolved_declaration(declaration, stages)
     refuse_continuation_stages(declaration, stages)
+    refuse_one_shot_stages(declaration, stages)
     refuse_energy_stages(declaration, stages)
     refuse_hessian_stages(declaration, stages)
     run = Run(declaration, store, max_memory,

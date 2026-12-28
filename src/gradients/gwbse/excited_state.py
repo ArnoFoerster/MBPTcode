@@ -957,6 +957,11 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         return (x_mo, d, eps, mu, auxmol, crd, x_ao,
                 self.bare_factor(mol, auxmol, crd))
 
+    def kernel_factors(self, shared):
+        """(X_mo, D, W_aux) the BSE kernel on `shared` is built from, in one
+        auxiliary gauge."""
+        return shared.x_mo, shared.d, shared.w_aux
+
     def reaction_field(self, x_mo, d, d_bare, eps, screening=None):
         """(Eq. (18) on this geometry's factors, the static screening it was
         built from), or (None, None) in the gas phase.

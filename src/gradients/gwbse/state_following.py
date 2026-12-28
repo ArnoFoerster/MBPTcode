@@ -406,9 +406,9 @@ class StateFollower:
         check = getattr(self.chain, 'vertical_check', None)
         with self.chain.phase('t_casida'), progress.stage(
                 'bse', f'{self.chain.nroots} roots'):
+            x_mo, d, w_aux = self.chain.kernel_factors(shared)
             om, xn, yn, cache = self._casida(
-                shared.x_mo, shared.d, shared.eps_qp, shared.w_aux,
-                **coupled(shared.qp_h),
+                x_mo, d, shared.eps_qp, w_aux, **coupled(shared.qp_h),
                 at=(shared.mol, shared.mf) if warm else None, kernel=kernel,
                 complete_lowest=check is not None and check.covers(
                     shared.mf, by_index=self.chain.track is None))
@@ -422,22 +422,66 @@ class StateFollower:
         same factors, W_aux and one-body blocks), solving nothing. Under
         ranks the matrix-free action is collective and returns the same bits
         on every rank. Full BSE is refused: its response needs the (A, B)
-        pair, not A."""
+        pair, not A (`full_pair_action`)."""
         if not self.chain.bse_tda:
             raise ValueError('the pair action is the Tamm-Dancoff A; this '
                              'chain solves the full BSE')
-        x_mo, d, eps_qp, w_aux = shared.x_mo, shared.d, shared.eps_qp, shared.w_aux
+        blocks, apply_ab, diag = self._pair_operator(shared)
+        if blocks is not None:
+            a = blocks[0]
+            return (lambda v: a @ v), diag
+        no = self.chain.nocc
+
+        def apply(v):
+            k = v.shape[1]
+            out = apply_ab(_as_trials(v, no))[0]
+            return np.asarray(out).reshape(k, -1).T
+        return apply, diag
+
+    def full_pair_action(self, shared):
+        """(apply, diag): `pair_action` for a chain that solves the full BSE,
+        apply(X, Y) = (A X + B Y, B X + A Y) on (n_ov, k) columns each and the
+        diagonal of A (n_ov,)."""
+        if self.chain.bse_tda:
+            raise ValueError('the full pair action has the coupling block B; '
+                             'this chain solves the Tamm-Dancoff form')
+        blocks, apply_ab, diag = self._pair_operator(shared)
+        if blocks is not None:
+            a, b = blocks
+            return (lambda x, y: (a @ x + b @ y, b @ x + a @ y)), diag
+        no = self.chain.nocc
+
+        def apply(x, y):
+            k = x.shape[1]
+            xs, ys = _as_trials(x, no), _as_trials(y, no)
+            if hasattr(apply_ab, 'pair'):
+                out = apply_ab.pair(xs, ys)
+            else:
+                (ax, bx), (ay, by) = apply_ab(xs), apply_ab(ys)
+                out = ax + by, bx + ay
+            return tuple(np.asarray(u).reshape(k, -1).T for u in out)
+        return apply, diag
+
+    def _pair_operator(self, shared):
+        """((A, B) or None, the matrix-free block action or None, A's
+        diagonal (n_ov,)) of the operator `_casida` solves on `shared`: the
+        dense blocks where the chain solves densely, else the Davidson's
+        action; B is None on a Tamm-Dancoff chain."""
+        tda = self.chain.bse_tda
+        x_mo, d, w_aux = self.chain.kernel_factors(shared)
+        eps_qp = shared.eps_qp
         no = self.chain.nocc
         nv = len(eps_qp) - no
         one_body = None if shared.qp_h is None else shared.qp_h.one_body(no)
         if self.chain.solver_used(no * nv) == 'dense':
-            a = (df_bse_blocks(x_mo.B, eps_qp, w_aux, no, spin=self.chain.spin,
-                               bse_tda=True)[0] if is_density_fitted(x_mo)
-                 else bse_blocks(x_mo, d, eps_qp, w_aux, no,
-                                 spin=self.chain.spin, bse_tda=True)[0])
+            a, b = (df_bse_blocks(x_mo.B, eps_qp, w_aux, no,
+                                  spin=self.chain.spin, bse_tda=tda)[:2]
+                    if is_density_fitted(x_mo)
+                    else bse_blocks(x_mo, d, eps_qp, w_aux, no,
+                                    spin=self.chain.spin, bse_tda=tda)[:2])
             if one_body is not None:
                 a = dense_one_body(a, one_body, no, nv)
-            return (lambda v: a @ v), np.diag(a).copy()
+            return (a, b), None, np.diag(a).copy()
         comm = current_comm()
         if is_density_fitted(x_mo):
             lr = LinearResponseSolver(np.asarray(eps_qp, float),
@@ -449,14 +493,9 @@ class StateFollower:
             pair = paired_factors(x_mo, d)
         apply_ab, diag = casida_action(lr, no, 'BSE', w_aux, pair,
                                        self.chain.bse_conv_tol, spin=self.chain.spin,
-                                       comm=comm, tda=True)
-        apply_ab = with_one_body(apply_ab, one_body, comm)
-
-        def apply(v):
-            k = v.shape[1]
-            out = apply_ab(np.ascontiguousarray(np.asarray(v, float).T).reshape(k, no, nv))[0]
-            return np.asarray(out).reshape(k, no * nv).T
-        return apply, np.asarray(diag, float).ravel()
+                                       comm=comm, tda=tda)
+        return (None, with_one_body(apply_ab, one_body, comm),
+                np.asarray(diag, float).ravel())
 
     @clocked('forward')
     def shared_forward(self, mol, mf):
@@ -1193,6 +1232,12 @@ class StateFollower:
                                 **self.chain.quasiparticles.tile_kw())
         return interstate_backward(m, n, x_mo, d, eps_qp, w_aux, nocc, cache,
                                    xn, yn, **self.chain.quasiparticles.tile_kw())
+
+
+def _as_trials(v, nocc):
+    """Columns (n_ov, k) as the block action's trial vectors (k, nocc, nvir)."""
+    k = v.shape[1]
+    return np.ascontiguousarray(np.asarray(v, float).T).reshape(k, nocc, -1)
 
 
 def transition_character(x, y, nocc, leading=3):

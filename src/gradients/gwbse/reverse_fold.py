@@ -17,6 +17,7 @@ from src.environments.environment import dresses_interaction
 from src.gradients.mean_field_response import SummedMultiplier
 from src.gradients.gwbse.bse_isdf import screening_backward
 from src.gradients.gwbse.bse_df import df_screening_backward
+from src.gradients.gwbse.element_derivative import extra_bra
 from src.gradients.gwbse.qp_factors import is_density_fitted
 from src.gradients.gwbse.reaction_field_adjoint import (
     added_reaction_field_adjoint, offdiagonal_reaction_field_seeds,
@@ -54,6 +55,7 @@ class ReverseState:
     t_bar: object = None
     chi0_bar: object = None
     w_corr: np.ndarray = None
+    y_extra: np.ndarray = None
 
 
 @dataclass(eq=False)
@@ -66,6 +68,26 @@ class HeldReverse:
     state: ReverseState
     solution: object
     multiplier: object
+
+
+@dataclass(eq=False)
+class BareScreeningTerm:
+    """The adjoints of a term beside the excitation energy that reads the
+    static screening W, the factor D and X_mo in the BARE auxiliary gauge
+    (`one_shot_solvation`): `w_bar` (naux, naux) symmetric, `x_bar` and
+    `d_bar` laid out as the reverse pass's own (`ReversePass.adjoint_rows`; on
+    the density-fitted factor x_bar on B and no d_bar), `bra`, None or the
+    (X, Y) that stands for the root on one side of its element, its
+    amplitudes' response added, and `y_extra`, None or the (norb, norb)
+    orbital-rotation gradient of a further functional of the mean field's
+    density. They ride the excitation's own reverse pass:
+    one screening sweep, one self-energy sweep, one orbital response."""
+
+    w_bar: np.ndarray
+    x_bar: object
+    d_bar: object = None
+    bra: tuple = None
+    y_extra: np.ndarray = None
 
 
 class ReversePass:
@@ -97,7 +119,7 @@ class ReversePass:
         return as_tiles(a, block, current_comm())
 
     def fold_to_nuclei(self, shared, eqp_bar, x_bar, d_bar, w_bar,
-                       release_tape=True, h_bar=None):
+                       release_tape=True, h_bar=None, term=None):
         """(natm, 3) from the four Casida-level adjoints, and diagnostics.
 
         Everything below the Casida step is LINEAR in the seed, so the same
@@ -123,18 +145,20 @@ class ReversePass:
 
         h_bar: the adjoint on the quasiparticle Hamiltonian's off-diagonal
         elements (`one_body_seed`), None on the diagonal route.
+        term: a `BareScreeningTerm` whose adjoints join the screening stage's,
+        or None.
         """
         return self._fold_integrals(shared, self.fold_to_integrals(
             shared, eqp_bar, x_bar, d_bar, w_bar, release_tape=release_tape,
-            h_bar=h_bar))
+            h_bar=h_bar, term=term))
 
     def fold_to_integrals(self, shared, eqp_bar, x_bar, d_bar, w_bar,
-                          release_tape=True, h_bar=None):
+                          release_tape=True, h_bar=None, term=None):
         """The `ReverseState` of `fold_to_nuclei` at its integrals: the
         quasiparticle, screening and reaction-field stages folded."""
         if self.chain.residue_route in ZERO_FREQUENCY_ROUTES:
             return self._fold_zero_frequency(shared, eqp_bar, x_bar, d_bar,
-                                             w_bar, release_tape, h_bar)
+                                             w_bar, release_tape, h_bar, term)
         switched = None if shared.qp_h is None else shared.qp_h.switch
         block = None if shared.qp_h is None else shared.qp_h.ks_block
         ks_adj, w_seed = None, None
@@ -169,12 +193,12 @@ class ReversePass:
             h_bar = h_bar + m
         st = self._fold_seeds(shared, eqp_bar, x_bar, d_bar, h_bar, ks_adj)
         self._fold_quasiparticle(shared, st, eqp_bar, release_tape)
-        self._fold_screening(shared, st, w_bar)
+        self._fold_screening(shared, st, w_bar, term)
         self._fold_reaction_field(shared, st, eqp_bar)
         return st
 
     def _fold_zero_frequency(self, shared, eqp_bar, x_bar, d_bar, w_bar,
-                             release_tape, h_bar):
+                             release_tape, h_bar, term=None):
         """The `ReverseState` at the integrals of a chain whose
         quasiparticle Hamiltonian is taken at zero imaginary frequency
         (`qp_zero_frequency`): the adjoint on the whole H through its tape,
@@ -215,7 +239,7 @@ class ReversePass:
             d_bar_bare=d_bar_bare, eps_bar=eps_bar, mask=np.zeros(len(eps), bool),
             lam=f_bar, qp_h=shared.qp_h, seed_set=np.zeros(0), pairs=(),
             h_bar=h_bar, w_corr=np.diag(f_bar).copy())
-        self._fold_screening(shared, st, w_bar)
+        self._fold_screening(shared, st, w_bar, term)
         if shared.shift is not None:
             self._fold_reaction_matrix(shared, st, eqp_bar)
         return st
@@ -360,14 +384,17 @@ class ReversePass:
             st.d_bar_bare += d_qp
         del x_qp, d_qp
 
-    def _fold_screening(self, shared, st, w_bar):
+    def _fold_screening(self, shared, st, w_bar, term=None):
         """The static screening's adjoint through chi0, and a split
         continuum's T W_s T^T.
 
         In a continuum the kernel's W is the dressed screening Eq. (18)
         reads as well, on the same factors and grid: its chi0 adjoint is
         handed to the reaction field (`st.chi0_bar`) and swept there with
-        Eq. (18)'s own, one sweep for both."""
+        Eq. (18)'s own, one sweep for both.
+
+        term: a `BareScreeningTerm`, whose screening is the one swept here
+        (its caller made sure that one is bare)."""
         x_mo, d, eps, w_aux = shared.x_mo, shared.d, shared.eps, shared.w_aux
         shift, split = shared.shift, shared.split
         d_w, d_bar_w, t_bar = d, st.d_bar, None
@@ -379,6 +406,8 @@ class ReversePass:
                 d_bar_w = self.as_rows(d_bar_w, st.block)
             t_bar = (w_bar + w_bar.T) @ split.t @ split.w
             w_aux, w_bar = split.w, split.t.T @ w_bar @ split.t
+        if term is not None:
+            w_bar = w_bar + term.w_bar
         with self.chain.phase('t_screening_backward'):
             chi0_bar = screening_backward(w_aux, w_bar)
             if shift is not None:
@@ -401,6 +430,11 @@ class ReversePass:
             if d2 is not None:
                 d_bar_w += d2
             del x2, d2
+        if term is not None:
+            st.x_bar += term.x_bar
+            if term.d_bar is not None:
+                d_bar_w += term.d_bar
+            st.y_extra = term.y_extra
         st.split, st.d_w, st.d_bar_w, st.t_bar = split, d_w, d_bar_w, t_bar
 
     def _fold_reaction_field(self, shared, st, eqp_bar):
@@ -493,6 +527,7 @@ class ReversePass:
                 static = np.diag(st.w_corr) + lam - np.diag(np.diag(lam))
             with stage(None, 't_xc_chain'):
                 y_xc, g_xc = self.chain.xc_chain(mf, static, pending=pending)
+            y_xc = summed_adjoint(y_xc, st.y_extra)
             fock, x_bar = self._fock_partial(st), st.x_bar
             riding = getattr(self.chain, '_riding', None)
             d_bar_bare = st.d_bar_bare
@@ -530,6 +565,25 @@ class ReversePass:
             grad, diags = self.fold_to_nuclei(shared, *seeds,
                                               release_tape=release_tape,
                                               h_bar=h_bar)
+        return grad, self._root_record(diags, solution, root)
+
+    def gradient_with(self, shared, solution, root, term, release_tape=True):
+        """(d(Omega_root + term)/dR, diagnostics) with the explicit nuclear
+        dependence of `term` (a `BareScreeningTerm`) left out: `root_gradient`
+        with the term's adjoints riding and, where its amplitudes respond, the
+        term's bra on one side of the root's element."""
+        solved, bra = solution, None
+        if term.bra is not None:
+            solved, bra = extra_bra(solution, *term.bra)
+        with stage(None, 'excitation_gradient'):
+            with self.chain.phase('t_bse_backward'):
+                seeds = self.chain.follower.casida_seeds(shared, solved, root,
+                                                         bra)
+                h_bar = self.chain.quasiparticles.one_body_seed(
+                    shared, solved, root, bra)
+            grad, diags = self.fold_to_nuclei(shared, *seeds,
+                                              release_tape=release_tape,
+                                              h_bar=h_bar, term=term)
         return grad, self._root_record(diags, solution, root)
 
     def root_state(self, shared, solution, root, release_tape=True):
