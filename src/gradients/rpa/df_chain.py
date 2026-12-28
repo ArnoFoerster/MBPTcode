@@ -13,6 +13,7 @@ import numpy as np
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.environments.environment import dresses_interaction
 from src.gradients.df_second_derivative import FittedIntegrals
+from src.gradients.rpa.chain_hessian import whole_adjoint
 from src.gradients.rpa.df_correlation import (FactorCorrelation,
                                               refuse_truncated_metric)
 from src.gradients.rpa.df_factorization import (DFFactorization,
@@ -118,6 +119,12 @@ class DensityFittedChain:
 
     def hessian_factor(self, mol, mf):
         return self.df_factors_at(mol, mf).B
+
+    def factor_force(self, eps_bar, B_ov_bar, mol, mf):
+        factors = self.df_factors_at(mol, mf)
+        return self.nuclear_gradient(mol, mf, factors.auxmol, None, factors,
+                                     eps_bar, whole_adjoint(B_ov_bar),
+                                     None)[0]
 
     def hessian_correlation(self, mol, mf, target):
         """The target's half on the density-fitted factor."""

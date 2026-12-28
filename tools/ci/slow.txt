@@ -305,6 +305,8 @@ pytest test_drpa_hessian.py  # finite-difference gate of the dense dRPA Hessian,
 pytest test_df_drpa_hessian.py  # the density-fitted dRPA Hessian: fitted skeleton pieces against four-index ones, the target tangent, the Hessian against differences of the force and against the dense route (minutes)
 pytest test_df_bse_hessian.py  # the density-fitted BSE@G0W0 Hessian: adjoints against the force's, target tangent, Hessian against differences of the force over the diagonal, switched-pair and off-diagonal-window schemes, matrix-free solve, dRPA ground state (minutes)
 pytest test_isdf_hessian.py  # the analytic Hessian on ISDF factors: dRPA, BSE@G0W0 and their sum against differences of the force, density-fitted and ISDF-K mean fields, both test sets and both fits (minutes)
+pytest test_solvated_hessian.py  # the analytic Hessian of a solvated mean field, dRPA ground state and GW-BSE state against differences of the loop's force (minutes)
+pytest test_hessian_over_ranks.py  # the analytic Hessians over simulated ranks against the serial ones (minutes)
 pytest test_bse_hessian.py  # the dense BSE@G0W0 Hessian: tangent vs MO-space difference, Hessian vs finite differences of the force, identities, refusals; Hartree-Fock, fitted and Kohn-Sham references; diagonal, A_sw and full quasiparticle modes with the Kohn-Sham pair rule and its pole gate (~4 min)
 pytest test_xc_grid_derivatives.py  # moving-grid XC derivatives against finite differences (minutes)
 pytest test_stage_walls_loop.py   # water S1 loop in toluene, twice (clocked and not): minutes

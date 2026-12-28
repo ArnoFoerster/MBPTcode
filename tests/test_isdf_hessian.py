@@ -22,6 +22,7 @@ from src.Base.numerics.constants import (SCF_DIFFERENTIABLE_GRAD_TOL,
 from src.Base.numerics.numerics import Numerics
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
+from src.Base.factorization.distributed_df import distributed_fock
 from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.gradients.mean_field_surface import MeanFieldSurface
 from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
@@ -56,7 +57,9 @@ def isdf_k(xc, **more):
         mf.conv_tol, mf.max_cycle = SCF_TIGHT_CONV_TOL, 200
         mf.conv_tol_grad = SCF_DIFFERENTIABLE_GRAD_TOL
         mf.verbose = 0
-        mf.kernel()
+        # over the ranks where there are any, as a run converges it
+        with distributed_fock(mf):
+            mf.kernel()
         return mf
     return make
 

@@ -173,8 +173,13 @@ def require_pyscf_pcm_hessian_fits(mf):
     blocks of one atom's points it takes whole. Past nao ~2300 libcint would
     fault or write outside the block. A mean field without a pyscf PCM passes."""
     pcm = getattr(mf, 'with_solvent', None)
-    if not isinstance(pcm, PCM):
-        return mf
+    if isinstance(pcm, PCM):
+        require_pcm_hessian_blocks(pcm)
+    return mf
+
+
+def require_pcm_hessian_blocks(pcm):
+    """`require_pyscf_pcm_hessian_fits` of a continuum; `pcm` itself."""
     if not pcm.surface:
         pcm.build()
     nao = pcm.mol.nao
@@ -186,7 +191,7 @@ def require_pyscf_pcm_hessian_fits(mf):
             f"{nao * nao * nk} integrals per component (nao {nao}, {nk} points), "
             f'past the {LIBCINT_BLOCK_LIMIT} it can index; take the Hessian '
             f'from finite differences of the force or from another program')
-    return mf
+    return pcm
 
 
 def potential_integral_gradient(pcmobj, dm, q_sym=None, budget_gb=PCM_CAVITY_BLOCK_GB,

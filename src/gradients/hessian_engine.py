@@ -38,6 +38,7 @@ import numpy as np
 
 from src.Base.pyscf.dispersion import dispersion_hessian
 from src.Base.pyscf.pyscf_interface import exchange_channels, xc_hybrid_coeff
+from src.Base.utils.parallel.shared_columns import shared
 from src.gradients.exchange_derivatives import (
     long_range_exchange, separate_exchange_derivatives)
 from src.gradients.grad_engine import (permutation_sum, y_fold_lambda,
@@ -506,7 +507,7 @@ def kohn_sham_correlation_hessian(mol, mf, gammaF, Gamma4_E, target_tangent,
 
 def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
                        numerics, tangents, shift_weights=None,
-                       double_counting=True, vectors=None):
+                       double_counting=True, vectors=None, fields=None):
     """(natm, natm, 3, 3): the Hessian of the correlated Lagrangian on a
     Kohn-Sham (or Hartree-Fock) reference, the twin of
     `grad_engine.kohn_sham_correlation_gradients` plus the exact-exchange
@@ -515,7 +516,9 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     With vectors, (3 natm, k) nuclear directions as columns (Cartesian,
     atom-major), the Hessian times them, (3 natm, k): the tangents, the
     target's and the multiplier's solve are taken along each direction
-    alone.
+    alone. With fields, `FieldTangent`s of one-electron operators q (fixed in
+    the atomic orbitals), the derivative of the gradient with each q's
+    strength, (k, natm, 3).
 
     The gradient it differentiates, with fixed AO densities,
 
@@ -563,8 +566,67 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     twin. Hybrids and pure functionals (LDA, GGA); the mean field's
     own Hessian is `mean_field_hessian`.
     """
+    natm = mol.natm
+    held = LagrangianColumns(mol, mf, gammaF, correlation, pieces, Y_extra,
+                             numerics=numerics, tangents=tangents,
+                             shift_weights=shift_weights,
+                             double_counting=double_counting)
+    if fields is not None:
+        return held.columns([(np.zeros((natm, 3)), f) for f in fields])
+    n = 3 * natm
+    directions = (np.eye(n) if vectors is None else vectors).T.reshape(
+        -1, natm, 3)
+    # a zero direction displaces nothing: its column is zero
+    moving = np.array([bool(np.any(v)) for v in directions], dtype=bool)
+    columns = np.zeros(directions.shape)
+    if moving.any():
+        columns[moving] = held.columns(
+            [(v, tangents.nuclear(v)) for v in directions[moving]])
+    columns, hess = columns.reshape(-1, n).T, held.fixed()
+    if vectors is not None:
+        return hess.transpose(0, 2, 1, 3).reshape(n, n) @ vectors + columns
+    return hess + columns.reshape(natm, 3, natm, 3).transpose(0, 2, 1, 3)
+
+
+def reference_columns(mf, tangents, along):
+    """(k, natm, 3): the derivative of the mean field's own force with the
+    strength of each one-electron operator, `along` their `FieldTangent`s:
+    Tr[dD F^x] - Tr[dW S^x], W the energy-weighted density."""
+    C, nocc = mf.mo_coeff, mf.mol.nelectron // 2
+    Co, eps = C[:, :nocc], mf.mo_energy[:nocc]
+    f1 = np.array([np.asarray(f) for f in tangents.f1])
+    s1 = np.array([overlap_derivative(mf.mol, a) for a in range(mf.mol.natm)])
+    out = []
+    for f in along:
+        half = 2.0 * (C @ f.rotation[:, :nocc] * eps) @ Co.T
+        dW = half + half.T + 2.0 * Co @ f.fock[:nocc, :nocc] @ Co.T
+        dD = density_tangent(C, f.rotation, nocc)
+        out.append(np.einsum('axmn,mn->ax', f1, dD, optimize=True)
+                   - np.einsum('axmn,mn->ax', s1, dW, optimize=True))
+    return np.array(out).reshape(-1, mf.mol.natm, 3)
+
+
+class LagrangianColumns:
+    """The second derivative of `lagrangian_hessian`'s Lagrangian in its two
+    halves: `fixed`, the second-derivative integrals on fixed densities, and
+    `columns`, the change of the gradient's densities along any combination of
+    a nuclear direction and a one-electron operator. The arguments are
+    `lagrangian_hessian`'s; density: the AO density Tr[density h] of the
+    Lagrangian's first derivative."""
+
+    def __init__(self, mol, mf, gammaF, correlation, pieces, Y_extra, *,
+                 numerics, tangents, shift_weights=None, double_counting=True):
+        self.fixed, self.columns, self.density = _lagrangian_columns(
+            mol, mf, gammaF, correlation, pieces, Y_extra, numerics=numerics,
+            tangents=tangents, shift_weights=shift_weights,
+            double_counting=double_counting)
+
+
+def _lagrangian_columns(mol, mf, gammaF, correlation, pieces, Y_extra, *,
+                        numerics, tangents, shift_weights, double_counting):
+    """(fixed, columns, density) of `LagrangianColumns`."""
     C, eps = mf.mo_coeff, mf.mo_energy
-    natm, nocc = mol.natm, mol.nelectron // 2
+    nocc = mol.nelectron // 2
     o = slice(0, nocc)
     F = np.diag(eps)
     p = pieces
@@ -601,16 +663,21 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
         on_k = -0.25 * D + (0.0 if on_k is None else on_k)
         on_ref = on_ref + 0.25 * D
     held_jk = (gam_ao, (on_k, on_ref), D)
-    hess = (correlation.second() + one_electron_second(mol, mf, gam_ao, M_ao)
-            + p.energy_second(*held_jk))
-    if p.ks:
-        hess += p.grid('potential', gam_ao, D)[1]
-        if double_counting:
-            hess -= p.grid('energy', D)[1]
-    if shift_weights is not None:
-        if p.ks:
-            hess -= p.grid('potential', ws_ao, D)[1]
 
+    def fixed():
+        """(natm, natm, 3, 3) at fixed densities."""
+        hess = (correlation.second()
+                + one_electron_second(mol, mf, gam_ao, M_ao)
+                + p.energy_second(*held_jk))
+        if p.ks:
+            hess += p.grid('potential', gam_ao, D)[1]
+            if double_counting:
+                hess -= p.grid('energy', D)[1]
+            if shift_weights is not None:
+                hess -= p.grid('potential', ws_ao, D)[1]
+        return hess
+
+    if shift_weights is not None:
         def bare_response(x):
             vj, vk = mf.get_jk(mol, x, hermi=1)
             return vj - 0.5 * vk
@@ -624,7 +691,7 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
     Q = C.T @ Q @ C
     kmd, curvature = kernel_parts(on_G)
 
-    def static_tangent(U, dD, v):
+    def static_tangent(U, dD, v, response):
         """dO along v in the MO basis, O = Sigma_x - v_xc, or None where the
         Lagrangian carries no term in it."""
         if shift_weights is None and (not double_counting
@@ -634,15 +701,16 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
         vj, vk = mf.get_jk(mol, dD, hermi=1)
         dO = -0.5 * (k1 - k_ref) - combined(v, p.v1) + vj - 0.5 * vk
         return (U.T @ Obar + Obar @ U + C.T @ dO @ C
-                - combined(v, tangents.density_response))
+                - response)
 
-    def column(v):
+    def column(v, along, densities=None):
         """(natm, 3): everything but the fixed-density second derivative
-        along v."""
-        U = combined(v, tangents.rotations)
-        dF = combined(v, tangents.fock)
+        along v, `along` the orbitals' whole `FieldTangent` there; densities:
+        a list that takes the change of `density`, for which dLambda is
+        solved for in every gauge."""
+        U, dF, response = along
         dD = density_tangent(C, U, nocc)
-        dO = static_tangent(U, dD, v)
+        dO = static_tangent(U, dD, v, response)
         dgF, dY_E, col, dw = correlation.along(
             v, U, dF, None if shift_weights is None else dO)
         # Tr[dA O^x] of the double counting and of the shift, K part
@@ -672,7 +740,7 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
             col = col + np.einsum('axmn,mn->ax', kmd, dD, optimize=True)
         rhs[:, o] += 4.0 * (U.T @ Q + Q @ U + C.T @ dG @ C)[:, o]
         dgam, dY = dgs, rhs
-        if tangents.is_canonical:
+        if tangents.is_canonical and densities is None:
             col = col + np.einsum('axpq,pq->ax', antisym, rhs, optimize=True)
         else:
             dlam, _ = solve_orbital_multipliers(fpy, rhs, eps,
@@ -680,6 +748,8 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
             dgam, dY = dgs + dlam, rhs + fpy(dlam)
         dM = -0.25 * (dY + dY.T)
         dgam_ao = _sym(C @ (dgam + U @ gam + gam @ U.T) @ C.T)
+        if densities is not None:
+            densities.append(dgam_ao)
         dM_ao = _sym(C @ (dM + U @ M + M @ U.T) @ C.T)
         col = (col + p.one(dgam_ao, dM_ao)
                + p.energy_columns(v, held_jk, [
@@ -688,21 +758,29 @@ def lagrangian_hessian(mol, mf, gammaF, correlation, pieces, Y_extra, *,
             col = col - np.einsum('axmn,mn->ax', p.v1, dA_o, optimize=True)
         return col
 
-    n = 3 * natm
-    directions = (np.eye(n) if vectors is None else vectors).T.reshape(
-        -1, natm, 3)
-    # a zero direction displaces nothing: its column is zero
-    moving = np.array([bool(np.any(v)) for v in directions], dtype=bool)
-    columns = np.zeros(directions.shape)
-    if moving.any():
+    def columns(along, densities=None):
+        """(k, natm, 3): `column` of every (v (natm, 3), `FieldTangent`), over
+        the ranks (`shared_columns`)."""
+        def block(part):
+            held = None if densities is None else []
+            out = block_columns(part, held)
+            return (out,) if held is None else (out, np.array(held))
+        out = shared(block, along)
+        if densities is not None:
+            densities.extend(out[1])
+        return out[0]
+
+    def block_columns(along, densities):
+        """One rank's `columns`, with what the operators hand over after the
+        last one."""
+        directions = np.array([v for v, _ in along])
         for part in (correlation, p):
-            part.expect(directions[moving])
-        columns[moving] = [column(v) for v in directions[moving]]
+            part.expect(directions)
+        out = np.array([column(v, f, densities) for v, f in along])
         for part in (correlation, p):
             rest = part.rest()
             if rest is not None:
-                columns[moving] += rest
-    columns = columns.reshape(-1, n).T
-    if vectors is not None:
-        return hess.transpose(0, 2, 1, 3).reshape(n, n) @ vectors + columns
-    return hess + columns.reshape(natm, 3, natm, 3).transpose(0, 2, 1, 3)
+                out += rest
+        return out
+
+    return fixed, columns, gam_ao

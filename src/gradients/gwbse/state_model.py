@@ -194,7 +194,8 @@ from src.gradients.reference_mean_field import held_scf_fit
 from src.gradients.state_models import HFState, StateResult, SurfaceFrames
 from src.Base.step_failed import QuasiparticleModelLost
 from src.gradients.gwbse.conventions import ConventionsLost
-from src.gradients.rpa.factor_chain import FrozenFactorization, PivotsShort
+from src.gradients.rpa.factor_chain import (FrozenFactorization, PivotsShort,
+                                            same_factorization)
 from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
 from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse import one_shot_force
@@ -208,6 +209,9 @@ from src.gradients.evaluation import geometry_hash
 from src.Base.geometry.geometry import molecule_at
 from src.gradients.surface import composed_force, followed_root
 from src.gradients.gwbse.rpa_bse_surface import drpa_state_force
+from src.gradients.rpa.df_correlation import SummedTarget
+from src.gradients.rpa.exchange_double_counting import exx_double_counting_Y
+from src.gradients.solvated_hessian import HeldOperatorResponse
 
 
 
@@ -950,22 +954,27 @@ class GWBSEState:
         solvent = getattr(getattr(self, 'numerics', None), 'solvent', None)
         return getattr(solvent, 'loop_density', 'relaxed')
 
+    def _require_stationary(self, what):
+        """Refuse `what`, a derivative of G, where the loop's settings leave G
+        non-stationary in the charges or its surface not one function."""
+        if self.loop_density != 'relaxed':
+            raise ValueError(
+                f"solvent.loop_density={self.loop_density!r}: {what} on a loop "
+                'built on the unrelaxed density is not dG/dR (G is not stationary '
+                "in the charges); 'unrelaxed' serves energy-only loops alone")
+        if self.loop_qp_branch != 'refit':
+            raise ValueError(
+                f"solvent.loop_qp_branch={self.loop_qp_branch!r}: {what} on "
+                "a loop whose rebuilt chains carry their roots; 'carried' "
+                'serves energy-only loops alone')
+
     def force(self, h, e):
         """(F, info) in the fixed charges (module docstring): the reference's
         force (`mean_field_force`) on the mean field this call handed the chain
         (`HFState.force` would converge it once more), plus dOmega/dR.
         Refused under solvent.loop_density 'unrelaxed': the loop's G is then
         not stationary in the charges, and this force assumes it is."""
-        if self.loop_density != 'relaxed':
-            raise ValueError(
-                f"solvent.loop_density={self.loop_density!r}: a force on a loop "
-                'built on the unrelaxed density is not dG/dR (G is not stationary '
-                "in the charges); 'unrelaxed' serves energy-only loops alone")
-        if self.loop_qp_branch != 'refit':
-            raise ValueError(
-                f"solvent.loop_qp_branch={self.loop_qp_branch!r}: a force on "
-                "a loop whose rebuilt chains carry their roots; 'carried' "
-                'serves energy-only loops alone')
+        self._require_stationary('a force')
         r = self(h, e)
         if self.ground == 'rpa' and self.spin is not None:
             # E_0 + Omega in the charges held, as one Lagrangian where it is
@@ -986,6 +995,37 @@ class GWBSEState:
                                self.chain.excitation_gradient(self.mol,
                                                               self.mf))[0]
         return lockstep(F), dict(dm_eff=r.dm_eff, lr=[], flags=r.info['flags'])
+
+    def held_operator_response(self, numerics, what):
+        """`solvated_hessian.HeldOperatorResponse` of the last call, a
+        singlet's linear-response term included
+        (`rpa.dressed_exchange`)."""
+        self._require_stationary('a Hessian')
+        rpa, excited = self.ground == 'rpa', self.spin is not None
+        if not rpa and not excited:
+            return self.reference.held_operator_response(numerics, what)
+        mol, mf = self.mol, self.mf
+        chain = (self.ground_chain if rpa
+                 else self.chain.bare_chain(mol, what))
+        raw = chain.hessian_tangents(mol, mf, what, held_operator=True)
+        targets, y_extra, weights, record = [], 0.0, None, {}
+        if rpa:
+            targets.append(chain.hessian_target(mol, mf))
+            y_extra = exx_double_counting_Y(mf, chain.nocc)
+        if excited:
+            # a declared ground row builds its own (`_ground_chain`)
+            if rpa and not same_factorization(self.chain.factorization,
+                                              chain.factorization):
+                raise NotImplementedError(f'{what}: the ground and the excited '
+                                          'chain stand on two factorizations')
+            omega, record = self.chain.hessian_target(mol, mf, what)
+            targets.append(omega)
+            y_extra = y_extra + self.chain.static_shift_response(mf, omega)
+            weights = omega.partials()[2]
+        held, tangents = chain.lagrangian_columns(
+            mol, mf, what, raw, SummedTarget(*targets), y_extra,
+            shift_weights=weights, double_counting=rpa)
+        return HeldOperatorResponse(mf, raw, tangents, held, record)
 
     def loop_response(self, h, field, numerics):
         """The reference's `HFState.loop_response`, on the mean field of its

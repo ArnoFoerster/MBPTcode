@@ -34,6 +34,7 @@ tangent. This is the four-index route: every two-electron tensor is norb^4
 per coordinate, which is what decides how far it goes.
 """
 import copy
+from typing import NamedTuple
 
 import numpy as np
 from pyscf import hessian as _pyscf_hessian  # registers mf.Hessian()
@@ -44,6 +45,8 @@ from src.Base.numerics.constants import (BYTES_PER_GB, DENSE_HESSIAN_MAX_GB,
                                          HESSIAN_DEGENERATE_ORBITAL_TOL)
 from src.Base.numerics.numerics import required_numerics
 from src.Base.pyscf import cphf
+from src.Base.utils.parallel.mpi_grid import lockstep
+from src.Base.utils.parallel.shared_columns import in_step, shared
 from src.gradients.exchange_derivatives import (
     pyscf_reference, separate_exchange_derivatives)
 from src.gradients.one_electron import one_electron_gradient
@@ -130,7 +133,7 @@ def is_kohn_sham(mf):
     return hasattr(mf, 'xc') and mf._numint._xc_type(mf.xc) != 'HF'
 
 
-def refuse_unsupported_mean_field(mf, what):
+def refuse_unsupported_mean_field(mf, what, held_operator=False):
     """Refuse a mean field the Hessian would differentiate only in part.
 
     Covered: a restricted closed-shell Hartree-Fock or Kohn-Sham reference
@@ -139,7 +142,10 @@ def refuse_unsupported_mean_field(mf, what):
     each by name:
       * point charges or any other core Hamiltonian of the mean field's own:
         pyscf's Hessian knows only the bare one, so its second derivative
-        would miss what the first derivative sees;
+        would miss what the first derivative sees. held_operator: the caller
+        differentiates the operator added to the bare core Hamiltonian
+        itself (`solvated_hessian`), and the derivatives here are those at
+        its fixed matrix over the atomic orbitals;
       * an open shell, fractional occupations, or fewer orbitals than AOs
         (a linear-dependence cut): the orbital rotations would not span the
         coefficients' change;
@@ -154,7 +160,7 @@ def refuse_unsupported_mean_field(mf, what):
     if isinstance(mf, qmmm_itrf.QMMM):
         raise NotImplementedError(f'{what}: point charges (QM/MM) are not '
                                   'differentiated twice')
-    if ('get_hcore' in vars(mf)
+    if (not held_operator and 'get_hcore' in vars(mf)
             or type(mf).get_hcore is not pyscf_hf.SCF.get_hcore):
         raise NotImplementedError(f'{what}: the mean field carries its own '
                                   'core Hamiltonian, which the second '
@@ -257,6 +263,9 @@ def orbital_rotations(mf, f1, numerics):
         dD = 2.0 * (half + half.transpose(0, 2, 1))
         return Cv.T @ np.asarray(response(dD)).reshape(dD.shape) @ Co
 
+    def over_ranks(u_vo):
+        return shared(lambda part: (coupling(part),), u_vo)[0]
+
     s1 = np.array([C.T @ overlap_derivative(mol, a) @ C
                    for a in range(mol.natm)]).reshape(-1, len(eps), len(eps))
     # the right-hand side: everything in dF_ai but U_ai's own terms
@@ -265,12 +274,23 @@ def orbital_rotations(mf, f1, numerics):
     U[:, :nocc, nocc:] = -s1[:, :nocc, nocc:]
     rhs = -(C.T @ np.concatenate(f1) @ C + density_responses(mf, U, response)
             + np.array([rotated_fock(eps, u) for u in U]))[:, nocc:, :nocc]
-    u_vo = cphf.solve_many(coupling, diag, rhs, numerics)
+    with in_step():
+        rhs = lockstep(np.ascontiguousarray(rhs))
+        u_vo = cphf.solve_many(over_ranks, diag, rhs, numerics)
     U[:, nocc:, :nocc] = u_vo
     U[:, :nocc, nocc:] -= u_vo.transpose(0, 2, 1)
     R = density_responses(mf, U, response)
     shape = (mol.natm, 3) + U.shape[1:]
     return U.reshape(shape), R.reshape(shape)
+
+
+class FieldTangent(NamedTuple):
+    """The orbitals' rotation U, the Fock matrix's tangent (diagonal) and its
+    share C^T G(dD) C along a one-electron operator, (norb, norb) each."""
+
+    rotation: np.ndarray
+    fock: np.ndarray
+    density_response: np.ndarray
 
 
 class MOTangents:
@@ -289,14 +309,14 @@ class MOTangents:
 
     is_canonical = False
 
-    def __init__(self, mf, eri_mo, numerics, fit=None):
-        self.fit = fit
+    def __init__(self, mf, eri_mo, numerics, fit=None, held_operator=False):
+        self.fit, self.numerics = fit, numerics
         self.mf, self.mol = mf, mf.mol
         self.C = mf.mo_coeff
         self.nocc = self.mol.nelectron // 2
         self.eri_mo = eri_mo
         self.h_mo = self.C.T @ mf.get_hcore() @ self.C
-        refuse_unsupported_mean_field(mf, 'MOTangents')
+        refuse_unsupported_mean_field(mf, 'MOTangents', held_operator)
         self.f1, self.v1 = skeleton_fock_derivatives(mf)
         self.rotations, self.density_response = orbital_rotations(
             mf, self.f1, numerics)
@@ -358,6 +378,38 @@ class MOTangents:
         de = mo_transform(deri_ao, C) + rotate_four(self.eri_mo, U)
         return U, dh, de, np.tensordot(v, self.fock, axes=2)
 
+    def nuclear(self, v):
+        """`FieldTangent` along the nuclear direction v (natm, 3)."""
+        v = np.asarray(v, float)
+        return FieldTangent(*(np.tensordot(v, t, axes=2) for t in (
+            self.rotations, self.fock, self.density_response)))
+
+    def field(self, q, what, canonical=True):
+        """`FieldTangent` of a real symmetric one-electron operator q (nao,
+        nao) in the core Hamiltonian, the nuclei at rest, in the canonical
+        gauge; a degenerate pair of one side is refused as `canonical` does.
+        canonical=False: no rotation inside either side, for a quantity of the
+        density alone; `fock` is then not diagonal."""
+        eps, nocc = self.mf.mo_energy, self.nocc
+        same = (self._canonical_pairs(what) if canonical
+                else np.zeros((len(eps), len(eps)), dtype=bool))
+        Co, Cv = self.C[:, :nocc], self.C[:, nocc:]
+
+        def coupling(u_vo):
+            half = Cv @ u_vo @ Co.T
+            dD = 2.0 * (half + half.transpose(0, 2, 1))
+            return Cv.T @ np.asarray(self.response(dD)).reshape(dD.shape) @ Co
+
+        h = self.C.T @ q @ self.C
+        u = cphf.solve_many(coupling, eps[nocc:, None] - eps[None, :nocc],
+                            -h[None, nocc:, :nocc], self.numerics)[0]
+        U = np.zeros_like(h)
+        U[nocc:, :nocc], U[:nocc, nocc:] = u, -u.T
+        R = density_responses(self.mf, U[None], self.response)[0]
+        gap = np.where(same, eps[:, None] - eps[None, :], 1.0)
+        U = np.where(same, -(h + R) / gap, U)
+        return FieldTangent(U, h + R + rotated_fock(eps, U), R)
+
     def canonical(self, what):
         """The same tangents in the canonical gauge: the occupied-occupied
         and virtual-virtual blocks of every U chosen so that the Fock
@@ -373,10 +425,25 @@ class MOTangents:
         HESSIAN_DEGENERATE_ORBITAL_TOL has no canonical rotation and is
         refused (what: the caller, for the message)."""
         eps = self.mf.mo_energy
-        nocc = self.nocc
-        norb = len(eps)
-        side = np.arange(norb) < nocc
-        same = (side[:, None] == side[None, :]) & ~np.eye(norb, dtype=bool)
+        same = self._canonical_pairs(what)
+        den = np.where(same, eps[:, None] - eps[None, :], 1.0)
+        out = copy.copy(self)
+        U = self.rotations
+        s1 = -(U + U.transpose(0, 1, 3, 2))
+        f = self.fock + 0.5 * (eps[:, None] + eps[None, :]) * s1
+        out.rotations = np.where(same, (eps[None, :] * s1 - f) / den, U)
+        # the rotation inside a side leaves the density, so its response
+        out.fock = out._fock()
+        out.is_canonical = True
+        return out
+
+    def _canonical_pairs(self, what):
+        """(norb, norb) bool: the pairs of one side, whose rotation the
+        canonical gauge sets; a degenerate one is refused."""
+        eps = self.mf.mo_energy
+        side = np.arange(len(eps)) < self.nocc
+        same = ((side[:, None] == side[None, :])
+                & ~np.eye(len(eps), dtype=bool))
         gap = eps[:, None] - eps[None, :]
         close = same & (np.abs(gap) < HESSIAN_DEGENERATE_ORBITAL_TOL)
         if close.any():
@@ -387,13 +454,4 @@ class MOTangents:
                 f'orbitals (the quasiparticle roots) has no canonical '
                 f'rotation between them, so its Hessian is not defined '
                 f'without a rule invariant under that rotation')
-        den = np.where(same, gap, 1.0)
-        out = copy.copy(self)
-        U = self.rotations
-        s1 = -(U + U.transpose(0, 1, 3, 2))
-        f = self.fock + 0.5 * (eps[:, None] + eps[None, :]) * s1
-        out.rotations = np.where(same, (eps[None, :] * s1 - f) / den, U)
-        # the rotation inside a side leaves the density, so its response
-        out.fock = out._fock()
-        out.is_canonical = True
-        return out
+        return same

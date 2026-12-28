@@ -85,8 +85,10 @@ src/Base/                      the foundation
                                displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov
                                solvers, the distributed ELPA eigensolve
-    utils/parallel/            the MPI region (mpi_grid.py), thread pools,
-                               the memory a job holds (memory.py)
+    utils/parallel/            the MPI region (mpi_grid.py), independent
+                               columns divided over the ranks
+                               (shared_columns.py), thread pools, the memory
+                               a job holds (memory.py)
     utils/record_compat.py     every rule for reading a record an earlier
                                form of the code wrote
     utils/record_io.py         JSON records and checkpoints, the code id a
@@ -114,7 +116,9 @@ src/environments/              medium.py (a medium by name or by eps and
                                solvent_screening.py (PCM reaction field and
                                its adjoint), pcm_factorization.py and
                                pcm_derivatives.py (the cavity's cached solve
-                               and nuclear derivatives), environment.py
+                               and nuclear derivatives),
+                               pcm_second_derivatives.py (its curvature),
+                               environment.py
                                (point charges, the solvation schemes),
                                split_equilibrium.py, reaction_field.py and
                                solvation_loop.py (state-specific solvation),
@@ -172,7 +176,10 @@ src/SingleReference/
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA
                                correlation energies, the Casida problem in
                                a grid subspace of space-time vectors
-                               (space_time_subspace.py), the BSE(2) kernel
+                               (space_time_subspace.py), the BSE(2) kernel,
+                               pair_response.py (the response of the pairs
+                               to electric, magnetic and nuclear
+                               perturbations)
     BSE/                       solve.py: the BSE drivers (solve_bse,
                                solve_bse_isdf, solve_bse_df); the dense
                                quasi-boson BSE; the upfolded BSE; BSE(2) and
@@ -216,12 +223,17 @@ src/gradients/                 the method-neutral core: surface.py (the
                                the mean-field response and Z-vector,
                                derivative integrals (one-electron, DF, ISDF),
                                state and surface identity, state models and
-                               the solvated surface, the force of a
+                               the solvated surface with its analytic Hessian
+                               (solvated_hessian.py), the force of a
                                density-fitted correlated energy, the
                                mean-field orbital couplings and the
                                fragment-diabatic gradient Lagrangian
-    rpa/                       the dRPA ground state and the RPA screening
-                               chain GW-BSE is built on
+    rpa/                       the dRPA ground state, the RPA screening
+                               chain GW-BSE is built on, the metric of a
+                               solvated singlet's exchange and its derivatives
+                               (dressed_exchange.py), and the magnetic
+                               curvature of its action (magnetic_curvature.py
+                               on the chains, berry_curvature.py dense)
     gwbse/                     GW-BSE forces: the excited-state chain, the
                                quasiparticle set, the adjoints of each
                                continuation, the state manifold, derivative
@@ -251,7 +263,9 @@ src/properties/                optimize.py (walks, refreeze), vibronic.py,
                                duschinsky.py (bands with Duschinsky
                                rotation and frequency change from two
                                supplied Hessians), herzberg_teller.py
-                               (dmu/dq intensity), franck_condon.py,
+                               (dmu/dq intensity), vcd.py (infrared
+                               intensities and vibrational circular
+                               dichroism), franck_condon.py,
                                transition_moments.py, excitations.py (vertical
                                and adiabatic energies from one SurfaceSpec),
                                state_moments.py (dipoles between two

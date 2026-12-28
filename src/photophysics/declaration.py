@@ -886,15 +886,16 @@ def refuse_hessian_numerics(d):
 def refuse_ground_hessian(d):
     """Refuse an analytic Hessian the declared ground state does not have:
     the density-fitted twin's is E_KS's alone, and the ground state's own
-    ('analytic') covers the gas phase on an LDA, GGA or hybrid reference
+    ('analytic') covers the gas phase and the state-specific loop of the
+    scheme-B environments, on an LDA, GGA or hybrid reference
     (`orbital_tangents.refuse_unsupported_mean_field`, asked here before the
     first SCF)."""
     if d.policies.hessian == 'analytic':
-        if d.environment != GAS:
+        if d.environment != GAS and not d.scheme_b:
             raise DeclarationRefused(
-                f'policies.hessian analytic: the gas phase alone; in '
-                f'{d.environment} the reaction field answers every '
-                f'displacement and is not differentiated twice. Take the '
+                f'policies.hessian analytic: the gas phase or a state-specific '
+                f'loop (scheme B); the reaction field of {d.solvent_scheme} in '
+                f'{d.environment} is not differentiated twice. Take the '
                 f'numerical route or an external file')
         if (libxc.xc_type(d.reference) not in ('HF', 'LDA', 'GGA')
                 or libxc.is_nlc(d.reference)):

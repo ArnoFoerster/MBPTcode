@@ -390,6 +390,12 @@ class ContinuumField:
         return 0.5 * (solver_bilinear_gradient(p, a, b)
                       + solver_bilinear_gradient(p, b, a))
 
+    def continuum(self, response):
+        """A fresh pyscf continuum at this response's dielectric constant on
+        this cavity, built as the medium's own (module docstring)."""
+        self._require_differentiable()
+        return self._build(self.eps[response])
+
     def scf_continuum(self):
         """A fresh pyscf continuum at eps_static on this cavity, built as the
         medium's own (module docstring)."""

@@ -292,6 +292,27 @@ def test_the_external_hessian_gives_the_modes(tmp_path):
                                             declaration()).stamp('hess')
 
 
+def test_r0_in_a_medium_is_judged_by_its_force(tmp_path):
+    """On a Kohn-Sham ground state the loop's G_eq(S0) is the PCM-SCF energy:
+    the hess stage reports its force, not the one the Hessian's rotations
+    would give."""
+    medium = (*BENT, *SCHEME_B, '--ground', 'dft')
+    run = run_at_r0(tmp_path / 'own', declaration(*medium, '--hessian',
+                                                  'analytic-df'))
+    force = stages.ground_force(run)
+    loop = run.loop_surface('S0', run.mol0, 'test').total_gradient(run.mol0)[0]
+    assert np.abs(force - loop).max() < 1e-5
+    check = stages.ground_modes(run)['saddle']
+    assert check['force_max'] == pytest.approx(np.abs(force).max(), abs=1e-7)
+    assert check['stationary'] == (check['force_max'] <= check['stationary_bar'])
+    # a file comes without its energy's force
+    mol = declaration_mol()
+    held = external(tmp_path, mol, spring_hessian(mol))
+    run = run_at_r0(tmp_path / 'file', declaration(
+        *medium, '--hessian', 'external', '--hessian-file', held.path))
+    assert stages.ground_modes(run)['saddle']['stationary'] is None
+
+
 def test_an_external_hessian_off_r0_is_refused(tmp_path):
     run, _ = external_run(tmp_path, shift=10 * EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR)
     with pytest.raises(StageRefused, match='another geometry'):

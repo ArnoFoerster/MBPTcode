@@ -237,15 +237,26 @@ largest Huang-Rhys weight by displacements of `--uisc-dq`.
 
 | route | what it is | restrictions |
 |---|---|---|
-| `analytic` | the analytic Hessian of the declared ground state, on the surface R0 was relaxed on (`--ground rpa` or `dft`) | gas phase only; reference an LDA, GGA, hybrid or Hartree-Fock functional (no meta-GGA or VV10) |
+| `analytic` | the analytic Hessian of the declared ground state, on the surface R0 was relaxed on (`--ground rpa` or `dft`) | gas phase or a `scheme-b` solvent; reference an LDA, GGA, hybrid or Hartree-Fock functional (no meta-GGA or VV10) |
 | `analytic-df` | pyscf's analytic Hessian of a density-fitted twin of the mean field | `--ground dft` only |
-| `numerical` | central differences of the declared ground state's force; `--hessian-grid` (required) names the grid level of the displaced forces | any ground state and medium |
+| `numerical` | central differences of the declared ground state's force; `--hessian-grid` (required) names the grid level of the displaced forces (with `--ground rpa` in a `scheme-b` solvent they stay on the run's grid, and another one is answered with a warning) | any ground state and medium |
 | `external` | an ORCA `.hess` file (`--hessian-file`) | see below |
 
 The default ground state is `rpa`, so `--hessian analytic-df` needs
 `--ground dft` beside it; with the default ground state take `analytic`
-(gas phase) or `numerical` (any medium). A combination the ground state or
+(gas phase or `scheme-b`) or `numerical` (any medium). A combination the ground state or
 medium cannot take is refused when the run is declared, before any SCF.
+
+In a `scheme-b` solvent the `analytic` and `numerical` routes give two
+Hessians. The rates take the vibrations in the solvent's fast response: a
+molecule vibrates faster than the solvent molecules turn, so the slow part of
+the solvent's charges stays fixed at its values at the minimum, and each
+charge moves with the atom whose sphere it sits on. This is the record's
+`hess`. The second one lets every charge follow the atoms
+(`hess_equilibrium`); it tells whether the point is a minimum. The solvent's
+slow reorganization enters the rates apart, as the classical broadening.
+A Hessian from a file or from another route in a solvent is flagged
+`hess_solvent_follows`.
 
 ## Choosing the surface
 

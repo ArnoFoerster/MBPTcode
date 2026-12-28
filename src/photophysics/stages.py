@@ -120,7 +120,8 @@ THE S0 HESSIAN (hess) is the declared ground state's own analytic Hessian on
 the s0 walk's surface (gas phase), the analytic Hessian of a density-fitted
 twin, the central differences of the declared ground state's force (E_KS: the mean
 field's, on `hessian_numerics`; E_HF + E_c^dRPA: the s0 walk's surface,
-`Run.ground_surface`, its mean fields on `hessian_numerics`; pyscf has no
+`Run.ground_surface`, its mean fields on `hessian_numerics`, or in the
+scheme-B loop on the run's numerics (`displaced_numerics`); pyscf has no
 Hessian of it, so the analytic-df route is refused for it), or an external file
 (`Policies.external_hessian`, an ORCA .hess, read as data by
 `duschinsky.read_orca_hessian`): its content must be the declared one and
@@ -324,8 +325,10 @@ from src.photophysics.recipes import resolved_declaration
 from src.photophysics.minimum import (GW_BSE, R0_SOC_WITHHELD, GroundModes,
                                       from_gw_bse_record, withheld_at_r0)
 from src.Base.utils.timing import CLOCKED_STAGES, announce_stages
-from src.photophysics.records import (StageRefused, following, key_of, label, log,
-                                      refreeze_summary, shown, stamped, walk_fields)
+from src.photophysics.records import (StageRefused, flag_response, following,
+                                      key_of, label, log, refreeze_summary,
+                                      require_one_response, response_fields,
+                                      shown, stamped, walk_fields)
 from src.photophysics.walks import (checked_minimum, read_restart,
                                     restart_from, restart_provenance,
                                     trajectory_entry, walk_progress)
@@ -337,8 +340,11 @@ from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import (WalkNotRelaxed, grid_record,
                                         relaxation_fields, relaxation_flags,
                                         surface_of)
-from src.properties.hessian import (REFERENCE_FRAMES, numerical_hessian,
-                                    require_hessian_counts, surface_hessian,
+from src.properties.hessian import (EQUILIBRIUM, FAST, REFERENCE_FRAMES,
+                                    force_surface,
+                                    numerical_hessian,
+                                    require_hessian_counts, solvent_hessians,
+                                    surface_hessian,
                                     translation_residual)
 from src.Base.geometry.point_group import held_point_group
 from src.properties.optimize import (relax, resolved_conv, saddle_test,
@@ -346,6 +352,7 @@ from src.properties.optimize import (relax, resolved_conv, saddle_test,
 from src.gradients.mean_field_surface import MeanFieldSurface
 from src.gradients.df_hessian_checkpoint import checkpointed_hessian
 from src.environments import solvation_loop as sl
+from src.environments.solvent_vocabulary import GAS
 from src.gradients.solvated_surface import SolvatedSurface
 from src.photophysics.store import StoreRefused
 from src.photophysics import duschinsky_rates
@@ -360,8 +367,8 @@ from src.gradients.surface import (NUMERICAL_FAILURES, character_text, followed_
                                    protocol_member, tracking_text)
 from src.gradients.gwbse.surface_factory import (numerics_read_by,
                                                  reference_mean_field)
-from src.properties.vibronic import (flag_ground_modes, ground_mode_check,
-                                     ground_mode_words,
+from src.properties.vibronic import (UNKNOWN, flag_ground_modes,
+                                     ground_mode_check, ground_mode_words,
                                      normal_modes)
 
 #: The stages in the order they run ('vib' is the UISC model's alone).
@@ -441,6 +448,37 @@ S1_WALK_RECORDS = ('s1_start_chain', 's1_progress', 's1_trajectory',
                    's1_walked')
 
 
+def fast_response(d):
+    """Whether the Hessian stages of the declaration `d` hold the solvent's
+    slow charges for the vibrations: in the state-specific loop, where the run
+    differentiates it itself."""
+    return bool(d.scheme_b and d.policies.hessian in ('analytic', 'numerical'))
+
+
+def displaced_numerics(d):
+    """The Numerics of the mean fields under the displaced forces of the
+    numerical S0 Hessian of the declaration `d`: `hessian_numerics`, but the
+    run's own for a correlated ground state in the state-specific solvent
+    loop, whose Hessian stays on the surface R0 was relaxed on, where the
+    force at R0 is zero."""
+    if d.scheme_b and chain.ground_row(d).cls is not MeanFieldSurface:
+        return d.numerics
+    return d.hessian_numerics
+
+
+def flag_unused_hessian_grid(d):
+    """Warn, and flag 'hessian_grid_not_applied', where the declared Hessian
+    grid is another than the one the displaced forces stand on
+    (`displaced_numerics`)."""
+    used, declared = displaced_numerics(d).scf, d.hessian_numerics.scf
+    if used.route != 'df' and used.grid_level != declared.grid_level:
+        flag('hessian_grid_not_applied',
+             f'the declared Hessian grid {declared.grid_level} is not applied: '
+             f'the displaced forces of E_0 = {d.ground} in the solvent loop '
+             f'stand on {used.grid_level}, the grid R0 was relaxed on, so that '
+             f'R0 stays a stationary point', RuntimeWarning)
+
+
 class Stamps:
     """What each stage's record is a function of, for one declaration at
     the input molecule: the declared fields the stage reads, each grid by its
@@ -483,7 +521,7 @@ class Stamps:
         if d.policies.hessian == 'external':
             hess['external_hessian'] = d.policies.external_hessian.sha256
         if d.policies.hessian == 'numerical':
-            h = d.hessian_numerics
+            h = displaced_numerics(d)
             hess.update(hessian_numerics=h.identity(),
                         hessian_grid=(None if h.scf.route == 'df' else
                                       chain.grid_content(h.scf.grid_level,
@@ -492,6 +530,8 @@ class Stamps:
                         # and place their points on R0's frames
                         fd_hessian={'pair_layout': 'reference',
                                     'frames': REFERENCE_FRAMES})
+        response = FAST if fast_response(d) else EQUILIBRIUM
+        stamp_unless(hess, 'solvent_response', response)
         partial = stamp_unless({}, 'properties', d.policies.properties)
         # the loop's starts move the vertical's triplet loop alone: stamped
         # there, where several are asked for, and left out of every stamp
@@ -547,7 +587,8 @@ class Stamps:
         s1_walk = {k: v for k, v in walk.items() if k != 'saddle_check'}
         # the excited states' Hessians stand on the walked surfaces; nothing
         # but the walk and the route enters them
-        route = {'hessian': p.hessian}
+        route = stamp_unless({'hessian': p.hessian}, 'solvent_response',
+                             response)
         self.stamps = {'s0': ground, 'hess': hess, 'vert': vert,
                        'hess_s1': dict(walk, **route),
                        'hess_t1': dict(t1, **route),
@@ -698,7 +739,7 @@ class Run:
                                                   save=save)
         return chain.CarriedQPSet(save=save)
 
-    def loop_states(self, roots, absorbed=None):
+    def loop_states(self, roots, absorbed=None, scf_numerics=None):
         """`state_specific.gwbse_states` of scheme B (`loop`) with the
         zero-based `roots` of each spin; absorbed: {kind: orbital groups}
         the first model of that kind takes in. Every model's SCF keeps the
@@ -706,11 +747,16 @@ class Run:
         drops the near-null overlap directions inside each SCF, and a count
         taken anew at each geometry changes along a walk where an eigenvalue
         crosses its threshold; the run counts that cut once, at its input
-        geometry (`chain.span_choice`)."""
+        geometry (`chain.span_choice`). scf_numerics: the mean fields'
+        Numerics in place of the run's, their warm start then the models' own
+        and not the run's."""
         d = self.declaration
+        warm_start = self.warm_start
+        if scf_numerics is not None and warm_start is not None:
+            warm_start = WarmStart()
         make_scf = chain.mean_field_factory(
-            d.reference, d.numerics, self.max_memory, self.histories,
-            finish=d.policies.scf_finish, warm_start=self.warm_start,
+            d.reference, scf_numerics or d.numerics, self.max_memory,
+            self.histories, finish=d.policies.scf_finish, warm_start=warm_start,
             span=((self.span['n_kept'], self.span['cut'])
                   + ((self.span['by'],) if 'by' in self.span else ())),
             converge=False)
@@ -723,7 +769,7 @@ class Run:
                          else {'singlet': d.singlet_transition}))
 
     def loop_surface(self, kind, mol, where, absorbed=(), checkpoint=None,
-                     start_charges=None, check_roots=False):
+                     start_charges=None, check_roots=False, scf_numerics=None):
         """The scheme-B surface of `kind` ('S0', 'singlet', 'triplet') whose
         first evaluation is at `mol`: G_eq, or for an excited state of a
         non-equilibrium scheme G_neq(X | S0), or in the one-shot scheme G of
@@ -738,12 +784,15 @@ class Run:
         with the cavity sites they were found on ({'q', 'site_keys'},
         `kept_start`), None for S0's; check_roots: the walk of an excited
         state from R0, whose root is picked by its index there as the
-        vertical's is (`state_specific.gwbse_states`)."""
+        vertical's is (`state_specific.gwbse_states`); scf_numerics: as
+        `loop_states` takes it, a surface whose forces depend on none taken
+        before it on another."""
         make_field, make_state, loop_kw = self.loop
-        if absorbed:
+        if absorbed or scf_numerics is not None:
             make_state = self.loop_states({'singlet': self.declaration.singlet - 1,
                                            'triplet': self.declaration.triplet - 1},
-                                          {kind: absorbed})
+                                          {kind: absorbed} if absorbed else None,
+                                          scf_numerics)
         noneq = self.declaration.scheme_b_noneq and kind != 'S0'
         one_shot = self.declaration.one_shot and (
             kind != 'S0' or self.declaration.ground == 'rpa')
@@ -758,7 +807,8 @@ class Run:
                                checkpoint=checkpoint,
                                rebuild=lambda: self.loop_surface(
                                    kind, mol, where, absorbed,
-                                   start_charges=start_charges),
+                                   start_charges=start_charges,
+                                   scf_numerics=scf_numerics),
                                **({} if start_charges is None else
                                   {'start_charges': start_charges['q'],
                                    'start_keys': start_charges['site_keys']}),
@@ -812,6 +862,11 @@ class Run:
         return tuple(tuple(sorted(g)) for g in sorted(merged, key=min))
 
     # ------------------------------------------------------------ helpers
+    @property
+    def fast_response(self):
+        """`fast_response` of the run's declaration."""
+        return fast_response(self.declaration)
+
     def ground_surface(self, mol, factory=None):
         """E_0's surface of the declaration at `mol`, the one the s0 walk
         relaxes: the declared ground state (`chain_spec`), so that R0 is the
@@ -982,11 +1037,6 @@ class Run:
                               elements_of(mol),
                               auxbasis=chain.factor_auxbasis(mol))
         hessians = stages is None or {'hess', *EXCITED_HESSIANS} & set(stages)
-        if hessians and d.policies.hessian == 'analytic' and n_ranks() > 1:
-            raise StageRefused(
-                f'the analytic Hessian runs on one rank, this run has '
-                f'{n_ranks()}: take the walks over the ranks and the Hessian '
-                f'stages (--stages) in a launch of one rank on the same store')
         differentiated = {'numerical': d.hessian_numerics,
                           'analytic': d.numerics}.get(d.policies.hessian)
         if hessians and differentiated is not None and \
@@ -2092,6 +2142,28 @@ def input_minimum(run, t0):
     return run.read('s0')
 
 
+def ground_force(run):
+    """What `ground_mode_check` judges R0 by: the force at R0 of the energy
+    the hess stage's Hessian belongs to, one evaluation, where that energy
+    stands in a medium; None in the gas phase, whose Hessian holds it, and
+    UNKNOWN for an external file's."""
+    d = run.declaration
+    route = d.policies.hessian
+    if d.environment == GAS:
+        return None
+    if route == 'external':
+        return UNKNOWN
+    own = chain.ground_row(d).cls is not MeanFieldSurface
+    if run.fast_response:
+        surface = run.loop_surface('S0', run.mol0, 'hess')
+    elif own and route == 'numerical':
+        surface = run.ground_surface(run.mol0)
+    else:
+        surface = MeanFieldSurface(run.mol0, run.factory, environment=run.env,
+                                   numerics=d.numerics)
+    return np.asarray(force_surface(surface).total_gradient(run.mol0)[0])
+
+
 def ground_modes(run):
     """hess: the S0 Hessian at R0 and its normal modes. An imaginary mode at
     R0 is warned about and flagged 'hess_imaginary_at_r0'
@@ -2105,15 +2177,26 @@ def ground_modes(run):
     route = d.policies.hessian
     info = {}
     on_mean_field = chain.ground_row(d).cls is MeanFieldSurface
-    if route == 'numerical' and not on_mean_field and d.scheme_b:
-        # scheme B: the force of G_eq(S0), the loop's E_0 the s0 walk relaxed
-        # (`Run.loop_surface`), on the run's Numerics
-        log(f'hess: {6 * run.mol0.natm} displaced forces of G_eq(S0) '
-            f'({d.ground}, {d.solvent_scheme}) at R0')
-        hess = surface_hessian(run.loop_surface('S0', run.mol0, 'hess'),
-                               run.mol0, verbose=run.store.root_rank,
-                               info=info,
-                               cache_dir=run.store.path('hess_forces'))
+    solvent = None
+    if run.fast_response:
+        # scheme B: the loop the s0 walk relaxed (`Run.loop_surface`), its
+        # slow charges held for the modes
+        scf_numerics = None if route == 'analytic' else displaced_numerics(d)
+        if route == 'numerical':
+            flag_unused_hessian_grid(d)
+        how = ('the analytic Hessians' if route == 'analytic' else
+               f'2 x {6 * run.mol0.natm} displaced forces, {n_ranks()} at a '
+               f'time,')
+        log(f'hess: {how} of S0 ({d.ground}, {d.solvent_scheme}) at R0, the '
+            f'solvent in equilibrium and with its slow charges held')
+        solvent = solvent_hessians(
+            lambda: run.loop_surface('S0', run.mol0, 'hess',
+                                     scf_numerics=scf_numerics), run.mol0,
+            route=route, verbose=run.store.root_rank,
+            map_fn=functools.partial(mpi_map, comm=current_comm()),
+            cache_dir=(run.store.path('hess_forces') if route == 'numerical'
+                       else None))
+        hess, info = solvent[FAST]
     elif route == 'analytic':
         log(f'hess: the analytic Hessian of E_0 ({d.ground}) at R0')
         hess = surface_hessian(run.ground_surface(run.mol0), run.mol0,
@@ -2155,13 +2238,23 @@ def ground_modes(run):
         hess = run.analytic_df_hessian()
     omega, modes, masses, _ = normal_modes(None, run.mol0, hess=hess)
     # one analysis decides and reports: the Eckart modes' count, their
-    # curvatures and whether R0 is stationary (`ground_mode_check`)
-    saddle = ground_mode_check(hess, run.mol0.atom_coords(), omega, modes,
-                               masses)
+    # curvatures and whether R0 is stationary (`ground_mode_check`), in a
+    # solvent on the Hessian of the energy R0 minimizes
+    judged = hess if solvent is None else solvent[EQUILIBRIUM][0]
+    saddle = ground_mode_check(
+        judged, run.mol0.atom_coords(),
+        *normal_modes(None, run.mol0, hess=judged)[:3], force=ground_force(run))
     record = {'hess': np.asarray(hess), 'omega': omega, 'modes': modes,
               'masses': masses, 'route': route,
               'translation': translation_residual(hess), 'info': info,
               'saddle': saddle}
+    if solvent is not None:
+        record.update(response_fields(solvent))
+        if route == 'numerical' and scf_numerics.scf.route != 'df':
+            record['displaced_grid'] = scf_numerics.scf.grid_level
+    elif d.environment != GAS:
+        record['response'] = None if route == 'external' else EQUILIBRIUM
+        flag_response(record['response'], 'hess')
     flag_ground_modes(saddle)
     run.write('hess', record)
     # the record holds the Hessian: the parts of an analytic one are spent
@@ -2176,9 +2269,10 @@ def ground_modes(run):
 
 def excited_modes(run, stage):
     """hess_s1 or hess_t1: the analytic Hessian of S1 or T1 at its walked
-    minimum, on the surface the walk ended on, and its normal modes. An
-    imaginary mode is recorded: the Duschinsky block takes one soft mode at
-    its modulus and refuses more."""
+    minimum, on the surface the walk ended on, and its normal modes, in a
+    solvent with the slow charges held. An imaginary mode is recorded (the
+    Duschinsky block takes one soft mode at its modulus and refuses more), and
+    whether the minimum is a saddle, off the equilibrium Hessian."""
     if run.reusable(stage):
         log(f'{stage} stored')
         return run.read(stage)
@@ -2199,13 +2293,20 @@ def excited_modes(run, stage):
     surface = held[3]
     info = {}
     log(f'{stage}: the analytic Hessian of {walk.upper()} at its minimum')
-    hess = surface_hessian(surface, mol, info=info, route='analytic')
+    solvent = None
+    if run.fast_response:
+        solvent = solvent_hessians(lambda: surface, mol, route='analytic')
+        hess, info = solvent[FAST]
+    else:
+        hess = surface_hessian(surface, mol, info=info, route='analytic')
     omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
+    judged = hess if solvent is None else solvent[EQUILIBRIUM][0]
     run.write(stage, {
         'hess': hess, 'omega': omega, 'modes': modes, 'masses': masses,
         'coords_bohr': np.asarray(mol.atom_coords(), float),
         'route': 'analytic', 'translation': info['translation'],
-        'info': info, 'saddle': saddle_test(hess, mol.atom_coords())})
+        'info': info, 'saddle': saddle_test(judged, mol.atom_coords()),
+        **({} if solvent is None else response_fields(solvent))})
     log(f'{stage}: lowest '
         f'{(np.sort(omega) * HARTREE_TO_CM)[:3].round(1).tolist()} cm^-1', t0)
     return run.read(stage)
@@ -3406,6 +3507,7 @@ def own_hessians(run, records):
         return None
     held = {'S0': records['hess'], 'S1': run.read('hess_s1'),
             'T1': run.read('hess_t1')}
+    require_one_response(held)
     return duschinsky_rates.ComputedHessians(
         {k: r['hess'] for k, r in held.items()},
         {'S0': run.mol0.atom_coords(), 'S1': held['S1']['coords_bohr'],
@@ -3855,6 +3957,10 @@ def refuse_hessian_stages(declaration, stages):
         raise StageRefused(f'stages {asked}: the S1 and T1 Hessians are '
                            f'analytic; declare --hessian analytic, so all '
                            f'three stand on one route')
+    if declaration.scheme_b_noneq:
+        raise StageRefused(f'stages {asked}: a state in the slow charges of '
+                           f'S0 is not differentiated twice; take the '
+                           f'equilibrium scheme')
     if declaration.numerics.qp.residue_route != 'sop':
         raise StageRefused(f'stages {asked}: the second derivative of the '
                            f'self-energy is that of its pole model '

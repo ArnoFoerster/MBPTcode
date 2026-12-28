@@ -26,6 +26,7 @@ density-fitted Coulomb term;
 `exchange_derivatives.separate_exchange_derivatives` takes its share of the
 mean field's own Hessian). One rank.
 """
+import contextlib
 import copy
 import weakref
 from types import SimpleNamespace
@@ -33,13 +34,15 @@ from types import SimpleNamespace
 import numpy as np
 
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
-from src.Base.factorization.isdf_jk import reference_frames
+from src.Base.factorization.isdf_jk import (interpolated_exchange,
+                                            reference_frames)
 from src.Base.geometry.geometry import displaced
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (ISDF_FIT_DERIVATIVE_STEP,
                                          ISDF_FIT_DERIVATIVE_TOL)
 from src.Base.factorization.test_sets import is_ao_products
 from src.Base.utils.parallel.mpi_grid import current_comm
+from src.Base.utils.parallel.shared_columns import ranks_share_columns
 from src.gradients.ao_exchange_second import AOProductExchange
 from src.gradients.ao_fit_second import FitDerivatives, FitPoints
 from src.gradients.body_frame_derivatives import has_derivatives
@@ -52,6 +55,28 @@ NODES = (1.0, -1.0, 0.5, -0.5)
 
 class HessianFitDifference(RuntimeWarning):
     """The two steps of the interpolation's force difference disagree."""
+
+
+@contextlib.contextmanager
+def ranks_share_mean_field_columns(mf):
+    """`ranks_share_columns` on the mean field `mf` of a Hessian, whose
+    interpolated exchange keeps the pair layout of the SCF's own fit inside.
+    An SCF converged over the ranks leaves the handle of `mf` unbuilt and the
+    layout on the ranks' slices, which a rank alone cannot read; without it
+    every displaced fit would screen its pairs anew (`frozen_pair_layout`)."""
+    handle = getattr(mf, 'with_df', None)
+    layout = None
+    if interpolated_exchange(mf) and handle.pair_layout is None:
+        layout = scf_pair_layout(mf)
+    with ranks_share_columns(mf):
+        if layout is None:
+            yield
+            return
+        handle.pair_layout = layout
+        try:
+            yield
+        finally:
+            handle.pair_layout = None
 
 
 def one_rank(what):
@@ -187,6 +212,8 @@ class InterpolatedExchange:
         """K^v[X], symmetric X."""
         if self.analytic is not None:
             return self.analytic.matrix(v, X)
+        if not np.any(v):
+            return np.zeros_like(X)
         return self.along(v).derivative(
             lambda at: sum(w * at.with_df.get_jk(X, hermi=1, with_j=False,
                                                  omega=o or None)[1]
@@ -218,7 +245,7 @@ class InterpolatedExchange:
         if self.analytic is not None:
             return self.analytic.columns(v, held, pairs)
         out = np.zeros((self.mol.natm, 3))
-        if np.any(held[0]) and np.any(held[1]):
+        if np.any(v) and np.any(held[0]) and np.any(held[1]):
             out += self.second(v, *held)
         for A, B in pairs:
             if np.any(A) and np.any(B):

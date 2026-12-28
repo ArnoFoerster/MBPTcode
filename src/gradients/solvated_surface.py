@@ -197,10 +197,13 @@ from src.Base.geometry.geometry import molecule_at
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import LOOP_FILL_Q, LOOP_TIED_Q_FLOOR
 from src.Base.numerics.numerics import required_numerics
+from src.Base.utils.parallel.mpi_grid import lockstep
 from src.Base.utils.record_io import record_class, record_hash
 from src.Base.utils.timing import stage as timed_stage
 from src.environments import solvation_loop as sl
+from src.environments.pcm_second_derivatives import HeldSlowCurvature
 from src.gradients.reference_mean_field import recorded_scf_fit
+from src.gradients.solvated_hessian import solvated_hessians
 from src.gradients.surface import PotentialEnergySurface, adopt_admitted
 
 
@@ -220,7 +223,19 @@ class SolvatedSurface(PotentialEnergySurface):
     docstring, A loop checkpoint); None: none."""
 
     #: The ingredients this surface provides (`surface.INGREDIENT_DOCS`).
-    INGREDIENTS = frozenset({'mean_field', 'to_record'})
+    INGREDIENTS = frozenset({'mean_field', 'to_record', 'hessian', 'hessians'})
+
+    #: What the charges do in `hessian` (`solvated_hessian`): 'equilibrium', the
+    #: derivative of this surface's force, or 'fast', the orientational
+    #: charges held, for vibrational spectra.
+    hessian_response = 'equilibrium'
+
+    #: Whether this is a surface of G_fast (`held_slow`), and the slow charges
+    #: it holds with their site keys, found at its first evaluation.
+    holds_slow, _held_slow = False, None
+
+    #: Whether that energy has the held charges' own term (`held_slow`).
+    _slow_self_energy = True
 
     def __init__(self, mol0, make_field, make_state, label='solvated state',
                  make_ground=None, final_grad_max=None, noneq=False,
@@ -330,6 +345,44 @@ class SolvatedSurface(PotentialEnergySurface):
         twin._untied = True
         return twin
 
+    def _refuse_one_shot(self, what):
+        """Refuse `what`, which reads the state's own loop, in the one-shot
+        scheme: without this it would leave out the reaction field of the
+        excitation, which that scheme adds outside the loop."""
+        if self.one_shot:
+            raise NotImplementedError(
+                f'{self._label}: {what} of the one-shot state-specific scheme '
+                'is not built, its reaction-field term has a force alone; '
+                'take it in an equilibrium scheme-B loop')
+
+    def held_slow(self, self_energy=True):
+        """The untied twin of this surface on G_fast (`solvation_loop`, Held
+        slow charges). Its first evaluation is the equilibrium loop, whose
+        slow charges it holds from there on: G_fast and its force are G_eq's at
+        that geometry. Its record keeps them.
+
+        self_energy: False leaves the charges' own term out of the later
+        evaluations (`solvation_loop.force_held_slow`), for finite
+        differences, which add its curvature (`slow_self_hessian`)."""
+        self._refuse_one_shot('the energy in held slow charges')
+        if self.noneq:
+            raise NotImplementedError(
+                f'{self._label}: the slow charges held are those of the '
+                "state's own equilibrium, not of S0's")
+        twin = self.untied()
+        twin.holds_slow, twin._held_slow = True, None
+        twin._slow_self_energy = bool(self_energy)
+        return twin
+
+    def slow_self_hessian(self, mol):
+        """(natm, natm, 3, 3), the second derivative of the held charges' own
+        term at `mol`, the geometry they were found at."""
+        if self.last is None or not np.array_equal(
+                self.last['mol'].atom_coords(), mol.atom_coords()):
+            self._solve(mol)
+        return lockstep(HeldSlowCurvature(
+            self.last['field'], self.last['result'].dm_eff).slow_self())
+
     def unevaluated_twin(self):
         """This surface as it was built, not yet evaluated, to take a record
         in beside this one (`restore`); None where it was built without
@@ -384,6 +437,9 @@ class SolvatedSurface(PotentialEnergySurface):
                                            self.last_ground['result'], flags)
             r.info['force'] = info
             return F
+        if self.holds_slow and self.last_slow is not None:
+            return sl.force_held_slow(state, field, r, self.last_slow[0],
+                                      flags, self._slow_self_energy)
         if not self.noneq:
             return sl.force(state, field, r, flags)
         return sl.force_neq(state, self.last_ground['state'], field, r,
@@ -429,6 +485,11 @@ class SolvatedSurface(PotentialEnergySurface):
         field = self.make_field(mol)
         slow, q_ground = (self._ground_loop(mol, field, ground_path)
                           if self.noneq or self.one_shot else (None, None))
+        if self._held_slow is not None:
+            lost = []
+            slow = sl.held_slow(field, sl.carried_slow(
+                *self._held_slow, field, lost), self._slow_self_energy)
+            self._log_flags(mol, lost)
         state = self.make_state(mol, field)
         self._models.append(state)
         if self._restoring is not None:
@@ -461,6 +522,9 @@ class SolvatedSurface(PotentialEnergySurface):
                                       ground_path, calibrate)
         self._log_flags(mol, r.flags)
         self._q, self._q_keys = r.q, field.site_keys()
+        if self.holds_slow and self._held_slow is None:
+            self._held_slow = (sl.slow_charges(field, r.dm_eff)[0],
+                               field.site_keys())
         if getattr(state, 'y_follow', None) is not None:
             self.y_follow = state.y_follow
         if getattr(state, 'fold_start', None) is not None:
@@ -558,6 +622,37 @@ class SolvatedSurface(PotentialEnergySurface):
                 ('ground_polarization',
                  info['force'].get('ground_polarization'))) if v is not None})
         return F, r.energy, diag
+
+    def hessian(self, mol=None, mf=None):
+        """(d2G/dR dR (natm, natm, 3, 3), G_eq, diagnostics), analytic
+        (`solvated_hessian`), on a loop run to its full tolerances;
+        diagnostics['dipole_derivative'] gives infrared intensities. Refused out
+        of equilibrium and in the one-shot scheme."""
+        return self.hessians(mol, (self.hessian_response,))[
+            self.hessian_response]
+
+    def hessians(self, mol, responses):
+        """{response: `hessian` with the charges answering so} at `mol`, off
+        one loop and one response of the state."""
+        if self.holds_slow:
+            raise NotImplementedError(
+                f'{self._label}: a surface in held slow charges has forces; '
+                "its Hessian is the equilibrium surface's, response 'fast'")
+        self._refuse_one_shot('the analytic Hessian')
+        if self.noneq:
+            raise NotImplementedError(
+                f'{self._label}: the analytic Hessian is that of G_eq; the '
+                'response of the ground state\'s slow charges is not '
+                'differentiated twice')
+        tied, self._untied = self._untied, True
+        try:
+            field, state, r = self._solve(mol)
+        finally:
+            self._untied = tied
+        numerics = sl.loop_numerics(state, self.loop_kw.get('numerics'))
+        out = solvated_hessians(state, field, r, numerics, responses)
+        return {response: (hess, r.energy, diagnostics)
+                for response, (hess, diagnostics) in out.items()}
 
     def _tie_to(self, F, field, state, r, tie, flags):
         """(result, force) of a geometry whose loop is tied to the gradient:
@@ -775,6 +870,9 @@ class SolvatedSurface(PotentialEnergySurface):
                      **({'kept_start': True} if self.kept_start else {})}}
         if follow is not None:
             record['follow'] = follow
+        if self._held_slow is not None:
+            q, keys = self._held_slow
+            record['held_slow'] = {'q': np.array(q, float), 'keys': _keys(keys)}
         identify = getattr(state, 'identity', None)
         if chain is None and identify is not None:
             record['model_identity'] = record_hash(identify())
@@ -815,6 +913,13 @@ class SolvatedSurface(PotentialEnergySurface):
         if self.last is not None or self._surface_key is not None:
             raise ValueError(f'{self._label}: a record is restored into a '
                              'surface before its first evaluation')
+        held = record.get('held_slow')
+        if self.holds_slow != (held is not None):
+            raise ValueError(f'{self._label}: the record is one '
+                             f'{"with" if held else "without"} held slow '
+                             'charges, this surface is not')
+        if held is not None:
+            self._held_slow = np.array(held['q'], float), _keys(held['keys'])
         loop = record['loop']
         self._q = None if loop['q'] is None else np.array(loop['q'], float)
         self._q_keys = _keys(loop['q_keys'])
@@ -939,9 +1044,13 @@ class SolvatedSurface(PotentialEnergySurface):
                  else self._restoring.get('model_hash'))
         if model is None:
             return None
+        held = ({} if self._held_slow is None else {'held_slow': record_hash(
+            {'q': np.array(self._held_slow[0], float),
+             'keys': _keys(self._held_slow[1]),
+             'self_energy': self._slow_self_energy})})
         return {'class': f'{type(self).__module__}:{type(self).__qualname__}',
                 'noneq': bool(self.noneq), 'model': model,
-                **({'one_shot': True} if self.one_shot else {})}
+                **({'one_shot': True} if self.one_shot else {}), **held}
 
     def _model_hash(self):
         """sha256 of what the model computes (its `identity`), of the chain

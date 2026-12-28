@@ -49,6 +49,7 @@ from src.gradients.gwbse.dense_surfaces import flags_in_diagnostics
 from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.excited_state import (ExcitedStateChain, HandedOverPoint,
                                                replayed_first_point)
+from src.gradients.isdf_second_derivative import ranks_share_mean_field_columns
 from src.gradients.rpa.chain_hessian import direction_columns
 from src.gradients.rpa.df_correlation import SummedTarget
 from src.gradients.rpa.df_factorization import DFFactorization
@@ -866,17 +867,20 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
         if vectors is not None:
             vectors = direction_columns(vectors, mol)
         ground.flag_scf_quality(mf, what)
-        tangents = ground.hessian_tangents(mol, mf, what)
-        omega, record = excited.hessian_target(mol, mf, what)
-        part = ground.lagrangian_part(
-            mol, mf, what, tangents,
-            SummedTarget(ground.hessian_target(mol, mf), omega),
-            exx_double_counting_Y(mf, ground.nocc)
-            + excited.static_shift_response(mf, omega),
-            shift_weights=omega.partials()[2], double_counting=True,
-            vectors=vectors)
+        with ranks_share_mean_field_columns(mf):
+            tangents = ground.hessian_tangents(mol, mf, what)
+            omega, record = excited.hessian_target(mol, mf, what)
+            part = ground.lagrangian_part(
+                mol, mf, what, tangents,
+                SummedTarget(ground.hessian_target(mol, mf), omega),
+                exx_double_counting_Y(mf, ground.nocc)
+                + excited.static_shift_response(mf, omega),
+                shift_weights=omega.partials()[2], double_counting=True,
+                vectors=vectors)
+            hess = ground.with_mean_field(mf, tangents, part, vectors)
+        hess, record = lockstep((hess, record))
         e0 = ground.ground_state(mol, mf)
-        return (ground.with_mean_field(mf, tangents, part, vectors),
+        return (hess,
                 e0.total + record['omega'],
                 dict(record, e0=e0.total, e0_terms=e0.terms))
 

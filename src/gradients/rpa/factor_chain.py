@@ -113,6 +113,7 @@ from src.Base.step_failed import StepFailed
 from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
 from src.Base.utils.record_compat import FACTORIZATION_ABSENT
+from src.Base.utils.record_io import record_hash
 from src.Base.utils.timing import stage
 from src.SingleReference.LinearResponse.rpa_energy import reference_energy
 from src.gradients.isdf_derivatives import (collocation_adjoint, dfactor_adjoint_gauges,
@@ -137,6 +138,19 @@ FACTORIZATION_RECORD = ('basis', 'auxbasis', 'counts', 'n_start', 'radii_tag',
                         'fit_block', 'test_set', 'pivot_points',
                         'pivots_grown', 'runtime_radii', 'pivot_points_per_atom',
                         'pivot_threshold')
+
+
+def same_factorization(one, other):
+    """Whether two factorizations give the same factors at every geometry: one
+    object, or two of one class whose records hold the same conventions (the
+    wall seconds of their construction aside)."""
+    if one is other:
+        return True
+    if type(one) is not type(other):
+        return False
+    held = [{k: v for k, v in f.to_record().items() if k != 'seconds'}
+            for f in (one, other)]
+    return record_hash(held[0]) == record_hash(held[1])
 
 
 class _PointsGrown(Exception):

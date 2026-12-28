@@ -1569,6 +1569,15 @@ AVOGADRO = 6.02214076e23
 # a measured spectrum.
 MOLAR_ABSORPTION_PER_BOHR2 = ((BOHR_TO_ANGSTROM * 1e-8) ** 2 * AVOGADRO
                               / (1000.0 * math.log(10.0)))
+# The integrated infrared absorption coefficient N_A pi |d mu / dq|^2 / (3 c^2)
+# in km/mol, |d mu / dq|^2 in e^2 / m_e.
+INFRARED_KM_PER_MOL = (AVOGADRO * math.pi * BOHR_TO_ANGSTROM * 1e-13
+                       / (3.0 * SPEED_OF_LIGHT_AU ** 2))
+# The dipole strength (e a_0)^2 in 1e-40 esu^2 cm^2, and the rotational strength
+# (e a_0)(e hbar / m_e c) = alpha (e a_0)^2 in 1e-44 esu^2 cm^2, the units of
+# vibrational circular dichroism.
+DIPOLE_STRENGTH_CGS = 2.541746473 ** 2 * 1e4          # CODATA 2018, Debye^2
+ROTATIONAL_STRENGTH_CGS = DIPOLE_STRENGTH_CGS * 1e4 / SPEED_OF_LIGHT_AU
 # Grid points per standard deviation of the narrowest band in a Förster
 # overlap integral (`photophysics.forster`): by default, and the fewest a
 # supplied grid may have. The overlap interpolates the convolution of two
@@ -4370,6 +4379,11 @@ LOOP_DENSITY_CONTESTED_QP_WEIGHT = 0.01
 # tolerances.
 LOOP_SETTLED_SCF_FACTOR = 3.0
 LOOP_SETTLED_Q_FACTOR = 10.0
+# Held slow charges (e, summed) a displaced cavity may lose with sites it no
+# longer has before the loss is flagged (`solvation_loop.carried_slow`). A site
+# leaves the cavity where its switching function reaches zero, and its charge
+# goes with its area, so a finite-difference step drops next to nothing.
+HELD_SLOW_LOST_Q = 1e-6
 # Largest distance (Bohr) of an atom of an external Hessian file's geometry
 # from R0 (`photophysics.stages.ground_modes`): the file prints its
 # coordinates to 1e-6 Bohr

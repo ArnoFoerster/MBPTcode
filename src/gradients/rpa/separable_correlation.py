@@ -168,6 +168,10 @@ class SeparableCorrelation(WholeColumns):
             return dX_ao @ C, dD, (
                 lambda x_bar, d_bar: self.analytic.column(v, x_bar @ C.T,
                                                           d_bar))
+        if not np.any(v):
+            return (np.zeros_like(self.f.X), np.zeros_like(self.f.D),
+                    lambda x_bar, d_bar: self._force(self._at(self.mol),
+                                                     x_bar, d_bar))
         n = self.f.X.shape[1]
         fits = DisplacedFits(self.mol, v, self._at)
         moved = fits.derivative(self._factors)

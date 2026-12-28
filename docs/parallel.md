@@ -224,6 +224,24 @@ cores each rank may use (see [Threads](#threads)). Without `mpi4py`, or with
 bit for bit the serial code.
 `mpi4py` is imported on first use, never at module import.
 
+### Numerical Hessians in a solvent
+
+The displaced forces of a numerical Hessian in a `scheme-b` solvent are
+independent of each other, so the ranks share them: each rank computes whole
+forces, one displacement at a time, on a surface rebuilt from the record of
+the reference geometry. This holds for both Hessians, the one with the slow
+charges held and the one with them following. One rank needs the memory of a
+serial force; for a large molecule start fewer ranks with more threads each.
+
+### Analytic Hessians
+
+An analytic Hessian divides its nuclear coordinates over the ranks: each rank
+evaluates its own block of columns and all blocks are gathered
+(`src/Base/utils/parallel/shared_columns.py`). Call it inside `distributed(comm)`
+as above. More ranks than coordinates (3 per atom) bring nothing, and every rank
+holds the factors whole, so the memory per rank is that of a one-rank run: use
+few ranks per node with many threads each.
+
 ### Several nodes
 
 Between nodes, MPI moves data by remote memory access, and the network card

@@ -108,7 +108,7 @@ def test_both_drivers_stamp_the_minimum_after_s0(tmp_path):
         medium=None, solvent_scheme=None, hessian='numerical', external_hessian=None,
         n_states=2, vert_derivatives=False, saddle_check=0, rate_model=None,
         temperature=300.0, lambda_env_ev=0.05, manifold_gaps='stacked', hessians=None,
-        excited_hessians=False)
+        excited_hessians=False, fast_response=False)
     stamp = method_stages.MethodRun.stamp
     assert 's0_minimum' not in stamp(stub, 's0')
     for stage in ('hess', 'vert', 's1', 't1', 'hess_s1', 'vib', 'rate', 't1_progress'):

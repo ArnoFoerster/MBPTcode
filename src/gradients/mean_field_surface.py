@@ -27,7 +27,7 @@ from src.Base.factorization.isdf_jk import (frozen_frames, frozen_pair_layout,
 from src.Base.numerical_flags import flag
 from src.gradients.hessian_engine import mean_field_hessian
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
-from src.gradients.isdf_second_derivative import one_rank
+from src.gradients.isdf_second_derivative import ranks_share_mean_field_columns
 from src.gradients.orbital_tangents import (MOTangents,
                                             refuse_unsupported_mean_field)
 from src.Base.utils.parallel.mpi_grid import lockstep, lockstep_mean_field
@@ -389,15 +389,15 @@ class MeanFieldSurface(PotentialEnergySurface):
     def hessian(self, mol=None, mf=None):
         """(d2E/dR dR as (natm, natm, 3, 3), E, diagnostics), analytic
         (`hessian_engine.mean_field_hessian`), on exact, density-fitted or
-        ISDF-K integrals. The gas phase, on one rank; what is refused beyond
+        ISDF-K integrals. The gas phase; what is refused beyond
         that, `orbital_tangents.refuse_unsupported_mean_field` names."""
         what = 'MeanFieldSurface.hessian'
-        one_rank(what)
         mol, mf = self.mean_field(mol, mf)
         refuse_unsupported_mean_field(mf, what)
-        return (mean_field_hessian(mf, MOTangents(mf, None,
-                                                  self.scf_numerics)),
-                float(mf.e_tot), {})
+        with ranks_share_mean_field_columns(mf):
+            hess = mean_field_hessian(
+                mf, MOTangents(mf, None, self.scf_numerics))
+        return lockstep(hess), float(mf.e_tot), {}
 
     def refreeze(self, mol, mf=None):
         """The surface at `mol`, which freezes the fit's placement there.

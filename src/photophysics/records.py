@@ -2,8 +2,12 @@
 walk's record keeps of its optimizer's."""
 import time
 
+import numpy as np
+
+from src.Base.numerical_flags import flag
 from src.Base.utils.parallel.mpi_grid import is_root
 from src.properties.excitations import relaxation_fields
+from src.properties.hessian import EQUILIBRIUM, FAST
 
 
 class StageRefused(RuntimeError):
@@ -33,6 +37,39 @@ def log(msg, t0=None):
     if not is_root():
         return
     stamped(msg + ('' if t0 is None else f'   [{time.time() - t0:.1f} s]'))
+
+
+def response_fields(hessians):
+    """What a Hessian stage's record holds beside its own (fast) Hessian where
+    the solvent answers it (`properties.hessian.solvent_hessians`)."""
+    hess, info = hessians[EQUILIBRIUM]
+    return {'response': FAST, 'hess_equilibrium': np.asarray(hess),
+            'info_equilibrium': info}
+
+
+def flag_response(response, where):
+    """Warn, and flag 'hess_solvent_follows', where a Hessian the rates read
+    does not hold the solvent's slow charges; {flag: message}."""
+    message = (f'{where}: its Hessian in the continuum is '
+               + ('of a file that does not say how the solvent answers a '
+                  'vibration' if response is None else
+                  'one whose slow charges follow the nuclei')
+               + '; the rates take the solvent\'s reorganization apart, so '
+               'their vibrations should hold those charges')
+    flag('hess_solvent_follows', message, RuntimeWarning, stacklevel=3)
+    return {'hess_solvent_follows': message}
+
+
+def require_one_response(records):
+    """Refuse a rate on Hessians {state: record} of which some hold the
+    solvent's slow charges and some do not."""
+    fast = {state: r.get('response') == FAST for state, r in records.items()}
+    if len(set(fast.values())) > 1:
+        held = ', '.join(s for s, f in fast.items() if f)
+        follow = ', '.join(s for s, f in fast.items() if not f)
+        raise StageRefused(f'rate: the Hessians of {held} hold the slow '
+                           f'solvent charges, those of {follow} do not: one '
+                           'Duschinsky model takes one response')
 
 
 def shown(value, spec):

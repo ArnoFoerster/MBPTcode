@@ -795,3 +795,7 @@ pytest test_tau_target_reaches_every_grid.py  # one accuracy for every time grid
 pytest test_open_shell_screening.py  # one screened interaction for both spins of an unrestricted reference
 pytest test_walk_start_charges.py  # a scheme-B walk starts from the solvent charges its vertical kept
 pytest test_adiabatic_energies_record.py  # adiabatic S1, T1 and dE_ST in the t1 record
+pytest test_vcd.py  # polar and axial tensors, vibrational circular dichroism
+pytest test_vcd_mean_fields.py  # the mean fields the vibrational tensors follow whole or refuse
+pytest test_rpa_berry_curvature.py  # the direct-RPA magnetic curvature on a site model
+pytest test_rpa_magnetic_curvature.py  # the same on the density-fitted and separable chains

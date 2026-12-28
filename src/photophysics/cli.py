@@ -95,8 +95,8 @@ benchmark walk, every option as given):
         ... --out tadf --distribute
 
 --hessian analytic is the second derivative of the declared ground state
-itself, on the surface R0 was relaxed on (gas phase; an LDA, GGA or global
-hybrid reference; one rank). With it the stages hess_s1 and hess_t1, taken only
+itself, on the surface R0 was relaxed on (gas phase or a scheme-B solvent; an
+LDA, GGA or hybrid reference). With it the stages hess_s1 and hess_t1, taken only
 where named, add the same for S1 and T1 at their minima, and the TADF table
 carries the rates on their Duschinsky baths beside its own:
 

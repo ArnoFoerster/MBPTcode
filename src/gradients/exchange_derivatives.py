@@ -189,10 +189,12 @@ def separate_exchange_derivatives(mf):
     of the exchange `pyscf_reference` leaves out, with its channels' weights
     and at the mean field's own density: its share of the skeleton Fock
     derivative (times -1/2) and of the mean field's Hessian (times -1/4).
-    None where nothing is left out. Held while `mf` lives."""
-    if mf in _DERIVATIVES:
-        return _DERIVATIVES[mf]
+    None where nothing is left out. Held while `mf` lives, for its last
+    density: a state model converges one mean field again in other charges."""
     realization, D = exchange_realization(mf), mf.make_rdm1()
+    kept = _DERIVATIVES.get(mf)
+    if kept is not None and np.array_equal(kept[0], D):
+        return kept[1]
     natm, nao = mf.mol.natm, mf.mol.nao
     channels = exchange_channels(mf)
     if realization == 'isdf' and any(w for _, w in channels):
@@ -213,5 +215,5 @@ def separate_exchange_derivatives(mf):
                 weight * exchange.fixed_second(D, D))
     else:
         held = None
-    _DERIVATIVES[mf] = held
+    _DERIVATIVES[mf] = np.array(D), held
     return held

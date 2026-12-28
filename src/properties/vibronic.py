@@ -115,7 +115,12 @@ def rotation_force(hess, coords):
     Differentiating sum_i g_i . (e x R_i) = 0 gives (H r_e)_j = e x g_j for
     the rotation r_e about e, so g_j = -1/2 sum_k e_k x (H r_k)_j over the
     three axes (a translation in r_e is a null vector of H). Zero at a
-    stationary point; read off the Hessian alone, so every route has it."""
+    stationary point; read off the Hessian alone, so every route has it.
+
+    A continuum's energy is not rotation-invariant: the sites of its cavity
+    keep their directions in space when the molecule turns. What this reads
+    off such a Hessian misses the force, in either direction, by what turning
+    costs (up to 7e-4 Ha/Bohr on formaldehyde in water)."""
     coords = np.asarray(coords, float).reshape(-1, 3)
     n = len(coords)
     h = cartesian_hessian(hess, n)
@@ -130,20 +135,29 @@ def rotation_force(hess, coords):
     return g
 
 
-def ground_mode_check(hess, coords, omega, modes, masses):
+#: `ground_mode_check`'s force where the energy is not rotation-invariant and
+#: nobody computed its force
+UNKNOWN = 'unknown'
+
+
+def ground_mode_check(hess, coords, omega, modes, masses, force=None):
     """The one analysis a Hessian at R0 is judged by: its normal modes'
     (`normal_modes`, Eckart frame) imaginary count (`imaginary_modes`) and the
     curvature of each along its Cartesian displacement (`mode_curvatures`,
     zero for a numerical zero), whose lowest is negative exactly when a mode
     is counted; and whether R0 is
-    a stationary point of the Hessian's energy (`rotation_force` at most
-    GEOM_OPT_CONV['opt_grad_max']). At a point that is not, the rigid
+    a stationary point of the Hessian's energy (its force at most
+    GEOM_OPT_CONV['opt_grad_max']). force: that energy's gradient at
+    `coords` (natm, 3); None for a rotation-invariant energy, whose Hessian
+    holds it (`rotation_force`); UNKNOWN for an energy in a medium whose
+    force was not computed. At a point that is not stationary, the rigid
     rotations couple to the internal modes through the force, so the softest
     modes' signs are not a property of a minimum or a saddle.
 
     {'saddle' (any imaginary mode), 'negative_modes', 'imaginary' (their
     indices), 'lowest_curvature' (Ha/Bohr^2), 'mode' (natm, 3, its unit
-    Cartesian displacement), 'stationary', 'rotation_force_max' (Ha/Bohr),
+    Cartesian displacement), 'stationary' (None: not known), 'force_max'
+    (Ha/Bohr, None: not known), 'rotation_force_max' (Ha/Bohr),
     'stationary_bar'}."""
     coords = np.asarray(coords, float).reshape(-1, 3)
     imag = imaginary_modes(omega)
@@ -156,13 +170,20 @@ def ground_mode_check(hess, coords, omega, modes, masses):
     low = int(np.argmin(k))
     x = (np.asarray(modes, float)[:, low]
          * np.repeat(np.asarray(masses, float), 3) ** -0.5)
-    g = float(np.abs(rotation_force(hess, coords)).max())
+    turned = float(np.abs(rotation_force(hess, coords)).max())
+    if force is None:
+        g = turned
+    elif isinstance(force, str):
+        g = None
+    else:
+        g = float(np.abs(np.asarray(force, float)).max())
     bar = float(GEOM_OPT_CONV['opt_grad_max'])
     return {'saddle': bool(imag.size), 'negative_modes': int(imag.size),
             'imaginary': [int(p) for p in imag],
             'lowest_curvature': float(k[low]),
             'mode': (x / np.linalg.norm(x)).reshape(coords.shape),
-            'stationary': g <= bar, 'rotation_force_max': g,
+            'stationary': None if g is None else bool(g <= bar),
+            'force_max': g, 'rotation_force_max': turned,
             'stationary_bar': bar}
 
 
@@ -173,10 +194,13 @@ def ground_mode_words(check):
     out = (f'{check["negative_modes"]} imaginary modes at R0, lowest '
            f'curvature {check["lowest_curvature"]:.2e} Ha/Bohr^2 along its '
            f'mode')
-    if not check['stationary']:
+    if check['stationary'] is None:
+        out += ('; whether R0 is a stationary point of the Hessian\'s energy '
+                'is not known: the force was not computed')
+    elif not check['stationary']:
         out += (f'; R0 is not a stationary point of the Hessian\'s energy '
-                f'(force read off its rigid rotations, max '
-                f'{check["rotation_force_max"]:.2e} Ha/Bohr, above '
+                f'(force max '
+                f'{check["force_max"]:.2e} Ha/Bohr, above '
                 f'{check["stationary_bar"]:.1e}): its rotations couple to the '
                 f'internal modes through that force, and a soft mode\'s sign '
                 f'there marks neither a minimum nor a saddle')

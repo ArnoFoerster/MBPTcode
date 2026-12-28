@@ -279,6 +279,9 @@ INGREDIENT_DOCS = {
                 'the derivative coupling between two states of one evaluation',
     'hessian': 'hessian(mol=None, mf=None) -> (d2E/dR dR as (natm, natm, 3, '
                '3), E, diagnostics), the analytic nuclear Hessian',
+    'hessians': 'hessians(mol, responses) -> {response: what hessian gives}, '
+                'the analytic Hessians with a solvent\'s slow charges held '
+                '(\'fast\') and following (\'equilibrium\')',
     'force_integrals': 'force_integrals(mol=None, mf=None), refuses a mean '
                        'field whose integrals its force cannot differentiate, '
                        'before any post-SCF step',

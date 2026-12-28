@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 from src.Base.numerical_flags import collecting, flag, gathered
+from src.gradients.isdf_second_derivative import ranks_share_mean_field_columns
 from src.gradients.reference_mean_field import recorded_scf_fit
 from src.gradients.rpa.chain_hessian import ChainHessian, direction_columns
 from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting, rpa_counts
@@ -41,6 +42,7 @@ from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid,
                                                  minimax_points_for_accuracy)
 from src.Base.orbital_spaces import get_occ_virt_indices
+from src.Base.utils.parallel.mpi_grid import lockstep
 from src.SingleReference.LinearResponse.rpa_energy import (
     declared_ground_state, ground_state_energy)
 from src.SingleReference.LinearResponse.solvated_rpa_energy import fold_terms
@@ -390,15 +392,31 @@ class RPAGroundStateChain(ChainHessian, FactorChain, PotentialEnergySurface):
         raised = list(getattr(mf, 'flags', None) or [])
         with collecting(raised):
             self.flag_scf_quality(mf, what)
-            tangents = self.hessian_tangents(mol, mf, what)
-            part = self.lagrangian_part(
-                mol, mf, what, tangents, self.hessian_target(mol, mf),
-                exx_double_counting_Y(mf, self.nocc), double_counting=True,
-                vectors=vectors)
-            hess = self.with_mean_field(mf, tangents, part, vectors)
+            with ranks_share_mean_field_columns(mf):
+                tangents = self.hessian_tangents(mol, mf, what)
+                part = self.lagrangian_part(
+                    mol, mf, what, tangents, self.hessian_target(mol, mf),
+                    exx_double_counting_Y(mf, self.nocc), double_counting=True,
+                    vectors=vectors)
+                hess = self.with_mean_field(mf, tangents, part, vectors)
+            hess = lockstep(hess)
             e_c = self.ground_state(mol, mf).terms['E_c^dRPA']
         e_0, record = self.ground_record(mol, mf, e_c)
         return hess, e_0, dict(record, numerical_flags=gathered(raised))
+
+    def field_columns(self, operators, mol=None, mf=None):
+        """(k, natm, 3): the derivative of d(E_0 - E_ref)/dR with the
+        strength of each real symmetric one-electron operator (nao, nao),
+        its matrix fixed over the atomic orbitals."""
+        what = f'{type(self).__name__}.field_columns'
+        if self.fold:
+            raise NotImplementedError(f'{what}: the continuum fold is not '
+                                      'differentiated twice')
+        mol, mf = self.mean_field(mol, mf)
+        return self.lagrangian_part(
+            mol, mf, what, self.hessian_tangents(mol, mf, what),
+            self.hessian_target(mol, mf), exx_double_counting_Y(mf, self.nocc),
+            double_counting=True, fields=operators)
 
     def correlation_density(self, mol=None, mf=None):
         """(D, E_c): D = d(E_0 - E_ref)/dh in the AO basis (spin-summed, nao^2): the

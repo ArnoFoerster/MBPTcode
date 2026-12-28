@@ -191,7 +191,8 @@ def numerics_sections_as_read(record, sections):
 #: record from before the policy holds them, which no rate reads);
 #: loop_density: the scheme-B loop's relaxed density (SolventNumerics);
 #: loop_qp_branch: a rebuilt loop chain's roots by weight (SolventNumerics);
-#: s0_saddle_check: a ground-state minimum no saddle check looked at.
+#: s0_saddle_check: a ground-state minimum no saddle check looked at;
+#: solvent_response: a Hessian in a continuum whose slow charges followed.
 STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       'test_set': None, 'pivot_points': None,
                       'pivot_points_per_atom': None,
@@ -200,7 +201,8 @@ STAGE_STAMP_ABSENT = {'r0': 'walk', 'properties': 'all', 'solvent_scheme': None,
                       't1_far_start': None, 'vert_derivatives': False,
                       'loop_density': 'relaxed', 'loop_qp_branch': 'refit',
                       'singlet_transition': None,
-                      'restart_from': None, 's0_saddle_check': False}
+                      'restart_from': None, 's0_saddle_check': False,
+                      'solvent_response': 'equilibrium'}
 
 
 def stamp_unless(stamp, name, value):
