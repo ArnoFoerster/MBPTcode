@@ -187,6 +187,7 @@ optional third-party one.
 | the fragment partition of the periodic BSE: one k-point is the molecule, a 3-point mesh is the supercell, the blocks are complete | `test_kpoint_partition` |
 | the same over ranks: mean fields apart by rounding and phases give rank 0's pairs, matrix and diabats | `test_kpoint_partition_ranks` |
 | the fold of the pairs into the diabats as a function of energy: a level on a half-infinite chain, sum rules, the static fold below all pairs, the dense resolvent of real, complex and full-BSE matrices, no dependence on the window | `test_spectral_fold` |
+| molecular excitations on a metal as diabats: the coupling of a tight-binding model against the hopping into empty and out of filled levels, the norm that the Pauli principle leaves, phases and equal levels, a molecule written in several images, levels that differ between k and -k, the diabats of a gap far away, hopping and energy transfer with the distance | `test_metal_diabats` |
 | the fragment partition's checkpoint over ranks: rank 0 reads, every rank gets its verdict and arrays bit for bit | `test_fragment_checkpoint_ranks` (thread-ranks under pytest; `mpirun -n 2` as a script) |
 | the triplet fragment partition (GW-BSE and ADC(2)) and the triplet-triplet (Dexter) coupling with its gradient | `test_fragment_triplet_transfer` |
 | triplet-triplet annihilation: the triplet-pair configuration model against full CI; golden-rule transfer rates between molecules | `test_tta_coupling`, `test_transfer_rates` |
@@ -206,8 +207,10 @@ optional third-party one.
 | periodic: ISDF / THC | `test_pbc_isdf_gamma`, `test_pbc_isdf_kpts`, `test_pbc_isdf_kindex`, `test_pbc_isdf_symm`, `test_pbc_isdf_rpa`, `test_pbc_isdf_gw`, `test_pbc_isdf_2d`, `test_thc_rank_grids`, `test_thc_metallic_frequency_grid` |
 | periodic: the Fermi level of the quasiparticles of a metal | `test_pbc_quasiparticle_mu` |
 | periodic: a mean field with fewer orbitals than basis functions, in every one-shot route | `test_pbc_placeholder_levels` |
+| periodic: the quasiparticle Hamiltonian and the self-energy between bands | `test_pbc_qp_hamiltonian` |
 | periodic: exchange, levels and missing q -> 0 term of one-shot G0W0 | `test_pbc_g0w0_conventions` |
 | periodic: the q -> 0 head of W in one-shot G0W0 and in the BSE | `test_pbc_head_one_shot` |
+| periodic: the BSE at q = 0 without a matrix, for gaps and partly filled levels, against the matrix | `test_pbc_bse_action` |
 | periodic: metals | `test_pbc_occupations`, `test_pbc_fractional_bse` (the BSE with partly filled levels against the linearized equation of motion of the density matrix, and its vertex self-energy), `test_metallic_grid_wiring` |
 | periodic: slabs | `test_pbc_rpa_damping`, `test_pbc_low_dim_support_wiring`, `test_pbc_slab_limit`, `test_pbc_slab_head`, `test_pbc_2d_head`, `test_pbc_lattice_head`, `test_pbc_smallq`, `test_pbc_solvent_screening` |
 

@@ -153,6 +153,24 @@ def _frequencies(freq):
     return freq.astype(complex if np.iscomplexobj(freq) else float)
 
 
+def refuse_unstable(q, Omega):
+    """An excitation energy at or below zero puts the hole pole of the self-energy above e_m and the particle pole below."""
+    if len(Omega) and not Omega.real.min() > 0.0:
+        raise CasidaInstability(
+            f'self-energy: the lowest excitation at transfer {q} has {Omega.real.min():.3e} Ha, not above zero. '
+            'The reference is unstable there and the poles of the self-energy have no meaning.')
+
+
+def _branch_weights(occupations, Omega, width):
+    """(f/2 + n_S, 1 - f/2 + n_S), the weights of the two poles of `spectral_sigma`, n_S the Bose function at `width`."""
+    hole = occupations / 2.0
+    part = 1.0 - hole
+    if width > 0.0:
+        bosons = 1.0 / np.expm1(np.minimum(Omega.real / width, 700.0))[:, None]
+        hole, part = hole + bosons, part + bosons
+    return hole, part
+
+
 def spectral_sigma(dfints, eig_all_q, kn, freq, numerator, scale=2.0,
                    mo_energy=None, mo_occ=None, eta=DEFAULT_BROADENING_ETA):
     """The spectral sum every diagonal Sigma_c here is, for a target at kn:
@@ -173,10 +191,7 @@ def spectral_sigma(dfints, eig_all_q, kn, freq, numerator, scale=2.0,
     e_m and the particle pole below.
     """
     for q, (Omega, _, _) in enumerate(eig_all_q):
-        if len(Omega) and not Omega.real.min() > 0.0:
-            raise CasidaInstability(
-                f'self-energy: the lowest excitation at transfer {q} has {Omega.real.min():.3e} Ha, not above zero. '
-                'The reference is unstable there and the poles of the self-energy have no meaning.')
+        refuse_unstable(q, Omega)
     mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     mo_occ = np.asarray(mo_occ, dtype=float)
     width = fermi_width(dfints.mo_energy, mo_occ, dfints.mf)
@@ -189,11 +204,7 @@ def spectral_sigma(dfints, eig_all_q, kn, freq, numerator, scale=2.0,
         num_h, num_p = numerator(q, X, Y)              # (nstates, nmo), m@km
         km = dfints.kpoint_minus_q(q, kn)             # km = kn - q
         eps_m = _pole_levels(dfints, mo_energy, km)
-        hole = mo_occ[km] / 2.0
-        part = 1.0 - hole
-        if width > 0.0:
-            bosons = 1.0 / np.expm1(np.minimum(Omega.real / width, 700.0))[:, None]
-            hole, part = hole + bosons, part + bosons
+        hole, part = _branch_weights(mo_occ[km], Omega, width)
         for iw, w in enumerate(freq_grid):
             e_h = w - eps_m[None, :] + Omega[:, None].real
             e_p = w - eps_m[None, :] - Omega[:, None].real
@@ -228,7 +239,8 @@ def sigma_c_diag(dfints, eig_all_q, kn, n, freq, mo_energy=None, mo_occ=None,
     returns matching shape (real part). Complex frequencies, with eta = 0, give the
     complex Sigma_c there.
 
-    Pairs of equally filled levels change the screened interaction by dW at zero
+    Pairs of equally filled levels, and the fillings a metal has in its static screening
+    (`pbc_occupations.screening_occupation`), change the screened interaction by dW at zero
     frequency alone (`fermi_surface_change`), which adds poles at the levels:
 
         -(T/nk) sum_q sum_m <n m| dW^q |m n> D(w - e_m) .
@@ -254,7 +266,7 @@ def fermi_surface_change(dfints, eig_all_q, rho_all_q, mo_occ, transitions):
     states `eig_all_q` of `solve_rpa_all_q` by, at every transfer. None without such
     pairs, as for a gap, or without a temperature. rho_all_q[q] is `stacked_Lw` (X + Y),
     the states in the auxiliary basis; transitions(k1, k2) lists the pairs they are
-    made of (`pbc_occupations.fermi_surface_pairs`)."""
+    made of (`pbc_occupations.static_screening_pairs`)."""
     width = fermi_width(dfints.mo_energy, mo_occ, dfints.mf)
     if not width > 0.0:
         return None
@@ -294,6 +306,61 @@ def sigma_c_from_parts(dfints, eig_all_q, rho_all_q, kn, n, freq, mo_energy, mo_
         far = x[:, None] - _pole_levels(dfints, mo_energy, km)[None, :]
         poles += (far / (far ** 2 + eta ** 2)) @ size
     return sigma + (poles if not np.isscalar(freq) else poles[0])
+
+
+def sigma_c_matrix(dfints, eig_all_q, kn, freq, bands=None, mo_energy=None, mo_occ=None, eta=DEFAULT_BROADENING_ETA,
+                   head=None):
+    """Sigma_c between the `bands` (all if None) of the k-point kn, (nfreq, n, n), `sigma_c_diag` being its diagonal:
+
+        Sigma_pr(w) = sum_q w_q/nk sum_S sum_m chi_a[S,p,m] chi_a[S,r,m]^*
+                      [ (f_m/2 + n_S) D(w - e_m + Omega_S) + (1 - f_m/2 + n_S) D(w - e_m - Omega_S) ]
+                      - (T/nk) sum_q sum_m <p m| dW^q |m r> D(w - e_m) .
+
+    freq, 1D: real ones give a Hermitian matrix; complex ones, with eta = 0, the analytic function, with
+    Sigma_c(w^*) = Sigma_c(w)^+. head: that of `sigma_c_diag`. A plane wave of q -> 0 couples a band only to itself, so it is on
+    the diagonal alone. One evaluation serves all bands; n^2 numbers for every exciton and frequency, so for small cells.
+    Rows and columns of places without an orbital are NaN; one named in `bands` is refused."""
+    if bands is not None:
+        refuse_no_orbital(dfints.mo_energy, kn, bands)
+    mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
+    e, f = np.asarray(mo_energy).real, np.asarray(mo_occ, dtype=float)
+    for q, (Omega, _, _) in enumerate(eig_all_q):
+        refuse_unstable(q, Omega)
+    _warn_of_thermal_bosons(dfints, eig_all_q, f)
+    bands = np.arange(dfints.nmo) if bands is None else np.atleast_1d(bands)
+    width, x = fermi_width(dfints.mo_energy, f, dfints.mf), _frequencies(freq)
+    rho = [stacked_Lw(dfints, kconserv, None, f)[0] @ (X + Y)
+           for kconserv, (_, X, Y) in zip(dfints.kconserv_pair, eig_all_q)]
+    change = fermi_surface_change(dfints, eig_all_q, rho, f,
+                                  partial(transition_pairs, dfints.mo_energy, f))
+    nq, q_weights = q_grid(dfints)
+    out = np.zeros((len(x), len(bands), len(bands)), dtype=np.complex128)
+
+    def D(far):
+        return far / (far ** 2 + eta ** 2)
+
+    for q in range(nq):
+        km, Omega = dfints.kpoint_minus_q(q, kn), eig_all_q[q][0].real
+        chi = get_chi_a(dfints, q, rho[q], kn)[:, bands].transpose(1, 0, 2)               # (p, S, m)
+        ket = chi.reshape(len(bands), -1).conj().T
+        hole, part = _branch_weights(f[km], Omega, width)
+        if change is not None:
+            L = dfints.Lblock(kn, km)[:, bands]
+            size = -width / nq * np.einsum('Ppm,Prm->prm', L, np.tensordot(change[1][q], L.conj(), axes=1), optimize=True)
+        for i, w in enumerate(x):
+            far = w - _pole_levels(dfints, e, km)[None]
+            weight = hole * D(far + Omega[:, None]) + part * D(far - Omega[:, None])
+            out[i] += q_weights[q] / nq * (chi * weight).reshape(len(bands), -1) @ ket
+            if change is not None:
+                out[i] += size @ D(far[0])
+    if head is not None:
+        head.inverse_at_zero(eig_all_q)               # refuses a mesh too coarse for the fit
+        poles = head.poles(eig_all_q)
+        for i, n in enumerate(bands):
+            out[:, i, i] += head.level_self_energy(poles, e[kn][n], f[kn][n], x, eta)
+    none = np.isnan(e[kn][bands])
+    out[:, none, :] = out[:, :, none] = np.nan
+    return out
 
 
 def _warn_of_thermal_bosons(dfints, eig_all_q, mo_occ):
@@ -482,6 +549,33 @@ def _kernel_exchange(mf, coulG_fn, mesh, kn, states):
     return out
 
 
+def _kernel_exchange_matrix(mf, coulG_fn, mesh, kn, block=64):
+    """`_kernel_exchange` between all bands of the k-point kn, (nmo, nmo). The change of the kernel acts on `block` bands at a
+    time on the grid, and the bands meet the result once: two transforms for each filled level and band."""
+    cell, kpts, f = mf.cell, np.asarray(mf.kpts), np.asarray(mf.mo_occ, dtype=float)
+    mesh = cell.mesh if mesh is None else mesh
+    coords, weight = uniform_grid(cell, mesh)
+    phi, Gv = collocation_kpts(cell, coords, mf.mo_coeff, kpts), cell.get_Gv(mesh)
+    bands = phi[kn]                                                                       # (ngrid, nmo)
+    out = np.zeros((bands.shape[1],) * 2, dtype=np.complex128)
+    changes = []
+    for q, k in enumerate(get_momentum_transfer_map(cell, kpts)[:, kn]):
+        transfer = kpts[q] - kpts[0]
+        change = np.asarray(coulG_fn(cell, transfer, Gv)) - tools.get_coulG(cell, k=transfer, mesh=mesh, Gv=Gv)
+        changes.append((k, np.exp(-1j * (coords @ transfer)), change.real))
+    for first in range(0, len(out), block):
+        mine = bands[:, first:first + block].T
+        acted = np.zeros(mine.shape, dtype=np.complex128)
+        for k, phase, change in changes:
+            for m in np.flatnonzero(f[k] > 0):
+                ket = phi[k][:, m] * phase
+                # rho_rm(G) of the bands r; <p| K |r> = sum_G rho_pm(G) v(G) rho_rm(G)^* / V
+                rho = tools.fft(mine.conj() * ket, mesh)
+                acted -= 0.5 * f[k, m] * ket * tools.ifft(rho * change, mesh).conj()
+        out[:, first:first + block] = bands.conj().T @ acted.T
+    return out * weight * weight * len(coords) / (len(kpts) * cell.vol)
+
+
 def refuse_two_heads(coulG_fn, exxdiv):
     """A Coulomb kernel of the caller's holds its own value at q + G = 0."""
     if coulG_fn is not None and exxdiv is not None:
@@ -511,41 +605,78 @@ def get_exchange_minus_vxc(mf, exxdiv=None, coulG_fn=None, mesh=None, kn=None, s
     (others are then nan). So is a place without an orbital, at a k-point where `mf`
     kept fewer than at another; named in `states` at `kn` it is refused.
     """
-    refuse_two_heads(coulG_fn, exxdiv)
     mf = without_placeholders(mf)
-    refuse_other_cell(coulG_fn, mf.cell, mf.kpts)
     if kn is not None and states is not None:
         refuse_no_orbital(mf.mo_energy, kn, states)
+    operator, moved = _exchange_operators(mf, exxdiv, coulG_fn)
     mo = np.asarray(mf.mo_coeff)
-    dm = mf.make_rdm1()
-    with fresh_rsjk(mf):
-        v_mf = np.asarray(mf.get_veff())
-    with fresh_rsjk(mf):
-        v_mf = v_mf - np.asarray(mf.get_j(dm_kpts=dm))
-    vk = _own_exchange(mf, dm, exxdiv)
     nk, nmo = mo.shape[0], mo.shape[2]
 
     def diagonal(v):
-        return np.array([np.diag(c.conj().T @ x @ c).real for c, x in zip(mo, v)])
+        return np.array([np.diag(x).real for x in _between_bands(mo, v)])
 
-    out, share = diagonal(vk - v_mf), exact_exchange_share(mf)
+    out, share = diagonal(operator), exact_exchange_share(mf)
     out[np.isnan(mf.mo_energy)] = np.nan
     if getattr(mf, 'xc', None) is None:
         shift = out
-    elif share == 0.0:
-        shift = np.zeros_like(out)
     else:
-        inside = vk if exxdiv == mf.exxdiv else _own_exchange(mf, dm, mf.exxdiv)
-        shift = share * diagonal(vk - inside)
-        shift[np.isnan(mf.mo_energy)] = np.nan
+        shift = np.zeros_like(out) if moved is None else share * diagonal(moved)
+        if moved is not None:
+            shift[np.isnan(mf.mo_energy)] = np.nan
     if coulG_fn is None:
         return ExchangeCorrection(out, shift, exxdiv)
     states = list(range(nmo) if states is None else states)
     gained = np.full_like(out, np.nan)
     for k in range(nk) if kn is None else [kn]:
         gained[k, states] = _kernel_exchange(mf, coulG_fn, mesh, k, states)
-    held = None if getattr(coulG_fn, 'slab_constant', None) is None else 'slab'
-    return ExchangeCorrection(out + gained, shift + share * gained, held)
+    return ExchangeCorrection(out + gained, shift + share * gained, _held_by(coulG_fn))
+
+
+def exchange_minus_vxc_matrix(mf, exxdiv=None, coulG_fn=None, mesh=None):
+    """<p| Sigma_x - v_xc |r> between all bands of every k-point: `get_exchange_minus_vxc`, whose arrays are the diagonals, as an
+    `ExchangeCorrection` of Hermitian matrices (nk, nmo, nmo). What exxdiv adds is on the diagonal alone, the filling of each band
+    times a constant. Rows and columns of places without an orbital are NaN."""
+    mf = without_placeholders(mf)
+    operator, moved = _exchange_operators(mf, exxdiv, coulG_fn)
+    mo = np.asarray(mf.mo_coeff)
+    out, share = _between_bands(mo, operator), exact_exchange_share(mf)
+    if getattr(mf, 'xc', None) is None:
+        shift = out
+    else:
+        shift = np.zeros_like(out) if moved is None else share * _between_bands(mo, moved)
+    for k, none in enumerate(np.isnan(mf.mo_energy)):
+        for x in (out[k], shift[k]):
+            x[none, :] = x[:, none] = np.nan
+    if coulG_fn is None:
+        return ExchangeCorrection(out, shift, exxdiv)
+    gained = np.array([_kernel_exchange_matrix(mf, coulG_fn, mesh, k) for k in range(len(mo))])
+    return ExchangeCorrection(out + gained, shift + share * gained, _held_by(coulG_fn))
+
+
+def _exchange_operators(mf, exxdiv, coulG_fn):
+    """(Sigma_x - v_xc, Sigma_x minus the exchange that the levels of `mf` hold) in the atomic orbitals, Sigma_x with the integrals
+    of `mf` and `exxdiv`; the second None without exact exchange in the functional, and for Hartree-Fock, where it is the first."""
+    refuse_two_heads(coulG_fn, exxdiv)
+    refuse_other_cell(coulG_fn, mf.cell, mf.kpts)
+    dm = mf.make_rdm1()
+    with fresh_rsjk(mf):
+        v_mf = np.asarray(mf.get_veff())
+    with fresh_rsjk(mf):
+        v_mf = v_mf - np.asarray(mf.get_j(dm_kpts=dm))
+    vk = _own_exchange(mf, dm, exxdiv)
+    if getattr(mf, 'xc', None) is None or exact_exchange_share(mf) == 0.0:
+        return vk - v_mf, None
+    return vk - v_mf, vk - (vk if exxdiv == mf.exxdiv else _own_exchange(mf, dm, mf.exxdiv))
+
+
+def _between_bands(mo, v):
+    """C^+ v C at every k-point."""
+    return np.array([c.conj().T @ x @ c for c, x in zip(mo, v)])
+
+
+def _held_by(coulG_fn):
+    """The exxdiv of an `ExchangeCorrection` made with the caller's Coulomb kernel."""
+    return None if getattr(coulG_fn, 'slab_constant', None) is None else 'slab'
 
 
 def qp_energy_g0w0(dfints, eig_all_q, kn, n, mo_energy=None, mo_occ=None,

@@ -225,6 +225,15 @@ class SlabDielectricHead(DielectricHead):
     inverse_at_zero = poles
 
 
+def plane_wave_elements(cell, kpts, mo_coeff, kplus, qvec, used):
+    """{q: (nk, nmo, nmo)}, <m k|e^{-iqr}|n k+q> between the orbitals for the transfers `used`, q at its image qvec[q]."""
+    out = {}
+    for q in used:
+        ao = plane_wave_pairs(cell, np.asarray(kpts)[kplus[q]], qvec[q])
+        out[q] = np.array([mo_coeff[k].conj().T @ ao[k] @ mo_coeff[kplus[q][k]] for k in range(len(ao))])
+    return out
+
+
 class PolarizabilityHead:
     """The head from the polarizability in interpolation points, for the imaginary axis: of the screened minus that of the bare
     interaction (Ha),
@@ -243,14 +252,7 @@ class PolarizabilityHead:
         self.weight, self.shift = limit.average, limit.shift
         self.used = np.flatnonzero(np.abs(self.weight) + np.abs(self.shift) > 1e-12)
         self.coulomb = {q: 4.0 * np.pi / (cell.vol * limit.qnorm[q] ** 2) for q in self.used}
-        self.elements = self._elements(cell, kpts, mo_coeff, kplus, limit.qvec)
-
-    def _elements(self, cell, kpts, mo_coeff, kplus, qvec):
-        out = {}
-        for q in self.used:
-            ao = plane_wave_pairs(cell, np.asarray(kpts)[kplus[q]], qvec[q])
-            out[q] = np.array([mo_coeff[k].conj().T @ ao[k] @ mo_coeff[kplus[q][k]] for k in range(len(ao))])
-        return out
+        self.elements = plane_wave_elements(cell, kpts, mo_coeff, kplus, limit.qvec, self.used)
 
     def plane_wave(self, q):
         return self.elements.get(q)
@@ -290,7 +292,7 @@ class SlabPolarizabilityHead(PolarizabilityHead):
         refuse_metal(mo_occ)
         self.limit = SlabHeadLimit(cell, kpts, shells)
         self.used, self.coulomb = self.limit.used, self.limit.coulomb
-        self.elements = self._elements(cell, kpts, mo_coeff, kplus, self.limit.qvec)
+        self.elements = plane_wave_elements(cell, kpts, mo_coeff, kplus, self.limit.qvec, self.used)
 
     def _part(self, q, change):
         return self.limit.share(q, change)

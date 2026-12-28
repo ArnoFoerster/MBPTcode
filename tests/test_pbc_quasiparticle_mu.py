@@ -6,6 +6,7 @@
     continuation are named;
   * a crystal with a gap, and what is refused.
 """
+import copy
 import functools
 import os
 import sys
@@ -27,7 +28,7 @@ from src.SingleReference.Periodic import pbc_isdf_gw as gw
 from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals, get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
 from src.SingleReference.Periodic.pbc_isdf_rpa import chemical_potential_from_mf
-from src.SingleReference.Periodic.pbc_quasiparticle_mu import (ROUTES, Alignment, FermiLevelInGap,
+from src.SingleReference.Periodic.pbc_quasiparticle_mu import (ROUTES, Alignment, FermiLevelInGap, FermiLevelUncertain,
                                                                _over_the_surface, _what_leaves_it_open, align, fermi_surface_shift,
                                                                is_metal, quasiparticle_levels)
 from src.SingleReference.Periodic.pbc_self_energy import get_exchange_minus_vxc, sigma_c_diag, solve_rpa_all_q
@@ -336,11 +337,11 @@ def test_both_routes_find_the_same_fermi_level(monkeypatch):
     d = PBCDFIntegrals.from_scf(mf.cell, mf)
     rpa = solve_rpa_all_q(d)
 
-    def thc(*args):
-        seen['thc'] = ROUTES['thc'](*args)
+    def thc(*args, **kwargs):
+        seen['thc'] = ROUTES['thc'](*args, **kwargs)
         return seen['thc']
 
-    def gdf(mf, levels, beta, mu, *rest):
+    def gdf(mf, levels, beta, mu, *rest, **kwargs):
         w = seen['thc'][1]
         seen['gdf'] = np.array([sigma_c_diag(d, rpa, k, n, mu + 1j * w, eta=0.0) for k, n in levels]), w
         return seen['gdf']
@@ -434,13 +435,68 @@ def test_a_gap_has_its_middle_and_the_levels_of_today():
         assert np.abs(got.energies[2 * k:2 * k + 2] + got.mu - today).max() < 1e-6
 
 
+OUTER = -0.05                                # Ha
+
+
+def without_a_quasiparticle(z, e, outer):
+    """Sigma_c (e the level without it, no static part) with three roots of weight 0.45, 0.30 and 0.25, none a quasiparticle: at
+    e + outer, e - outer/2 and e - 1.2 outer. The first is the one that a search by weight keeps."""
+    green = 0.45 / (z - e - outer) + 0.30 / (z - e + 0.5 * outer) + 0.25 / (z - e + 1.2 * outer)
+    return z - e - 1.0 / green
+
+
+def swapped(whole, place, k, n, outer, static=0.0):
+    """The route `whole`, which has mu as argument `place`, with Sigma_c of level n at k replaced by `without_a_quasiparticle`.
+    static: what else the level's equation holds."""
+    def route(mf, *args, **kwargs):
+        sigma, w, *rest = whole(mf, *args, **kwargs)
+        e, sigma = np.asarray(mf.mo_energy), np.array(sigma)
+        sigma[k * e.shape[1] + n] = without_a_quasiparticle(args[place - 1] + 1j * w, e[k, n], outer) - static
+        return sigma, w, *rest
+
+    return route
+
+
+def test_a_satellite_does_not_move_the_middle_of_a_gap(monkeypatch):
+    """The deepest level with its heaviest root above the lowest empty level."""
+    mf = diamond(sigma=0.003, method='fermi')
+    e, asked = np.asarray(mf.mo_energy), {k: [3, 4] for k in range(4)}
+    want = quasiparticle_levels(mf, asked, alpha=12)
+    monkeypatch.setitem(ROUTES, 'thc', swapped(ROUTES['thc'], 3, 0, 0, e[:, 4].min() + 0.1 - e[0, 0]))
+    got = quasiparticle_levels(mf, asked, alpha=12)
+    assert abs(got.mu - want.mu) < 1e-9 and np.abs(got.energies - want.energies).max() < 1e-9
+    assert 'pbc_qp_mu_uncertain' not in [entry['flag'] for entry in got.numerical_flags]
+
+
+def test_an_edge_of_the_gap_without_a_quasiparticle_is_said(monkeypatch):
+    """One of the highest filled levels: a mask would take its neighbour for the edge and say nothing."""
+    mf = diamond(sigma=0.003, method='fermi')
+    e = np.asarray(mf.mo_energy)
+    k, n = np.unravel_index(np.argmax(np.where(np.asarray(mf.mo_occ) > 1.0, e, -np.inf)), e.shape)
+    want = quasiparticle_levels(mf, {q: [4] for q in range(4)}, alpha=12)
+    monkeypatch.setitem(ROUTES, 'thc', swapped(ROUTES['thc'], 3, k, n, OUTER))
+    with pytest.warns(FermiLevelUncertain, match=f'highest filled level, level {n} at k-point {k}, has no quasiparticle'):
+        got = quasiparticle_levels(mf, {0: [3, 4]}, alpha=12)
+    edge = e[k, n] + without_a_quasiparticle(e[k, n], e[k, n], OUTER)
+    print(f'mu {got.mu:.5f} Ha, {want.mu:.5f} with the quasiparticle')
+    assert abs(got.mu - 0.5 * (edge + want.mu + want.energies.min())) < 1e-6 and got.mu - want.mu > 0.02
+
+
 def test_a_fermi_level_needs_a_temperature():
     with pytest.raises(ValueError, match='Fermi smearing'):
         quasiparticle_levels(diamond(), {0: [3]}, alpha=12)
+    with pytest.raises(ValueError, match='Fermi smearing'):                     # nor has one that was never run
+        quasiparticle_levels(dft.KRKS(diamond().cell, diamond().kpts), {0: [3]}, alpha=12)
     with pytest.raises(ValueError, match='temperature'):
         quasiparticle_levels(diamond(sigma=0.01, method='gaussian'), {0: [3]}, alpha=12)
     with pytest.raises(ValueError, match='route'):
         quasiparticle_levels(aluminium(), route='isdf')
+    mf = copy.copy(aluminium())                         # filled by hand at k and not at -k: the filling is checked before its temperature
+    f = 2.0 * (np.asarray(mf.mo_occ) > 1.0)
+    f[1, int(f[1].sum() / 2.0)] = 2.0
+    mf.mo_occ = f
+    with pytest.raises(ValueError, match='counts as equal'):
+        quasiparticle_levels(mf, {0: [0]}, exchange_minus_vxc=exchange(), alpha=8)
     with pytest.raises(ValueError, match='interpolation points'):
         quasiparticle_levels(aluminium(), route='gdf', exchange_minus_vxc=exchange(), alpha=8)
 

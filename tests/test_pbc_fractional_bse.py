@@ -39,12 +39,12 @@ from src.SingleReference.Periodic.pbc_casida import (FermiSurfaceTermMissing, bu
                                                      build_static_W_all_Q)
 from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals
 from src.SingleReference.Periodic.pbc_occupations import (fermi_level_from_mf, fermi_surface_pairs,
-                                                          fermi_width, smearing_width, transition_layout,
-                                                          transition_pairs)
+                                                          fermi_width, screening_occupation, smearing_width,
+                                                          static_level_response, static_screening_pairs, transition_layout, transition_pairs)
 from src.SingleReference.Periodic.pbc_self_energy import (ThermalBosonsMissing, sigma_c_diag, sigma_vertex_diag,
                                                           solve_bse_all_q, solve_rpa_all_q)
 
-from tests.test_pbc_isdf_gw import _sigma_from_poles, _sigma_of_equal_pairs
+from tests.test_pbc_isdf_gw import _sigma_from_poles, _sigma_of_equal_pairs, static_filling, static_response
 
 
 def fermi(e, mu, sigma):
@@ -553,14 +553,12 @@ def test_the_static_screening_of_a_metal():
         Pi, one_way, slack = np.zeros_like(W_all[q]), np.zeros_like(W_all[q]), 0.0
         for k, kq in enumerate(d.kconserv_pair[q]):
             D = e[kq][None, :] - e[k][:, None]
-            near = np.abs(D) < 1e-8                                # the slope is off by D/0.04 of itself
-            g = np.where(near, f[k][:, None] * (2.0 - f[kq][None, :]) / 0.04,
-                         (f[k][:, None] - f[kq][None, :]) / np.where(near, 1.0, D))
+            g = static_response(e[k][:, None], f[k][:, None], e[kq], f[kq], 50.0)
             L = d.Lblock(k, kq)
             Pi -= np.einsum('Pmn,mn,Qmn->PQ', L, g, L.conj(), optimize=True) / d.nkpts
             w = f[k][:, None] - f[kq][None, :]
-            counted = np.where(w > PBC_OCCUPATION_THRESHOLD, 2.0, np.where(w < -PBC_OCCUPATION_THRESHOLD, 0.0, 1.0))
-            one_way -= np.einsum('Pmn,mn,Qmn->PQ', L, counted * g, L.conj(), optimize=True) / d.nkpts
+            twice = np.where(np.abs(w) > PBC_OCCUPATION_THRESHOLD, w / np.where(D == 0.0, 1.0, D), 0.0) * np.sign(w)
+            one_way -= np.einsum('Pmn,mn,Qmn->PQ', L, g + twice, L.conj(), optimize=True) / d.nkpts
             slack += 2.0 * d.cell.precision * np.sqrt(len(L)) * (g * np.linalg.norm(L, axis=0)).sum() / d.nkpts
         want = np.linalg.inv(np.eye(len(Pi)) - Pi)
         without = np.linalg.inv(np.eye(len(Pi)) - build_chi0_aux(d, d.kconserv_pair[q], 1e-7))
@@ -569,6 +567,81 @@ def test_the_static_screening_of_a_metal():
         print(f'    off by {off:.1e}; with both directions summed {reverse:.1e}, the integrals allow {slack:.1e}')
         assert off < 1e-9 and reverse < slack < 1e-3
         assert np.abs(want - without).max() > 1e-3
+
+
+def test_a_level_far_above_the_fermi_level_does_not_screen_itself():
+    """A flat level 6.4 widths above the Fermi level of a metal, as of a molecule beside it: 0.003 electrons, whose slope -df/de is a third of
+    an electron per Ha at 0.01 Ha. The static W has none of it, that of the Fermi level 2 % more than its own, and the Green's function
+    and the grand potential keep the Fermi function."""
+    _, gapped = molecule()
+    e = np.r_[-0.3, 0.0, 0.064, 0.4 + 0.1 * np.arange(gapped.nmo - 3)][None]
+    d = refilled(gapped, fermi(e, 0.0, 0.01), e)
+    transitions = functools.partial(transition_pairs, e, d.mo_occ)
+    m, n, change = static_screening_pairs(e, d.mo_occ, 0, 0, 0.01, transitions)
+    own = {int(i): x for i, j, x in zip(m, n, change) if i == j}
+    f = d.mo_occ[0]
+    assert set(own) == {1} and own[1] == pytest.approx(50.0 / 0.98, rel=1e-12)
+    m, n, g = fermi_surface_pairs(e, d.mo_occ, 0, 0, 0.01, transitions)
+    assert dict(zip(m, g))[2] == pytest.approx(f[2] * (2.0 - f[2]) / 0.02) and f[2] * (2.0 - f[2]) / 0.02 > 0.3
+    # empty altogether it screens the same
+    empty = refilled(gapped, np.where(np.arange(gapped.nmo) == 2, 0.0, f)[None], e)
+    want = np.linalg.inv(np.eye(len(d.L[0][0])) + np.einsum('Pmn,mn,Qmn->PQ', d.Lblock(0, 0), static_response(
+        e[0][:, None], empty.mo_occ[0][:, None], e[0], empty.mo_occ[0], 100.0), d.Lblock(0, 0).conj(), optimize=True))
+    assert np.abs(build_static_W_all_Q(d)[0] - want).max() < 1e-9
+
+
+def test_the_filling_of_the_static_screening():
+    h = np.linspace(0.0, 1.0, 20001)
+    F, (want, slope) = screening_occupation(h), static_filling(h)
+    assert np.allclose(F, want, atol=1e-14) and np.allclose(F + screening_occupation(1.0 - h), 1.0, atol=1e-14)
+    # the response of a level holds the slope of the same filling
+    assert np.allclose(static_level_response(h, 0.02), 2.0 * slope * h * (1.0 - h) / 0.02, atol=1e-12)
+    assert np.all(F[h <= 0.005] == 0.0) and np.all(F[h >= 0.995] == 1.0) and np.all(np.diff(F) >= 0.0)
+    assert np.abs(np.diff(F, 2)).max() < 2.0 * (h[1] / 0.01) * h[1]           # no step in the slope
+    # nor in the slope of the slope, so that the response of a level has no corner: a parabola would give 100 h[1]^2 here
+    assert np.abs(np.diff(F, 3)).max() < 7.0 * (h[1] / 0.01) ** 2 * h[1]
+    # electrons that a density of levels 1 + e + e^2 adds for a shift of the Fermi level: as the Fermi function, up to the square of the width
+    off = []
+    for width in (0.02, 0.01):
+        x = np.linspace(-40.0, 40.0, 400001)
+        h = 1.0 / (1.0 + np.exp(x))
+        levels = 1.0 + width * x + (width * x) ** 2
+        off.append(((static_filling(h)[1] - 1.0) * h * (1.0 - h) * levels).sum() * (x[1] - x[0]))
+    assert abs(off[1]) < 1e-4 and off[0] / off[1] == pytest.approx(4.0, rel=1e-3)
+
+
+@pytest.mark.parametrize('threshold', [1e-2, 1e-4, 1e-8])
+def test_the_static_pairs_complete_any_list_of_transitions(threshold):
+    """With what the list counts, each ordered pair has the response of its fillings, whatever was listed; and electrons and holes alike."""
+    d = smeared_aluminium()
+    e, f = d.mo_energy, d.mo_occ
+    for kc in d.kconserv_pair:
+        for k, kq in enumerate(kc):
+            transitions = functools.partial(transition_pairs, e, f, threshold=threshold)
+            got = np.zeros((d.nmo, d.nmo))
+            m, n, w, gap = transitions(k, kq)
+            got[m, n] += w / gap
+            n, m, w, gap = transitions(kq, k)
+            got[m, n] += w / gap
+            m, n, change = static_screening_pairs(e, f, k, kq, 0.02, transitions)
+            got[m, n] += change
+            want = static_response(e[k][:, None], f[k][:, None], e[kq], f[kq], 50.0)
+            assert np.abs(got - want).max() < 1e-7 * 50.0
+            n, m, holes = static_screening_pairs(-e, 2.0 - f, kq, k, 0.02, functools.partial(transition_pairs, -e, 2.0 - f, threshold=threshold))
+            other = np.zeros((d.nmo, d.nmo))
+            other[m, n] = holes
+            n, m, w, gap = transition_pairs(-e, 2.0 - f, kq, k, threshold=threshold)
+            other[m, n] += w / gap
+            m, n, w, gap = transition_pairs(-e, 2.0 - f, k, kq, threshold=threshold)
+            other[m, n] += w / gap
+            assert np.abs(other - want).max() < 1e-7 * 50.0
+
+
+def test_a_gap_keeps_its_static_screening_bit_for_bit():
+    _, d = molecule()
+    for kc, W in zip(d.kconserv_pair, build_static_W_all_Q(d)):
+        want = np.linalg.inv(np.eye(len(W)) - build_chi0_aux(d, kc, 0.0))
+        assert np.array_equal(W, 0.5 * (want + want.conj().T))
 
 
 def test_a_transition_of_almost_no_energy_screens_in_full():
@@ -580,8 +653,7 @@ def test_a_transition_of_almost_no_energy_screens_in_full():
                           cell=gapped.cell, mf=gapped.mf)
     f, L = weak.mo_occ[0], weak.Lblock(0, 0)
     assert f[1] - f[2] > 2 * PBC_OCCUPATION_THRESHOLD
-    D = e[0][None, :] - e[0][:, None]
-    g = np.where(D == 0.0, f * (2.0 - f) / 0.002, (f[:, None] - f[None, :]) / np.where(D == 0.0, 1.0, D))
+    g = static_response(e[0][:, None], f[:, None], e[0], f, 1000.0)
     want = np.linalg.inv(np.eye(len(L)) + np.einsum('Pmn,mn,Qmn->PQ', L, g, L.conj(), optimize=True))
     assert np.abs(want - np.eye(len(L))).max() > 1e-4
     assert np.abs(build_static_W_all_Q(weak)[0] - want).max() < 1e-9
@@ -627,7 +699,7 @@ def test_occupations_that_rise_with_the_energy_are_refused():
 
 def test_fragment_pairs_need_a_gap():
     with pytest.raises(ValueError, match='partly filled'):
-        KPointBSE.from_integrals(aluminium()[1], None)
+        KPointBSE.from_integrals(aluminium()[1], SimpleNamespace(shapes=[], mo_coeff=()))
 
 
 def one_level(filling):
@@ -648,7 +720,7 @@ def test_a_transfer_without_pairs_adds_nothing():
         assert [len(Omega) for Omega, _, _ in states] == [int(q != zero) for q in range(3)]
     width = (e[1] - e[0]) / (np.log(2.0 / f[1] - 1.0) - np.log(2.0 / f[0] - 1.0))
     # at transfer 0 only the static term of a level with itself screens
-    S = np.array([np.sqrt(f[k] * (2.0 - f[k]) / (2.0 * width * 3)) * d.Lblock(k, k)[:, 0, 0] for k in range(3)]).T
+    S = np.array([np.sqrt(static_response(e[k], f[k], e[k], f[k], 1.0 / width) / 3) * d.Lblock(k, k)[:, 0, 0] for k in range(3)]).T
     want = np.linalg.inv(np.eye(len(S)) + S @ S.conj().T)
     assert np.abs(build_static_W_all_Q(d)[zero] - want).max() < 1e-10
     for k in range(3):

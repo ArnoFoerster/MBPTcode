@@ -328,7 +328,8 @@ def test_the_head_is_a_constant_on_the_diagonal_of_the_bse(name):
 def pairs_of_bands(mf, d):
     """The pairs of the operator as they are, complex: what the operator asks of `KPointPairs`."""
     return SimpleNamespace(shapes=[(int(n), d.nmo - int(n)) for n in d.nocc], mo_coeff=mf.mo_coeff, nocc=int(d.nocc.sum()),
-                           nvir=int((d.nmo - d.nocc).sum()), n_ov=int((d.nocc * (d.nmo - d.nocc)).sum()), real_matrix=lambda a: a)
+                           nvir=int((d.nmo - d.nocc).sum()), n_ov=int((d.nocc * (d.nmo - d.nocc)).sum()), real_matrix=lambda a: a,
+                           against_time_reversal=np.zeros_like)
 
 
 @pytest.mark.parametrize('spin', ['singlet', 'triplet'])

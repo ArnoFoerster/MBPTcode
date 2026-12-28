@@ -46,7 +46,7 @@ from src.SingleReference.Periodic.pbc_integrals import zero_transfer
 from src.SingleReference.Periodic.pbc_occupations import (
     check_occupation_monotonic, fermi_width, has_fermi_surface,
     is_integer_occupation, levels_of, pair_blocks, stacked_fermi_surface, stacked_Lw,
-    transition_layout, transition_pairs)
+    static_screening_change, transition_layout, transition_pairs)
 
 
 class FermiSurfaceTermMissing(RuntimeWarning):
@@ -88,13 +88,14 @@ SLAB_WITHOUT_HEAD = {
     'pbc_gw_no_head':
         "G0W0 of a slab without the screening of the diverging part of the Coulomb interaction. The exchange holds that part, "
         "xi, and the correlation does not screen it: occupied levels are too low, empty ones too high, and the gap is too large "
-        "by up to xi. For a slab with a gap head=True of pbc_isdf_gw.qp_energy_thc adds the screening; the spectral route has "
-        "no such term.",
+        "by up to xi. For a slab with a gap head=True of pbc_isdf_gw.qp_energy_thc adds the screening, for a metal slab head=True of "
+        "pbc_quasiparticle_mu.quasiparticle_levels; the spectral route has no such term. The levels of a metal slab are not usable without it: "
+        "the self-energy of each has a pole at its own energy.",
     'pbc_bse_no_head':
         "Bethe-Salpeter equation of a slab without the screening of the diverging part of the Coulomb interaction. W holds that "
         "part, xi, unscreened: every excitation is too low by up to xi if the levels have it screened, as those of G0W0 with "
-        "head=True. G0W0 levels made without it have about the opposite error, and most of it cancels. For a slab with a gap "
-        "head=True of KPointBSE adds the screening, and pbc_head.with_static_head for solve_bse_all_q."}
+        "head=True. G0W0 levels made without it have about the opposite error, and most of it cancels. head=True of KPointBSE "
+        "adds the screening, for a metal slab as well, and pbc_head.with_static_head for solve_bse_all_q where the slab has a gap."}
 
 
 def slab_or_own_kernel(dfints):
@@ -125,7 +126,8 @@ def build_chi0_aux(dfints, kconserv, omega, mo_energy=None, mo_occ=None,
 
     At omega = 0 on the imaginary axis the pairs of equally filled levels are added,
     -(1/nk) sum_t (-df/de) L_t L_t^* over all of them (`fermi_surface_pairs`), for
-    occupations that are a Fermi function: the static Fermi-surface term of a metal.
+    occupations that are a Fermi function: the static Fermi-surface term of a metal, as the
+    grand potential has it. The screened interaction takes `static_screening_change`.
     """
     mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
     M, pairs, offsets, N, weight, gap = stacked_Lw(
@@ -234,13 +236,13 @@ def build_W_aux_spectral(dfints, Omega, rho, omega=0.0, imaginary=True, eta=0.0)
 
 def with_fermi_surface(dfints, kconserv, W, mo_energy, mo_occ, width, transitions):
     """The static W of a transfer with the response of its pairs of equally filled
-    levels, (W^-1 + S S^H/nk)^-1 (`stacked_fermi_surface`); W itself without any.
-    transitions(k1, k2) lists the pairs that W has already (`fermi_surface_pairs`).
+    levels, (W^-1 - dPi)^-1, dPi of `static_screening_change`; W itself for occupations of 2 and 0 or without a temperature.
+    transitions(k1, k2) lists the pairs that W has already.
     Levels and occupations are those of `levels_of`, which the caller asks."""
-    S = stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transitions)
-    if S is None:
+    if not width > 0.0:
         return W
-    out = np.linalg.solve(np.eye(len(W)) + W @ (S @ S.conj().T) / dfints.nkpts, W)
+    change = static_screening_change(dfints, kconserv, mo_energy, mo_occ, width, transitions)
+    out = np.linalg.solve(np.eye(len(W)) - W @ change, W)
     return 0.5 * (out + out.conj().T)
 
 
@@ -249,7 +251,8 @@ def build_static_W_all_Q(dfints, mo_energy=None, mo_occ=None):
     transfer Q, as a list indexed by Q (= dfints.kconserv_pair row index).
 
     W^Q[P,P'] is what screens the BSE direct term at internal transfer Q =
-    k - k'. W^Q = (1 - Pi0^Q)^-1 with the static Pi0 of `build_chi0_aux`, Hermitian
+    k - k'. W^Q = (1 - Pi0^Q)^-1 with the static Pi0 of `build_chi0_aux`, in a metal with the
+    fillings of `pbc_occupations.screening_occupation`, Hermitian
     in the aux basis at momentum Q, shared with every L-block of a k-pair at that
     transfer. The RPA eigenpairs give the same through `build_W_aux_spectral`, except
     in a metal with a narrow smearing: a pair of levels closer than about 1e-6 Ha is
@@ -257,7 +260,7 @@ def build_static_W_all_Q(dfints, mo_energy=None, mo_occ=None):
 
     Pairs of equally filled levels are no transitions, but at omega = 0 they
     respond with -df/de: the static Fermi-surface term of a metal, added where
-    the occupations are a Fermi function (`stacked_fermi_surface`). Other
+    the occupations are a Fermi function (`static_screening_change`). Other
     occupations have no temperature, and `FermiSurfaceTermMissing` warns.
     """
     mo_energy, mo_occ = levels_of(dfints, mo_energy, mo_occ)
@@ -271,7 +274,13 @@ def build_static_W_all_Q(dfints, mo_energy=None, mo_occ=None):
              FermiSurfaceTermMissing)
     W_all = []
     for Q in range(dfints.nkpts):
-        Pi0 = build_chi0_aux(dfints, dfints.kconserv_pair[Q], 0.0, mo_energy=mo_energy, mo_occ=mo_occ)
+        kconserv = dfints.kconserv_pair[Q]
+        if width > 0.0:
+            M, _, _, _, _, gap = stacked_Lw(dfints, kconserv, mo_energy, mo_occ)
+            Pi0 = static_screening_change(dfints, kconserv, mo_energy, mo_occ, width, partial(transition_pairs, mo_energy, mo_occ))
+            Pi0 -= (2.0 / dfints.nkpts) * (M / gap) @ M.conj().T
+        else:
+            Pi0 = build_chi0_aux(dfints, kconserv, 0.0, mo_energy=mo_energy, mo_occ=mo_occ)
         W = np.linalg.inv(np.eye(len(Pi0)) - Pi0)
         W_all.append(0.5 * (W + W.conj().T))
     return W_all

@@ -309,7 +309,7 @@ def test_the_driver_checks_its_reference_and_its_grid(monkeypatch):
     full = copy.copy(mf)
     full.mo_occ = 2.0 * np.ones(np.shape(mf.mo_occ))
     for start, settings, where, name in ((full, {}, 'chemical_potential_from_mf', 'electron_count_differs'),
-                                         (mf, dict(nw_screening=1), 'sigma_c_diag_thc', 'frequency_grid_too_narrow')):
+                                         (mf, dict(nw_screening=1), 'sigma_c_minimax_levels', 'frequency_grid_too_narrow')):
         flags = []
         with monkeypatch.context() as patch, collecting(flags), warnings.catch_warnings():
             warnings.simplefilter('ignore')

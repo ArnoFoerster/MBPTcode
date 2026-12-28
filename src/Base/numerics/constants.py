@@ -2765,9 +2765,41 @@ PBC_CAVITY_LEAK_MAX = 0.1
 
 PBC_FITTING_RATIO = 2.0
 
+# Density-fitted integrals made on plane waves (`pbc_damped_integrals.flag_cost`) are flagged above this many plane waves, summed over
+# the pairs of k-points, and above this memory (GB). On two cores one set of integrals of a layer of Li on 4x4, 3.7e8 waves, takes at
+# least 9.5 hours at the pace of the first 12 of its 256 transforms of orbital products, 133 s each; the rest of the work was not timed. A layer of
+# Li and Na on 4x2, whose Na has its 2s and 2p shells, had taken 37 GB after two and a half hours
+PBC_FIT_WAVES = 1e8
+PBC_FIT_MEMORY_GB = 8.0
+
 PBC_K_HEAD_TOL = 1e-8
 
 PBC_SLAB_SUM_CUT = 70.0
+
+# A metal slab (`pbc_slab_metal`). The levels at the Fermi surface of a coarse mesh hold more or less than the Drude weight by a factor;
+# beyond this one, in either direction, the mesh is flagged. Free-electron films at the density of Al, smearing 0.01 Ha: 0.4 to 2.2
+# from 4x4 to 8x8 in the 1x1 cell
+PBC_SLAB_DRUDE_SCALE_MAX = 3.0
+# Combinations of the densities of its levels below this share of the largest (singular values) are left out
+PBC_SLAB_DENSITY_CUT = 1e-7
+# A negative polarizability of the transitions between bands is flagged above this share of the response of the levels at the
+# shortest transfer. The recoil that the model leaves out makes up to 0.05 in such films
+PBC_SLAB_TRANSITIONS_NEGATIVE = 0.1
+# A level is flat where levels within a smearing width of it at the neighbouring k-points hold more than this share of its orbital
+PBC_SLAB_FLAT_SHARE = 0.5
+# The share of the constant part of the interaction at zero momentum by which the static screened interaction and its limit from small
+# frequencies may differ: flagged above the first, refused above the second. Two layers of Al on 4x4 leave 0.02 of it with the whole
+# static response, and 0.05 with a third (closed form, `SlabMetalScreening.constant_left`)
+PBC_SLAB_CONSTANT_LEFT = 0.05
+PBC_SLAB_CONSTANT_LEFT_MAX = 0.25
+# Velocities at the Fermi surface (`pbc_fermi_velocity`): the step of k over the smearing width (bohr^-1 per Ha), about v d/T = 0.1 to 0.2,
+# whose square over twelve is the relative error; and the largest difference (Ha) of the levels from those of the matrices
+PBC_VELOCITY_STEP = 0.1
+PBC_VELOCITY_LEVEL_TOL = 1e-4
+# Levels closer than this share of the smearing width are one multiplet there, and so are levels closer than the second number (Ha) at any
+# width: the grids of a mean field split a true one by 1e-7 to 4e-5 Ha
+PBC_VELOCITY_MULTIPLET = 0.03
+PBC_VELOCITY_MULTIPLET_SPLIT = 5e-5
 
 # Occupation-weighted response (`pbc_occupations`): pairs whose occupation
 # difference falls below PBC_OCCUPATION_THRESHOLD carry no useful weight and
@@ -2777,6 +2809,10 @@ PBC_SLAB_SUM_CUT = 70.0
 PBC_OCCUPATION_THRESHOLD = 1e-4
 
 INTEGER_OCCUPATION_TOL = 1e-8
+
+# In the static screened interaction of a metal a level filled by less than this share, or to within it, counts as empty or full
+# (`pbc_occupations.screening_occupation`): 0.01 of two electrons, 5.3 widths from the Fermi level
+PBC_STATIC_FILLING_CUT = 0.005
 
 # The self-energies of `pbc_self_energy` with partly filled levels that are no Fermi function leave out the Bose function
 # n_B(Omega) beside f/2 and 1 - f/2, and warn unless the lowest Omega exceeds this many smearing widths: n_B is

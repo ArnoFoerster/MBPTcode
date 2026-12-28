@@ -12,6 +12,7 @@ Same ladder as test_pbc_isdf_rpa.py -- exact checks first, oracle last:
 """
 import os
 import sys
+from functools import partial
 
 import numpy as np
 import pytest
@@ -32,7 +33,7 @@ from src.SingleReference.Periodic import pbc_self_energy as pse
 from src.SingleReference.Periodic.pbc_integrals import (PBCDFIntegrals,
                                                         get_momentum_transfer_map)
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
-from src.SingleReference.Periodic.pbc_occupations import stacked_Lw
+from src.SingleReference.Periodic.pbc_occupations import fermi_surface_pairs, stacked_Lw, transition_pairs
 from src.Base.numerics.constants import HARTREE_TO_EV
 from tests.pins import assert_same
 
@@ -397,14 +398,50 @@ def test_the_static_term_is_that_of_the_time_route():
     Pi = rpa.polarizability_all_q_imaginary_time(X, e, occ, grid, [2, 1, 1], mu=mu)[:, at]
     for q in range(2):
         without = rpa.polarizability_q_frequency(X, e, occ, kplus, q, [0.0])[0]
-        got = without + gw.fermi_surface_polarizability_q(X, e, occ, kplus, q, beta)
-        assert abs(got - Pi[q]).max() < 1e-7 * abs(Pi[q]).max()
+        equal, screening = np.zeros((4, 4)), np.zeros((4, 4))
+        for k in range(2):
+            m, n, g = fermi_surface_pairs(e, occ, k, kplus[q, k], 1.0 / beta, partial(transition_pairs, e, occ))
+            B = X[k][:, m] * X[kplus[q, k]][:, n]
+            equal -= (B * g) @ B.T / 2
+            B = (X[k][:, :, None] * X[kplus[q, k]][:, None]).reshape(4, 9)
+            g = static_response(e[k][:, None], occ[k][:, None], e[kplus[q, k]], occ[kplus[q, k]], beta).ravel()
+            screening -= (B * g) @ B.T / 2
+        assert abs(without + equal - Pi[q]).max() < 1e-7 * abs(Pi[q]).max()
         assert abs(without - Pi[q]).max() > 0.1 * abs(Pi[q]).max()
+        # the screened interaction has other fillings
+        got = without + gw.fermi_surface_polarizability_q(X, e, occ, kplus, q, beta)
+        assert abs(got - screening).max() < 1e-9 * abs(screening).max()
+        assert abs(got - Pi[q]).max() > 1e-3 * abs(Pi[q]).max()
+
+
+def static_filling(h, c=0.005):
+    """(F, dF/dh) of the fillings h = f/2 that the static screening of a metal has: a slope that rises as 3 t^2 - 2 t^3 from h = c to 3 c, is
+    constant, and falls the same way from 1 - 3 c to 1 - c, integrated and normalized."""
+    def step(x):
+        t = np.clip(x / (2 * c), 0.0, 1.0)
+        return 3 * t ** 2 - 2 * t ** 3
+
+    def integral(x):
+        t = np.clip(x / (2 * c), 0.0, 1.0)
+        return 2 * c * (t ** 3 - t ** 4 / 2) + np.maximum(x - 2 * c, 0.0)
+
+    def F(h):
+        return integral(h - c) - integral(h - 1 + 3 * c)
+
+    return F(h) / F(1.0), (step(h - c) - step(h - 1 + 3 * c)) / F(1.0)
+
+
+def static_response(e1, f1, e2, f2, beta):
+    """2 (F1 - F2)/(e2 - e1) of two levels, -2 dF/de for equal energies; arrays."""
+    D, middle = e2 - e1, 0.25 * (f1 + f2)
+    near = np.abs(D) < 1e-7
+    return np.where(near, 2.0 * beta * static_filling(middle)[1] * middle * (1.0 - middle),
+                    2.0 * (static_filling(0.5 * f1)[0] - static_filling(0.5 * f2)[0]) / np.where(near, 1.0, D))
 
 
 def _sigma_of_equal_pairs(dfi, kn, n, z, beta):
-    """What pairs filled alike to within 1e-4 add to Sigma_c^{n,kn}(z), from sums over all pairs of levels one by one:
-    their response -df/de changes W at zero frequency, a single term of the Matsubara sum."""
+    """What pairs filled alike to within 1e-4, and the fillings of the static screening, add to Sigma_c^{n,kn}(z), from sums over all
+    pairs of levels one by one: they change W at zero frequency, a single term of the Matsubara sum."""
     e, f, nk = np.asarray(dfi.mo_energy), np.asarray(dfi.mo_occ), dfi.nkpts
     out = np.zeros(len(z), dtype=complex)
     for q in range(nk):
@@ -414,12 +451,11 @@ def _sigma_of_equal_pairs(dfi, kn, n, z, beta):
             for a in range(dfi.nmo):
                 for b in range(dfi.nmo):
                     D, w = e[kc, b] - e[k, a], f[k, a] - f[kc, b]
-                    g = w / D if abs(D) > 1e-5 else 0.5 * beta * f[k, a] * (2.0 - f[kc, b])
                     v = dfi.Lblock(k, kc)[:, a, b]
-                    part = -g / nk * np.outer(v, v.conj())
-                    every += part
+                    pair = -np.outer(v, v.conj()) / nk
+                    every += static_response(e[k, a], f[k, a], e[kc, b], f[kc, b], beta) * pair
                     if abs(w) > 1e-4:
-                        transitions += part
+                        transitions += w / D * pair
         one = np.eye(len(every))
         change = np.linalg.inv(one - every) - np.linalg.inv(one - transitions)
         km = dfi.kpoint_minus_q(q, kn)

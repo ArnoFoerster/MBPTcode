@@ -102,7 +102,7 @@ from src.Base.numerics.constants import (PBC_CAVITY_LEAK_MAX, PBC_CAVITY_LEAK_WA
                                          PBC_K_HEAD_TOL)
 from src.Base.pyscf.kpoint_mean_field import without_placeholders
 from src.environments.solvent_screening import resolve_optical_eps
-from src.SingleReference.Periodic.pbc_damped_integrals import exchange_factors_at_zero, fit_record
+from src.SingleReference.Periodic.pbc_damped_integrals import exchange_factors_at_zero, fit_record, flag_cost
 from src.SingleReference.Periodic.pbc_rpa import (EVEN_TEMPERED, coulomb_metric_inv_sqrt,
                                                   gspace_ri_factors,
                                                   kernel_cell, make_auxcell)
@@ -445,6 +445,7 @@ def build_dfintegrals_screened(mf, env, coulG_fn=None, auxbasis=EVEN_TEMPERED,
             "the environment with pbc_slab_limit.make_coulG_slab(cell, kmesh).")
     refuse_other_cell(coulG_fn, cell, kpts)
     line = SlabInteraction(cell, kmesh, env).reaction_line(gz)
+    flag_cost(cell, aux, len(kpts), reaction_field=True)
 
     def reaction_field(auxG, rho, qtrue, line=line):
         """The reaction field, rank 2 per in-plane momentum, in J and B."""

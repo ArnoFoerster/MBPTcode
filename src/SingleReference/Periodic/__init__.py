@@ -13,7 +13,8 @@ TWO FACTORIZATIONS, with different ceilings:
 
 The THC entry points are `pbc_isdf_rpa.rpa_ecorr_thc`, `pbc_isdf_gw.qp_energy_thc`
 and, for the levels of a metal relative to its Fermi level,
-`pbc_quasiparticle_mu.quasiparticle_levels`: call them rather than reassembling their steps,
+`pbc_quasiparticle_mu.quasiparticle_levels`, and for the matrix between the bands of either
+`pbc_qp_hamiltonian.quasiparticle_hamiltonian`: call them rather than reassembling their steps,
 since the conventions between the steps (which range fits which transform,
 which frequencies Pi must be built on) are not guessable.
 """

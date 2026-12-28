@@ -647,6 +647,16 @@ def isdf_vq(ctx, q, coulG_fn=None, regularization=PBC_ISDF_REGULARIZATION,
                             mesh=ctx['mesh'], check_kernel=check_kernel)
 
 
+def waves_along_normal(ctx):
+    """(gz, B) at zero transfer, from an `isdf_prepare` context: the plane waves G_z of the grid with G_par = 0, and
+    B[mu, i] = int zeta_mu(r) e^{-i gz_i z} dr / sqrt(cell volume), so that they add B diag(v) B^+ to V^0."""
+    cell, mesh = ctx['cell'], ctx['mesh']
+    zeta = interpolating_vectors_q(ctx['Phi'], ctx['kminus'], 0, ctx['points'])
+    Gv = cell.get_Gv(mesh)
+    line = np.linalg.norm(Gv[:, :2], axis=1) < 1e-8
+    return Gv[line, 2], tools.fft(np.ascontiguousarray(zeta), mesh)[:, line] * (ctx['weight'] / np.sqrt(cell.vol))
+
+
 def thc_eri_kpts(X, V, kminus, k1, k2, k3, k4):
     """(i k1, j k2 | k k3, l k4) from the THC factors.
 

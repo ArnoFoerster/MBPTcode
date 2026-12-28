@@ -186,8 +186,9 @@ src/SingleReference/
                                its quasiparticle sequences
     Periodic/                  k-point RPA, BSE and GW (see
                                methods/periodic.md); pbc_bse_operator.py is
-                               the dense BSE at q = 0 that the fragment
-                               partition takes
+                               the BSE at q = 0 that the fragment partition
+                               and the spectral fold take, dense or, with
+                               pbc_bse_action.py, without a matrix
     common/                    pieces several methods share: MP1 amplitudes,
                                ERI blocks, DF amplitudes
 src/EffectiveHamiltonian/
@@ -216,7 +217,9 @@ src/fragments/                 fragment-localized orbitals and the fragment
                                kpoint_localization.py splits the orbitals of a
                                molecule on a surface at every k-point,
                                kpoint_pairs.py makes its electron-hole pairs
-                               at q = 0 a real vector space
+                               at q = 0 a real vector space;
+                               metal_diabats.py makes the diabats of a
+                               molecule on a metal, over the pairs of all bands
 src/gradients/                 the method-neutral core: surface.py (the
                                PotentialEnergySurface base class and the
                                ingredients a property may ask of a surface),

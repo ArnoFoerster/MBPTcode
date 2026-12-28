@@ -196,7 +196,8 @@ def _operator(dfints, mf, spin):
     """The matrix of `KPointBSE` over the pairs of bands, with the bare interaction as W."""
     pairs = SimpleNamespace(shapes=[(int(n), dfints.nmo - int(n)) for n in dfints.nocc], mo_coeff=mf.mo_coeff,
                             nocc=int(dfints.nocc.sum()), nvir=int((dfints.nmo - dfints.nocc).sum()),
-                            n_ov=int((dfints.nocc * (dfints.nmo - dfints.nocc)).sum()), real_matrix=lambda a: a)
+                            n_ov=int((dfints.nocc * (dfints.nmo - dfints.nocc)).sum()), real_matrix=lambda a: a,
+                            against_time_reversal=np.zeros_like)
     bare = [np.eye(block.shape[1]) for block in dfints.L]
     return KPointBSE.from_integrals(dfints, pairs, energies=dfints.mo_energy, screening=bare, spin=spin).dense
 

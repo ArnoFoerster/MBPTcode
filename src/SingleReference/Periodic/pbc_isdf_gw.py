@@ -30,10 +30,14 @@ product there. Two things carry over from the polarizability and one is new:
 
 TWO ROUTES, and the difference is the GRID, not the algebra:
 
-  * `sigma_c_diag_thc` -- T = 0, minimax half-line tau. Correct for a gap and
-    guarded against anything else.
+  * `sigma_c_diag_thc`, `sigma_c_minimax_levels` -- T = 0, minimax half-line tau.
+    Correct for a gap and guarded against anything else.
   * `sigma_c_matsubara_thc` -- finite temperature on a FERMIONIC IR grid, for
     metals. The Green's functions are occupation-weighted in both.
+
+Either returns the matrix between the bands beside the levels when asked
+(`BandMatrix`): S^k(tau) at the points is there for every k, and X^+ S X costs one
+product more than its diagonal.
 
 CALL `qp_energy_thc` (bottom of this file) rather than either directly. Both
 take a tau grid and a polarizability that the CALLER must have built on the
@@ -45,6 +49,7 @@ them, and dispatches between the two routes on `beta`.
 import contextvars
 import warnings
 from functools import partial
+from typing import NamedTuple
 
 import numpy as np
 
@@ -61,8 +66,7 @@ from src.Base.utils.grids.time_frequency import (COSINE_TW, COSINE_WT, SINE_TW,
                                                  minimax_points_for_ranges,
                                                  minimax_transform_weights,
                                                  self_energy_fit_ranges_from_window)
-from src.SingleReference.GW.qp_solve import (imaginary_axis_sample_points,
-                                             solve_qp_from_imaginary_axis)
+from src.SingleReference.GW.qp_solve import solve_qp_from_imaginary_axis
 from src.SingleReference.Periodic.pbc_casida import warn_of_missing_head
 from src.SingleReference.Periodic.pbc_head import (is_slab, polarizability_head, refuse_head,
                                                    refuse_slab_head)
@@ -72,9 +76,8 @@ from src.SingleReference.Periodic.pbc_isdf_rpa import (
     chemical_potential, chemical_potential_from_mf, green_function_tau_matsubara,
     green_functions_tau, polarizability_q_frequency, polarizability_tau_all_q_fft,
     require_fermi_occupation, require_integer_occupation)
-from src.SingleReference.Periodic.pbc_occupations import (fermi_surface_pairs,
-                                                          frontier_states, levels_of_orbitals,
-                                                          split_transition_window, transition_pairs,
+from src.SingleReference.Periodic.pbc_occupations import (frontier_states, levels_of_orbitals, split_transition_window,
+                                                          static_screening_pairs, transition_pairs,
                                                           transition_window)
 from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling,
                                                  warn_if_grid_misses_window)
@@ -143,13 +146,108 @@ def self_energy_tau_direct(G, Wt, kplus, k):
     return sum(G[kplus[q, k]] * Wt[q] for q in range(len(Wt)))
 
 
+class BandMatrix(NamedTuple):
+    """Sigma_c between the bands of a k-point, from the same build as the levels it is returned beside.
+
+    at_mu: (4, nk, nmo, nmo), over all bands of all k-points. Row 0 is the Hermitian part 1/2 [Sigma_c(mu) + Sigma_c(mu)^+],
+    rows 1 and 2 are the same from two other rules for the step to mu, whose difference from row 0 says how well it is
+    known (`fermi_level_rules` for a temperature, `gap_rules` for T = 0), and row 3 is the Hermitian matrix
+    d Sigma_c / d omega at mu.
+    pairs: (npairs, nfreq), <k n|Sigma_c|k m> of the (k, n, m) asked for, at the frequencies of the levels.
+    In `at_mu` a place without an orbital holds zeros over interpolation points and NaN from the poles."""
+    at_mu: np.ndarray
+    pairs: np.ndarray
+
+
+def fermi_level_rules(omega):
+    """Weights (4, 4) that take the values at mu + i omega_j, omega the four lowest positive Matsubara frequencies, to the rows of
+    `BandMatrix.at_mu`: rows 0 to 2 act on the Hermitian parts, row 3 on (Sigma_c - Sigma_c^+) / (2 i).
+
+    Sigma_c(mu - i omega) = Sigma_c(mu + i omega)^+, so the Hermitian part is even in omega. Its value at omega = 0 is that of the
+    polynomial in omega^2 through the lowest three frequencies, with 225/192, -25/128 and 9/384, and through two and four for
+    comparison. The same weights for every element keep the matrix covariant under any mixing of the bands, which a Pade fit
+    for each element does not. On a finite mesh a metal has poles of Sigma_c within pi T of mu, where the value on
+    the real axis means nothing; this rule does not resolve them."""
+    square, out = np.asarray(omega, dtype=float) ** 2, np.zeros((4, 4))
+    for row, m in enumerate((3, 2, 4)):
+        for j in range(m):
+            others = np.delete(square[:m], j)
+            out[row, j] = np.prod(others / (others - square[j]))
+    out[3] = out[0] / omega
+    return out
+
+
+def gap_rules(tau_points, lowest, highest):
+    """Weights (2, 4, ntau) that take Sigma^<(tau) and Sigma^>(tau) of a system with a gap to the rows of `BandMatrix.at_mu`.
+
+    No pole of Sigma_c lies within `lowest` of mu, so omega = 0 is a point of the cosine transform like any other: row 0. Rows 1 and 2
+    come from the polynomials in omega^2 through two and three small frequencies, which differ from it by the errors of the
+    transform. With weights that give sum_t w_t exp(-x tau_t) = 2/x, w_t tau_t give 2/x^2: row 3."""
+    step = 0.1 * lowest * np.arange(1.0, 4.0)
+    C, _ = minimax_transform_weights(COSINE_TW, tau_points, np.concatenate([[0.0], step]), lowest, highest, warn=False)
+    square = step ** 2
+    rows = [C[0]]
+    for m in (2, 3):
+        w = [np.prod([square[i] / (square[i] - square[j]) for i in range(m) if i != j]) for j in range(m)]
+        rows.append(np.dot(w, C[1:m + 1]))
+    even, odd = -0.5 * np.array(rows), 0.5 * C[0] * np.asarray(tau_points)
+    return np.array([[*even, odd], [*even, -odd]])
+
+
+class _BandMatrixSum:
+    """Collects a `BandMatrix` point by point in tau. weights (nbranch, 4, ntau): see `BandMatrix.at_mu`."""
+
+    def __init__(self, X, pairs, weights):
+        self.X, self.weights = X, weights
+        self.k, self.n, self.m = np.asarray(pairs, dtype=int).reshape(-1, 3).T
+        self.at_mu = np.zeros((4, len(X), X[0].shape[1], X[0].shape[1]), dtype=np.complex128)
+        self.tau = np.zeros((len(weights), weights.shape[2], len(self.k)), dtype=np.complex128)
+
+    def add(self, branch, t, k, SX, own=None):
+        """SX: S^k(tau) times all bands at the points; own: what the q -> 0 head adds between each band and itself."""
+        M = self.X[k].conj().T @ SX
+        if own is not None:
+            M[np.diag_indices(len(M))] += own
+        self.at_mu[:, k] += self.weights[branch, :, t, None, None] * M
+        here = self.k == k
+        self.tau[branch, t, here] = M[self.n[here], self.m[here]]
+
+
+def _by_k(levels):
+    """{k: (places in `levels`, states)} of a list of (k, n)."""
+    at_k = {}
+    for i, (k, n) in enumerate(levels):
+        places, states = at_k.setdefault(int(k), ([], []))
+        places.append(i)
+        states.append(int(n))
+    return at_k
+
+
+def _refuse_no_orbitals(mo_energy, levels, pairs):
+    """`refuse_no_orbital` for a list of (k, n) and one of (k, n, m) or None."""
+    for k, *states in [*levels, *(pairs or [])]:
+        refuse_no_orbital(mo_energy, k, states)
+
+
+def _times_bands(S, X, Xk, SX):
+    """S times all bands X; Xk, SX: some of them and S times those, reused where they are all."""
+    return SX if Xk is not None and Xk.shape == X.shape and np.array_equal(Xk, X) else S @ X
+
+
 def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
-                     omega_in, omega_out, tau_points, mu=None, ranges=None,
-                     kplus=None, use_fft=True, head=None):
-    """Sigma_c^{n,kn}(i.omega) for a window of states, shape (nstates, nfreq).
+                     omega_in, omega_out, tau_points, **kw):
+    """`sigma_c_minimax_levels` for `states` of the one k-point kn, shape (nstates, nfreq)."""
+    return sigma_c_minimax_levels(X, V, Pi, mo_energy, mo_occ, kmesh, [(kn, n) for n in np.atleast_1d(states)],
+                                  omega_in, omega_out, tau_points, **kw)
+
+
+def sigma_c_minimax_levels(X, V, Pi, mo_energy, mo_occ, kmesh, levels,
+                           omega_in, omega_out, tau_points, mu=None, ranges=None,
+                           kplus=None, use_fft=True, head=None, pairs=None):
+    """Sigma_c^{n,k}(i.omega) of `levels`, a list of (k, n), shape (len(levels), nfreq).
 
     The periodic form of the molecular tau route
-    (`GW.imaginary_time.self_energy_matrix_imaginary_time`), diagonal here:
+    (`GW.imaginary_time.self_energy_matrix_imaginary_time`):
 
         Wt^q(i.omega) --cos--> Wt^q(i.tau)                      fitted on rW
         Sigma^{<,>}_k(tau)   = (1/Nq) sum_q G^{k+q}(tau) * Wt^q(tau)
@@ -162,9 +260,9 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     whose decay rates are SUMS. Fitting either transform on the other's range
     is a silent accuracy loss, not an error.
 
-    A window of states costs essentially what one state costs: the expensive
+    Many levels cost essentially what one costs: the expensive
     object per tau is the (M, M) sum over q, which does not depend on the
-    state at all.
+    level at all.
 
     T = 0 ONLY -- a fractional or k-ragged occupation is refused. Use
     `sigma_c_matsubara_thc` for a metal; the half-line grid there is wrong for
@@ -173,10 +271,13 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     head: a `pbc_head.PolarizabilityHead`, whose h(i.omega) is added to Wt between
     each level and itself, G_nn(tau) h(tau); its transfers' Pi then have the plane wave
     as their last function.
+
+    pairs: a list of (k, n, m), which may be empty, asks for the `BandMatrix` as well, from the same build, and
+    (sigma, matrix) is returned. The head has no element between two bands: a plane wave of q -> 0 couples each only to itself.
     """
     mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
-    require_integer_occupation(mo_occ, who='sigma_c_diag_thc')
-    refuse_no_orbital(mo_energy, kn, states)
+    require_integer_occupation(mo_occ, who='sigma_c_minimax_levels')
+    _refuse_no_orbitals(mo_energy, levels, pairs)
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
     rW, rS = ranges or self_energy_fit_ranges_k(mo_energy, mo_occ, mu)
 
@@ -206,11 +307,11 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
     if head is not None:
         h_tau = Ctw @ head.total(h)
 
-    states = np.atleast_1d(states)
-    ntau, nq = len(tau_points), len(V)
-    sig_l = np.zeros((ntau, len(states)), dtype=np.complex128)
-    sig_g = np.zeros((ntau, len(states)), dtype=np.complex128)
-    Xn = np.ascontiguousarray(X[kn][:, states])                 # (M, nstates)
+    ntau, nq, at_k = len(tau_points), len(V), _by_k(levels)
+    sig_l = np.zeros((ntau, len(levels)), dtype=np.complex128)
+    sig_g = np.zeros((ntau, len(levels)), dtype=np.complex128)
+    Xk = {k: np.ascontiguousarray(X[k][:, states]) for k, (_, states) in at_k.items()}   # (M, nstates)
+    matrix = None if pairs is None else _BandMatrixSum(X, pairs, gap_rules(tau_points, *rS))
 
     for t, tau in enumerate(tau_points):
         # G^< = Go / 2 and G^> = -conj(Gv) / 2: `green_functions_tau` weights
@@ -218,26 +319,35 @@ def sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, states,
         Go, Gv = green_functions_tau(X, mo_energy, mo_occ, tau, mu)
         G_l, G_g = 0.5 * Go, -0.5 * Gv.conj()
         Wt_t = np.ascontiguousarray(Wt_tau[:, t])
-        if use_fft:
-            Sl = polarizability_tau_all_q_fft(Wt_t, G_l, kmesh)[kn]
-            Sg = polarizability_tau_all_q_fft(Wt_t, G_g, kmesh)[kn]
-        else:
-            Sl = self_energy_tau_direct(G_l, Wt_t, kplus, kn)
-            Sg = self_energy_tau_direct(G_g, Wt_t, kplus, kn)
-        sig_l[t] = np.einsum('mp,mp->p', Xn.conj(), (Sl / nq) @ Xn, optimize=True)
-        sig_g[t] = np.einsum('mp,mp->p', Xn.conj(), (Sg / nq) @ Xn, optimize=True)
+        own = {}
         if head is not None:
-            # the same G of the levels themselves
-            own = green_functions_tau([np.eye(len(mo_occ[kn]))], mo_energy[kn:kn + 1], mo_occ[kn:kn + 1], tau, mu)
-            sig_l[t] += 0.5 * np.diag(own[0][0])[states] * h_tau[t]
-            sig_g[t] -= 0.5 * np.diag(own[1][0])[states] * h_tau[t]
+            for k in range(nq) if pairs is not None else at_k:       # the same G of the levels themselves
+                go, gv = green_functions_tau([np.eye(len(mo_occ[k]))], mo_energy[k:k + 1], mo_occ[k:k + 1], tau, mu)
+                own[k] = 0.5 * np.diag(go[0]) * h_tau[t], -0.5 * np.diag(gv[0]) * h_tau[t]
+        for branch, (G, sig) in enumerate(((G_l, sig_l), (G_g, sig_g))):
+            S_all = polarizability_tau_all_q_fft(Wt_t, G, kmesh) if use_fft else None
+            for k in range(nq) if pairs is not None else at_k:
+                S = (S_all[k] if use_fft else self_energy_tau_direct(G, Wt_t, kplus, k)) / nq
+                SX = None
+                if k in at_k:
+                    places, states = at_k[k]
+                    SX = S @ Xk[k]
+                    sig[t, places] = np.einsum('mp,mp->p', Xk[k].conj(), SX, optimize=True)
+                    if head is not None:
+                        sig[t, places] += own[k][branch][states]
+                if matrix is not None:
+                    matrix.add(branch, t, k, _times_bands(S, X[k], Xk.get(k), SX), own[k][branch] if head is not None else None)
 
     C, _ = minimax_transform_weights(COSINE_TW, tau_points, omega_out, *rS,
                                      warn=False)
     S, _ = minimax_transform_weights(SINE_TW, tau_points, omega_out, *rS,
                                      warn=False)
-    out = -0.5 * ((sig_g + sig_l).T @ C.T + 1j * ((sig_g - sig_l).T @ S.T))
-    return out
+    def to_frequency(lesser, greater):
+        return -0.5 * ((greater + lesser).T @ C.T + 1j * ((greater - lesser).T @ S.T))
+
+    if matrix is None:
+        return to_frequency(sig_l, sig_g)
+    return to_frequency(sig_l, sig_g), BandMatrix(matrix.at_mu, to_frequency(*matrix.tau))
 
 
 # There is no frequency-route reference for Sigma_c here: the imaginary-time
@@ -299,10 +409,35 @@ def sigma_c_matsubara_thc(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
                                     [(kn, n) for n in np.atleast_1d(states)], **kw)
 
 
+def bosonic_to_tau(basis, n, u, W, beta):
+    """(W(tau), relative residual of the fit) of W (len(n), M, M) at the bosonic frequencies n of an `IRBasis`, u (ntau, L) its functions at the
+    times.
+
+    (2/beta) is the INVERSE dtau/dx Jacobian, and fit_matsubara does not
+    carry it: uhat_l integrates over the dimensionless x in [-1, 1], not
+    over tau in [0, beta]. Omitting it makes Wt(tau) -- and so Sigma --
+    too large by exactly beta/2, which is a clean constant and therefore
+    looks like a convention rather than a bug: measured ratio 199.97
+    against the T = 0 route at beta = 400. It is the same Jacobian
+    TimeFrequencyGrid.ir applies as `cosft_tw / jac`, and the mirror of
+    the (0.5 * beta) in `tau_to_fermionic`."""
+    flat = W.reshape(len(n), -1)
+    c = (2.0 / beta) * basis.fit_matsubara(n, flat, real=False)
+    back = (0.5 * beta) * basis.evaluate_matsubara(c.T, n).T
+    off = float(np.abs(back - flat).max() / max(np.abs(flat).max(), 1e-300))
+    return (u @ c).reshape((len(u),) + W.shape[1:]), off
+
+
+def tau_to_fermionic(basis, x, n, values, beta):
+    """(m, len(n)) at the fermionic frequencies n from `values` (ntau, m) at the times x of an `IRBasis`. No parity split: uhat carries a
+    complex self-energy."""
+    return (0.5 * beta) * (values.T @ np.linalg.pinv(basis.u_at(x)) @ basis.uhat(n))
+
+
 def sigma_c_matsubara_levels(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
                              omega_max, levels, mu=None, eps_ir=IR_EPS,
                              use_fft=True, kplus=None, return_diagnostics=False,
-                             head=None):
+                             head=None, pairs=None, zero=None):
     """Sigma_c^{n,k}(i.omega_n) of `levels`, a list of (k, n), on a FERMIONIC
     Matsubara grid. Metals included.
 
@@ -317,16 +452,20 @@ def sigma_c_matsubara_levels(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
     The occupations must be the Fermi function of `beta` and `mu`
     (`require_fermi_occupation`).
 
-    head: that of `sigma_c_diag_thc`, for an insulator.
+    head: that of `sigma_c_minimax_levels`, for an insulator.
+
+    zero: a `pbc_slab_metal.ZeroTransfer`, for a metal slab. The screened less the bare interaction at q = 0 is then its
+    `correction`, a matrix between the points like that of any other transfer, so the elements between two bands have it as well. It needs
+    the response at some of the other transfers, whose Pi then have the plane wave as their last function, and comes last.
 
     Returns (sigma, omega_fermionic) with sigma of shape (len(levels), nfreq) and
-    omega SIGNED.
+    omega SIGNED. pairs: a list of (k, n, m), which may be empty, asks for the
+    `BandMatrix` as well, from the same build, as the third.
     """
     mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
     mu = chemical_potential(mo_energy, mo_occ) if mu is None else mu
     require_fermi_occupation(mo_energy, mo_occ, beta, mu)
-    for k, n in levels:
-        refuse_no_orbital(mo_energy, k, n)
+    _refuse_no_orbitals(mo_energy, levels, pairs)
     bF = IRBasis(beta * omega_max, eps=eps_ir, statistics='fermion')
     bB = IRBasis(beta * omega_max, eps=eps_ir, statistics='boson')
     xF = bF.default_tau_sampling()
@@ -344,91 +483,104 @@ def sigma_c_matsubara_levels(X, V, Pi_bosonic, mo_energy, mo_occ, kmesh, beta,
     U_bos = bB.u_at(xF).T                                # (ntau, L_B)
     nq, M = len(V), V[0].shape[0]
     Wt_tau = np.empty((nq, len(tau), M, M), dtype=np.complex128)
-    resid, h = 0.0, 0.0
-    for q in range(nq):
+    resid, h, small = 0.0, 0.0, {}
+    for q in range(nq) if zero is None else (*range(1, nq), 0):
         # ONE transfer at a time, and Pi_bosonic may be a callable so the
         # caller need not hold it for every q either. Building Wt(i.omega) for
         # all q first would put a third (nq, nfreq, M, M) tensor alongside Pi
         # and Wt(tau).
-        Wq, part = _screened_and_head(V[q], _pi_at(Pi_bosonic, q), q, head)
-        flat = Wq.reshape(len(nB), -1)
+        Pi_q, part = _pi_at(Pi_bosonic, q), None
+        if zero is None:
+            Wq, part = _screened_and_head(V[q], Pi_q, q, head)
+        elif q == 0:
+            Wq = zero.correction(Pi_q, np.abs(matsubara_frequencies(nB, beta, 'boson')), small)
+        else:
+            Wq, change = _screened_and_head(V[q], Pi_q, q, zero)
+            if change is not None:
+                small[q] = change
         if part is not None:
             h += part
-        # (2/beta) is the INVERSE dtau/dx Jacobian, and fit_matsubara does not
-        # carry it: uhat_l integrates over the dimensionless x in [-1, 1], not
-        # over tau in [0, beta]. Omitting it makes Wt(tau) -- and so Sigma --
-        # too large by exactly beta/2, which is a clean constant and therefore
-        # looks like a convention rather than a bug: measured ratio 199.97
-        # against the T = 0 route at beta = 400. It is the same Jacobian
-        # TimeFrequencyGrid.ir applies as `cosft_tw / jac`, and the mirror of
-        # the (0.5 * beta) applied on the way back out below.
-        cB = (2.0 / beta) * bB.fit_matsubara(nB, flat, real=False)
-        back = (0.5 * beta) * bB.evaluate_matsubara(cB.T, nB).T
-        resid = max(resid, float(np.abs(back - flat).max()
-                                 / max(np.abs(flat).max(), 1e-300)))
-        Wt_tau[q] = (U_bos @ cB).reshape(len(tau), M, M)
+        Wt_tau[q], off = bosonic_to_tau(bB, nB, U_bos, Wq, beta)
+        resid = max(resid, off)
     if head is not None:
         h_tau = (U_bos @ ((2.0 / beta) * bB.fit_matsubara(nB, head.total(h)[:, None].astype(complex), real=False)))[:, 0]
 
-    at_k = {}                                            # k: (places in `levels`, states)
-    for i, (k, n) in enumerate(levels):
-        at_k.setdefault(int(k), ([], []))
-        at_k[int(k)][0].append(i)
-        at_k[int(k)][1].append(int(n))
+    at_k = _by_k(levels)
     Xk = {k: np.ascontiguousarray(X[k][:, states]) for k, (_, states) in at_k.items()}
     sig_tau = np.empty((len(tau), len(levels)), dtype=np.complex128)
+    matrix = None
+    if pairs is not None:
+        lowest = np.arange(4)
+        to_iw = 0.5 * beta * (bF.uhat(lowest).T @ np.linalg.pinv(bF.u_at(xF)).T)          # (4, ntau)
+        rules = fermi_level_rules(matsubara_frequencies(lowest, beta, 'fermion'))
+        # Sigma(tau) = -G Wt is Hermitian: the Hermitian part of its transform is that with the real part of the weights
+        matrix = _BandMatrixSum(X, pairs, -np.concatenate([rules[:3] @ to_iw.real, rules[3:] @ to_iw.imag])[None])
     for t, tt in enumerate(tau):
         G = green_function_tau_matsubara(X, mo_energy, mo_occ, tt, beta, mu)
         Wt_t = np.ascontiguousarray(Wt_tau[:, t])
         S_all = polarizability_tau_all_q_fft(Wt_t, G, kmesh) if use_fft else None
-        for k, (places, states) in at_k.items():
-            S = S_all[k] if use_fft else self_energy_tau_direct(G, Wt_t, kplus, k)
-            sig_tau[t, places] = np.einsum('mp,mp->p', Xk[k].conj(), (S / nq) @ Xk[k], optimize=True)
+        for k in range(nq) if pairs is not None else at_k:
+            S = (S_all[k] if use_fft else self_energy_tau_direct(G, Wt_t, kplus, k)) / nq
+            SX = own = None
             if head is not None:
-                own = green_function_tau_matsubara([np.eye(len(mo_occ[k]))], mo_energy[k:k + 1], mo_occ[k:k + 1], tt, beta, mu)
-                sig_tau[t, places] += np.diag(own[0])[states] * h_tau[t]
+                own = np.diag(green_function_tau_matsubara([np.eye(len(mo_occ[k]))], mo_energy[k:k + 1], mo_occ[k:k + 1], tt,
+                                                           beta, mu)[0]) * h_tau[t]
+            if k in at_k:
+                places, states = at_k[k]
+                SX = S @ Xk[k]
+                sig_tau[t, places] = np.einsum('mp,mp->p', Xk[k].conj(), SX, optimize=True)
+                if head is not None:
+                    sig_tau[t, places] += own[states]
+            if matrix is not None:
+                matrix.add(0, t, k, _times_bands(S, X[k], Xk.get(k), SX), own)
     sig_tau = -sig_tau                                   # Sigma(tau) = -G Wt
 
-    # tau -> fermionic Matsubara. No parity split: uhat carries complex Sigma.
-    cS = sig_tau.T @ np.linalg.pinv(bF.u_at(xF))
-    sigma = (0.5 * beta) * (cS @ bF.uhat(nF))
+    def to_frequency(values):
+        return tau_to_fermionic(bF, xF, nF, values, beta)
+
+    out = (to_frequency(sig_tau), wF)
+    if matrix is not None:
+        out += (BandMatrix(matrix.at_mu, -to_frequency(matrix.tau[0])),)
     if return_diagnostics:
-        return sigma, wF, {'ntau': len(tau), 'L_bos': bB.size, 'L_ferm': bF.size,
+        return *out, {'ntau': len(tau), 'L_bos': bB.size, 'L_ferm': bF.size,
                            'wt_fit_residual': resid,
                            'cond_bos': bB.condition_number(nB, real=False)}
-    return sigma, wF
-
-
-def fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, **kw):
-    """What `polarizability_q_frequency` lacks at zero frequency for a metal, shape
-    (npts, npts): the response of the pairs of equally filled levels at the
-    temperature 1/beta, which `pbc_occupations.fermi_surface_pairs` lists."""
-    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
-    transitions = partial(transition_pairs, mo_energy, mo_occ, **kw)
-    out = np.zeros((X[0].shape[0],) * 2, dtype=np.complex128)
-    for k in range(len(X)):
-        m, n, g = fermi_surface_pairs(mo_energy, mo_occ, k, kplus[q, k], 1.0 / beta, transitions)
-        B = (X[k][:, m].conj() * X[kplus[q, k]][:, n]) * np.sqrt(g)
-        out -= B.conj() @ B.T / len(X)
     return out
 
 
-def matsubara_polarizability(X, mo_energy, mo_occ, kplus, beta, omega_max, plane_wave=None, **kw):
+def fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, plane_wave=None, **kw):
+    """What `polarizability_q_frequency` lacks at zero frequency for the screened interaction of
+    a metal at the temperature 1/beta, shape (npts, npts): `pbc_occupations.static_screening_pairs`.
+    plane_wave: as there, one function more."""
+    mo_energy, mo_occ = levels_of_orbitals(X, mo_energy, mo_occ)
+    transitions = partial(transition_pairs, mo_energy, mo_occ, **kw)
+    out = np.zeros((X[0].shape[0] + (plane_wave is not None),) * 2, dtype=np.complex128)
+    for k in range(len(X)):
+        m, n, change = static_screening_pairs(mo_energy, mo_occ, k, kplus[q, k], 1.0 / beta, transitions)
+        B = X[k][:, m].conj() * X[kplus[q, k]][:, n]
+        if plane_wave is not None:
+            B = np.vstack([B, plane_wave[k][m, n]])
+        out -= B.conj() @ (change * B).T / len(X)
+    return out
+
+
+def matsubara_polarizability(X, mo_energy, mo_occ, kplus, beta, omega_max, plane_wave=None, metal=None, **kw):
     """Pi(q), the function that `sigma_c_matsubara_levels` takes: Pi^q at the bosonic
     frequencies of beta and omega_max, with the static term of a metal's equally
-    filled pairs; with `plane_wave`, a function of q, the row of the q -> 0 head of an
-    insulator instead, which has no such pairs.
+    filled pairs; with `plane_wave`, a function of q, the row of the q -> 0 head, of an
+    insulator unless `metal`, which has no such pairs.
 
     A function, not a list: Pi of every transfer is nq * nfreq * M^2, the single
     largest object in the route. Each q is visited once, so nothing is computed
     twice."""
     nu = bosonic_sampling(beta, omega_max)
+    metal = plane_wave is None if metal is None else metal
 
     def Pi(q):
-        out = polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, nu,
-                                         plane_wave=None if plane_wave is None else plane_wave(q), **kw)
-        if plane_wave is None:
-            out[nu == 0.0] += fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, **kw)
+        row = None if plane_wave is None else plane_wave(q)
+        out = polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, nu, plane_wave=row, **kw)
+        if metal:
+            out[nu == 0.0] += fermi_surface_polarizability_q(X, mo_energy, mo_occ, kplus, q, beta, plane_wave=row, **kw)
         return out
 
     return Pi
@@ -537,6 +689,72 @@ def warn_of_continuation(levels, spreads, stacklevel=2):
     return open_
 
 
+def check_head_of_g0w0(mf, head, exxdiv, coulG_fn):
+    """Refuses the q -> 0 head beside an exchange of the convention `exxdiv` or a kernel it does not go with, and says what is
+    missing without it."""
+    kpts = np.asarray(mf.kpts)
+    if not head:
+        warn_of_missing_head('pbc_gw_no_head', mf.cell, kpts, coulG_fn, GW_WITHOUT_HEAD)
+    elif is_slab(mf.cell):
+        refuse_slab_head(mf.cell, kpts, mf, coulG_fn, exxdiv)
+    else:
+        refuse_head(mf, exxdiv, own_kernel=coulG_fn is not None)
+
+
+class MinimaxSettings(NamedTuple):
+    """The grids of the T = 0 route, as `qp_energy_thc` takes them: points in time, imaginary frequencies of the screening and of the
+    self-energy, and the accuracy asked of an automatic number of points in time."""
+    ntau: int | str = 'auto'
+    nw_screening: int = 64
+    nw_sigma: int = 16
+    tau_target: float = DEFAULT_TAU_TARGET
+
+    @classmethod
+    def taken_from(cls, options):
+        """(the settings among the dict `options`, the other options)."""
+        own = {key: options[key] for key in cls._fields if key in options}
+        return cls(**own), {key: value for key, value in options.items() if key not in own}
+
+
+def zero_temperature_sigma(X, V, mo_energy, mo_occ, kmesh, kplus, levels, mu, flags, grid, term=None, pairs=None, **kw):
+    """(Sigma_c, w, info): Sigma_c of `levels`, a list of (k, n), at mu + i w on the minimax grid, w of both signs, from one
+    build for all of them; with `pairs` the `BandMatrix` of the same build comes third, before info, the settings used.
+
+    grid: a `MinimaxSettings`. term: the q -> 0 head (`PolarizabilityHead`). flags: the dict that takes what is flagged; kw: the threshold of the pairs of
+    levels. 'auto' takes ntau from the three ranges this route integrates, and the accuracy it reaches is checked."""
+    ntau, nw_screening, nw_sigma, tau_target = grid
+    rW, rS = self_energy_fit_ranges_k(mo_energy, mo_occ, mu)
+    tau_err = None
+    if isinstance(ntau, str) and ntau.lower() == 'auto':
+        ntau, tau_err = minimax_points_for_gw_k(mo_energy, mo_occ, mu=mu, target=tau_target, **kw)
+        if not np.isfinite(tau_err) or tau_err > tau_target:
+            # a numerical shortfall of the tabulated grids, not an input:
+            # the largest grid runs, warned and flagged
+            flag('minimax_tau_target_missed',
+                 f"no tabulated minimax grid up to {ntau} points resolves "
+                 f"this system's ranges to {tau_target:g} (best "
+                 f"{tau_err:g}); the {ntau}-point grid is used. The binding "
+                 f"ratio is the SELF-ENERGY's rS = {rS[0]:.4g}..{rS[1]:.4g} "
+                 f"(R = {rS[1] / rS[0]:.1f}), not the screening range; "
+                 f"narrow the window to reach the target.",
+                 MinimaxGridShort, stacklevel=3)
+            flags['minimax_tau_target_missed'] = float(tau_err)
+    omega_in, weights = gauss_legendre_grid(nw_screening, w0=gap_scaled_w0(gap=rW[0]))
+    warn_if_grid_misses_window(omega_in, weights, *transition_window(mo_energy, mo_occ, **kw), flags)
+
+    def Pi(q):
+        """Pi^q on demand, for the reason `matsubara_polarizability` gives."""
+        return polarizability_q_frequency(X, mo_energy, mo_occ, kplus, q, omega_in,
+                                          plane_wave=None if term is None else term.plane_wave(q), **kw)
+
+    nodes = gauss_legendre_grid(nw_sigma, w0=gap_scaled_w0(gap=rW[0]))[0]
+    w = np.concatenate([-nodes, nodes])
+    out = sigma_c_minimax_levels(X, V, Pi, mo_energy, mo_occ, kmesh, levels, omega_in, w, 0.5 * minimax_time_grid(ntau, *rS)[0],
+                                 mu=mu, ranges=(rW, rS), head=term, pairs=pairs)
+    out = (out, w) if pairs is None else (out[0], w, out[1])
+    return *out, dict(ntau=ntau, nw_screening=nw_screening, tau_fit_error=tau_err)
+
+
 def _level_with_head(eps, n, static, z_fit, sigma):
     """`solve_qp_from_imaginary_axis` for a self-energy with the q -> 0 head, whose
     poles of negative residue can lift the weight of a quasiparticle above 1: such a
@@ -636,13 +854,8 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
                              'already.')
         exchange_minus_vxc = as_exchange_correction(exchange_minus_vxc, mf)
     kpts = np.asarray(mf.kpts)
-    if head:
-        if is_slab(cell):
-            refuse_slab_head(cell, kpts, mf, coulG_fn, 'slab' if exchange_minus_vxc is None else exchange_minus_vxc.exxdiv)
-        else:
-            refuse_head(mf, exxdiv if exchange_minus_vxc is None else exchange_minus_vxc.exxdiv, own_kernel=coulG_fn is not None)
-    else:
-        warn_of_missing_head('pbc_gw_no_head', cell, kpts, coulG_fn, GW_WITHOUT_HEAD)
+    held = exxdiv if exchange_minus_vxc is None else exchange_minus_vxc.exxdiv
+    check_head_of_g0w0(mf, head, 'slab' if exchange_minus_vxc is None and is_slab(cell) else held, coulG_fn)
     mo = [np.asarray(c) for c in mf.mo_coeff]
     mo_energy = np.asarray(mf.mo_energy)
     mo_occ = np.asarray(mf.mo_occ)
@@ -658,9 +871,6 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     if head:
         term = polarizability_head(cell, kpts, mo, mo_occ, kplus, numerics_or_default(numerics).pbc_scgw.head_shells)
     solve = _level_with_head if head else solve_qp_from_imaginary_axis
-
-    def plane_wave(q):
-        return None if term is None else term.plane_wave(q)
 
     if states is None:
         states = frontier_states(only_levels(mo_energy[kn], mo_occ[kn])[1])
@@ -710,46 +920,12 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
         qp.append(energy + move)
 
     if beta is None:
-        # 'auto' resolves ntau from the three ranges this route integrates,
-        # and the returned accuracy is CHECKED rather than recorded: the
-        # molecular resolver's worst_error is discarded at every production
-        # call site, and a grid that silently failed to reach its target is
-        # exactly the kind of thing that reads as a converged answer.
-        tau_err = None
-        if isinstance(ntau, str) and ntau.lower() == 'auto':
-            ntau, tau_err = minimax_points_for_gw_k(mo_energy, mo_occ,
-                                                    mu=mu, target=tau_target,
-                                                    **kw)
-            if not np.isfinite(tau_err) or tau_err > tau_target:
-                # a numerical shortfall of the tabulated grids, not an input:
-                # the largest grid runs, warned and flagged
-                flag('minimax_tau_target_missed',
-                    f"no tabulated minimax grid up to {ntau} points resolves "
-                    f"this system's ranges to {tau_target:g} (best "
-                    f"{tau_err:g}); the {ntau}-point grid is used. The binding "
-                    f"ratio is the SELF-ENERGY's rS = {rS[0]:.4g}..{rS[1]:.4g} "
-                    f"(R = {rS[1] / rS[0]:.1f}), not the screening range; "
-                    f"narrow the window to reach the target.",
-                    MinimaxGridShort, stacklevel=2)
-                diag.setdefault('numerical_flags', {})[
-                    'minimax_tau_target_missed'] = float(tau_err)
-
-        omega_in, weights = gauss_legendre_grid(nw_screening, w0=gap_scaled_w0(gap=rW[0]))
-        warn_if_grid_misses_window(omega_in, weights, *transition_window(mo_energy, mo_occ, **kw), flags)
-
-        def Pi(q, _w=omega_in):
-            """Pi^q on demand, for the reason `matsubara_polarizability` gives."""
-            return polarizability_q_frequency(X, mo_energy, mo_occ, kplus,
-                                                  q, _w, plane_wave=plane_wave(q), **kw)
-
-        tau = 0.5 * minimax_time_grid(ntau, *rS)[0]
-        diag.update(ntau=ntau, nw_screening=nw_screening, tau_fit_error=tau_err)
-        for n, x, move in zip(states, xmv, shift):
-            z_fit, iw = imaginary_axis_sample_points(
-                gauss_legendre_grid(nw_sigma, w0=gap_scaled_w0(gap=rW[0]))[0], nocc, n, mu)
-            sig = sigma_c_diag_thc(X, V, Pi, mo_energy, mo_occ, kmesh, kn, [n],
-                                   omega_in, iw, tau, mu=mu, ranges=(rW, rS), head=term)[0]
-            continued(n, x, move, z_fit, sig)
+        sigma, w, grid = zero_temperature_sigma(X, V, mo_energy, mo_occ, kmesh, kplus, [(kn, n) for n in states], mu, flags,
+                                                MinimaxSettings(ntau, nw_screening, nw_sigma, tau_target), term=term, **kw)
+        diag.update(grid)
+        for n, x, move, values in zip(states, xmv, shift, sigma):
+            side = (w < 0.0) if n < nocc else (w > 0.0)
+            continued(n, x, move, mu + 1j * w[side], values[side])
     else:
         omega_max = self_energy_range_k(mo_energy, mo_occ, rW[1], mu)
         Pi = matsubara_polarizability(X, mo_energy, mo_occ, kplus, beta, omega_max,

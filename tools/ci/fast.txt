@@ -209,6 +209,7 @@ pytest test_pivot_threshold.py
 pytest test_pivot_rule_identity.py
 pytest test_pbc_2d_head.py
 pytest test_pbc_head_limit.py
+pytest test_pbc_fermi_velocity.py
 pytest test_pbc_slab_limit.py
 script test_pbc_amplitudes.py
 script test_pbc_bse.py

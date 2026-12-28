@@ -115,10 +115,12 @@ pytest test_pbc_isdf_kpts.py
 pytest test_pbc_isdf_rpa.py
 pytest test_pbc_isdf_symm.py
 pytest test_pbc_low_dim_support_wiring.py
+pytest test_pbc_bse_action.py
 pytest test_pbc_fractional_bse.py
 pytest test_pbc_g0w0_conventions.py
 pytest test_pbc_quasiparticle_mu.py
 pytest test_pbc_placeholder_levels.py
+pytest test_pbc_qp_hamiltonian.py
 pytest test_pbc_occupations.py
 pytest test_pbc_rpa.py
 pytest test_pbc_scgw.py
@@ -130,9 +132,12 @@ pytest test_pbc_exchange_grid.py
 pytest test_pbc_head.py
 pytest test_pbc_head_one_shot.py
 pytest test_pbc_slab_head.py
+pytest test_pbc_slab_metal.py
+pytest test_pbc_slab_metal_levels.py
 pytest test_pbc_riccati.py
 script test_pbc_self_energy.py
 pytest test_pbc_solvent_screening.py
+pytest test_metal_diabats.py
 pytest test_kpoint_partition.py
 pytest test_kpoint_partition_ranks.py
 pytest test_pbc_lattice_head.py

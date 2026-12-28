@@ -64,6 +64,7 @@ import numpy as np
 
 from src.Base.numerics.constants import (INTEGER_OCCUPATION_TOL,
                                          PBC_OCCUPATION_THRESHOLD,
+                                         PBC_STATIC_FILLING_CUT,
                                          PBC_THERMAL_BOSON_RATIO)
 from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
 
@@ -324,6 +325,70 @@ def fermi_surface_pairs(mo_energy, mo_occ, ki, ka, width, transitions):
     small = x < 1e-12
     slope = np.where(small, 1.0, -np.expm1(-x) / np.where(small, 1.0, x))
     return m_idx, n_idx, 2.0 * room[m_idx, n_idx] * slope / width
+
+
+def screening_occupation(half):
+    """F of the filling h = f/2, both from 0 to 1: the filling that levels have in the static screened interaction of a metal.
+
+    A Fermi function never ends. A level of a molecule beside a metal, six widths above the chemical potential and empty for every
+    purpose, is flat, so all of its k-points add their -df/de, and at zero frequency it screens its own charge. F is 0 below the filling
+    c = PBC_STATIC_FILLING_CUT, 5.3 widths away, and 1 above 1 - c, linear between 3 c and 1 - 3 c. In between its slope rises as
+    3 t^2 - 2 t^3, t = (h - c)/(2 c), so that its second derivative is continuous, and the response of a level, which holds the first, has no corner
+    where a level comes in as the atoms move. F(1 - h) = 1 - F(h), so electrons and holes are treated alike, and F runs from 0 to 1, so that a constant density of
+    levels keeps its response. For any other density the change falls as the square of the width."""
+    c, h = PBC_STATIC_FILLING_CUT, np.asarray(half, dtype=float)
+    low, slope = np.minimum(h, 1.0 - h), 1.0 / (1.0 - 4.0 * c)
+    t = np.clip(0.5 * (low - c) / c, 0.0, 1.0)
+    F = np.where(low < 3.0 * c, 2.0 * c * slope * t ** 3 * (1.0 - 0.5 * t), 0.5 - slope * (0.5 - low))
+    return np.where(h > 0.5, 1.0 - F, F)
+
+
+def _screening_slope(half):
+    """dF/dh of `screening_occupation`."""
+    c, low = PBC_STATIC_FILLING_CUT, np.minimum(half, 1.0 - half)
+    t = np.clip(0.5 * (low - c) / c, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t) / (1.0 - 4.0 * c)
+
+
+def static_level_response(half, width):
+    """-2 dF/de of a level of filling h = f/2, F of `screening_occupation`: its response with itself at zero frequency in W."""
+    half = np.asarray(half, dtype=float)
+    return 2.0 * _screening_slope(half) * half * (1.0 - half) / width
+
+
+def static_screening_pairs(mo_energy, mo_occ, ki, ka, width, transitions):
+    """The ordered pairs (m @ ki, n @ ka) whose response at zero frequency in the screened interaction of a metal is another than
+    `transitions` gives it, and by how much: (m_idx, n_idx, change), of either sign.
+
+    The response of a pair is 2 (F_m - F_n)/(e_n - e_m), F of `screening_occupation`, and its limit -2 dF/de for equal energies.
+    transitions(k1, k2) lists the pairs that the response at hand counts, each with (f_m - f_n)/(e_n - e_m), as in `fermi_surface_pairs`,
+    where the arguments are explained. The sum over all ki counts each pair once per order.
+
+    This is for W alone. The Green's function keeps its Fermi function, and so does the grand potential of the RPA, whose static
+    term is part of a sum over frequencies (`fermi_surface_pairs`)."""
+    e, h = np.asarray(mo_energy, dtype=float), 0.5 * np.asarray(mo_occ, dtype=float)
+    F, D = screening_occupation(h), e[ka][None, :] - e[ki][:, None]
+    counted = np.zeros(D.shape)
+    m_idx, n_idx, weight, gap = transitions(ki, ka)
+    counted[m_idx, n_idx] = weight / gap
+    n_idx, m_idx, weight, gap = transitions(ka, ki)
+    counted[m_idx, n_idx] = weight / gap
+    # between levels closer than 1e-5 widths the slope at their mean filling, which is off by the square of that
+    near, middle = np.abs(D) < 1e-5 * width, 0.5 * (h[ki][:, None] + h[ka][None, :])
+    change = np.where(near, static_level_response(middle, width), 2.0 * (F[ki][:, None] - F[ka][None, :]) / np.where(near, 1.0, D)) - counted
+    m_idx, n_idx = np.nonzero(np.abs(change) > 1e-13 * (1.0 / width + counted))
+    return m_idx, n_idx, change[m_idx, n_idx]
+
+
+def static_screening_change(dfints, kconserv, mo_energy, mo_occ, width, transitions):
+    """(naux, naux) what the pairs of `static_screening_pairs` of all ki add to the static polarizability of a transfer."""
+    naux = dfints.Lblock(0, kconserv[0]).shape[0]
+    out = np.zeros((naux, naux), dtype=np.complex128)
+    for ki in range(dfints.nkpts):
+        m, n, change = static_screening_pairs(mo_energy, mo_occ, ki, kconserv[ki], width, transitions)
+        L = dfints.Lblock(ki, kconserv[ki])[:, m, n]
+        out -= (L * change) @ L.conj().T / dfints.nkpts
+    return out
 
 
 def stacked_fermi_surface(dfints, kconserv, mo_energy, mo_occ, width, transitions):

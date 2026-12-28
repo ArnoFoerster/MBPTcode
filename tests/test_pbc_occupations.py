@@ -503,8 +503,10 @@ def test_spectral_w_matches_inversion(dfints_metal):
             e, f = dfints_metal.mo_energy, dfints_metal.mo_occ
             Wsp = pc.with_fermi_surface(dfints_metal, kc, Wsp, e, f, fermi_width(e, f, dfints_metal.mf),
                                         functools.partial(transition_pairs, e, f))
-        Pi = build_chi0_aux(dfints_metal, kc, omega)
-        Wdir = np.linalg.inv(np.eye(Pi.shape[0]) - Pi)
+            Wdir = pc.build_static_W_all_Q(dfints_metal)[0]
+        else:
+            Pi = build_chi0_aux(dfints_metal, kc, omega)
+            Wdir = np.linalg.inv(np.eye(Pi.shape[0]) - Pi)
         rel = np.abs(Wsp - Wdir).max() / np.abs(Wdir).max()
         ok &= check(rel < 1e-12,
                     f'omega={omega}: spectral W == (1 - Pi0)^-1, which is what '

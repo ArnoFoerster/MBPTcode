@@ -166,12 +166,47 @@ class KPointPairs:
                 out[rows[at]] = y.reshape(-1, y.shape[-1])
         return out
 
+    def from_amplitudes(self, y):
+        """(n_ov, m) t^+ y for the unitary matrix t of `amplitudes`: its inverse, real for amplitudes that time reversal leaves
+        unchanged. An imaginary part is what has no place in the real vectors."""
+        y, rows = np.asarray(y), self.slices
+        out = np.zeros(y.shape, complex)
+
+        def rotated(k):
+            block = y[rows[k]].reshape(*self.shapes[k], -1)
+            return np.einsum('ij,iam,ab->jbm', self.u_occ[k], block, self.u_vir[k].conj(),
+                             optimize=True).reshape(-1, y.shape[1])
+
+        for k in self.half_mesh():
+            z, partner = rotated(k), self.minus[k]
+            if partner == k:
+                out[rows[k]] = z
+            else:
+                back = rotated(partner)
+                out[rows[k]] = (z + back) / np.sqrt(2.0)
+                out[rows[partner]] = -1j * (z - back) / np.sqrt(2.0)
+        return out
+
+    def against_time_reversal(self, levels):
+        """(nk, nmo, nmo) E(k) - E(-k)^* of energies (nk, nmo) of the mean field's orbitals, between those at k. The localized
+        orbitals L(-k) = L(k)^* give the unitary matrix between C(k) and C(-k)^*. Places behind the orbitals of a k-point that
+        keeps fewer than another are zero."""
+        out = np.zeros((*np.shape(levels), np.shape(levels)[1]), complex)
+        for k, m in enumerate(self.minus):
+            turn = block_diag(self.u_occ[k] @ self.u_occ[m].T, self.u_vir[k] @ self.u_vir[m].T)
+            n = len(turn)
+            out[k, :n, :n] = np.diag(levels[k][:n]) - (turn * levels[m][:n]) @ turn.conj().T
+        return out
+
     def real_matrix(self, a):
         """The real symmetric form of a Hermitian matrix `a` over the mean
         field's pairs (k, i, a). Refuses one that does not commute with time
         reversal: its imaginary part here would be lost."""
         t = self.amplitudes(np.eye(self.n_ov))
         k = t.conj().T @ a @ t
+        off = float(np.abs(k - k.conj().T).max(initial=0.0))
+        if off > KPOINT_TIME_REVERSAL_TOL:
+            raise ValueError(f'the matrix over the pairs is not Hermitian (by up to {off:.1e} Ha)')
         lost = float(np.abs(k.imag).max(initial=0.0))
         if lost > KPOINT_TIME_REVERSAL_TOL:
             raise ValueError(
@@ -283,6 +318,9 @@ class KPointCanonical:
         self.occ, self.vir = lockstep((self.occ, self.vir), check=True)
 
     def _rotate(self, x, inverse):
+        n = self.pairs.n_ov
+        if len(x) == 2 * n:                    # (X, Y) of the full problem: both carry the pair index alike
+            return np.vstack([self._rotate(x[:n], inverse), self._rotate(x[n:], inverse)])
         blocks = self.pairs.complex_blocks(x)
         for k, z in blocks.items():
             left, right = self.occ[k][0].conj(), self.vir[k][0]
@@ -292,11 +330,11 @@ class KPointCanonical:
         return self.pairs.real_vectors(blocks)
 
     def to_local(self, x):
-        """(n_ov, m) working -> local."""
+        """(n_ov or 2 n_ov, m) working -> local."""
         return self._rotate(x, inverse=False)
 
     def from_local(self, x):
-        """(n_ov, m) local -> working; the transpose of `to_local`."""
+        """The same local -> working; the transpose of `to_local`."""
         return self._rotate(x, inverse=True)
 
     def diagonal(self):
