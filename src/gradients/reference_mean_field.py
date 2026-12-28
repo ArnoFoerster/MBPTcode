@@ -10,6 +10,7 @@ import contextlib
 import contextvars
 import gc
 import time
+import weakref
 
 import numpy as np
 
@@ -133,10 +134,12 @@ class ReferenceMeanField:
         self.scf_residual = check_scf_quality(self.mf0, self.nocc)
         self.construction_seconds['scf_quality'] = time.perf_counter() - t0
         # ONE SCF PER GEOMETRY: the mean fields of the last geometries
-        # evaluated, the reference's among them, and each one's |F_ia|
+        # evaluated, the reference's among them, and each one's |F_ia|, by a
+        # weak reference: one call of a solvation loop makes a mean field of
+        # its own, and this list keeps none of them
         self._mean_fields = GeometryCache()
         self._mean_fields.put(mol, self.mf0)
-        self._scf_residuals = [(self.mf0, self.scf_residual)]
+        self._scf_residuals = [(weakref.ref(self.mf0), self.scf_residual)]
         # numerical flags of the mean fields read (`flag_scf_quality`): a
         # warned-about |F_ia| above `scf_force_tol` or an SCF that stopped
         # short, each {'where', 'residual', 'tol', 'coords'}
@@ -269,8 +272,8 @@ class ReferenceMeanField:
         solved again."""
         self._mean_fields.clear()
         self._mean_fields.put(self.mol0, self.mf0)
-        self._scf_residuals = [(mf, r) for mf, r in self._scf_residuals
-                               if mf is self.mf0]
+        self._scf_residuals = [(held, r) for held, r in self._scf_residuals
+                               if held() is self.mf0]
         # an abandoned mean field is a reference cycle (`mean_field`)
         gc.collect()
 
@@ -278,10 +281,12 @@ class ReferenceMeanField:
         """max |F_ia| of `mf` (`check_scf_quality`), measured once per mean
         field."""
         for held, resid in self._scf_residuals:
-            if held is mf:
+            if held() is mf:
                 return resid
         resid = check_scf_quality(mf, self.nocc)
-        self._scf_residuals = ([(mf, resid)] + self._scf_residuals
+        # the last few by number, the collected ones counted: the measurement
+        # is made on every rank together, and collection is not
+        self._scf_residuals = ([(weakref.ref(mf), resid)] + self._scf_residuals
                                )[:EVALUATION_CACHE_SIZE + 1]
         return resid
 

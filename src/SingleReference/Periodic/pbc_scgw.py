@@ -437,7 +437,7 @@ def galitskii_migdal_k(grid, cell, hcore, F, dm, G_tau, sigma_tau):
 def correction_change_k(grid, new, old, dmu):
     """max |new - old| (Ha) on the fermion points of two corrections given in tau, the second
     built at a chemical potential lower by dmu, at the same physical energies
-    (`GW.scgw_vertex.correction_change`)."""
+    (`GW.scgw_correction.correction_change`)."""
     side = np.where(grid.tau < 0.5 * grid.beta, grid.tau, grid.tau - grid.beta)
     moved = np.exp(dmu * side)[None, :, None, None] * old
     return max(float(np.abs(grid.to_matsubara(d, 'fermion')).max()) for d in new - moved)

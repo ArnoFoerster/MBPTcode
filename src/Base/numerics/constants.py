@@ -4992,7 +4992,7 @@ SCGW_VERTEX_QUAD_RATIO = 4.0
 SCGW_VERTEX_DLR_EPS = 1e-10
 SCGW_VERTEX_RANK_TOL = 1e-13
 # The nested cycle ends when a rebuilt correction moves the energy by less than ENERGY_TOL and itself by less than
-# CORRECTION_TOL (max abs), Ha, both at the same physical energies (scgw_vertex.correction_change)
+# CORRECTION_TOL (max abs), Ha, both at the same physical energies (scgw_correction.correction_change)
 SCGW_VERTEX_ENERGY_TOL = 1e-7
 SCGW_VERTEX_CORRECTION_TOL = 1e-5
 SCGW_VERTEX_MAX_BUILDS = 30

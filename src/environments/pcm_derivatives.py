@@ -37,7 +37,7 @@ from pyscf.solvent.pcm import PCM
 
 from src.Base.environment_seam import attach_cavity_comm, cavity_comm, detach_cavity_comm
 from src.Base.utils.parallel.memory import fits
-from src.Base.utils.parallel.mpi_grid import ordered_sum, partition
+from src.Base.utils.parallel.mpi_grid import lockstep, ordered_sum, partition
 from src.Base.numerics.constants import (INT32_MAX, PCM_CAVITY_BLOCK_GB, PCM_CROSS_TERM_STEP,
                                  PCM_DM_CACHE_TOL, PCM_FORCE_DENSITY_SYMMETRY_TOL)
 
@@ -200,8 +200,9 @@ def potential_integral_gradient(pcmobj, dm, q_sym=None, budget_gb=PCM_CAVITY_BLO
     Each block gives one (natm, 3) addend, the blocks are added in block
     order (`ordered_sum`), and with `comm` (every rank calling) each rank
     evaluates its `owned_blocks`: the integrals are divided over the ranks and the force
-    is the same bits at every rank count. Without one this rank takes every
-    block.
+    is the same bits at every rank count. The blocks are pieces of one
+    calculation, so the density and the charges are rank 0's on every rank.
+    Without one this rank takes every block.
 
     The derivative is taken on the first AO index and doubled, which is the
     derivative only for a symmetric dm; a density further from symmetric than
@@ -220,6 +221,10 @@ def potential_integral_gradient(pcmobj, dm, q_sym=None, budget_gb=PCM_CAVITY_BLO
         pcmobj._get_vind(dm)
     if q_sym is None:
         q_sym = pcmobj._intermediates['q_sym']
+    if comm is not None and comm.Get_size() > 1:
+        # copies: a caller's array may be read-only
+        dm, q_sym = lockstep((np.array(dm), np.array(q_sym, float)), comm,
+                             check=True)
     mol = pcmobj.mol
     nao = mol.nao
     surface = pcmobj.surface

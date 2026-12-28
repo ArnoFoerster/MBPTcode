@@ -150,6 +150,7 @@ every lockstep is a no-op and the walk is bit for bit the serial one.
 import inspect
 import os
 import tempfile
+import traceback
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -1038,6 +1039,15 @@ def held_record(info, hold, mol_opt):
         info['walk_flags'] = walk_flags
 
 
+def forget_frames(exc):
+    """Clear the frames an event a walk answers was raised through, its
+    causes' included. They hold the arrays of the evaluation that raised it,
+    which would stand beside those of the rebuilt surface's."""
+    while exc is not None:
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
+
+
 def convention_refreeze(surface, mol, exc):
     """`surface` refrozen at the accepted geometry `mol` with the orbitals a
     `ConventionsLost` at a trial geometry names absorbed into their group
@@ -1046,7 +1056,9 @@ def convention_refreeze(surface, mol, exc):
     fitted afresh there for a `QuasiparticleModelLost`, or None: another
     failure, a refusal naming no partner and no edge link, or one whose
     absorption or growth grows nothing, where the rebuild would be the
-    conventions that refused."""
+    conventions that refused. The frames of `exc` are cleared first
+    (`forget_frames`)."""
+    forget_frames(exc)
     if isinstance(exc, QPRootSwitched):
         # the same surface, the switched branches pinned at the trial
         return surface if exc.switches else None

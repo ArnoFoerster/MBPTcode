@@ -340,11 +340,7 @@ class StateFollower:
                 and (held.read is None or (read is not None
                                            and read <= held.read))):
             return held.shared, held.solution
-        # the held forwards go before the new pass, and with them the
-        # relaxed densities' reverse passes, finished on their own forward only
-        for other in self.chain.evaluations.values():
-            other.shared = None
-            other.reverse.clear()
+        self.release_forwards()
         raised = []
         with collecting(raised):
             shared, solution = self._forward_pass(mol, mf)
@@ -353,6 +349,13 @@ class StateFollower:
             held = self.chain.evaluations.put(mol, Evaluation(mf))
         held.shared, held.solution, held.read = shared, solution, read
         return shared, solution
+
+    def release_forwards(self):
+        """Drop the forward passes held, and with them the relaxed densities'
+        reverse passes, finished on their own forward only."""
+        for held in self.chain.evaluations.values():
+            held.shared = None
+            held.reverse.clear()
 
     def _log_flags(self, raised):
         """Log in `numerical_flag_log` the named flags (`numerical_flags`)

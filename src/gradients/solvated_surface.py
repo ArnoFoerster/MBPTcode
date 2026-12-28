@@ -70,7 +70,10 @@ refreeze=1)`): a model on a surface of its own is rebuilt at `mol` by its
 `refrozen(mol, lr_environment)` (a GW-BSE model: a fresh chain, built at
 `mol` in S0's equilibrium charges there, exactly as the model of a
 vertical energy there is), and the new surface moves that model to every
-later geometry. It starts its first loop from S0's charges at `mol`, as a
+later geometry. A walk keeps the old surface, whose minimum stands where the
+rebuilt one gives none, so the old one drops its working arrays first
+(`release_work`), and the new one holds the old model only until its own is
+built. It starts its first loop from S0's charges at `mol`, as a
 vertical's loop does, and carries the followed root (ADC(2)'s `y_follow`) over.
 A surface built on given start charges (`kept_start`: a branch of the loop
 S0's charges do not lead to) starts it from its own last charges instead, or
@@ -166,13 +169,17 @@ or a walk checkpoint tells the surface of one reference from another's by
 it, and a surface handed a record answers the record's before its first
 evaluation. A record written before the ground chains were kept is read too:
 each missing one is built again at the reference it was frozen at and flagged
-('ground_chain_not_recorded').
+('ground_chain_not_recorded'). The recorded mean field answers one Fock matrix,
+the check of its orbitals: over ranks its fit is divided as an SCF's is, and
+dropped once the chains stand (`_recorded_chain`).
 """
 import copy
+import gc
 
 import numpy as np
 
-from src.Base.factorization.isdf_jk import FrozenFrames
+from src.Base.factorization.distributed_df import distributed_fock, release_distributed
+from src.Base.factorization.isdf_jk import FrozenFrames, frozen_frames, frozen_pair_layout
 from src.Base.geometry.geometry import molecule_at
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import LOOP_FILL_Q, LOOP_TIED_Q_FLOOR
@@ -180,6 +187,7 @@ from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import record_class, record_hash
 from src.Base.utils.timing import stage as timed_stage
 from src.environments import solvation_loop as sl
+from src.gradients.reference_mean_field import recorded_scf_fit
 from src.gradients.surface import PotentialEnergySurface, adopt_admitted
 
 
@@ -235,6 +243,9 @@ class SolvatedSurface(PotentialEnergySurface):
         # an ADC(2) model's last roots, the next geometry's fold start
         self.fold_start = None
         self.last = None
+        # the state models of the last evaluation, a failed one's too, whose
+        # arrays `release_work` drops
+        self._models = []
         self._surface_key = None
         self.flags = []
         self._untied = False
@@ -369,9 +380,13 @@ class SolvatedSurface(PotentialEnergySurface):
 
     def _solve(self, mol, calibrate=False):
         mol = self.mol0 if mol is None else mol
-        # the last geometry's models are released before this one's are built
-        # (module docstring)
-        self.last, self.last_ground = None, None
+        # the last geometry's models and arrays are released before this one's
+        # are built (module docstring)
+        self._release_arrays()
+        self.last, self.last_ground, self._models = None, None, []
+        # an abandoned mean field is a reference cycle, and numpy-sized
+        # garbage never wakes the cyclic collector
+        gc.collect()
         # the first evaluation's loops alone keep a checkpoint
         path, self._checkpoint = self._checkpoint, None
         ground_path = sl.start_checkpoint(path, 'ground')
@@ -379,6 +394,7 @@ class SolvatedSurface(PotentialEnergySurface):
         slow, q_ground = (self._ground_loop(mol, field, ground_path)
                           if self.noneq else (None, None))
         state = self.make_state(mol, field)
+        self._models.append(state)
         if self._restoring is not None:
             self._take_in(state)
         self._frames = getattr(state, 'scf_frames', None)
@@ -458,6 +474,9 @@ class SolvatedSurface(PotentialEnergySurface):
             self._ground_half = getattr(state, 'ground_half', None)
         self.last = dict(mol=mol, field=field, state=state, result=r, tie=tie,
                          densities='not evaluated' if deferred else 'evaluated')
+        # S0's model that only gave start charges goes
+        self._models = [held['state'] for held in (self.last_ground, self.last)
+                        if held is not None]
         return field, state, r
 
     def total_energy(self, mol=None, mf=None):
@@ -608,23 +627,45 @@ class SolvatedSurface(PotentialEnergySurface):
         self._log_flags(mol, flags)
         return flags
 
+    def release_work(self):
+        """Drop the arrays the last evaluation keeps for a further question
+        at its geometry: the forward passes and factors of its state models
+        (`GWBSEState.release_work`). `last`, the record and the identity stay
+        as they are; a geometry asked again is evaluated again."""
+        self._release_arrays()
+        gc.collect()
+
+    def _release_arrays(self):
+        """`release_work` of every model of the last evaluation, whether it
+        ended or was refused on the way (`_models`): the chains they share
+        with the next geometry's hold the arrays."""
+        for model in self._models:
+            release = getattr(model, 'release_work', None)
+            if release is not None:
+                release()
+
     def refreeze(self, mol, mf=None):
         """This surface with its model's frozen conventions rebuilt at `mol`
         (module docstring); a surface not yet evaluated is evaluated at `mol`
-        first, to learn which model it is on. mf: not read; the loop
-        converges its own mean field in its field."""
+        first, to learn which model it is on. This surface drops its working
+        arrays (`release_work`). mf: not read; the loop converges its own
+        mean field in its field."""
         if self.last is None:
             self._solve(mol)
         state = self.last['state']
         if getattr(state, 'surface_key', None) is None:
             return self
-        built = []
+        self.release_work()
+        make_scf, dressed = state.make_scf, state.lr_environment is not None
+        # the model on this surface, let go once the new one is built from it
+        old, built = [state], []
 
         def make_state(m, field):
-            lr = None if state.lr_environment is None else field.transition_environment()
+            lr = field.transition_environment() if dressed else None
             if built:
-                return built[0].at(m, state.make_scf, lr)
-            built.append(state.refrozen(m, lr))
+                return built[0].at(m, make_scf, lr)
+            built.append(old[0].refrozen(m, lr))
+            old.clear()
             return built[0]
         out = SolvatedSurface(self.mol0, self.make_field, make_state,
                               label=self._label, make_ground=self.make_ground,
@@ -739,6 +780,7 @@ class SolvatedSurface(PotentialEnergySurface):
         frames its surface captured and on the chain it froze (a restored
         record's before its first SCF), kept for the record."""
         model = self.make_ground(mol, field)
+        self._models.append(model)
         held, self._ground_held = self._ground_held, None
         if held is not None:
             _place_frames(model, held['frames'])
@@ -754,7 +796,9 @@ class SolvatedSurface(PotentialEnergySurface):
         where theirs did, at the reference of the recorded frames in no
         charges (here where the mean field has no frames), flagged."""
         if held['surface'] is not None:
-            return _recorded_chain(held['surface'], model)
+            chain = _recorded_chain(held['surface'], model)
+            release_distributed(chain.mf0)
+            return chain
         frames = held['frames']['frames']
         mol = (model.mol if frames is None else
                molecule_at(model.mol, _frozen_frames(frames).reference))
@@ -819,6 +863,8 @@ class SolvatedSurface(PotentialEnergySurface):
         if getattr(state, 'lacks_ground_chain', False):
             _flag_not_recorded(f'{self._label}: the state\'s', True)
             state.rebuild_ground_half()
+        # both halves have checked the mean field they share
+        release_distributed(chain.mf0)
         self._surface_key = chain
         self._ground_half = getattr(state, 'ground_half', None)
         self._restoring = None
@@ -896,7 +942,12 @@ def _chain_record(chain):
 
 def _recorded_chain(record, state):
     """The chain a `_chain_record` holds, rebuilt in `state`'s environment
-    on the recorded orbitals: no SCF is converged."""
+    on the recorded orbitals: no SCF is converged.
+
+    The chain checks those orbitals with one Fock matrix. Over ranks the fit
+    behind it is divided here, as an SCF's is, on the recorded frames, points
+    and pair layout; without that every rank would fit it whole. The tiles stay on the mean field for a second chain built
+    on it, and the caller drops them (`release_distributed`)."""
     held, orbitals = record['chain'], record['chain_mean_field']
     mf0 = state.make_scf(molecule_at(state.mol, held['mol0_coords']))
     mf0.mo_coeff = np.array(orbitals['mo_coeff'], float)
@@ -904,6 +955,11 @@ def _recorded_chain(record, state):
     mf0.mo_occ = np.array(orbitals['mo_occ'], float)
     mf0.e_tot = float(orbitals['e_tot'])
     mf0.converged = True
+    frames, _ = recorded_scf_fit(held)
+    with frozen_frames(frames), \
+            frozen_pair_layout(None if frames is None else held.get('scf_layout')), \
+            distributed_fock(mf0, numerics=state.numerics):
+        pass
     return record_class(held['class']).from_record(
         held, state.mol, _no_scf, environment=state.environment, mf=mf0)
 

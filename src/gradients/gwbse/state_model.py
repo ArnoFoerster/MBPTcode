@@ -180,6 +180,8 @@ the density and the force are rank 0's on every rank (`lockstep`), so the
 charges the loop derives from them, and every decision it takes, agree on all
 ranks.
 """
+import gc
+
 import numpy as np
 
 from src.Base.numerical_flags import flag
@@ -517,6 +519,32 @@ class GWBSEState:
         fresh._links = links_at_keys(chain.conventions)
         return fresh
 
+    def release_work(self):
+        """Drop the arrays this model's chains keep of the geometries
+        evaluated (`ExcitedStateChain.release_work`)."""
+        if self.chain is not None:
+            self.chain.release_work()
+        if self.ground_chain is not None:
+            self.ground_chain.factorization.release_displaced(
+                self.ground_chain.mol0, None)
+
+    def _release_last_call(self):
+        """Drop what the chains keep of the last call's mean field, before a
+        call in another operator converges its own: the forward pass with the
+        reverse pass its relaxed density left for a force in that operator,
+        and the factor rows (`ExcitedStateChain.release_mean_field`). Each
+        cycle of a loop would otherwise run its SCF beside the last cycle's
+        pass, and add its rows to those of every cycle before."""
+        if self.mf is None:
+            return
+        if self.chain is not None:
+            self.chain.release_mean_field(self.mf)
+        if self.ground_chain is not None:
+            self.ground_chain.factorization.release_rows(self.mf)
+        # an abandoned mean field is a reference cycle, and numpy-sized
+        # garbage never wakes the cyclic collector
+        gc.collect()
+
     def followed_index(self):
         """The zero-based root this model's chain follows at its nuclei
         (`surface.followed_root`: its constructor's root where it follows
@@ -815,6 +843,7 @@ class GWBSEState:
         return e_0, r.dm_eff + d_c, dict(info, e_0=e_0, e_c=e_c)
 
     def _evaluate(self, h, e):
+        self._release_last_call()
         r = self._scf(h, e)
         if self.spin is None:
             e_0, d_0, info = self._ground_state(r, e)

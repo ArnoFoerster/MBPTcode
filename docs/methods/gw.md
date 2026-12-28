@@ -222,6 +222,45 @@ peaks, A, w, energy, mu = solve_qp_energy_scgw(
 print(out['e_scgw'], energy, out['converged'])   # scGW, with the vertex, Ha
 ```
 
+**Another self-energy in the scGW cycle** — any functional of G on the
+imaginary axis can take the place of the vertex. Write
+Δ[G] = Σ[G] − Σ^GW[G] as the `delta` method of a `SelfEnergyCorrection` and
+pass an instance as `vertex=`; the Dyson equation, the chemical potential,
+DIIS, the total energy, the peaks and the checkpoint are those of scGW.
+Second-order exchange, complete:
+
+```python
+import numpy as np
+from pyscf import gto, scf
+from src.SingleReference.GW.scgw import solve_qp_energy_scgw
+from src.SingleReference.GW.scgw_correction import SelfEnergyCorrection
+
+class SecondOrderExchange(SelfEnergyCorrection):
+    def delta(self, G_tau, inputs):                 # G(τ), (ntau, n, n), per spin
+        B = inputs.three_index                      # (pq|rs) = Σ_P B[P,p,q] B[P,r,s]
+        eri = np.einsum('Ppq,Prs->pqrs', B, B)
+        back = -inputs.ir.reflect(G_tau)            # G(−τ) = −G(β−τ)
+        sigma = [np.einsum('pmak,mn,kl,ab,nblq->pq', eri, g, g, b, eri, optimize=True)
+                 for g, b in zip(G_tau, back)]
+        return inputs.ir.to_matsubara(np.array(sigma), 'fermion')
+
+mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='cc-pvdz')
+mf = scf.RHF(mol).run()
+peaks, A, w, energy, mu = solve_qp_energy_scgw(
+    mf, mol, 1, method='RI', auxbasis='cc-pvdz-ri', vertex=SecondOrderExchange())
+```
+
+`needs = 'W0'` or `'W'` in the class asks for the screened interaction in
+`inputs`; it comes from the build that gives Σ^GW, so it costs no second one.
+Δ is rebuilt in every scGW iteration; `rebuild = 'converged'` holds it while
+scGW converges, which saves builds of a small, expensive correction (the
+vertex above does so). A large one does not converge that way: the chemical
+potential swings between the band edges. Δ has to decay at large iω: a
+static part is refused. A `checkpoint` is written when plain scGW has
+converged, and then at the end, or after every build with
+`rebuild = 'converged'`. One written by another correction starts a run and
+does not change its result.
+
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see

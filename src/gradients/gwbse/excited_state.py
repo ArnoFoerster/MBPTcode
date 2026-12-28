@@ -975,6 +975,23 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                                      grid=self.w_grid, screening=screening),
                 screening)
 
+    def release_work(self):
+        """Drop the arrays kept for a further question at a geometry already
+        evaluated: the forward passes with their unfinished reverse passes,
+        and the factors of every geometry but the reference. The roots, the
+        forces, the followed states and every frozen convention stay. A
+        geometry asked again is evaluated again."""
+        self.follower.release_forwards()
+        self.factorization.release_displaced(self.mol0, None)
+
+    def release_mean_field(self, mf):
+        """Drop what this chain keeps for a further question on the mean
+        field `mf`: the forward passes with their unfinished reverse passes,
+        and its factor rows. The fits stay, and so does all `release_work`
+        leaves."""
+        self.follower.release_forwards()
+        self.factorization.release_rows(mf)
+
     @property
     def conventions_frozen(self):
         """Whether everything a later forward reads is fixed: the

@@ -81,7 +81,7 @@ from src.environments.pcm_derivatives import (bound_pyscf_pcm_blocks,
                                               potential_integral_gradient,
                                               solvation_gradient,
                                               solver_bilinear_gradient)
-from src.environments.pcm_factorization import factorize_once
+from src.environments.pcm_factorization import factorize_once, release_tiles
 from src.Base.utils.record_io import record_hash
 from src.environments.solvent_screening import (SolventScreening, pcm_radii_table,
                                                 symmetrized_response)
@@ -156,9 +156,14 @@ def _split_cavity(p):
     (`attach_cavity_comm`) for the block, so each rank evaluates only its
     share of the cavity tiles and the result is the same bits at every rank
     count (src.environments.pcm_factorization). The solvation loop calls the
-    potential and the operator on every rank at the same point of every
-    cycle, which is what the reduction needs. Nothing is attached serially,
-    or where an enclosing block already attached one."""
+    potential, the operator and the forces on every rank at the same point
+    of every cycle, which is what the reduction needs. Nothing is attached
+    serially, or where an enclosing block already attached one.
+
+    The tiles go with the block (`release_tiles`). A loop asks for them twice
+    a cycle, and between the two stand an SCF, the excited state and its
+    force: kept there, they add up to PCM_CAVITY_CACHE_GB a rank to each of
+    those peaks, where evaluating them again takes seconds."""
     comm = current_comm()
     split = (comm is not None and comm.Get_size() > 1
              and cavity_comm(p) is None)
@@ -169,6 +174,7 @@ def _split_cavity(p):
     finally:
         if split:
             detach_cavity_comm(p)
+        release_tiles(p)
 
 
 class ContinuumField:
@@ -178,8 +184,9 @@ class ContinuumField:
     Built from a `SolventScreening`, whose cavity settings it copies, so the
     surface is the one its linear-response term and its ground-state SCF use.
     Charges follow pyscf's symmetrized response, Q = (K^-1 R + R^T K^-T) / 2.
-    Over ranks the potential and the operator split the cavity tiles over the
-    region's communicator (`_split_cavity`), the same bits as serially."""
+    Over ranks the potential, the operator and the forces split the cavity
+    tiles over the region's communicator (`_split_cavity`), the same bits as
+    serially; no tile is kept between two calls."""
 
     def __init__(self, mol, eps_static, eps_inf, method='IEF-PCM',
                  cavity=None, new_pcm=None, transition=None, differentiable=True):
@@ -303,7 +310,8 @@ class ContinuumField:
         self._require_differentiable()
         p = self._pcm[response]
         p._intermediates.pop('dm', None)
-        return solvation_gradient(p, np.asarray(dm))
+        with _split_cavity(p):
+            return solvation_gradient(p, np.asarray(dm), comm=cavity_comm(p))
 
     def transition_force(self, dm, response='fast'):
         """d/dR [(1/2) q . V_e] at fixed dm with the nuclear potential left
@@ -315,7 +323,9 @@ class ContinuumField:
         try:
             p.v_grids_n = np.zeros_like(v_n)
             p._intermediates.pop('dm', None)
-            return potential_integral_gradient(p, dm) + pcm_grad.grad_solver(p, dm)
+            with _split_cavity(p):
+                return (potential_integral_gradient(p, dm, comm=cavity_comm(p))
+                        + pcm_grad.grad_solver(p, dm))
         finally:
             p.v_grids_n = v_n
             p._intermediates.pop('dm', None)
@@ -329,8 +339,10 @@ class ContinuumField:
         q = np.asarray(q, float)
         dm = np.asarray(dm)
         p._intermediates.pop('dm', None)
-        out = (np.asarray(pcm_grad.grad_nuc(p, dm, q_sym=q))
-               + potential_integral_gradient(p, dm, q_sym=q))
+        with _split_cavity(p):
+            out = (np.asarray(pcm_grad.grad_nuc(p, dm, q_sym=q))
+                   + potential_integral_gradient(p, dm, q_sym=q,
+                                                 comm=cavity_comm(p)))
         p._intermediates.pop('dm', None)
         return out
 

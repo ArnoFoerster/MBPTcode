@@ -22,8 +22,8 @@ from src.Base.utils.parallel.mpi_grid import current_comm
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.GW.dyson import build_G_from_F, ir_grid_rule
 from src.SingleReference.GW.scgw import _solve_qp_energy_scgw, solve_qp_energy_scgw
-from src.SingleReference.GW.scgw_vertex import (ScGWVertex, ScGWVertexNotConverged,
-                                                solve_vertex_scgw, vertex_self_energy)
+from src.SingleReference.GW.scgw_correction import ScGWVertexNotConverged, solve_corrected_scgw
+from src.SingleReference.GW.scgw_vertex import ScGWVertex, vertex_self_energy
 from src.SingleReference.GW.scgw_sigma import calc_new_sigma
 from tests.isdf_test_grid import TEST_GRID_LEVEL
 from tests.scgw_vertex_systems import AUX, mean_field, ri_tensor
@@ -37,8 +37,8 @@ def run(mf, vertex=ScGWVertex(), nocc=1, **kw):
     """(result, history) of the vertex cycle before the real axis."""
     out = {}
     kw = {**RI, 'numerics': TIGHT, **kw}
-    return solve_vertex_scgw(_solve_qp_energy_scgw, mf, mf.mol, nocc, vertex, out=out,
-                             **kw), out
+    return solve_corrected_scgw(_solve_qp_energy_scgw, mf, mf.mol, nocc, vertex, out=out,
+                                **kw), out
 
 
 @pytest.fixture(scope='module')

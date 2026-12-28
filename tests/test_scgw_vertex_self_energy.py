@@ -22,9 +22,9 @@ from src.Base.numerical_flags import collecting, gathered
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.GW.dyson import build_G_from_F, density_matrix_ir
 from src.SingleReference.GW.scgw_sigma import calc_new_sigma
-from src.SingleReference.GW.scgw_vertex import (ScGWVertex, VertexCorrection, _natural_space,
-                                                correction_change, three_index_from_isdf,
-                                                vertex_self_energy)
+from src.SingleReference.GW.scgw_correction import (CorrectionBuild, correction_change,
+                                                    three_index_from_isdf)
+from src.SingleReference.GW.scgw_vertex import ScGWVertex, _natural_space, vertex_self_energy
 from src.SingleReference.GW import scgw_vertex, scgw_vertex_bse, scgw_vertex_dynamic
 from src.SingleReference.GW.scgw_vertex_bse import (TauBSE, l0_matsubara,
                                                     pair_space_self_energy,
@@ -350,8 +350,8 @@ def test_ranks_give_the_serial_correction(h2_hot, vertex):
 
     def delta(comm=None):
         first = comm is None or comm.Get_rank() == 0
-        return VertexCorrection(c.grids if first else None, vertex, Settings(), 'RI',
-                                B=c.B)(c.G)[0]
+        return CorrectionBuild(vertex, c.grids if first else None, Settings(), 'RI',
+                               B=c.B)(c.G)[0]
     serial = delta()
     ranks = run_simulated(delta, 3)
     assert all(np.array_equal(r, ranks[0]) for r in ranks)
@@ -363,7 +363,7 @@ def test_change_of_a_correction_ignores_mu_in_the_gap(h2):
     fixed i.omega, the same function of the physical energy."""
     dmu = 0.02
     e = np.diag(h2.mf.mo_energy - midgap(h2.mf))
-    correction = VertexCorrection(h2.grids, ScGWVertex(), Settings(), 'RI', B=h2.B)
+    correction = CorrectionBuild(ScGWVertex(), h2.grids, Settings(), 'RI', B=h2.B)
     old = correction(h2.G)[0]
     new = correction(build_G_from_F(dmu, h2.ir.iw['fermion'], np.zeros_like(h2.G), e))[0]
     assert np.abs(new - old).max() > 1e-5

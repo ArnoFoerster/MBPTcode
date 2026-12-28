@@ -233,6 +233,7 @@ pytest test_sigma_restricted_full.py
 pytest test_sigma_u4_laplace.py
 # GW-BSE state model in the solvation loop: 11 min on 2 threads, slow by the 60 s rule
 pytest test_gwbse_solvation_loop.py
+pytest test_walk_memory_release.py  # what a resumed and a refrozen walk still hold, two simulated ranks and toluene
 pytest test_scheme_b_drpa_ground.py
 pytest test_scheme_b_resume_drpa_ground.py  # S0 and S1 on the dRPA ground state restored from a record, ISDF-K and density-fitted mean fields
 # any medium on a non-default cavity: the GW-BSE gas limit and FD forces of both families (slow by the 60 s rule)

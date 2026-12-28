@@ -531,6 +531,13 @@ class FrozenFactorization:
         for mf in [m for m in self._rows_cache.keys() if m is not mf0]:
             self._rows_cache.pop(mf, None)
 
+    def release_rows(self, mf):
+        """Drop the rows held for the mean field `mf` (`keep_rows`), every
+        rank at the same point; the fits stay. For a caller done with `mf`:
+        an abandoned mean field is a reference cycle, so the rows would stand
+        until the cyclic collector runs. Asked again, they are built again."""
+        self._rows_cache.pop(mf, None)
+
     def _open_growth(self):
         """No factors served yet (`served`), no larger count asked of the
         next rebuild (`ask_more_points`)."""
@@ -1430,9 +1437,11 @@ class FactorChain(ReferenceMeanField):
             # the count can grow no further and factors were served: these
             # carry on, flagged (`FrozenFactorization.refused`)
             rel = exc.residuals
-        self._orbital_residuals = ([(weakref.ref(mf), rel)] + [
-            (held, r) for held, r in self._orbital_residuals
-            if held() is not None])[:EVALUATION_CACHE_SIZE + 1]
+        # the last few by number, the collected ones counted: the measurement
+        # is made on every rank together, and collection is not
+        self._orbital_residuals = ([(weakref.ref(mf), rel)]
+                                   + self._orbital_residuals
+                                   )[:EVALUATION_CACHE_SIZE + 1]
         return rel
 
     def sliced_factors_at(self, mol, mf, auxmol, crd):

@@ -23,7 +23,8 @@ the .h5); the pieces it calls live in
     scgw_sigma.py      G -> Sigma (ISDF and RI)
     dyson.py           Dyson equation, density matrix, IR grid parameters
     scgw_dyson.py      F, mu search, GM energy
-    scgw_vertex.py     the vertex correction held in the cycle and its outer loop
+    scgw_correction.py a self-energy beyond GW in the cycle: what it provides, its loop
+    scgw_vertex.py     the GWGammaInf vertex, a correction of that kind
     scgw_real_axis.py  G(omega) from the Pade fit of Sigma, A(omega)
     spectral_peaks.py  quasiparticle peaks of A(omega)
 """
@@ -50,7 +51,7 @@ from src.SingleReference.GW.scgw_sigma import build_B_ri, calc_new_sigma
 from src.SingleReference.GW.scgw_real_axis import (finish_qp_from_pade, pack_pade, unpack_pade,
                                                    trace_Greal_from_pade, diag_Greal_from_pade)
 from src.SingleReference.GW.spectral_peaks import analyze_peaks, analyze_orbital_peaks
-from src.SingleReference.GW.scgw_vertex import solve_vertex_scgw
+from src.SingleReference.GW.scgw_correction import solve_corrected_scgw
 
 # --- Convergence parameters ---
 # Outer scGW cycle
@@ -133,8 +134,10 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     method: 'ISDF' (separable factors) or 'RI' (plain RI three-index
         tensor, needs `auxbasis`); see `calc_new_sigma`.
     held_sigma: a constant added to every Sigma[G] of the cycle, (nfreq, nmo,
-        nmo) complex on the fermion points of `grids`: the vertex correction of
-        `scgw_vertex.solve_vertex_scgw`.
+        nmo) complex on the fermion points of `grids`; or a function of G
+        that returns (all of Sigma[G], W(i omega = 0)) and is called in
+        place of `calc_new_sigma`: a self-energy that takes W for more than
+        GW then makes one build. See `scgw_correction.solve_corrected_scgw`.
     start: (sigma, F, mu) the cycle starts from in place of Sigma[G0].
     grids: (grid_f, grid_b), IR grids already built; None builds them.
     kwargs: `B`, the RI tensor of `build_B_ri` where the caller holds it;
@@ -218,20 +221,19 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     gamma = density_matrix_ir(G0, grid_f)
     print(f'Trace gamma_G0: {np.trace(gamma)}, expected nocc: {nocc}\n')
 
-    sigma_new = calc_new_sigma(G0, grid_f, grid_b, X_mo=X_mo, D=D, B=B, method=method)
-
     h_mo = mf.mo_coeff.T @ mf.get_hcore(mol) @ mf.mo_coeff
     e_nuc = mol.energy_nuc()
 
-    F = build_new_F(gamma, mf, h_mo)
+    if start is None:
+        sigma_new = calc_new_sigma(G0, grid_f, grid_b, X_mo=X_mo, D=D, B=B, method=method)
+        F = build_new_F(gamma, mf, h_mo)
+    else:
+        sigma_new, F, mu = start
     G = build_G_from_F(mu, grid_f.omega_points, sigma_new, F)
 
     if skip_scf:
         return G, F, G0, mu, h_mo, grid_f, grid_b, X_mo, D
     del G0
-
-    if start is not None:
-        sigma_new, F, mu = start
 
     # --- Self-consistency cycle ---
     # mix='sigma_F': the iterate is the Dyson input x_in = (Sigma_in, F_in).
@@ -287,6 +289,8 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     want_W0 = save_W0 and save_file is not None
 
     def sigma_and_W0(G):
+        if callable(held_sigma):
+            return held_sigma(G)
         if want_W0:
             sigma, W0 = calc_new_sigma(G, grid_f, grid_b, X_mo=X_mo, D=D, B=B,
                                        method=method, return_W0=True)
@@ -454,9 +458,10 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
         smaller eta, without Sigma. Smaller than sigma_mo, but fixes the
         fit (max_order, node choice). Ignored without save_file.
     vertex: a `ScGWVertex`: self-consistent GW with that vertex correction,
-        static or dynamical (`scgw_vertex.solve_vertex_scgw`), closed shell.
-        None is plain scGW. sigma, E_gm and the peaks are then those of the
-        vertex-corrected Sigma; W0_aux in the h5 stays the RPA one.
+        static or dynamical, closed shell; or any other
+        `scgw_correction.SelfEnergyCorrection`. None is plain scGW. sigma,
+        E_gm and the peaks are then those of the corrected Sigma; W0_aux in
+        the h5 stays the RPA one.
     numerics, checkpoint, out: with a vertex only: the `Numerics` whose
         scgw_vertex section holds the solver, tolerances and truncations; the
         file the run resumes from; a dict that receives its history.
@@ -483,7 +488,7 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
     if vertex is not None:
         if ref_file is not None or skip_scf:
             raise ValueError('vertex takes neither ref_file nor skip_scf')
-        sigma, F, mu, omega_points, E_gm = solve_vertex_scgw(
+        sigma, F, mu, omega_points, E_gm = solve_corrected_scgw(
             _solve_qp_energy_scgw, mf, mol, nocc, vertex, numerics=numerics,
             checkpoint=checkpoint, out=out, method=method, save_file=save_file,
             grid_kind=grid_kind, **kwargs)
