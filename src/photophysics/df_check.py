@@ -130,6 +130,17 @@ def chain_diagonal(mf, bookkeeping):
     return diag, dev
 
 
+def checks_the_record(record):
+    """Whether the check a stage `record` holds solved the states the record
+    names; a spin whose check names no state counts as one that did."""
+    props = record.get('props') or {}
+    named = {'singlet': props.get('emitter'),
+             'triplet': props.get('reservoir')}
+    spins = record['isdf_df_check'].get('spins') or {}
+    return all(result.get('state') in (None, named[spin])
+               for spin, result in spins.items())
+
+
 def check_stage(run, stage):
     """The acceptance check of `stage` ('vert', 's1' or 't1') of `run`.
 
@@ -181,11 +192,9 @@ def check_stage(run, stage):
         out.update(verdict='fail', reason=str(exc))
         log(f'{stage} check: ISDF factors refused: {exc}')
         return out
-    # a singlet named by its transition is the record's emitter
-    followed = {'singlet': (('singlet', d.singlet - 1)
-                            if d.singlet_transition is None
-                            else key_of(props['emitter'])),
-                'triplet': ('triplet', d.triplet - 1)}
+    # the states of the record: a walk may end on another root than declared
+    followed = {'singlet': key_of(props['emitter']),
+                'triplet': key_of(props['reservoir'])}
     failed = []
     for spin in STAGE_SPINS[stage]:
         name = label(followed[spin])
@@ -196,7 +205,8 @@ def check_stage(run, stage):
                 mf, mol, nocc, numerics=solving, qp=diag, factors=factors,
                 spin=spin, tda=tda, probe=bool(solving.bse.probe) and not tda)
         except RuntimeError as exc:   # an unstable ISDF kernel fails the stage
-            out['spins'][spin] = {'root': root, 'error': str(exc),
+            out['spins'][spin] = {'state': name, 'root': root,
+                                  'error': str(exc),
                                   'pass': False}
             failed.append(f'{spin}: ISDF refused ({exc})')
             log(f'{stage} {spin}: ISDF refused: {exc}')

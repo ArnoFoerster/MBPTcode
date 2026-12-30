@@ -2832,6 +2832,16 @@ PBC_QP_MU_SPREAD = 0.05 / HARTREE_TO_EV
 # levels 1.7 to 4.3 eV above the Fermi level differ by 0.3 to 2.4 eV, the one next to it by 0.03 eV.
 PBC_QP_CONTINUATION_SPREAD = 0.05 / HARTREE_TO_EV
 
+# Another root of a periodic quasiparticle equation is named beside the one taken where the search takes it once the pole strength
+# of one of the two changes by this (`pbc_isdf_gw.second_roots`), and one no stronger than this is left out. Measured for bulk Al
+# on 5x1x1 with noise of 1e-12 Ha in the self-energy: of 17 moves of a level by 1 to 5 eV, 0.05 names 6, 0.1 names 10 and 0.2
+# names 12, but 0.2 also names three times as many levels that stayed. The fits on half of the frequencies tell of the others.
+# At Z = 1, where the search changes over too, a smaller one gains nothing: of 634 levels of bulk Al, a lithium layer and
+# diamond, 32 are named with any value from 0 to 0.1 there.
+PBC_QP_SECOND_ROOT_MARGIN = 0.1
+# levels that its message names
+PBC_QP_SECOND_ROOT_NAMED = 6
+
 # k-mesh symmetry (pbc_symmetry): an operation is used only if its AO rotation
 # carries every overlap S^k onto S^{Sk} to this; Si gth-dzvp meets it at 4e-11,
 # the precision of the lattice sums.
@@ -2879,15 +2889,17 @@ WALK_DESCENDING_STEPS = 5
 # absorbed into the group and retries the step at the same radius; a refusal
 # of that retry, before any step is accepted, refreezes again and retries at
 # WALK_STEP_SHRINK times the radius. At most WALK_CONVENTION_REFREEZES_MAX
-# counted refreezes per walk; past them, or when absorbing grows nothing, the
-# refusal is an ordinary rejected step. A refreeze that grows the absorbed
+# counted refreezes per walk; past them, when absorbing grows nothing, or when
+# the rebuild would hold the groups that refused (`optimize.rebuild_repeats`),
+# the refusal is an ordinary rejected step. A refreeze that grows the absorbed
 # orbitals or pins a new quasiparticle, within REFREEZE_TOL_MEV, is free: it
 # does not count (on benzene S1 at aug-cc-pVTZ, ten switched pairs tie one
 # after another along one walk, each absorbed within 0.1 meV). A refreeze that moves the energy at
 # the last accepted geometry by more than REFREEZE_TOL_MEV is a new surface,
 # not the old one continued: the walk starts a new round there (the walk's
-# starting radius and Hessian), at most WALK_CONVENTION_REFREEZES_MAX rounds;
-# a jump past them ends the walk, flagged (`optimize`).
+# starting radius and Hessian; the shortened radius after a second refusal),
+# at most WALK_CONVENTION_REFREEZES_MAX rounds; a jump past them ends the
+# walk, flagged (`optimize`).
 WALK_CONVENTION_REFREEZES_MAX = 4
 
 # A new round of a walk whose jump is within WALK_ROUND_CARRY_MEV (meV) keeps
@@ -2899,8 +2911,17 @@ WALK_CONVENTION_REFREEZES_MAX = 4
 # steps of about an hour. A jump past this size changes the surface more than
 # its conventions, and starts afresh. The carry is on probation: a rejected
 # first step on the new round goes back to the walk's starting Hessian (and,
-# on the Cartesian walker, radius).
+# on the Cartesian walker, radius, unless the frozen groups refused the step:
+# then the shortened radius stays where it is the smaller one).
 WALK_ROUND_CARRY_MEV = 20.0
+
+# Bohr. A resumed geomeTRIC walk is given the points of the run it was stopped
+# in again, as geomeTRIC asks for them (`optimize.held_point`). On one machine
+# it asks for the same bits. On another the round-off of its internal
+# coordinates' back-transformation is in the way; a geometry within this of
+# the held one is that one: the force differs by about 1e-6 Ha/Bohr over it in
+# the stiffest bond, hundreds of times below GEOM_OPT_CONV.
+WALK_REPEAT_TOL_BOHR = 1e-6
 
 # The walk's step cap and its trust radius (Bohr, the norm of the 3N-vector
 # step). The first step is taken on a guessed Hessian, and a longer one can
@@ -3817,6 +3838,12 @@ BSE_SOLVERS = ('auto', 'dense', 'davidson')
 # worth trusting is worth repeating at a raised `guess_factor`.
 DAVIDSON_GUESS_FACTOR = 2
 
+# Hartree: the residual of the search for a root below the converged ones of a
+# full Casida solve (LinearResponse.davidson._root_below), where conv_tol is
+# tighter. Its sign is the answer, and a root it can hide lies closer to the
+# top one than this.
+DAVIDSON_COUNT_RESIDUAL = 1e-5
+
 # A Marcus-Levich-Jortner rate splits a crossing's reorganization energy
 # lambda, taken from the accepting state's energies at the two minima, into the
 # Huang-Rhys sum rule sum_k S_k omega_k of the displaced modes and a classical
@@ -4211,8 +4238,15 @@ RATE_MIXING_RATIO_MAX = 0.1
 CURVILINEAR_LINEAR_ANGLE_DEG = 175.0
 # Relative singular-value cut of the mass-weighted Wilson B matrix's
 # pseudo-inverse. Its redundant and rigid-body singular values are zero to
-# round-off and the smallest physical one is ~1e-2 of the largest.
+# round-off and the smallest physical one is ~1e-2 of the largest, planar
+# atoms included (their out-of-plane motion is measured on the
+# umbrellas of `Primitives`, to first order).
 CURVILINEAR_PINV_RCOND = 1e-8
+# An atom with four or more bonds is planar where no unit bond vector has a
+# larger out-of-plane component than this (0.25: 14 degrees; at least 0.58 for a
+# tetrahedral atom). It gets an umbrella in place of its valence angles, which
+# change only to second order when it leaves the plane.
+CURVILINEAR_PLANAR_CENTRE = 0.25
 
 # Derivative couplings (`gradients.gwbse.derivative_coupling`): two roots closer
 # than this (Hartree) have no well-defined pair of eigenvectors, and the
@@ -5111,10 +5145,12 @@ PBC_HEAD_IMAGE_TOL = 1e-6
 # a three-dimensional cell is taken for a slab or a wire with vacuum, and its q -> 0 head for that of a stack
 PBC_HEAD_VACUUM_MAX = 9.45
 
-# The largest weight Z a quasiparticle root of one-shot G0W0 with the q -> 0 head is accepted with. The fit behind the head has
-# weights of both signs, so Sigma_c has poles of negative residue and Z can come out above 1. Such a root is taken only where
-# none of Z in (0.5, 1] is found (`z_max` of `Solvers.qp_equation.SampledEquation`), before any satellite.
-PBC_HEAD_Z_MAX = 2.0
+# The largest weight Z that a root of the periodic one-shot G0W0 equation is accepted with, for a metal and with the q -> 0 head. The fit
+# behind the head has weights of both signs, and so has the continuation from the imaginary axis for the levels of a metal, some eV from
+# its Fermi level: Sigma_c has poles of negative residue, and Z can come out above 1. Such a root is taken only where
+# none of Z in (0.5, 1] is found (`z_max` of `Solvers.qp_equation.SampledEquation`), before any satellite. With a bound of 1 the lowest
+# level of bulk Al, Z = 1.05, was lost to a satellite 22 eV below it. A gap without the head keeps the bound 1.
+PBC_QP_Z_MAX = 2.0
 # DIIS on (F, Sigma_c(tau)): kept iterates, and plain steps before it starts
 PBC_SCGW_DIIS_SIZE = 8
 PBC_SCGW_DIIS_START = 2

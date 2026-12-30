@@ -46,7 +46,7 @@ from pyscf.pbc import tools
 from pyscf.pbc.df import GDF
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (DEFAULT_BROADENING_ETA,
-                                         PBC_HEAD_Z_MAX, PBC_OCCUPATION_THRESHOLD,
+                                         PBC_QP_Z_MAX, PBC_OCCUPATION_THRESHOLD,
                                          PBC_QP_ROOT_TOL, PBC_QP_Z_MIN,
                                          PBC_THERMAL_BOSON_RATIO)
 from src.Base.pyscf.kpoint_mean_field import refuse_no_orbital, without_placeholders
@@ -746,7 +746,7 @@ def qp_energy_g0w0(dfints, eig_all_q, kn, n, mo_energy=None, mo_occ=None,
     `pbc_isdf_gw.qp_energy_thc` has (`refuse_spectral_slab`). The exchange then needs exxdiv='ewald', and so does a mean field with exact exchange
     (`refuse_head`). Sigma_c can have poles of negative residue with it, and a
     quasiparticle a weight slightly above 1: such a root is kept before any
-    satellite, up to Z = PBC_HEAD_Z_MAX, and flagged 'z_outside'. The fit of the head
+    satellite, up to Z = PBC_QP_Z_MAX, and flagged 'z_outside'. The fit of the head
     takes pbc_scgw.head_shells of `numerics`; a mesh so coarse that it gives an
     eps^-1(q -> 0) outside (0, 1) is refused. Without the head neither the correlation
     nor, with exxdiv=None, the exchange has its q -> 0 term; the flag
@@ -790,7 +790,7 @@ def qp_energy_g0w0(dfints, eig_all_q, kn, n, mo_energy=None, mo_occ=None,
     # of Sigma_c told from a root, every root weighed, the largest weight kept
     # and judged against z_min
     source = SampledEquation(residual, vectorized=True, n_omega=npts,
-                             tol=PBC_QP_ROOT_TOL, z_max=PBC_HEAD_Z_MAX if head else 1.0,
+                             tol=PBC_QP_ROOT_TOL, z_max=PBC_QP_Z_MAX if head else 1.0,
                              windows=[(ep - half_width, ep + half_width)])
     got = find_qp_root(source, ep, z_min=z_min,
                        label=f'the QP equation of state {n} at k-point {kn}')

@@ -58,7 +58,6 @@ from src.Base.utils.parallel.mpi_grid import lockstep
 from src.Base.utils.timing import stage
 from src.SingleReference.LinearResponse.rpa_energy import (ground_state_energy,
                                                            reference_energy)
-from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse.state_manifold import StateManifold
 from src.properties.hessian import surface_hessian
 from src.properties.optimize import escape_saddle
@@ -924,8 +923,8 @@ def calc_vertical_excitation(spec, excitation, mol, scf_factory, timer=None,
 
     gradient=False evaluates the energies alone (`vertical_block`).
 
-    A matrix-free Tamm-Dancoff solve for more than one root checks that its
-    roots are the lowest (`check_vertical_roots`).
+    A matrix-free BSE checks that its roots are the lowest
+    (`StateFollower._casida`).
     """
     started = time.perf_counter()
     parts = {}
@@ -937,7 +936,6 @@ def calc_vertical_excitation(spec, excitation, mol, scf_factory, timer=None,
                                       spec.numerics)
         with stage(parts, 'excited_surface'):
             excited = surface_of(spec, excitation, mol, scf_factory, mf=mf)
-            check_vertical_roots(excited)
         with stage(parts, 'ground_surface'):
             ground = ground_surface_of(spec, excited, mol, scf_factory)
     if gradient:
@@ -995,7 +993,6 @@ def calc_vertical_states(spec, excitations, mol, scf_factory, timer=None,
                                       spec.numerics)
         with stage(parts, 'excited_surface'):
             excited = surface_of(spec, first, mol, scf_factory, mf=mf)
-            check_vertical_roots(excited)
         with stage(parts, 'ground_surface'):
             ground = ground_surface_of(spec, excited, mol, scf_factory)
     if gradient:

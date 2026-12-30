@@ -100,6 +100,7 @@ def whole_molecule(cell, atoms):
     From the first atom on, the atom nearest to those already placed joins them, in its nearest image. Refused, since the
     choice would be arbitrary, is a molecule with a bond (a distance below CONFORMER_BOND_SCALE times the sum of the covalent
     radii) to its own image, and one with a part that is equally near in two images."""
+    atoms = list(atoms)                                      # a tuple would be an index of its own for every axis
     lattice, x = cell.lattice_vectors(), cell.atom_coords()[atoms]
     inverse = np.linalg.inv(lattice)
     planes = np.linalg.norm(inverse, axis=0)                 # 1 / distance of the lattice planes

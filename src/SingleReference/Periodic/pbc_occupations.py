@@ -64,6 +64,7 @@ import numpy as np
 
 from src.Base.numerics.constants import (INTEGER_OCCUPATION_TOL,
                                          PBC_OCCUPATION_THRESHOLD,
+                                         PBC_QP_MU_WINDOW,
                                          PBC_STATIC_FILLING_CUT,
                                          PBC_THERMAL_BOSON_RATIO)
 from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
@@ -191,6 +192,14 @@ def has_fermi_surface(mo_occ):
     widths, n_B there."""
     f = 0.5 * np.asarray(mo_occ, dtype=float)
     return bool((f * (1.0 - f)).max() * np.expm1(PBC_THERMAL_BOSON_RATIO) > 1.0)
+
+
+def is_metal(levels, occupations, mu, width):
+    """Whether the levels (nk, nmo) are those of a metal: the number filled with more than one electron changes with k, or a
+    level lies within PBC_QP_MU_WINDOW smearing widths of mu. A narrow smearing on a coarse mesh leaves a metal without
+    any level at its Fermi surface; the changing number still tells it from an insulator."""
+    filled = (np.asarray(occupations) > 1.0).sum(axis=1)
+    return bool(np.ptp(filled) > 0 or np.abs(only_levels(levels) - mu).min() < PBC_QP_MU_WINDOW * width)
 
 
 def smearing_width(mo_energy, mo_occ):

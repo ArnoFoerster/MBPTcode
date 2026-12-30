@@ -45,6 +45,13 @@ class EvGWNotConverged(RuntimeWarning):
     qsGW's `QsGWNotConverged`."""
 
 
+class EvGWLevelHeld(RuntimeWarning):
+    """A level whose quasiparticle equation had no root in a cycle of evGW
+    keeps the energy it came into the cycle with, so that the others can
+    converge. Named with the flag 'evgw_level_held'; its energy solves
+    nothing."""
+
+
 def shifted_mean_field(mf, eps):
     """
     `mf` carrying `eps` in place of its own eigenvalues.
@@ -98,7 +105,10 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
         by damping, eps <- (1 - d) eps_new + d eps_old) and diis_start. A
         loop that has not converged in max_cycle cycles returns its last
         iterate with info['converged'] False and an `EvGWNotConverged`
-        warning.
+        warning. A level without a root in a cycle keeps its energy there;
+        those of the last cycle are info['held'], with an `EvGWLevelHeld`
+        warning, and with one of `converge_on` among them the loop has not
+        converged.
     eps_init: the first iterate, default the mean field's eigenvalues; a
         converged spectrum handed in tests whether it is a fixed point.
     update: orbitals allowed to move, as flat (channel, orbital) indices.
@@ -181,7 +191,7 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
     if frozen.size:
         np.put(eps, frozen, eps0.ravel()[frozen])
     history, untested_history = [], []
-    converged = False
+    converged, held = False, np.zeros(0, int)
     accel = DIIS(int(diis_size), 'legacy', start_iter=int(diis_start)) if diis_size else None
     for cycle in range(int(max_cycle)):
         eps_new = step(eps)
@@ -191,6 +201,9 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
             flat_new = np.array(eps_new, float).ravel()
             flat_new[frozen] = eps0.ravel()[frozen]
             eps_new = flat_new.reshape(eps0.shape)
+        # One level without a root would turn W, and with it every level, NaN.
+        held = np.flatnonzero(~np.isfinite(np.ravel(eps_new)))
+        eps_new = np.where(np.isfinite(eps_new), eps_new, eps)
         residual = (eps_new - eps).ravel()
         delta = float(np.abs(residual[tested]).max())
         rest = (float(np.abs(residual[untested]).max())
@@ -203,31 +216,51 @@ def evgw_eigenvalues(mf, mol=None, mode='space-time', screening='updated',
             print(f'  {label} cycle {cycle + 1:2d}  max|d eps| '
                   f'{delta * HARTREE_TO_EV:9.6f} eV   gap {gap:8.4f} eV'
                   f'   (untested {rest * HARTREE_TO_EV:8.5f} eV)')
-        if delta < tol:
+        # a held level of `converge_on` stands still without having converged:
+        # the loop goes on while the others move, for it may find its root
+        stuck = np.isin(held, tested).any()
+        if delta < tol and (not stuck or rest < tol):
             eps = eps_new
-            converged = True
+            converged = not stuck
             break
         # DIIS extrapolates the whole spectrum against the whole residual: the
         # map being accelerated is the one on all of it, whatever subset is
         # tested for convergence.
+        entered = eps
         if accel is not None:
             eps = accel.update(eps_new.ravel(), residual).reshape(eps0.shape)
         else:
             eps = (1.0 - damping) * eps_new + damping * eps
+        if held.size:
+            # the extrapolation would move a held level along its iterates
+            eps = np.array(eps, float)
+            np.put(eps, held, entered.ravel()[held])
 
     info = {'cycles': len(history), 'converged': converged,
             'frozen': frozen,
             'history': history, 'states': states, 'mode': mode,
             'screening': screening, 'converge_on': tested,
             'residual_untested': untested_history[-1],
-            'eps_mean_field': eps0, 'shift': eps - eps0}
+            'eps_mean_field': eps0, 'shift': eps - eps0, 'held': held}
+    if held.size:
+        names = ', '.join(
+            f'{p % nmo}' + (f' ({channels[p // nmo]})' if unrestricted else '')
+            + f' at {float(np.ravel(eps0)[p]):.4f} Ha' for p in held.tolist())
+        flag('evgw_level_held',
+             f'{label}: no root of the quasiparticle equation in the last '
+             f'cycle for orbital {names} (mean-field energy). Each stays '
+             f'where the loop had it, an energy that solves nothing.',
+             EvGWLevelHeld, stacklevel=2)
     if not converged:
         flag(
             'evgw_not_converged',
             f'{label} not converged after {len(history)} of '
-            f'max_cycle = {max_cycle} cycles, max |delta eps| = '
-            f'{history[-1]:.3e} Ha ({history[-1] * HARTREE_TO_EV:.4f} eV) '
-            f'against tol = {tol:.3e} Ha. The spectrum returned is the last '
-            f'iterate, not a fixed point; raise max_cycle or damping.',
+            f'max_cycle = {max_cycle} cycles, '
+            + (f'max |delta eps| = {history[-1]:.3e} Ha '
+               f'({history[-1] * HARTREE_TO_EV:.4f} eV) against tol = '
+               f'{tol:.3e} Ha. The spectrum returned is the last iterate, not '
+               f'a fixed point; raise max_cycle or damping.'
+               if history[-1] >= tol else
+               'since a level that decides convergence has no root.'),
             EvGWNotConverged, stacklevel=2)
     return eps, info

@@ -392,7 +392,7 @@ def test_refusals(hartree_fock):
 
 
 @pytest.mark.parametrize('xc, fitted, why', [
-    ('wb97m-v', False, 'beyond LDA'), ('wb97x-v', False, 'VV10'),
+    ('wb97m-v', False, 'not LDA or GGA'), ('wb97x-v', False, 'VV10'),
     ('camb3lyp', True, 'range-separated'), ('isdf', True, 'interpolated')])
 def test_unrestricted_mean_fields_differentiated_in_part_are_refused(
         xc, fitted, why):

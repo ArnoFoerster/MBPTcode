@@ -317,6 +317,7 @@ pytest test_xc_grid_derivatives.py  # moving-grid XC derivatives against finite 
 pytest test_stage_walls_loop.py   # water S1 loop in toluene, twice (clocked and not): minutes
 pytest test_refreeze_curve_resume.py  # formaldehyde production walk through three refreeze passes, twice (minutes)
 pytest test_refreeze_partner_left.py  # formaldehyde chain rebuilt twice with a lost partner (about 20 s)
+pytest test_solvated_rebuild_repeats.py  # water in toluene, four surfaces built twice
 pytest test_qb_offdiagonal_formaldehyde.py
 pytest test_qb_ks_block_chain.py
 pytest test_qp_ks_block_near_pole.py  # C3H2 aug-cc-pVDZ chain, about 40 s at 2 threads

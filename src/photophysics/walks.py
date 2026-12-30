@@ -1,8 +1,9 @@
 """What every walk of the photophysics drivers does around `relax`: its
-progress kept in a `Store` after every accepted step, a relaunch that starts
-a new walk from the last accepted geometry, and the saddle check at its
-minimum. The stages (`stages.Run.walk`, `Run.saddle_checked`) and the
-solvated driver (`solvated._minimum`) take these.
+progress kept in a `Store` after every accepted step, a relaunch that goes on
+with the walk where it stood, and the saddle check at its minimum. The stages
+(`stages.Run.walk`, `Run.saddle_checked`), the stages on a method plug-in
+(`method_stages.MethodRun.walk`) and the solvated driver
+(`solvated._minimum`) take these.
 
     walk_progress     the walk state a progress record holds for a walk from
                       this start, or None; another stamp refuses
@@ -10,6 +11,10 @@ solvated driver (`solvated._minimum`) take these.
                       written on another device (`Base.utils.device`) is
                       resumed only where it holds nothing in an orbital
                       gauge (`device_resume_check`)
+    resumed           `relax`'s keywords that go on with the walk of such a
+                      state, on its Hessian and trust radius and on the
+                      surface it stood on
+    resume_record     what a record says of a walk that was taken up
     restart_from      a new walk from a walk state's last accepted geometry,
                       on its optimizer Hessian, not nudged, recorded as
                       `restarted_from`
@@ -86,6 +91,28 @@ def progress_writer(store, name, stamp, start, device='cpu'):
         store.write(name, {'start_bohr': start_bohr, 'state': state,
                            'device': device}, stamp)
     return checkpoint
+
+
+def resumed(state):
+    """The keywords with which `relax` goes on with the walk `state`
+    (`walk_progress`) was written in, none where it is None. It takes the
+    steps the walk would have taken had it not been stopped: on the optimizer
+    Hessian and trust radius it had, on the surface its record restores, and
+    not nudged; its budget of steps is a new one. A geomeTRIC state older than the points of its run goes on
+    from its last accepted geometry as a new geomeTRIC run
+    (`optimize_geometric`)."""
+    return {} if state is None else {'resume': state, 'nudge': 0}
+
+
+def resume_record(state, info):
+    """The 'resume' entry of a walk's record: the walker's own
+    (`info['resume']`: its pass, the length of the history it took over,
+    whether geomeTRIC had to start a new run), G where the walk was taken up, and the
+    device it was walked on before where that is another one."""
+    out = dict(info.get('resume') or {}, G=float(state['energy']))
+    if 'resumed_from_device' in state:
+        out['device'] = state['resumed_from_device']
+    return out
 
 
 def restart_from(state, molecule_at):

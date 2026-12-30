@@ -312,7 +312,6 @@ from src.SingleReference.LinearResponse.casida import CasidaInstability
 from src.SingleReference.LinearResponse.davidson import CasidaBreakdown
 from src.gradients.gwbse.derivative_coupling import (analytic_coupling,
                                                      analytic_ground_coupling)
-from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse.state_manifold import StateManifold
 from src.photophysics import chain, df_check, rate_models, state_specific, uisc, walk_policy
 from src.photophysics.declaration import (CONTINUATION_STAGES, ENERGY_STAGES,
@@ -326,8 +325,9 @@ from src.photophysics.minimum import (GW_BSE, R0_SOC_WITHHELD, GroundModes,
                                       from_gw_bse_record, withheld_at_r0)
 from src.Base.utils.timing import CLOCKED_STAGES, announce_stages
 from src.photophysics.records import (StageRefused, flag_response, following,
-                                      key_of, label, log, refreeze_summary,
-                                      require_one_response, response_fields,
+                                      key_of, label, log, reference_force,
+                                      refreeze_summary, require_one_response,
+                                      response_fields,
                                       shown, stamped, walk_fields)
 from src.photophysics.walks import (checked_minimum, read_restart,
                                     restart_from, restart_provenance,
@@ -769,7 +769,7 @@ class Run:
                          else {'singlet': d.singlet_transition}))
 
     def loop_surface(self, kind, mol, where, absorbed=(), checkpoint=None,
-                     start_charges=None, check_roots=False, scf_numerics=None):
+                     start_charges=None, scf_numerics=None):
         """The scheme-B surface of `kind` ('S0', 'singlet', 'triplet') whose
         first evaluation is at `mol`: G_eq, or for an excited state of a
         non-equilibrium scheme G_neq(X | S0), or in the one-shot scheme G of
@@ -782,9 +782,7 @@ class Run:
         caller removes with `drop_loop_checkpoints('force')` once it holds
         the result; start_charges: the charges its first loop starts from,
         with the cavity sites they were found on ({'q', 'site_keys'},
-        `kept_start`), None for S0's; check_roots: the walk of an excited
-        state from R0, whose root is picked by its index there as the
-        vertical's is (`state_specific.gwbse_states`); scf_numerics: as
+        `kept_start`), None for S0's; scf_numerics: as
         `loop_states` takes it, a surface whose forces depend on none taken
         before it on another."""
         make_field, make_state, loop_kw = self.loop
@@ -797,7 +795,7 @@ class Run:
         one_shot = self.declaration.one_shot and (
             kind != 'S0' or self.declaration.ground == 'rpa')
         return SolvatedSurface(mol, make_field,
-                               make_state(kind, check_roots=check_roots),
+                               make_state(kind),
                                label=f'{kind} {self.declaration.environment}'
                                      f' ({where})',
                                make_ground=make_state('reference' if one_shot
@@ -1061,21 +1059,16 @@ class Run:
         return tuple(out)
 
     def reference(self, gradients=(), couplings=(), relaxed=True,
-                  elements=None, check_roots=False):
+                  elements=None):
         """The chain at R0 and one evaluation there, which freezes the
         conventions every later evaluation reads: the relaxed states'
         declaration, or with relaxed=False the vertical one (they are one
-        declaration in the gas phase). check_roots: its Tamm-Dancoff roots
-        are checked to be the lowest (`check_vertical_roots`), as the
-        vertical stage's spectrum and a walk that starts at R0 ask: both pick
-        their state by its index there, and it must be one state."""
+        declaration in the gas phase)."""
         spec = self.relaxed_spec if relaxed else self.spec
         mol0 = self.mol0
         mf0 = reference_mean_field(mol0, self.factory, spec.environment,
                                    self.declaration.numerics)
         excited = self.excited_at(spec, mol0, mf0, self.selected_partition())
-        if check_roots:
-            check_vertical_roots(excited)
         man = StateManifold(excited, states=self.manifold_states(
             self.s_key, self.t_key), required_spins=self.required_spins)
         ev = man.evaluate(mol0, mf0, gradients=gradients, couplings=couplings,
@@ -1683,14 +1676,18 @@ class Run:
         """With the DF acceptance check, the check of `stage`'s geometry
         (`df_check.check_stage`), run once on rank 0, its output kept as
         'isdf_df_check_<stage>' and its verdict written into the stage's
-        record as `isdf_df_check`. A record that already holds one is not
-        checked again."""
+        record as `isdf_df_check`. A record that already holds one of the
+        states it names (`df_check.checks_the_record`) is not checked
+        again."""
         if not self.declaration.policies.df_check or \
                 not self.store.has(stage):
             return
         record = self.read(stage)
         if record.get('isdf_df_check') is not None:
-            return
+            if df_check.checks_the_record(record):
+                return
+            log(f'{stage}: its ISDF-vs-DF check is of another state than '
+                f'the record names, and is made again')
         t0 = time.time()
         comm = current_comm()
         crash = None
@@ -1817,7 +1814,11 @@ def geometry_properties(ev, s_key, t_key, n_states, derivatives=True,
     numerics: the run's `Numerics`, whose properties section names the
     spin-orbit operator (`spin_orbit.declared_operator`); the record names
     it ('soc_term'; a record without it holds the exact SOMF's table, the
-    pass before the declaration existed)."""
+    pass before the declaration existed).
+    n_states: the roots of each spin in the tables, widened to the root above
+    `s_key` and `t_key` where one lies higher (a singlet named by its
+    transition, a walk that ends on another root): a rate reads both rows."""
+    n_states = max(n_states, s_key[1] + 2, t_key[1] + 2)
     if spin_orbit is False and derivatives:
         raise ValueError('the derivative couplings read the spin-orbit pass')
     nocc = occupied_count(ev.mf)
@@ -2050,6 +2051,7 @@ def ground_minimum(run):
             # the loops' and the state model's events at R0
             info['numerical_flags'] = merged_flags(
                 info.get('numerical_flags'), loop_flags(final, mol))
+        require_start_evaluated(info, where)
         # a walk that did not converge is flagged; R0 is where it stopped
         run.flag_unrelaxed('s0', info)
         if d.policies.s0_saddle_check:
@@ -2059,6 +2061,7 @@ def ground_minimum(run):
     restarted_from = info.get('restarted_from')
     mol, info, _, final, saddle = run.saddle_checked(
         's0', mol, info, None, final, t0, functools.partial(ground_escape, run))
+    require_start_evaluated(info, 'the start of its walk off the saddle')
     if saddle is not None and d.scheme_b:
         # an escape walk's record names its own events alone
         info = dict(info, numerical_flags=dict(
@@ -2082,6 +2085,17 @@ def ground_minimum(run):
     log(f's0: E {shown(info.get("energy"), ".9f")} Ha, {info.get("cycles")} cycles, '
         f'residual {shown(info.get("opt_grad_max"), ".2e")}', t0)
     return run.read('s0')
+
+
+def require_start_evaluated(info, where):
+    """Refuse the s0 stage where the walk whose record is `info` did not
+    evaluate its start, `where` (`start_evaluated`): no walk was made."""
+    if not start_evaluated(info):
+        raise StageRefused(
+            f's0: the ground state did not evaluate at {where} '
+            f'({info.get("status")}), so no walk was made from there and '
+            f'there is no R0. None is stored; a relaunch makes that walk '
+            f'again')
 
 
 def ground_walked(run, stage, surface):
@@ -2146,7 +2160,9 @@ def ground_force(run):
     """What `ground_mode_check` judges R0 by: the force at R0 of the energy
     the hess stage's Hessian belongs to, one evaluation, where that energy
     stands in a medium; None in the gas phase, whose Hessian holds it, and
-    UNKNOWN for an external file's."""
+    UNKNOWN for an external file's. Displaced forces make it the force on
+    their own grid (`displaced_numerics`), which is not zero where R0 was
+    relaxed on another."""
     d = run.declaration
     route = d.policies.hessian
     if d.environment == GAS:
@@ -2154,13 +2170,17 @@ def ground_force(run):
     if route == 'external':
         return UNKNOWN
     own = chain.ground_row(d).cls is not MeanFieldSurface
+    numerics = displaced_numerics(d) if route == 'numerical' else None
     if run.fast_response:
-        surface = run.loop_surface('S0', run.mol0, 'hess')
-    elif own and route == 'numerical':
-        surface = run.ground_surface(run.mol0)
+        surface = run.loop_surface('S0', run.mol0, 'hess',
+                                   scf_numerics=numerics)
     else:
-        surface = MeanFieldSurface(run.mol0, run.factory, environment=run.env,
-                                   numerics=d.numerics)
+        factory = (run.factory if numerics is None
+                   else run.mean_field_factory(numerics))
+        surface = (run.ground_surface(run.mol0, factory)
+                   if own and numerics is not None else
+                   MeanFieldSurface(run.mol0, factory, environment=run.env,
+                                    numerics=numerics or d.numerics))
     return np.asarray(force_surface(surface).total_gradient(run.mol0)[0])
 
 
@@ -2195,7 +2215,9 @@ def ground_modes(run):
             route=route, verbose=run.store.root_rank,
             map_fn=functools.partial(mpi_map, comm=current_comm()),
             cache_dir=(run.store.path('hess_forces') if route == 'numerical'
-                       else None))
+                       else None),
+            # the surface's identity names no exchange grid
+            identity={'stamp': run.stamp_hash('hess')})
         hess, info = solvent[FAST]
     elif route == 'analytic':
         log(f'hess: the analytic Hessian of E_0 ({d.ground}) at R0')
@@ -2241,9 +2263,11 @@ def ground_modes(run):
     # curvatures and whether R0 is stationary (`ground_mode_check`), in a
     # solvent on the Hessian of the energy R0 minimizes
     judged = hess if solvent is None else solvent[EQUILIBRIUM][0]
+    force = reference_force(solvent)
     saddle = ground_mode_check(
         judged, run.mol0.atom_coords(),
-        *normal_modes(None, run.mol0, hess=judged)[:3], force=ground_force(run))
+        *normal_modes(None, run.mol0, hess=judged)[:3],
+        force=ground_force(run) if force is None else force)
     record = {'hess': np.asarray(hess), 'omega': omega, 'modes': modes,
               'masses': masses, 'route': route,
               'translation': translation_residual(hess), 'info': info,
@@ -2343,7 +2367,7 @@ def vertical(run, walks_next=False):
                             couplings=run.couplings if at_r0 else (),
                             relaxed=shared,
                             elements=(run.soc_elements(run.s_key, run.t_key)
-                                      if at_r0 else None), check_roots=True)
+                                      if at_r0 else None))
     if walks:
         run.first['s1'] = (man, ev)
     if run.store.has('vert'):
@@ -2414,12 +2438,11 @@ def scheme_b_vertical(run):
     # where the Numerics asks for several starts (solvation_loop.vertical_energies)
     r = {'singlet': state_specific.vertical(make_field, make_state, 'singlet',
                                             run.mol0, loop_kw,
-                                            checkpoint_of=kept,
-                                            check_roots=True)}
+                                            checkpoint_of=kept)}
     r['triplet'] = state_specific.vertical(
         make_field, make_state, 'triplet', run.mol0, loop_kw,
         starts={'partner': r['singlet']['loops']['eq_state'].q},
-        checkpoint_of=kept, check_roots=True)
+        checkpoint_of=kept)
     if getattr(d, 'singlet_transition', None) is not None:
         # picked at the loops' first evaluation, which stands in S0's
         # equilibrium charges as the properties below do
@@ -2430,15 +2453,12 @@ def scheme_b_vertical(run):
             raise StageRefused('no loop of the vertical evaluated the singlet '
                                'its transition names: it has no root')
         run.picked_singlet(picked[0])
-    # the picked root and the one above it are reported wherever they lie
-    n_states = max(d.n_states, run.s_key[1] + 2)
 
     # R0's own derivatives, which no rate reads, only where declared
     at_r0 = d.policies.properties == 'all' and d.policies.vert_derivatives
 
     def evaluated(chain_, mf):
-        # the spectrum the record reports, in charges no loop's cycle checked
-        check_vertical_roots(chain_)
+        # the spectrum the record reports, in charges no loop's cycle solved in
         man_ = run.manifold(run.s_key, run.t_key, chain=chain_)
         return man_, man_.evaluate(
             run.mol0, mf,
@@ -2466,7 +2486,7 @@ def scheme_b_vertical(run):
         refreezes[label(run.s_key)]['props'] = [props_event]
     e0 = r['singlet']['G']['eq_ground']
     props = None if ev is None else free_energies(
-        geometry_properties(ev, run.s_key, run.t_key, n_states,
+        geometry_properties(ev, run.s_key, run.t_key, d.n_states,
                             derivatives=at_r0, spin_orbit=at_r0,
                             numerics=d.numerics),
         {label(run.s_key): e0 + r['singlet']['absorption'],
@@ -3049,7 +3069,6 @@ def s1_minimum(run):
             # none at a far start, whose loop surface is built there
             surface = run.loop_surface(
                 'singlet', start, where, run.vert_absorbed(run.s_key, start),
-                check_roots=far is None and restart is None,
                 **walk_start(run, 's1'))
         elif far is not None or restart is not None:
             # the start is its own reference: a chain built there
@@ -3060,8 +3079,7 @@ def s1_minimum(run):
             resume = None
             if 's1' not in run.first:
                 run.first['s1'] = run.reference(
-                    gradients=(run.s_key,) if d.handover else (),
-                    check_roots=True)
+                    gradients=(run.s_key,) if d.handover else ())
             man, ev = run.first.pop('s1')
             surface = man.surface(run.s_key, first_point=(
                 ev if d.handover else None))
@@ -3264,7 +3282,6 @@ def t1_from_start(run):
                 'triplet', start, where,
                 () if far is not None or restart is not None
                 else run.vert_absorbed(run.t_key, start),
-                check_roots=far is None and restart is None,
                 **walk_start(run, 't1'))
         elif far is not None or restart is not None:
             # the start is its own reference: a chain built there
@@ -3274,8 +3291,7 @@ def t1_from_start(run):
         else:
             resume = None
             man, ev = run.reference(
-                gradients=(run.t_key,) if d.handover else (),
-                check_roots=True)
+                gradients=(run.t_key,) if d.handover else ())
             surface = man.surface(run.t_key, first_point=(
                 ev if d.handover else None))
         log(f't1: relaxing {label(run.t_key)} from {where} on '
@@ -3385,8 +3401,7 @@ def point_energies(run):
         models = []
 
         def make():
-            models.append(make_state(POINT_KINDS[name],
-                                     check_roots=True)(mol, field))
+            models.append(make_state(POINT_KINDS[name])(mol, field))
             return models[-1]
         try:
             r = sl.equilibrate_starts(make, field, None, q0=g0.q,

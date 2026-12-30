@@ -15,6 +15,10 @@ is gated is that no thread but the main one calls threadpoolctl at all:
                   gets that count, or 1 before the main thread has read one.
   blas_threads    None in a worker (the count moves under the wraps, so it is
                   not kept).
+
+Where threadpoolctl lists no OpenMP library (pyscf's macOS wheels are built
+without one), `openmp_threads` is the run's thread budget, OMP_NUM_THREADS: it
+sizes the pools of the element-wise passes, which ran on one thread there.
 """
 import os
 import sys
@@ -63,6 +67,16 @@ def test_the_main_threads_openmp_count_is_read_once_and_kept(recorded):
     assert threads.openmp_threads() == 3
     assert in_a_worker(threads.openmp_threads) == 3
     assert recorded == [True], 'the OpenMP count was read more than once'
+
+
+def test_without_an_openmp_library_the_count_is_the_threads_of_the_run(
+        recorded, monkeypatch):
+    monkeypatch.setattr(threads, 'threadpool_info',
+                        lambda: [{'user_api': 'blas', 'num_threads': 5}])
+    monkeypatch.setenv('OMP_NUM_THREADS', '2')
+    assert in_a_worker(threads.openmp_threads) == 1
+    assert threads.openmp_threads() == 2
+    assert in_a_worker(threads.openmp_threads) == 2
 
 
 def test_the_main_thread_reads_the_blas_count_every_time(recorded):

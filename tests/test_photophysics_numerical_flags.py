@@ -26,7 +26,7 @@ from pyscf import gto
 
 from src.Base.numerical_flags import flag
 from src.photophysics import chain, stages
-from src.photophysics.records import walk_fields
+from src.photophysics.records import StageRefused, walk_fields
 from src.properties.excitations import WalkNotRelaxed
 from src.photophysics import rates
 from src.properties import franck_condon
@@ -34,6 +34,22 @@ from tests.photophysics_cases import run_of
 
 UNCONVERGED = {'converged': False, 'status': 'max cycles', 'cycles': 3,
                'energy': -1.0, 'opt_grad_max': 3e-3, 'history': [{}] * 3}
+
+
+def test_a_ground_walk_whose_start_did_not_evaluate_stores_nothing(
+        tmp_path, monkeypatch):
+    """There is no R0 to go on from: the stage stops with the cause, and a
+    relaunch walks again, where it used to read the input geometry back as a
+    walked minimum."""
+    run = run_of(tmp_path)
+    failed = {'converged': False, 'status': 'LinAlgError', 'cycles': 0,
+              'energy': None, 'opt_grad_max': None, 'history': []}
+    monkeypatch.setattr(stages, 'MeanFieldSurface', lambda *a, **k: None)
+    monkeypatch.setattr(stages, 'relax',
+                        lambda surface, mol, **kw: (mol, dict(failed)))
+    with pytest.raises(StageRefused, match='did not evaluate.*LinAlgError'):
+        stages.ground_minimum(run)
+    assert not run.store.has('s0') and not run.store.has('s0_walked')
 
 
 def test_an_unconverged_ground_walk_is_flagged_not_refused(tmp_path,

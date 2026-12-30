@@ -54,8 +54,9 @@ from typing import NamedTuple
 import numpy as np
 
 from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import (DEFAULT_TAU_TARGET, HARTREE_TO_EV, IR_EPS, PBC_HEAD_Z_MAX,
-                                         PBC_QP_CONTINUATION_SPREAD)
+from src.Base.numerics.constants import (DEFAULT_TAU_TARGET, HARTREE_TO_EV, IR_EPS, PBC_QP_Z_MAX,
+                                         PBC_QP_CONTINUATION_SPREAD, PBC_QP_SECOND_ROOT_MARGIN,
+                                         PBC_QP_SECOND_ROOT_NAMED, QP_SCAN_ROOT_SAME)
 from src.Base.numerics.numerics import numerics_or_default
 from src.Base.pyscf.kpoint_mean_field import only_levels, refuse_no_orbital, without_placeholders
 from src.Base.utils.grids.analytic_continuation import PadeFit
@@ -76,7 +77,7 @@ from src.SingleReference.Periodic.pbc_isdf_rpa import (
     chemical_potential, chemical_potential_from_mf, green_function_tau_matsubara,
     green_functions_tau, polarizability_q_frequency, polarizability_tau_all_q_fft,
     require_fermi_occupation, require_integer_occupation)
-from src.SingleReference.Periodic.pbc_occupations import (frontier_states, levels_of_orbitals, split_transition_window,
+from src.SingleReference.Periodic.pbc_occupations import (frontier_states, is_metal, levels_of_orbitals, split_transition_window,
                                                           static_screening_pairs, transition_pairs,
                                                           transition_window)
 from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling,
@@ -85,7 +86,7 @@ from src.SingleReference.Periodic.pbc_rpa_damping import kmesh_from_kpts
 from src.SingleReference.Periodic.pbc_self_energy import (GW_WITHOUT_HEAD, as_exchange_correction,
                                                           get_exchange_minus_vxc,
                                                           refuse_two_heads)
-from src.Solvers.qp_equation import SampledEquation, find_qp_root
+from src.Solvers.qp_equation import SampledEquation, find_qp_root, select_qp_root
 
 
 def self_energy_fit_ranges_k(mo_energy, mo_occ, mu=None):
@@ -689,6 +690,80 @@ def warn_of_continuation(levels, spreads, stacklevel=2):
     return open_
 
 
+class SecondRoot(RuntimeWarning):
+    """Quasiparticle equations with a second solution that nearly was the one taken."""
+
+
+def _strength(z):
+    """How well a pole strength fits a quasiparticle: Z itself up to 1, 1/Z above, and 0 for a negative one. On a continuation the
+    root of a quasiparticle can come out above 1, where the search refuses it or takes it last (`SampledEquation.z_max`)."""
+    return min(z, 1.0 / z) if z > 0.0 else 0.0
+
+
+def _nearly_taken(z, other, z_max):
+    """Whether a small change of one pole strength makes the search take the root of `other` in place of that of z.
+
+    `select_qp_root` is asked, the rule of the search itself: with both as they are, and with either of them larger or smaller by
+    PBC_QP_SECOND_ROOT_MARGIN. So the changes at Z = 0.5, at 1 and at the bound z_max count as well as two weights that cross. Asked
+    again without a bound, for a root that was refused for its Z. For a self-energy of positive weights the Z of all roots add up to 1,
+    and beside one that close to 1 none is left above the margin."""
+    d = PBC_QP_SECOND_ROOT_MARGIN
+    pairs = [(z, other), (z + d, other), (z - d, other), (z, other + d), (z, other - d)]
+    return any(select_qp_root((0, 1), pair, z_max=bound) == 1 for pair in pairs for bound in (z_max, np.inf))
+
+
+def second_roots(source, bare, taken, halves):
+    """[(root, Z)], the strongest first, of the other roots of the equation `source` about the level `bare` that a small change of
+    the self-energy can put in the place of `taken` (`QPRoot`). Nothing is chosen here.
+
+    A root is one of them for either of two reasons.
+    The search takes it, by its own rule, once one of the two pole strengths changes a little (`_nearly_taken`), or would take it as they
+    are: one refused for a Z above the bound, or one in a window that the search did not reach.
+    Or a fit on half of the frequencies takes it. halves: the roots that these fits take (`continuation_spread`). This finds what
+    the pole strengths do not show: a root of Z = 0.87 beside one of 0.35 that is taken as soon as the first comes out above the bound.
+    The root of such a fit is taken for the root of `source` nearest to it, if it lies closer to that one than half
+    the way from there to `taken`. One farther off is no root of `source` and names none: the spread of the continuation shows it.
+
+    All windows of the search are scanned, since it ends in the narrowest one that holds a quasiparticle. Roots closer to
+    the one taken than PBC_QP_CONTINUATION_SPREAD are left out, and those no stronger than the margin. Not seen: two roots
+    between neighbouring points of the scan, and a root that only another self-energy has."""
+    if not np.isfinite(taken.w):
+        return []
+    others = []
+    for window in source.windows(bare):
+        for bracket in source.brackets(*window)[0]:
+            others += [(x, z) for x, z in source.solve(bracket)
+                       if _strength(z) > PBC_QP_SECOND_ROOT_MARGIN and abs(x - taken.w) > PBC_QP_CONTINUATION_SPREAD
+                       and all(abs(x - y) > QP_SCAN_ROOT_SAME * source.tol for y, _ in others)]
+    by_a_half = set()
+    for half in halves:
+        if np.isfinite(half) and others:
+            x = min((x for x, _ in others), key=lambda x: abs(x - half))
+            by_a_half |= {x} if abs(x - half) < 0.5 * abs(x - taken.w) else set()
+    z_max = getattr(source, 'z_max', 1.0)
+    return sorted(((x, z) for x, z in others if x in by_a_half or _nearly_taken(taken.z, z, z_max)),
+                  key=lambda root: -_strength(root[1]))
+
+
+def warn_of_second_roots(levels, energies, weights, seconds, distance, stacklevel=2):
+    """{(k, n): [(E - mu, Z), ...]} of the levels that have `second_roots`, named in one flag 'pbc_qp_second_root', those nearest to the
+    Fermi level first and at most PBC_QP_SECOND_ROOT_NAMED of them. energies: E - mu of the roots taken; weights: their Z;
+    seconds: the other roots on the same scale; distance: that of the levels of the mean field from its Fermi level (Ha)."""
+    order = [int(i) for i in np.argsort(np.round(np.abs(distance), 6), kind='stable') if seconds[i]]
+    if order:
+        named = '; '.join(f'level {levels[i][1]} at k-point {levels[i][0]}: {energies[i] * HARTREE_TO_EV:.2f} eV (Z {weights[i]:.2f}) is taken, beside '
+                          + ' and '.join(f'{x * HARTREE_TO_EV:.2f} eV (Z {z:.2f})' for x, z in seconds[i])
+                          for i in order[:PBC_QP_SECOND_ROOT_NAMED])
+        more = len(order) - PBC_QP_SECOND_ROOT_NAMED
+        flag('pbc_qp_second_root',
+             f'the quasiparticle equation of {len(order)} of {len(levels)} levels has a second solution that a small change of the self-energy '
+             f'can put in the place of the one taken. Energies from the Fermi level, the nearest levels first: {named}'
+             f'{f"; and {more} more, all in `second_roots` of the result" if more > 0 else ""}. Such a level can move by the '
+             'whole distance with the mesh, the basis, the geometry or rounding; its spread of the continuation is no bound on that.',
+             SecondRoot, stacklevel=stacklevel + 1)
+    return {levels[i]: seconds[i] for i in order}
+
+
 def check_head_of_g0w0(mf, head, exxdiv, coulG_fn):
     """Refuses the q -> 0 head beside an exchange of the convention `exxdiv` or a kernel it does not go with, and says what is
     missing without it."""
@@ -755,16 +830,16 @@ def zero_temperature_sigma(X, V, mo_energy, mo_occ, kmesh, kplus, levels, mu, fl
     return *out, dict(ntau=ntau, nw_screening=nw_screening, tau_fit_error=tau_err)
 
 
-def _level_with_head(eps, n, static, z_fit, sigma):
-    """`solve_qp_from_imaginary_axis` for a self-energy with the q -> 0 head, whose
+def _level_with_signed_weights(eps, n, static, z_fit, sigma):
+    """`solve_qp_from_imaginary_axis` for a metal and for a self-energy with the q -> 0 head, whose
     poles of negative residue can lift the weight of a quasiparticle above 1: such a
-    root is kept before any satellite, up to PBC_HEAD_Z_MAX."""
+    root is kept before any satellite, up to PBC_QP_Z_MAX."""
     fit = PadeFit(z_fit, sigma)
 
     def residual(w):
         return w - eps[n] - static - fit(np.array([w], dtype=complex))[0].real
 
-    return find_qp_root(SampledEquation(residual, z_max=PBC_HEAD_Z_MAX), eps[n], label=f'level {n}').w
+    return find_qp_root(SampledEquation(residual, z_max=PBC_QP_Z_MAX), eps[n], label=f'level {n}').w
 
 
 def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
@@ -809,7 +884,9 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     NOTE the QP equation is solved for its root (the largest pole strength,
     `Solvers.qp_equation.solve_qp_equation_pole_strength`), never linearised,
     and must stay that way for a metal: a linearised solver returned Z = 0.45
-    and Z = -0.18 on bulk Al.
+    and Z = -0.18 on bulk Al. For a metal (`pbc_occupations.is_metal`) and with head=True a
+    root of pole strength up to PBC_QP_Z_MAX is kept before any satellite, as in
+    `pbc_quasiparticle_mu.quasiparticle_levels`; with a gap and no head the bound is 1.
 
     head=True adds the q -> 0 term of the screened interaction
     (`pbc_head.PolarizabilityHead`), for a three-dimensional insulator on a mesh of
@@ -870,7 +947,6 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
     term = None
     if head:
         term = polarizability_head(cell, kpts, mo, mo_occ, kplus, numerics_or_default(numerics).pbc_scgw.head_shells)
-    solve = _level_with_head if head else solve_qp_from_imaginary_axis
 
     if states is None:
         states = frontier_states(only_levels(mo_energy[kn], mo_occ[kn])[1])
@@ -888,6 +964,8 @@ def qp_energy_thc(cell, mf, npoints=None, states=None, kn=0, ntau='auto',
         mu = chemical_potential_from_mf(mf, beta)
     elif beta is not None:
         require_fermi_occupation(mo_energy, mo_occ, beta, mu)
+    signed = head or beta is not None and is_metal(mo_energy, mo_occ, mu, 1.0 / beta)
+    solve = _level_with_signed_weights if signed else solve_qp_from_imaginary_axis
 
     X, V, info = build_isdf_kpts(cell, mo, kpts, npoints, mesh=mesh,
                                  coulG_fn=coulG_fn, ke_cutoff=ke_cutoff,

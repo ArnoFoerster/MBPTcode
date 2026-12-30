@@ -83,9 +83,9 @@ def test_the_s1_stage_walks_from_a_loop_surface_at_the_start(tmp_path,
 
     surface = Surface()
 
-    def loop_surface(kind, mol, where, absorbed=(), check_roots=False):
+    def loop_surface(kind, mol, where, absorbed=()):
         asked.update(kind=kind, built_at=np.array(mol.atom_coords()),
-                     where=where, absorbed=absorbed, checked=check_roots)
+                     where=where, absorbed=absorbed)
         return surface
     monkeypatch.setattr(run, 'loop_surface', loop_surface)
 

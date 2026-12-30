@@ -11,12 +11,15 @@ Here the S1 walk ended on S2 and the T1 walk on T2. Every rate routine is a
 stub that records what it was handed; each spin-orbit element must be the
 cell of its own minimum's table at that minimum's labels.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
-from pyscf import gto
+from pyscf import gto, scf
 
 from src.Base.numerics.constants import HARTREE_TO_EV
-from src.photophysics import rate_models
+from src.Base.numerics.numerics import Numerics
+from src.photophysics import rate_models, stages
 from src.photophysics.minimum import from_gw_bse_record
 from src.photophysics import rates
 from tests.photophysics_cases import gw_bse_props, unit_modes
@@ -92,3 +95,36 @@ def test_each_minimum_is_read_at_its_own_labels(monkeypatch):
     assert dipoles == [[0, 2, 0]], 'the emission is the S1 minimum\'s S2'
     assert out['dE_ST_vertical_eV'] == pytest.approx(
         (0.1 - 0.13) * HARTREE_TO_EV)
+
+
+def test_an_emitter_above_the_reported_roots_keeps_its_rows():
+    """S4 as the emitter of a run that reports three roots of each spin: the
+    record holds its oscillator strength, dipole and spin-orbit row, with the
+    row of the root above it, and the rate table reads them. The tables ended
+    at the third root, and the table stopped on an IndexError."""
+    mol = gto.M(atom=WATER, basis='6-31g', verbose=0)
+    mf = scf.RHF(mol).run()
+    nocc = mol.nelectron // 2
+    n_ov, solved = nocc * (mol.nao - nocc), 6
+    x = np.linalg.qr(np.random.default_rng(3).normal(size=(n_ov, solved)))[0]
+    omegas = 0.3 + 0.01 * np.arange(solved)
+    keys = [(s, k) for s in ('singlet', 'triplet') for k in range(solved)]
+    ev = SimpleNamespace(
+        mol=mol, mf=mf, e0=mf.e_tot, root={key: key[1] for key in keys},
+        target={key: key for key in keys},
+        omega={(s, k): omegas[k] - 0.02 * (s == 'triplet') for s, k in keys},
+        spectrum={s: (omegas - 0.02 * (s == 'triplet'), x, np.zeros_like(x))
+                  for s in ('singlet', 'triplet')})
+    ev.energy = {k: ev.e0 + w for k, w in ev.omega.items()}
+    s4, t1 = ('singlet', 3), ('triplet', 0)
+    props = stages.geometry_properties(ev, s4, t1, 3, derivatives=False,
+                                       numerics=Numerics())
+    minima = [from_gw_bse_record({'props': props}, where)
+              for where in ('R0', 'S1', 'T1')]
+    modes = unit_modes(mol, np.array([0.01, 0.02, 0.03]))
+    out = rate_models.tadf_rate_table(modes, *minima, mol, 300.0, 0.05,
+                                      'stacked')
+    assert out['dE_ST_vertical_eV'] == pytest.approx(0.05 * HARTREE_TO_EV)
+    assert props['emitter'] == 'S4'
+    assert len(props['f_osc']) == len(props['dipole']) == 5
+    assert np.shape(props['socme'])[:2] == (6, 5)

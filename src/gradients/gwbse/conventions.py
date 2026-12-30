@@ -157,7 +157,7 @@ UNRECORDED_WHEN_NONE = ('qp_offdiagonal', 'qp_offdiagonal_record',
                         'sop_pattern', 'sop_active', 'qp_offdiagonal_active',
                         'qp_carried', 'qp_cut_before', 'zero_frequency',
                         'level_reference', 'qp_every', 'qp_own_shift',
-                        'qp_continued')
+                        'qp_continued', 'qp_as_named')
 
 
 def level_entry(view, members, vector, chosen_at):
@@ -366,6 +366,12 @@ class FrozenConventions:
     # (`QuasiparticleSet.freeze_own_shifts`); None before the reference's
     # solve and on every other set, and then left out of the record
     qp_own_shift: dict = None
+    # True where the explicit set was declared by name (no admitted or
+    # adaptive set) on a self-energy that stands in for the pole model: every
+    # member is solved, whatever the pole condition says of it
+    # (`QuasiparticleSet.demote_beyond_reach`); None otherwise, and then left
+    # out of the record
+    qp_as_named: bool = None
 
     def __post_init__(self):
         # {geometry_hash: {slot: (w, labels)}}: the branch each solve kept at
@@ -1846,8 +1852,11 @@ def _edge_to_outside(slots, partners, conventions):
     """Whether a lost unit of explicit orbitals mixed with an orbital
     outside the explicit set, in a set with no quasiparticle-Hamiltonian
     group to absorb it into (`_absorbable`): its edge link is still kept
-    (`absorb`), so the refreeze takes the edge out with its partner
-    (`qp_set.linked_edges_leave`) and the pair mixes inside the outside unit.
+    (`absorb`), for a cut of the rebuild that finds the partner outside: the
+    edge leaves with it, and the pair mixes inside the outside unit
+    (`qp_set.linked_edges_leave`). Where no cut reads the link the edge stays,
+    and at the geometry the set was frozen at the rebuild would refuse again
+    (`ExcitedStateChain.rebuild_repeats`).
     aniline_sapp S1 (A_sw, def2-TZVPP): explicit orbital 42 rotated into
     outside orbital 43 (0.54 / 0.46 within 1.1e-2 bohr), which had left the
     set without a quasiparticle; the refusal named nothing, and every step

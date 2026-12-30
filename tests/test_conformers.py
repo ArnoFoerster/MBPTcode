@@ -134,7 +134,7 @@ def test_the_dihedral_is_the_curvilinear_one_with_the_search_sign():
     turn = np.radians(60.0)
     crd = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0],
                     [np.cos(turn), -np.sin(turn), 1.0]])
-    prims = ([], [], [(0, 1, 2, 3)])
+    prims = curvilinear.Primitives(dihedrals=[(0, 1, 2, 3)])
     assert curvilinear.values(crd, prims)[0] == pytest.approx(-turn, abs=1e-14)
     assert dihedral(crd, 0, 1, 2, 3) == pytest.approx(60.0, abs=1e-12)
 

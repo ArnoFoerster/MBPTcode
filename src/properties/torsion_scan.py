@@ -38,7 +38,7 @@ from src.Base.step_failed import StepFailed
 from src.gradients.surface import (PotentialEnergySurface, commit, protocol_member,
                                    unwrapped)
 from src.properties.conformers import dihedral, rotate_torsion
-from src.properties.curvilinear import wilson_b
+from src.properties.curvilinear import Primitives, wilson_b
 from src.properties.optimize import relax
 
 
@@ -53,7 +53,8 @@ def dihedral_gradient(coords, tor):
     analytic B-matrix row of `curvilinear`'s dihedral, which is the same
     angle with the IUPAC sign, negated."""
     x = np.asarray(coords, float)
-    return -wilson_b(x, ([], [], [(tor.i, tor.j, tor.k, tor.l)]))[0].reshape(-1, 3)
+    turn = Primitives(dihedrals=[(tor.i, tor.j, tor.k, tor.l)])
+    return -wilson_b(x, turn)[0].reshape(-1, 3)
 
 
 class TorsionRestrained(PotentialEnergySurface):

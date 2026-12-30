@@ -2,7 +2,7 @@
 
 After the vertical stage the check of the stage's geometry runs once, its output is kept as
 'isdf_df_check_vert' and its verdict is written into the stage record as
-`isdf_df_check`; a record holding one is not checked again; and the rate stage
+`isdf_df_check`; a record holding one of its states is not checked again; and the rate stage
 of a run any of whose checked stages failed warns and flags its table (a
 numerical shortfall warns, it does not refuse). Formaldehyde, cc-pVDZ, gas phase,
 the vertical record produced by `stages.vertical` on a small `Run` from an S0
@@ -65,6 +65,27 @@ def test_a_stored_check_is_not_run_again(vert, monkeypatch):
     run, _ = vert
     monkeypatch.setattr(df_check, 'check_stage', lambda *a: 1 / 0)
     run.accept('vert')
+
+
+@pytest.mark.parametrize('stage, spin, state', [('s1', 'singlet', 'S2'),
+                                                ('t1', 'triplet', 'T2')])
+def test_the_check_solves_the_state_of_the_record(vert, stage, spin, state):
+    """A walk may end on another root than the declared one: its record names
+    S2 or T2, and the check compares that one. A record that holds the check
+    of another state, the declared one, is checked again, once."""
+    run, record = vert
+    declared = {'verdict': 'fail', 'reason': 'planted',
+                'spins': {spin: {'state': state[0] + '1'}}}
+    run.write(stage, dict(record, isdf_df_check=declared,
+                          props=dict(record['props'], emitter='S2',
+                                     reservoir='T2')))
+    run.accept(stage)
+    check = run.read(stage)['isdf_df_check']
+    assert {s: v['state'] for s, v in check['spins'].items()} == {spin: state}
+    assert check['reason'] != 'planted'
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(df_check, 'check_stage', lambda *a: 1 / 0)
+        run.accept(stage)
 
 
 def test_a_failed_check_flags_the_rate(vert, monkeypatch):

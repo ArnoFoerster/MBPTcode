@@ -48,11 +48,12 @@ reads raises `TypeError` naming both.
 **The quasiparticle equation** is solved by one root finder on every route
 (`src/Solvers/qp_equation.py`): it scans windows that widen outward from the
 mean-field level, brackets each root, refines it by safeguarded Newton, and
-keeps the root of largest pole strength Z. Along a geometry walk it follows
-the root the last accepted geometry kept instead. A root whose Z lies outside
-(0, 1] is kept, warned about and flagged (`'z_outside'`), and a state without
-any root is a NaN flagged `'no_root'`; neither is refused ([Warnings, flags
-and refusals](../warnings.md)).
+keeps the root of largest pole strength Z. A level without a quasiparticle
+(no Z above 1/2 in any window) keeps the largest Z of all the windows. Along a
+geometry walk it follows the root the last accepted geometry kept instead. A
+root whose Z lies outside (0, 1] is kept, warned about and flagged
+(`'z_outside'`), and a state without any root is a NaN flagged `'no_root'`;
+neither is refused ([Warnings, flags and refusals](../warnings.md)).
 
 A dense route (`GW.quasi_boson`, `BSE.quasi_boson_bse`) builds the
 same dRPA/BSE amplitudes as an explicit auxiliary-boson diagonalization rather
@@ -69,7 +70,9 @@ on the iterate instead, each cycle adds its own correction a second time and
 the gap runs away without ever converging. `evgw_eigenvalues` returns the whole
 converged spectrum and a record of how it got there; a loop that runs out of
 cycles returns its last iterate with `info['converged']` False and warns
-(`EvGWNotConverged`). See `examples/12_evgw.py`.
+(`EvGWNotConverged`). A level whose equation has no root in a cycle keeps its
+energy, so that the others can go on, and is named in `info['held']` and a
+warning (`EvGWLevelHeld`). See `examples/12_evgw.py`.
 `self_consistency='evGW0'` reinjects them into G alone: the mean field's P₀ and
 W stay and only the poles of Σ_c move, on the Casida route.
 
@@ -368,7 +371,9 @@ explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
   `'outside'`: orbitals outside the window take a frozen shift, by
   tier or by a curve through the explicitly solved ones; a member the pole
   model stops admitting either stays in on the explicit residues or leaves
-  for the curve. The production runs use `'curve'` and `'outside'`.
+  for the curve. The production runs use `'curve'` and `'outside'`. On the
+  continued self-energy (`continued_points`) this holds for an admitted set
+  only; a set declared as `'valence'` or `'all'` is solved whole.
 - `QP_SCHEME_D` (`src.Base.numerics.numerics`) is the older diagonal scheme: every orbital
   its own root, nothing coupled.
 

@@ -15,9 +15,9 @@ with a seam near its minimum: the walk crosses it late, the quasiparticle
 switch is pinned (`pin_qp_switches`), and the pinned surface is the spring
 plus `step`; the refusing toy raises `StepFailed` at the first trial step
 after the pin, once. Both walkers are tested: the Cartesian one carries its
-Hessian and radius, geomeTRIC's carries its radius and starts on the Hessian
-learned from the accepted steps (BFGS on their secant pairs) where the walk
-has a starting Hessian to learn from.
+Hessian and radius, geomeTRIC's carries its radius and starts on the
+approximate Hessian it had at the last accepted geometry, with or without a
+starting Hessian (`test_walk_resumed_steps` has the Hessian itself).
 
 Every check ASSERTS: pytest discards a returned verdict.
 """
@@ -176,16 +176,14 @@ def test_a_small_jump_carries_and_saves_steps(water, walker, tmp_path,
                   - distances(mol0.atom_coords())).max() < SAME_DISTANCE
 
 
-def test_geometric_without_a_starting_hessian_carries_its_radius(water,
-                                                                 tmp_path):
-    """geomeTRIC's own guess is not ours to learn from: the radius carries,
-    the Hessian cannot, and the event says which."""
+def test_geometric_without_a_starting_hessian_carries_too(water, tmp_path):
+    """What geomeTRIC has learned from its own guess is carried as well."""
     mol, info = walk('geometric', spring(water, 10.0), water[0], tmp_path,
                      hess=False)
     converged_at_minimum(mol, info, water[1], 10.0)
     event, = info['convention_refreezes']
     assert event['trust_carried'] is True
-    assert event['hessian_carried'] is False
+    assert event['hessian_carried'] is True
 
 
 @WALKERS
@@ -234,9 +232,9 @@ def test_a_resumed_walk_decides_as_the_uninterrupted_one(water, walker,
                                                          tmp_path):
     """Resumed from the checkpoint written at the start of a carried round
     (probation on), the walk ends as the uninterrupted one did: the same
-    rounds and events, the same minimum (Cartesian: the same cycles too;
-    geomeTRIC's run is a new one); likewise for the refusing toy, where the
-    resumed walk resets exactly as the uninterrupted one."""
+    rounds and events, the same cycles, the same minimum; likewise for the
+    refusing toy, where the resumed walk resets exactly as the uninterrupted
+    one."""
     for refuses in (False, True):
         step = 10.0
         states = []
@@ -250,8 +248,7 @@ def test_a_resumed_walk_decides_as_the_uninterrupted_one(water, walker,
         mol, info = walk(walker, spring(water, step, refuses, pinned=True),
                          water[0], tmp_path, resume=state)
         converged_at_minimum(mol, info, water[1], step)
-        if walker == 'cartesian':
-            assert info['cycles'] == info_ref['cycles']
+        assert info['cycles'] == info_ref['cycles']
         for done in (info, info_ref):
             assert ('carry_reset' in done['convention_refreezes'][0]) \
                 == refuses

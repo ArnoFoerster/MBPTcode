@@ -1,17 +1,24 @@
-"""The Tamm-Dancoff BSE roots of a vertical spectrum are checked to be the lowest.
+"""The roots of a matrix-free BSE are checked to be the lowest.
 
-The matrix-free Tamm-Dancoff solve can converge past a root of another
-symmetry block although that block had a start vector: with 6 singlet roots
-in cc-pVDZ (PBE0 start, G0W0) benzene loses the E1u pair at 7.63 eV and
-tetrazine a B3u root at 5.26 eV, every residual within the tolerance. One more
-solve on the complement of the roots finds them (`run_davidson`'s
-complete_lowest). It costs a good third of the solve, so it runs on the first
-mean field of a vertical evaluation alone (`check_vertical_roots`).
+The solve starts from the lowest orbital pairs. A root of a symmetry block
+none of them lies in is never reached, and one of a block that had a start
+vector can be passed over; every residual is within the tolerance either way.
+Benzene in aug-cc-pVDZ (LRC-wPBEh start, linearized zero-frequency
+Hamiltonian, density fitting, 3 roots) loses its lowest singlet and its four
+lowest triplets: the first pair of their blocks is the eleventh by energy. A
+solve without a warm start therefore checks its roots (`run_davidson`'s
+complete_lowest).
 
 Gated here:
 
-  * benzene and tetrazine, 6 singlet roots: the dense spectrum of the same
-    matrix;
+  * benzene in aug-cc-pVDZ on the surface a walk drives, Tamm-Dancoff and
+    full: S1 and T1 of the dense spectrum;
+  * a planted block without a start pair, Tamm-Dancoff and full, one root and
+    three; a block that B brings below the Tamm-Dancoff roots' own;
+  * a full solve whose search did not finish, or that does not return the root
+    the search found, is never reported converged;
+  * benzene and tetrazine in cc-pVDZ, 6 singlet roots: the dense spectrum of
+    the same matrix;
   * a root dropped from the solve on water comes back on every route: both
     drivers from a mean field, an unrestricted reference, the chain of a
     vertical excitation;
@@ -20,15 +27,14 @@ Gated here:
   * a check that ends without a certificate is never reported converged: the
     verdict, the warning and the record say so, and refuse_unconverged
     refuses;
-  * one root, and the full problem, are not checked;
-  * a vertical excitation and vertical states are checked, each spin once; a
-    walk's surface, the next geometry and the next cycle of a loop are not,
-    but for a state taken by its index, which every cycle picks again;
-  * the vert stage checks its spectrum, both spins, and with the solvent's
-    loops around it the first cycle of each state's as well;
+  * the singlets and the triplets of a spin-orbit table are both checked;
+  * every chain checks where it solves without a warm start: each cycle of a
+    solvent loop at a first geometry, each spin once, and a walk's next
+    geometry not;
+  * roots that a check left unconfirmed, or a saved chain without the mark
+    that they were checked, start no solve;
   * a walk's launch of its own that starts at R0 picks the state the vertical
-    reported, a root dropped from every solve: in the gas phase by its
-    reference, with the solvent's loops by its first cycle;
+    reported, a root dropped from every solve;
   * the absorption in a solvent, its lowest root dropped from every solve, is
     the undisturbed one's: where the equilibrium loop rebuilt its surface, and
     where the state is taken by its index.
@@ -43,18 +49,22 @@ from src.Base.declaration import Excitation, GroundState
 from src.Base.numerics.constants import (HARTREE_TO_EV,
                                          SCF_DIFFERENTIABLE_CONV_TOL,
                                          SCF_DIFFERENTIABLE_GRAD_TOL)
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_LINEARIZED, Numerics
+from src.gradients.gwbse import state_following
 from src.gradients.gwbse.excited_state import ExcitedStateChain
-from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse.state_model import GWBSEState
+from src.gradients.gwbse.surface_factory import potential_energy_surface
 from src.photophysics import stages
 from src.properties.excitations import (SurfaceSpec, calc_vertical_excitation,
                                         calc_vertical_states)
+from src.properties.spin_orbit import isdf_manifolds
 from src.SingleReference.BSE import solve as bse
 from src.SingleReference.BSE.solve import solve_bse, solve_bse_df, solve_bse_isdf
 from src.SingleReference.BSE.unrestricted import unrestricted_bse
 from src.SingleReference.LinearResponse import davidson
+from src.SingleReference.LinearResponse.davidson import DavidsonWarmStart
 from src.SingleReference.LinearResponse.davidson_shared import tracked_roots
+from tests.chain_standin import chain_standin
 from tests.isdf_test_grid import g1_numerics
 from tests.molecules import WATER_CS
 from tests.photophysics_cases import FORMALDEHYDE_B, declaration, run_at_r0
@@ -70,6 +80,177 @@ TETRAZINE = ('C 0 0 1.2650; C 0 0 -1.2650; N 0 1.1950 .6600; '
              'H 0 0 2.3400; H 0 0 -2.3400')
 #: eV: the roots against the dense ones
 ROOT_TOL_EV = 1e-5
+
+
+# ------------------------------------------------------- planted symmetry blocks
+def planted(coupled, shape=(8, 30)):
+    """(action, diagonal, A, B) of nocc x nvir pairs (`shape`) in two blocks
+    that do not couple: the 40 lowest pairs, and the others above them. A
+    brings one root of the upper block to the bottom of the spectrum; with
+    `coupled` it leaves it above the lower block's first roots and B brings
+    it down."""
+    n, low = shape[0] * shape[1], 40
+    d = np.concatenate([np.linspace(0.30, 0.45, low),
+                        np.linspace(0.50, 2.50, n - low)])
+    v = np.zeros(n)
+    v[low:] = 1.0 / (1.0 + 10.0 * (d[low:] - d[low]))
+    v /= np.linalg.norm(v)
+    A = np.diag(d) - (0.22 if coupled else 0.42) * np.outer(v, v)
+    B = -(0.36 if coupled else 0.05) * np.outer(v, v)
+
+    def action(z):
+        z = np.asarray(z)
+        return ((z.reshape(-1, n) @ A).reshape(z.shape),
+                (z.reshape(-1, n) @ B).reshape(z.shape))
+    return action, d.reshape(shape), A, B
+
+
+def dense_roots(A, B, tda):
+    if tda:
+        return np.linalg.eigvalsh(A)
+    L = np.linalg.cholesky(A - B)
+    return np.sqrt(np.linalg.eigvalsh(L.T @ (A + B) @ L))
+
+
+def davidson_roots(action, d, nroots, **kw):
+    t = {}
+    omega = davidson.run_davidson(action, d, nroots, 1e-8, 200, None,
+                                  timings=t, preconditioner='bare', **kw)[0]
+    return np.sort(omega), t
+
+
+@pytest.mark.parametrize('nroots', [1, 3])
+@pytest.mark.parametrize('tda, coupled', [(True, False), (False, False),
+                                          (False, True)],
+                         ids=['tda', 'full', 'full, brought down by B'])
+def test_a_block_without_a_start_pair_is_found(nroots, tda, coupled):
+    action, d, A, B = planted(coupled)
+    exact = dense_roots(A, B, tda)[:nroots]
+    if coupled:
+        # the planted root is the lowest of the full problem alone
+        assert np.linalg.eigvalsh(A)[0] == pytest.approx(d.min(), abs=1e-12)
+        assert exact[0] < d.min() - 0.02
+    missed, t = davidson_roots(action, d, nroots, tda=tda)
+    assert t['davidson_verdict'] == 'converged' and missed[0] > exact[0] + 0.02
+    omega, t = davidson_roots(action, d, nroots, tda=tda, complete_lowest=True)
+    assert np.abs(omega - exact).max() < 1e-7
+    assert t['davidson_verdict'] == 'converged'
+    assert t['davidson_lowest_check'] == 'completed'
+    assert t['davidson_lowest_check_vectors'] > 0
+
+
+def test_a_full_solve_without_an_answer_is_not_converged(monkeypatch):
+    action, d, _, _ = planted(False)
+    monkeypatch.setattr(davidson, 'lowest_from_random',
+                        lambda op, diag, *a, **kw: (0.1, diag, False))
+    with pytest.warns(RuntimeWarning, match='did not converge'):
+        t = davidson_roots(action, d, 3, complete_lowest=True)[1]
+    assert t['davidson_verdict'] == 'unconfirmed'
+    assert t['davidson_lowest_check'] == 'failed'
+
+
+def test_a_root_found_and_not_returned_is_not_converged(monkeypatch):
+    """The search names a direction and the solve comes back without it."""
+    action, d, _, _ = planted(False)
+    monkeypatch.setattr(davidson, 'lowest_from_random', lambda op, diag, *a, **kw: (
+        -0.1, np.eye(diag.size)[0], True))
+    with pytest.warns(RuntimeWarning, match='did not return it'):
+        t = davidson_roots(action, d, 3, complete_lowest=True)[1]
+    assert t['davidson_verdict'] == 'unconfirmed'
+
+
+def test_full_roots_that_pass_keep_their_bits():
+    action, d, A, B = planted(False)
+    low = np.arange(40)
+
+    def lower_block(z):
+        z = np.asarray(z)
+        return tuple((z.reshape(-1, 40) @ m[np.ix_(low, low)]).reshape(z.shape)
+                     for m in (A, B))
+    d = d.ravel()[:40].reshape(4, 10)
+    a, t = davidson_roots(lower_block, d, 3)
+    b, t2 = davidson_roots(lower_block, d, 3, complete_lowest=True)
+    assert np.array_equal(a, b) and t2['davidson_lowest_check'] == 'passed'
+    assert (t2['davidson_vectors_applied'] == t['davidson_vectors_applied']
+            + t2['davidson_lowest_check_vectors'])
+
+
+# ------------------------------------------ what starts a walk's next solve
+class Orbitals:
+    """What the warm start reads of a mean field: orthonormal orbitals."""
+
+    def __init__(self, mol):
+        s, u = np.linalg.eigh(mol.intor_symmetric('int1e_ovlp'))
+        self.mo_coeff = u / np.sqrt(s)
+
+
+@pytest.fixture(params=[True, False], ids=['tda', 'full'])
+def planted_walk(request, monkeypatch):
+    """(chain, solve, exact, unchecked, mol): a chain whose block action is
+    the planted one on water's pair space; solve() is its Casida step at
+    `mol`, (lowest root, whether a root was left unconfirmed, guess vectors
+    kept); exact the lowest root of the dense matrix; unchecked() the warm
+    start of a chain that never checked its roots, as a record holds it."""
+    tda = request.param
+    mol = gto.M(atom=WATER_CS, basis='cc-pvtz', verbose=0)
+    mf, nocc = Orbitals(mol), mol.nelectron // 2
+    nmo = mf.mo_coeff.shape[1]
+    action, d, A, B = planted(False, (nocc, nmo - nocc))
+    action.screened_diagonal = lambda: d
+    monkeypatch.setattr(davidson, 'casida_action', lambda *a, **kw: (action, d))
+    monkeypatch.setattr(state_following, 'paired_factors', lambda *a: None)
+    chain = chain_standin(nocc=nocc, bse_tda=tda, settings=Numerics(bse={
+        'nroots': 3, 'solver': 'davidson', 'probe': False}))
+    seen, run = [], state_following.solve_casida_davidson
+
+    def recorded(*a, **kw):
+        seen.append(kw['timings'])
+        return run(*a, **kw)
+    monkeypatch.setattr(state_following, 'solve_casida_davidson', recorded)
+
+    def solve():
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            omega = chain.follower._casida(None, None, np.zeros(nmo), None,
+                                           at=(mol, mf))[0]
+        return (omega[0], any(seen[-1]['davidson_unconfirmed']),
+                seen[-1]['davidson_warm_start'])
+
+    def unchecked():
+        omega, X, Y = davidson.run_davidson(action, d, 3, 1e-8, 200, None,
+                                            tda=tda)
+        assert omega.min() > exact + 0.02
+        return {'max_shift': 0.5, 'held': {'singlet': (
+            np.array(mol.atom_coords()), mf.mo_coeff, nocc, X, Y)}}
+    exact = dense_roots(A, B, tda)[0]
+    return chain, solve, exact, unchecked, mol
+
+
+def test_unconfirmed_roots_do_not_start_the_next_solve(planted_walk,
+                                                       monkeypatch):
+    chain, solve, exact, _, mol = planted_walk
+    with monkeypatch.context() as patch:
+        # the first geometry's check ends without a certificate
+        patch.setattr(davidson, 'completed_lowest',
+                      lambda op, diag, e, X, **kw: (e, X, 'a planted reason'))
+        patch.setattr(davidson, 'lowest_from_random',
+                      lambda op, diag, *a, **kw: (0.1, diag, False))
+        first, unconfirmed, _ = solve()
+    assert first > exact + 0.02 and unconfirmed
+    chain.commit(mol)
+    root, unconfirmed, warm = solve()
+    assert abs(root - exact) < 1e-6 and not unconfirmed and warm == 0
+    # confirmed now: the walk's next solve starts from them
+    chain.commit(mol)
+    root, unconfirmed, warm = solve()
+    assert abs(root - exact) < 1e-6 and not unconfirmed and warm > 0
+
+
+def test_a_saved_walk_with_unchecked_roots_starts_cold(planted_walk):
+    chain, solve, exact, unchecked, mol = planted_walk
+    chain.davidson_warm_start = DavidsonWarmStart.from_record(unchecked(), mol)
+    root, unconfirmed, warm = solve()
+    assert abs(root - exact) < 1e-6 and not unconfirmed and warm == 0
 
 
 def pbe0(atom):
@@ -234,14 +415,26 @@ def test_a_check_without_a_certificate_is_not_converged(water, monkeypatch):
         solved(mf, mol, refuse_unconverged=True)
 
 
-def test_one_root_and_the_full_problem_are_not_checked(water, checks):
+def test_one_root_and_the_full_problem_are_checked(water, checks):
     mol, mf = water
-    assert solved(mf, mol, nroots=1)[3]['timings']['davidson_lowest_check'] is None
-    solved(mf, mol, tda=False)
-    assert checks == []
-    with pytest.raises(ValueError, match='complete_lowest checks the roots'):
-        davidson.run_davidson(None, np.ones((2, 2)), 2, 1e-6, 10, None,
-                              complete_lowest=True)
+    assert solved(mf, mol, nroots=1)[3]['timings']['davidson_lowest_check'] == 'passed'
+    assert checks == [1]
+    t = solved(mf, mol, tda=False)[3]['timings']
+    assert checks == [1]                        # the full problem has its own
+    assert t['davidson_lowest_check'] == 'passed'
+
+
+def test_both_manifolds_of_a_spin_orbit_table_are_checked(water, monkeypatch):
+    mol, mf = water
+    monkeypatch.setattr(davidson, 'lowest_from_random',
+                        lambda op, diag, *a, **kw: (0.1, diag, False))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        manifolds = isdf_manifolds(mf, mol, mol.nelectron // 2,
+                         numerics=Numerics(bse={'nroots': 3}),
+                         qp=np.asarray(mf.mo_energy), grid_accuracy='G1')
+    for manifold in manifolds:
+        assert 'davidson_unconfirmed' in manifold.davidson_flags
 
 
 SPEC = SurfaceSpec(GroundState('dft', 'hf'), environment=None,
@@ -269,31 +462,23 @@ def test_a_failed_check_reaches_the_vertical_record(water, monkeypatch):
     assert [w['kind'] for w in record['casida_warnings']] == ['unconfirmed']
 
 
-def test_a_walks_surface_is_not_checked(water, checks):
-    """Unmarked, a chain checks nothing; marked, only on its first mean field."""
+def test_a_walk_checks_its_first_geometry(water, checks):
+    """The next geometry starts from the roots the walk committed."""
     mol, mf = water
     moved = mol.set_geom_(mol.atom_coords() + 0.01 * np.eye(3), unit='Bohr',
                           inplace=False)
-
-    def chain():
-        return ExcitedStateChain(mol, rhf, mf=mf, bse_tda=True,
-                                 numerics=g1_numerics(mol, MATRIX_FREE))
-    walk = chain()
+    walk = ExcitedStateChain(mol, rhf, mf=mf, bse_tda=True,
+                             numerics=g1_numerics(mol, MATRIX_FREE))
     walk.excitation(mol, mf)
-    assert checks == []
-    vertical = chain()
-    check_vertical_roots(vertical)
-    vertical.excitation(mol, mf)
     assert checks == [4]
-    vertical.excitation(moved)
+    walk.commit(mol)
+    walk.excitation(moved)
     assert checks == [4]
 
 
-@pytest.mark.parametrize('track, later', [('overlap', []), (None, [4])],
-                         ids=['overlap', 'index'])
-def test_a_loop_checks_the_cycles_that_pick_a_state(water, checks, track, later):
-    """Two cycles of a solvent loop are two operators on one surface: a state
-    followed by overlap is picked in the first, one taken by index in both."""
+@pytest.mark.parametrize('track', ['overlap', None], ids=['overlap', 'index'])
+def test_every_cycle_of_a_first_loop_is_checked(water, checks, track):
+    """Two cycles of a solvent loop are two operators on one surface."""
     mol, _ = water
 
     def configured(m):
@@ -305,25 +490,18 @@ def test_a_loop_checks_the_cycles_that_pick_a_state(water, checks, track, later)
     with mol.with_common_orig((0.0, 0.0, 0.0)):
         z = mol.intor_symmetric('int1e_r')[2]
     num = Numerics(bse={'nroots': 4, 'solver': 'davidson', 'track': track})
-    for marked, ran in ((False, []), (True, [4] + later)):
-        model = GWBSEState(mol, configured, 'singlet', bse_tda=True,
-                           numerics=g1_numerics(mol, num))
-        model.vertical = marked
-        model(0.0 * z, 0.0)
-        model(1e-3 * z, 0.0)
-        assert checks == ran
+    model = GWBSEState(mol, configured, 'singlet', bse_tda=True,
+                       numerics=g1_numerics(mol, num))
+    model(0.0 * z, 0.0)
+    model(1e-3 * z, 0.0)
+    assert checks == [4, 4]
 
 
-@pytest.mark.parametrize('solvated, ran', [(False, 2), (True, 4)],
-                         ids=['gas', 'scheme B'])
-def test_the_vert_stage_checks_its_spectrum(tmp_path, checks, solvated, ran):
-    """Formaldehyde: the singlets and the triplets of the reported spectrum,
-    and one cycle of the singlet's and of the triplet's loops."""
-    extra = (*FORMALDEHYDE_B, '--r0', 'input') if solvated else ()
-    run = run_at_r0(tmp_path, declaration(*extra, '--tda', '--properties',
-                                          'energies'))
+def test_the_vert_stage_checks_its_spectrum(tmp_path, checks):
+    """Formaldehyde: the singlets and the triplets of the reported spectrum."""
+    run = run_at_r0(tmp_path, declaration('--tda', '--properties', 'energies'))
     record = stages.vertical(run)
-    assert checks == [run.declaration.numerics.bse.nroots] * ran
+    assert checks == [run.declaration.numerics.bse.nroots] * 2
     assert record['kernel'] == 'bse-tda'
 
 
@@ -361,18 +539,6 @@ def test_a_walk_starts_on_the_state_of_the_vertical(tmp_path, monkeypatch,
     assert abs(ev.omega[key] - vert['props']['omega'][stages.label(key)]) < 1e-7
 
 
-@pytest.mark.parametrize('kind', ['singlet', 'triplet'])
-def test_a_solvated_walk_checks_the_cycle_that_picks_its_state(
-        tmp_path, checks, kind):
-    run = run_at_r0(tmp_path, declaration(*FORMALDEHYDE_B, '--r0', 'input',
-                                          '--tda'))
-    n = run.declaration.numerics.bse.nroots
-    for asked, ran in ((False, []), (True, [n])):
-        surface = run.loop_surface(kind, run.mol0, 'R0', check_roots=asked)
-        surface.total_energy(run.mol0)
-        assert checks == ran
-
-
 @pytest.mark.parametrize('extra, force', [
     ((), ('vert_loop_singlet_eq_state', 2)), (('--track', 'index'), None)],
     ids=['rebuilt', 'index'])
@@ -398,3 +564,44 @@ def test_the_absorption_in_a_solvent_keeps_its_state(tmp_path, extra, force):
     for name in ('S1', 'S2', 'S3'):
         assert abs(got['props']['omega'][name]
                    - kept['props']['omega'][name]) * HARTREE_TO_EV < 1e-3
+
+
+#: The geometry the miss was found at.
+BENZENE_D6H = """
+C 0.0 1.3915 0.0; C 1.2051 0.6958 0.0; C 1.2051 -0.6958 0.0
+C 0.0 -1.3915 0.0; C -1.2051 -0.6958 0.0; C -1.2051 0.6958 0.0
+H 0.0 2.4715 0.0; H 2.1404 1.2358 0.0; H 2.1404 -1.2358 0.0
+H 0.0 -2.4715 0.0; H -2.1404 -1.2358 0.0; H -2.1404 1.2358 0.0"""
+
+
+@pytest.fixture(scope='module')
+def benzene_aug():
+    def mean_field(m):
+        mf = dft.RKS(m, xc='HYB_GGA_XC_LRC_WPBEH').density_fit(
+            auxbasis='aug-cc-pvdz-jkfit')
+        mf.grids.level = 4
+        mf.conv_tol, mf.conv_tol_grad = (SCF_DIFFERENTIABLE_CONV_TOL,
+                                         SCF_DIFFERENTIABLE_GRAD_TOL)
+        return mf
+    mol = gto.M(atom=BENZENE_D6H, basis='aug-cc-pvdz', verbose=0)
+    mf = mean_field(mol)
+    mf.kernel()
+    return mol, mf, mean_field
+
+
+@pytest.mark.parametrize('kernel, spin, lowest', [
+    ('bse-tda', 'singlet', 5.2749), ('bse-tda', 'triplet', 4.0173),
+    ('bse', 'singlet', 5.2348), ('bse', 'triplet', 3.6494)])
+def test_a_state_no_low_pair_has_the_symmetry_of(benzene_aug, kernel, spin,
+                                                 lowest):
+    """lowest: the dense spectrum's (eV); the solve from the low pairs alone
+    ends 0.90, 2.08, 0.94 and 2.44 eV above it."""
+    mol, mf, mean_field = benzene_aug
+    surface = potential_energy_surface(
+        mol, mean_field, mf=mf, excitation=Excitation(spin, kernel=kernel),
+        ground_state=GroundState('dft', 'HYB_GGA_XC_LRC_WPBEH'),
+        chi0='space-time', factorization='df', residues='linearized',
+        solver='davidson',
+        numerics=Numerics(qp=QP_SCHEME_LINEARIZED, bse={'nroots': 3}))
+    omega = surface.excitation(mol, mf) * HARTREE_TO_EV
+    assert abs(omega - lowest) < 1e-3

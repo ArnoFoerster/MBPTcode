@@ -1,23 +1,20 @@
-"""Mean fields the vibrational tensors (`properties.vcd`) either follow whole or
-refuse.
+"""Mean fields the vibrational tensors (`properties.vcd`) follow whole; the ones
+they refuse are in `test_vcd`.
 
   * the direct-RPA tensors on an interpolated exchange whose fit has no analytic
     derivative: a field moves no nucleus, and the tensors are the density-fitted
     mean field's to the interpolation;
-  * an unrestricted mean field: its polar tensor is the difference of its own
-    dipole, or a reference whose Fock derivative is formed in part is refused by
-    name. Plain PBE on the same grids bounds what a grid held still costs.
+  * an unrestricted density-fitted PBE: its polar tensor is the difference of
+    its own dipole, to what a grid held still costs.
 """
 import numpy as np
 import pytest
 from pyscf import dft, gto, scf
 
 from src.Base.numerics.numerics import Numerics
-from src.gradients.isdf_mean_field import isdf_jk_with_force
 from src.gradients.isdf_second_derivative import InterpolatedExchange
 from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.properties import vcd
-from tests.isdf_test_grid import g1
 from tests.molecules import BENT_HCN
 from tests.test_isdf_hessian import AO, RI, isdf_k, molecule
 
@@ -59,29 +56,10 @@ def test_direct_rpa_tensors_on_a_differenced_exchange_fit(name):
     assert np.abs(got.axial - ref.axial).max() < 1e-2
 
 
-def kohn_sham(xc, nlc=0):
-    def make(mol):
-        mf = dft.UKS(mol, xc=xc).density_fit(auxbasis=RI)
-        mf.nlc = nlc
-        mf.grids.level, mf.nlcgrids.level = 5, 3
-        return mf
-    return make
-
-
-def interpolated(mol):
-    return isdf_jk_with_force(
-        scf.UHF(mol), auxbasis=RI, counts=g1(mol),
-        numerics=Numerics(isdf={'auxbasis': RI,
-                                'test_set': 'duchemin_blase'}))
-
-
-#: name: (mean field, bar on |analytic - difference|, may be refused)
-UNRESTRICTED = {
-    'pbe': (kohn_sham('pbe'), 1e-3, False),
-    'vv10': (kohn_sham('pbe', 'vv10'), 1e-3, True),
-    'interpolated exchange': (interpolated, 1e-5, True),
-    'range-separated on a fit': (kohn_sham('lrc-wpbeh'), 1e-3, True),
-}
+def unrestricted_pbe(mol):
+    mf = dft.UKS(mol, xc='pbe').density_fit(auxbasis=RI)
+    mf.grids.level = 5
+    return mf
 
 
 def solved(make, mol):
@@ -93,16 +71,10 @@ def solved(make, mol):
     return mf
 
 
-@pytest.mark.parametrize('name', list(UNRESTRICTED))
-def test_unrestricted_polar_tensor_is_the_dipole_derivative_or_refused(name):
-    make, bar, refusable = UNRESTRICTED[name]
+def test_unrestricted_polar_tensor_is_the_dipole_derivative():
     mol = gto.M(atom=WATER, unit='Bohr', basis='cc-pvdz', verbose=0)
-    mf = solved(make, mol)
-    try:
-        polar = vcd.nuclear_response(mf, Numerics()).polar
-    except NotImplementedError:
-        assert refusable
-        return
+    polar = vcd.nuclear_response(solved(unrestricted_pbe, mol),
+                                 Numerics()).polar
     worst = 0.0
     for atom, x in ((0, 2), (1, 1), (1, 2)):
         ends = []
@@ -110,8 +82,9 @@ def test_unrestricted_polar_tensor_is_the_dipole_derivative_or_refused(name):
             coords = mol.atom_coords().copy()
             coords[atom, x] += s
             moved = mol.set_geom_(coords, unit='Bohr', inplace=False)
-            ends.append(solved(make, moved).dip_moment(unit='AU', verbose=0))
+            ends.append(solved(unrestricted_pbe, moved).dip_moment(
+                unit='AU', verbose=0))
         fd = (ends[0] - ends[1]) / (2.0 * STEP)
         worst = max(worst, np.abs(polar[atom, x] - fd).max())
-    print(f'\n{name}: max |P - FD| {worst:.2e} e')
-    assert worst < bar
+    print(f'\nUKS PBE: max |P - FD| {worst:.2e} e')
+    assert worst < 1e-3

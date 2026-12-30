@@ -525,7 +525,11 @@ class QuasiparticleSelection:
         explicit roots, and the exact weights of the walked `targets` from
         `spectra` ({spin: (Omega, X, Y)}): delta_p = a~_p(R*) - s_t(p)(R*)
         with the frozen map. Recorded ('exceeds_tol', the named flag) and
-        warned about, never acted on. Also
+        warned about, never acted on. A hole the continuation cannot judge
+        here (`ac_unjudgeable`: it failed, or its root is no quasiparticle) has no
+        a~_p: its degenerate block is left out of the budget, named with the
+        reason in 'unjudged_holes' and flagged, and 'exceeds_tol' is None
+        where the holes that are judged stay within the budget. Also
         whether the overlap with the reference orbitals maps any window
         orbital onto another, which a frozen hole could not follow.
         """
@@ -555,6 +559,11 @@ class QuasiparticleSelection:
         gate = frontier_residual(cal, eps, self.chain.nocc, explicit,
                                  self.chain.degeneracy_tol) * HARTREE_TO_EV
         blocks = degenerate_blocks(eps, cands, self.chain.degeneracy_tol)
+        # a shift that is only large stays in: it is over the budget
+        unjudged = {p: why for p, why in
+                    ac_unjudgeable(a, z, np.inf, failed).items()
+                    if p in part.tier_of}
+        judged = [b for b in blocks if not unjudged.keys() & set(b)]
         norb = len(eps)
         weights = {}
         for spin, root in targets:
@@ -562,12 +571,13 @@ class QuasiparticleSelection:
             weights[(spin, int(root))] = first_order_weights(
                 xn[:, int(root)], yn[:, int(root)], self.chain.nocc, norb)
         signed, budget, terms = error_terms(weights, cal.a_tilde, cal.u,
-                                            s_free, part.tier_of, blocks)
+                                            s_free, part.tier_of, judged)
         tol = self._tol_mev()
         moved = self._orbital_map_changed(mol, mf, cands)
         out = {'ac_shift_eV': {int(p): a[int(p)] * HARTREE_TO_EV
                                for p in cands},
                'targets': [], 'orbital_map_changed': moved,
+               'unjudged_holes': unjudged,
                'calibration': {
                    'residual_eV': {q: r * HARTREE_TO_EV
                                    for q, r in cal.residual.items()},
@@ -590,7 +600,16 @@ class QuasiparticleSelection:
                     f'{t[0]} root {t[1]} B = {budget[t] * HARTREE_TO_MEV:.2f} '
                     f'meV, largest terms {row["largest_terms_meV"]}',
                     RuntimeWarning, stacklevel=2)
-        out['exceeds_tol'] = exceeds
+        if unjudged:
+            heaviest = {p: max((abs(float(n[p])) for n in weights.values()),
+                               default=0.0) for p in unjudged}
+            flag('adaptive_hole_unjudged',
+                 f'the analytic continuation cannot judge orbital(s) '
+                 f'{sorted(unjudged)} outside the adaptive set at the end of '
+                 f'the walk ({unjudged}; largest first-order weight in a '
+                 f'walked state {heaviest}): the {tol} meV budget is checked '
+                 f'without them', RuntimeWarning, stacklevel=2)
+        out['exceeds_tol'] = None if unjudged and not exceeds else exceeds
         return out
 
     def _orbital_map_changed(self, mol, mf, cands):

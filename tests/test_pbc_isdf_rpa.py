@@ -15,6 +15,7 @@ All three run here. Rung 3 compares against a stored RI-V value rather than
 recomputing it, because that reference costs hours on this mesh while the
 whole THC route costs seconds -- see RI_V_ECORR below.
 """
+import json
 import os
 import sys
 import threading
@@ -30,9 +31,11 @@ from scipy.special import expit
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from src.Base.numerical_flags import collecting
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.Base.utils.grids.matsubara import IRBasis, beta_from_mf
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
+from src.SingleReference.LinearResponse.space_time import NonPositiveDielectric
 from src.SingleReference.Periodic import pbc_isdf
 from src.SingleReference.Periodic import pbc_isdf_gw as thcgw
 from src.SingleReference.Periodic import pbc_isdf_rpa as thcrpa
@@ -373,6 +376,41 @@ def test_checkpoints_shard_merge_and_resume(tmp_path):
                                            checkpoint_dir=ck)
     assert abs(again - ref) < 1e-15
     assert time.time() - t0 < 1.0, 'a fully cached resume rebuilt something'
+
+
+def test_flags_come_back_with_the_files_of_their_transfers(tmp_path, monkeypatch):
+    """A kernel of the wrong sign, its own check switched off, on two k-points without Gamma and with too few points: the
+    determinant is negative and the points are incomplete. A run that reads every file, one that merges two tasks and one that
+    makes one of the transfers itself say what the whole run says. A file without the entries, as they were written before, is read."""
+    cell = _no_symmetry()
+    mf = scf.KRHF(cell, cell.make_kpts([2, 1, 1], with_gamma_point=False), exxdiv=None).density_fit()
+    mf.kernel()
+    monkeypatch.setattr(pbc_isdf, 'assert_kernel_admissible', lambda *args, **kwargs: None)
+
+    def run(name, **kw):
+        flags, raised = {}, []
+        with collecting(raised), warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter('always')
+            e_c = thcrpa.rpa_ecorr_thc_streaming(cell, mf, alpha=3, nw=8, coulG_fn=_bare(-40.0), flags=flags,
+                                                 checkpoint_dir=name and str(tmp_path / name), **kw)
+        said = {(entry['flag'], entry['message']) for entry in raised}
+        assert len(raised) == len(said)
+        return e_c, sorted(flags.get('nonpositive_det', [])), said, {w.category for w in warned if str(w.message) in {m for _, m in said}}
+
+    whole = run(None)
+    assert whole[1] and {name for name, _ in whole[2]} == {'nonpositive_det', 'pbc_isdf_points_incomplete'}
+    assert whole[3] == {NonPositiveDielectric, pbc_isdf.InterpolationIncomplete}
+    assert run('one') == whole and run('one') == whole
+    for q in (0, 1):
+        run('tasks', q_list=[q])
+    assert run('tasks') == whole
+    os.remove(tmp_path / 'tasks' / 'ec_q0001.json')
+    assert run('tasks') == whole
+    for q in (0, 1):
+        path = tmp_path / 'one' / f'ec_q{q:04d}.json'
+        rec = json.loads(path.read_text())
+        path.write_text(json.dumps({key: rec[key] for key in ('q', 'ec_q', 'signature')}))
+    assert run('one') == (whole[0], [], set(), set())
 
 
 def test_a_stale_checkpoint_is_refused(tmp_path):

@@ -433,7 +433,11 @@ another smearing the code leaves them out and warns.
   converged**, so this is the size of the change and says nothing about the accuracy):
   - One-shot G0W0 levels within 3 T of the Fermi level, relative to it, on 4x4x4: by up to 0.1, 0.3 and
     3.3 meV at a temperature T of 0.005, 0.01 and 0.02 Ha. Farther away by up to 16 meV, and on 3x3x3 by up
-    to 37 meV.
+    to 37 meV. These are over interpolation points.
+  - Over density-fitted integrals (`route='gdf'`) a level far from the Fermi level can move by more: by up to 0.4 eV
+    on 3x3x3 at 0.01 Ha. On 5x1x1 at 0.02 Ha the lowest level, 21 eV below the Fermi level, moves by 0.2 eV, to -23.1 eV.
+    Its equation has another solution at -45.6 eV, a satellite. Where such a solution can come in the place of the one
+    taken, the flag `pbc_qp_second_root` names the level, see below.
   - The self-energy at the lowest Matsubara frequency, on 5x1x1 at 0.02 Ha: by up to 47 meV for a level and
     3.5 meV between bands. One-shot G0W0 and the first step of k-point scGW differ by this much: scGW makes its
     screening from the Green's function, which keeps the Fermi function.
@@ -470,6 +474,23 @@ another smearing the code leaves them out and warns.
   such as the largest part of the missing q -> 0 term, then drops out of E - mu.
 - `spread` is how much the shift differs over the Fermi surface. A Fermi level
   not known to 0.05 eV is flagged.
+- The equation of one level can have several solutions, and the one of largest pole strength Z up to 1 is
+  returned. If none with Z above 0.5 is among them, one of Z between 1 and 2 is taken before a satellite: the continuation of a metal's
+  self-energy can lift the Z of a quasiparticle above 1. `qp_energy_thc` does the same for a metal. For a system with a gap,
+  unless `head=True`, and in the one-shot GWGammaInf the bound on Z stays 1. With a gap and smearing a Z above 1 can occur too, and is
+  returned where the equation has no other solution.
+- **A level returned with Z well above 1 comes from a poor continuation**, and the flag `z_outside` names it. For the lowest level of
+  aluminium, Z = 1.7, interpolation points and density-fitted integrals differ by 0.6 eV.
+- The flag `pbc_qp_second_root` names the levels where a small change can put another solution in the place of the one returned,
+  and `second_roots` of the result holds the others (E - mu, Z). Common far from the Fermi level of a metal,
+  where a level can then jump by many eV. On seeing it:
+  - Do not use the energy of that level, and do not compare it between two geometries or meshes, before the choice is settled. Its
+    `continuation` is no error bar for it.
+  - Look at both solutions. One far from the level of the mean field with a small Z, beside one near it whose Z is close
+    to 1 or just above, is a satellite.
+  - Repeat with another `alpha`, or with the other route. A solution that stays is one of the self-energy, one
+    that goes was made by the continuation. For a small cell `pbc_self_energy.qp_energy_g0w0` needs no continuation
+    and lists all solutions.
 - **Usable:** levels of a bulk metal within about 3 eV of mu, as far as the mesh
   itself is converged. **Not usable:** `mu` itself and work functions, and without
   `head=True` all levels of a metal slab: `mu` can be wrong by tens of eV there.

@@ -31,13 +31,20 @@ self-energy, to the error of the interpolation points, and one energy.
 
 WHAT MODE B LEAVES OPEN. Two levels of different character that are close in the mean field and far from mu, such as an adsorbate
 level in a band, are strong mixtures of the two characters, and their coupling is taken at mu instead of at their own energies.
-`QuasiparticleHamiltonian.at_own_energy` says how much each element would change by that, to first order."""
-from dataclasses import dataclass
+`QuasiparticleHamiltonian.at_own_energy` says how much each element would change by that, to first order. Their coupling also lacks
+the pole strength Z: E_p on the diagonal contains it, H_pq does not. In self-consistent GW, for which mode B was made, the elements
+between the levels vanish at the solution and neither matters; in one-shot G0W0 a pair of levels with a strong coupling, a few mHa
+apart in the mean field, is split too far, by a factor of 2 to 3 for a level of CO and a band of an Al(111) film. Pairs with a weak
+coupling are not affected.
+H is not continuous where two such levels become equal. As a set of equal levels they are diagonalized before their energies are
+solved, and their splitting then contains Z; a little farther apart it does not. Energies along a path on which two strongly coupled
+levels meet can therefore jump at PBC_DLIN_SAME_LEVEL_TOL."""
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from src.Base.numerical_flags import collecting, flag
-from src.Base.numerics.constants import (HARTREE_TO_EV, PBC_DLIN_SAME_LEVEL_TOL, PBC_HEAD_Z_MAX,
+from src.Base.numerics.constants import (HARTREE_TO_EV, PBC_DLIN_SAME_LEVEL_TOL, PBC_QP_Z_MAX,
                                          PBC_QP_CONTINUATION_SPREAD)
 from src.Base.numerics.numerics import numerics_or_default
 from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
@@ -47,7 +54,7 @@ from src.SingleReference.Periodic.pbc_head import is_slab, one_shot_head, polari
 from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals, get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
 from src.SingleReference.Periodic.pbc_isdf_gw import (BandMatrix, MinimaxSettings, check_head_of_g0w0, continuation_spread,
-                                                      warn_of_continuation, zero_temperature_sigma)
+                                                      second_roots, warn_of_continuation, warn_of_second_roots, zero_temperature_sigma)
 from src.SingleReference.Periodic.pbc_isdf_rpa import chemical_potential, polarizability_q_frequency
 from src.SingleReference.Periodic.pbc_quasiparticle_mu import (ROUTES, energies_of_all, flag_uncertain, levels_from_sigma,
                                                                levels_there, middle_of_the_gap, start_from_metal)
@@ -81,7 +88,7 @@ class QuasiparticleHamiltonian:
     at mu, (nk, nmo, nmo). A diagnostic of mode B, not contained in `matrix`.
     A mean field can keep fewer orbitals at one k-point than at another (`Base.pyscf.kpoint_mean_field`). The places without an orbital
     are NaN in every array, rows and columns of the matrices, and the last eigenvalues of `spread`.
-    mo_coeff, overlap: of the mean field. numerical_flags: what was flagged on the way. screening: as in `QuasiparticleLevels`."""
+    mo_coeff, overlap: of the mean field. numerical_flags: what was flagged on the way. screening, second_roots: as in `QuasiparticleLevels`."""
     matrix: np.ndarray
     mu: float
     mu_mean_field: float
@@ -94,6 +101,7 @@ class QuasiparticleHamiltonian:
     overlap: np.ndarray
     numerical_flags: list
     screening: SlabScreeningReport | None = None
+    second_roots: dict = field(default_factory=dict)
 
     def in_ao(self):
         """<mu|H - mu|nu> at every k-point (`ao_operator`), for projections on fragments; adding mu times the overlap gives H."""
@@ -206,7 +214,10 @@ def quasiparticle_hamiltonian(mf, route='thc', exchange_minus_vxc=None, exxdiv=N
 
     The flag 'pbc_qp_hamiltonian' names the levels far from the Fermi level that have no quasiparticle and stand with the
     self-energy at their energy in the mean field, and the k-points where an eigenvalue hangs on the step to mu by more than
-    PBC_QP_CONTINUATION_SPREAD. 'pbc_qp_mu_uncertain' says that such a level is an edge of the gap, or that the gap has closed."""
+    PBC_QP_CONTINUATION_SPREAD. 'pbc_qp_mu_uncertain' says that such a level is an edge of the gap, or that the gap has closed.
+    'pbc_qp_second_root' names the levels whose equation has a second solution that a small change can put in the place of the one taken
+    (`pbc_isdf_gw.second_roots`). Where the one taken is no quasiparticle, the matrix holds neither, see the first flag, and a small
+    change can bring a quasiparticle there."""
     flags = []
     if beta_from_mf(mf) is None:
         with collecting(flags):
@@ -224,7 +235,7 @@ def quasiparticle_hamiltonian(mf, route='thc', exchange_minus_vxc=None, exxdiv=N
         sigma, w, between = ROUTES[route](mf, levels, beta, mu0, coulG_fn, points, pairs=frame.pairs, slab=slab)
         x, at_mu, sigma, own = _in_frame(frame, x, between, sigma)
         got, found = levels_from_sigma(mf, levels, beta, mu0, own, sigma, w, flags, slab)
-        return _assemble(mf, frame, x.value, own, at_mu, mu0, got.shift, got.mu, found, got.continuation, flags, got.screening)
+        return _assemble(mf, frame, x.value, own, at_mu, mu0, got.shift, got.mu, found, got.continuation, flags, got.screening, got.second_roots)
 
 
 def _in_frame(frame, x, between, sigma):
@@ -268,7 +279,7 @@ def _with_a_gap(mf, route, exchange_minus_vxc, exxdiv, coulG_fn, head, mu, numer
     sigma, w, between = GAP_ROUTES[route](mf, mu0, head, exxdiv, coulG_fn, numerics, points, frame.pairs)
     x, at_mu, sigma, own = _in_frame(frame, x, between, sigma)
 
-    found, spreads, names = [], [], levels_there(e)
+    found, spreads, seconds, names = [], [], [], levels_there(e)
     for (k, n), values in zip(names, sigma):
         def solve(z, values, label='', at=e[k, n], static=own.value[k, n] - own.shift[k, n]):
             fit = PadeFit(z, values)
@@ -276,19 +287,30 @@ def _with_a_gap(mf, route, exchange_minus_vxc, exxdiv, coulG_fn, head, mu, numer
             def real(energy):
                 return fit(np.asarray(energy, dtype=complex)).real
 
-            source = SampledEquation(lambda y: y - at - static - real(y), vectorized=True, z_max=PBC_HEAD_Z_MAX if head else 1.0)
-            return find_qp_root(source, at, label=label), real
+            source = SampledEquation(lambda y: y - at - static - real(y), vectorized=True, z_max=PBC_QP_Z_MAX if head else 1.0)
+            return find_qp_root(source, at, label=label), real, source
 
         side = (w < 0.0) if f[k, n] > 1.0 else (w > 0.0)
         z = mu0 + 1j * w[side]
-        found.append(solve(z, values[side], f'level {n} at k-point {k}'))
-        spreads.append(continuation_spread(z, values[side], lambda *half: solve(*half)[0].w, found[-1][0].w))
+        *one, equation = solve(z, values[side], f'level {n} at k-point {k}')
+        found.append(one)
+        halves = []
+
+        def level(z, values, solve=solve, halves=halves):
+            halves.append(solve(z, values)[0].w)
+            return halves[-1]
+
+        spreads.append(continuation_spread(z, values[side], level, one[0].w))
+        seconds.append(second_roots(equation, e[k, n], one[0], halves))
     warn_of_continuation(names, spreads)
     there = frame.there
     energies, quasiparticles = energies_of_all(*zip(*found), e[there], (own.value - own.shift)[there])
     middle, _, reasons = middle_of_the_gap(energies + own.shift[there], quasiparticles, f[there], names)
     flag_uncertain(reasons)
-    return _assemble(mf, frame, x.value, own, at_mu, mu0, 0.0, middle, found, spreads, flags)
+    at_zero = own.shift[there] - middle                 # from a root to E - mu
+    seconds = warn_of_second_roots(names, [r.w + a for (r, _), a in zip(found, at_zero)], [r.z for r, _ in found],
+                                   [[(y + a, z) for y, z in other] for other, a in zip(seconds, at_zero)], e[there] - mu0)
+    return _assemble(mf, frame, x.value, own, at_mu, mu0, 0.0, middle, found, spreads, flags, second=seconds)
 
 
 def _gap_thc(mf, mu, head, exxdiv, coulG_fn, numerics, points, pairs):
@@ -325,7 +347,7 @@ def _gap_gdf(mf, mu, head, exxdiv, coulG_fn, numerics, points, pairs):
 GAP_ROUTES = {'thc': _gap_thc, 'gdf': _gap_gdf}
 
 
-def _assemble(mf, frame, exchange, own, at_mu, mu0, shift, mu, found, continuation, flags, screening=None):
+def _assemble(mf, frame, exchange, own, at_mu, mu0, shift, mu, found, continuation, flags, screening=None, second=None):
     """The `QuasiparticleHamiltonian` from what one build gave. exchange: the matrix of Sigma_x - v_xc; own: its diagonal in the frame;
     found: (root, Re Sigma_c on the real axis) of every level."""
     e, there = np.asarray(mf.mo_energy, dtype=float), frame.there
@@ -362,4 +384,5 @@ def _assemble(mf, frame, exchange, own, at_mu, mu0, shift, mu, found, continuati
         weights=frame.array([r.z for r, _ in found]), continuation=frame.array(continuation), spread=spread,
         at_own_energy=frame.elements(frame.back(slope), np.nan),
         mo_coeff=np.asarray(mf.mo_coeff), overlap=np.asarray(mf.get_ovlp()),
-        numerical_flags=list({(entry['flag'], entry['message']): entry for entry in flags}.values()), screening=screening)
+        numerical_flags=list({(entry['flag'], entry['message']): entry for entry in flags}.values()), screening=screening,
+        second_roots=second or {})

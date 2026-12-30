@@ -39,7 +39,7 @@ from src.fragments.kpoint_pairs import KPointPairs
 from src.fragments.partition import FragmentPartition
 from src.fragments.spectral_fold import coupling_spectrum
 from src.SingleReference.LinearResponse.casida import CasidaInstability
-from src.SingleReference.Periodic.pbc_bse_action import (PairAction, quasiparticle_states,
+from src.SingleReference.Periodic.pbc_bse_action import (PairAction, against_time_reversal, quasiparticle_states,
                                                          static_interaction)
 from src.SingleReference.Periodic import pbc_head
 from src.SingleReference.Periodic.pbc_bse_operator import CanonicalPairs, KPointBSE
@@ -459,6 +459,21 @@ def test_the_full_problem_needs_time_reversal():
     for matrix_free in (False, True):
         with pytest.raises(ValueError, match='energies at k and -k differ'):
             KPointBSE.from_integrals(d, energies=large, tda=False, matrix_free=matrix_free, numerics=points(8))
+
+
+def test_a_check_of_time_reversal_makes_the_overlaps_once():
+    """One call gives those of all k-points."""
+    mf, calls = copy.copy(on_points('gap').mf), []
+    whole = mf.get_ovlp
+
+    def counted(*args, **kw):
+        calls.append(1)
+        return whole(*args, **kw)
+
+    mf.get_ovlp = counted
+    levels = [np.diag(e).astype(complex) for e in np.asarray(mf.mo_energy)]
+    missed = against_time_reversal(mf, mf.mo_coeff, levels)
+    assert len(mf.kpts) > 1 and len(calls) == 1 and np.abs(missed).max() < 1e-6
 
 
 def test_all_pairs_take_the_mean_of_levels_at_k_and_minus_k():

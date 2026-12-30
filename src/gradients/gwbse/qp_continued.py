@@ -455,13 +455,15 @@ class ContinuedTape:
 
     @staticmethod
     def root(p, element, level, start, follow, rescan):
-        """The `QPRoot` of w = level + element(w), searched about `start` on a
-        grid: the fraction's poles are not used."""
+        """The `QPRoot` of w = level + element(w), searched on a grid about
+        `start`, and about `level` where that is far from it: the fraction's
+        poles are not used."""
         return find_qp_root(SampledEquation(
             lambda x: x - level - element.value(x),
             fprime=lambda x: 1.0 - element.slope(x), vectorized=True,
             tol=QP_ROOT_TOL, max_iter=QP_ROOT_MAX_ITER, z_max=CONTINUED_Z_MAX,
-            rescan=rescan), start, label=f'orbital {p}', follow=follow)
+            rescan=rescan, bare=level), start, label=f'orbital {p}',
+            follow=follow)
 
     def release(self):
         self.middle = self.block = self.diagonal = None

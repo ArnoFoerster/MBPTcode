@@ -53,7 +53,7 @@ stamp refuses. A stage whose record is held is not run again. Inside a walk
 stage:
 
     <stage>_progress   the walk after its last accepted step; a relaunch
-                       resumes a new walk there (`walks.restart_from`)
+                       goes on with the walk there (`walks.resumed`)
     <stage>_walked     the walk's minimum and its record, written before the
                        evaluation there: a relaunch evaluates again without
                        walking
@@ -154,10 +154,10 @@ from src.photophysics.minimum import (SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY, G
 from src.photophysics.store import commit as store_commit
 from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.record_io import record_hash
-from src.photophysics.records import (StageRefused, flag_response, log,
+from src.photophysics.records import (StageRefused, flag_response, log, reference_force,
                                       require_one_response, response_fields)
-from src.photophysics.walks import (checked_minimum, progress_writer, restart_from,
-                                    walk_progress)
+from src.photophysics.walks import (checked_minimum, progress_writer, resume_record,
+                                    resumed, walk_progress)
 from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import relaxation_fields, relaxation_flags
 from src.properties.hessian import (EQUILIBRIUM, FAST, force_surface, solvent_hessians,
@@ -459,24 +459,21 @@ class MethodRun:
         t0 = time.time()
         name = f'{stage}_progress'
         stamp = self.stamp(name)
-        first, restarted = {'checkpoint': progress_writer(self.store, name, stamp, start)}, None
         state = walk_progress(self.store, name, stamp, start)
-        at = start
-        if state is not None:
-            at, first['hess_init'], restarted = restart_from(state, self.molecule)
-            nudge = 0
+        first = {'nudge': nudge, **resumed(state),
+                 'checkpoint': progress_writer(self.store, name, stamp, start)}
         surf = self.surface(kind, start)
 
         def go(s, mol, nudge=0, **kw):
             return relax(s, mol, nudge=nudge, refreeze=0,
                          numerics=self.plugin.loop_numerics(self.n_states), **kw)
-        m, info = go(surf, at, nudge, **first)
+        m, info = go(surf, start, **first)
         final = info.get('final_surface', surf)
         # the surface the walk ended on, before the check moves its loop
         ended = None if self.medium is None else final.to_record()
         out = relaxation_fields(info)
-        if restarted is not None:
-            out['restarted_from'] = restarted
+        if state is not None:
+            out['resume'] = resume_record(state, info)
         flags = relaxation_flags(stage, info)
         if self.saddle_check and kind != 'S0' and out['converged']:
             m, again, chk, checked = checked_minimum(final, m, go, stage)
@@ -662,8 +659,8 @@ def ground_modes(run):
     hess = np.asarray(hess, float)
     omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
     # in a medium the Hessian's rotations do not hold the force
-    force = None
-    if run.medium is not None:
+    force = reference_force(solvent)
+    if run.medium is not None and force is None:
         force = (UNKNOWN if run.hessian != 'numerical' else np.asarray(
             force_surface(run.surface('S0', mol)).total_gradient(mol)[0]))
     judged = hess if solvent is None else solvent[EQUILIBRIUM][0]

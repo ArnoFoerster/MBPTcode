@@ -64,17 +64,19 @@ from pyscf.lib import logger, param
 
 from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (
-    BYTES_PER_GB, BSE_DENSE_MAX_NOV, DAVIDSON_FLOOR_EPS_MULTIPLE,
-    DAVIDSON_GUESS_FACTOR, DAVIDSON_LINDEP, DAVIDSON_MIN_NEW_FRACTION,
-    DAVIDSON_PRECONDITIONER, DAVIDSON_SIZED_RESIDUAL, DAVIDSON_SPACE_FRACTION,
-    DAVIDSON_SPACE_GB, DAVIDSON_WARM_START_MAX_SHIFT, EVALUATION_CACHE_SIZE)
+    BYTES_PER_GB, BSE_DENSE_MAX_NOV, DAVIDSON_COUNT_RESIDUAL,
+    DAVIDSON_FLOOR_EPS_MULTIPLE, DAVIDSON_GUESS_FACTOR, DAVIDSON_LINDEP,
+    DAVIDSON_MIN_NEW_FRACTION, DAVIDSON_PRECONDITIONER, DAVIDSON_SIZED_RESIDUAL,
+    DAVIDSON_SPACE_FRACTION, DAVIDSON_SPACE_GB, DAVIDSON_WARM_START_MAX_SHIFT,
+    EVALUATION_CACHE_SIZE)
 from src.Base.numerics.numerics import numerics_or_default
 from src.Base.step_failed import DavidsonNotConverged, DavidsonRefusal, StepFailed
 from src.Base.utils.parallel.memory import allocation_max_memory_mb
 from src.Base.utils.parallel.mpi_grid import (
     broadcast, current_comm, lockstep, lockstep_stats, reduce_sum)
 from src.Base.orbital_spaces import get_occ_virt_indices
-from src.Solvers.davidson import completed_lowest, solve_symmetric
+from src.Solvers.davidson import (completed_lowest, lowest_from_random,
+                                  solve_symmetric)
 from src.SingleReference.LinearResponse.block_actions import (
     ACTION_PIECES, COMM_KINDS, block_action, bse_pair_diagonal, trial_pair)
 from src.SingleReference.LinearResponse.casida import (CasidaInstability,
@@ -125,6 +127,11 @@ class DavidsonWarmStart:
     the held ones (`accept`), every spin solved there at once. A rejected
     trial step, a Hessian displacement or an energy read elsewhere never
     seeds the next step.
+
+    ONLY CHECKED ROOTS SEED A SOLVE. A solve that starts warm is not checked
+    to hold the lowest roots, so what it starts from has to be: the chain
+    offers the roots of a solve that left every one converged and confirmed,
+    and a record without the mark that says so gives an empty holder.
     """
 
     def __init__(self, max_shift=DAVIDSON_WARM_START_MAX_SHIFT):
@@ -146,8 +153,9 @@ class DavidsonWarmStart:
         and `max_shift`: what a chain's record carries so that a chain
         rebuilt from it starts its next solve where this one would
         (`from_record`). Offers waiting for `accept` are not kept: a walk
-        writes its checkpoint after its accepted step."""
-        return {'max_shift': self.max_shift,
+        writes its checkpoint after its accepted step. 'checked': the held
+        roots come from solves checked to hold the lowest ones."""
+        return {'max_shift': self.max_shift, 'checked': True,
                 'held': {spin: (np.array(mol.atom_coords(), float), mo, nocc,
                                 X, Y)
                          for spin, (mol, mo, nocc, X, Y) in self.held.items()}}
@@ -155,8 +163,12 @@ class DavidsonWarmStart:
     @classmethod
     def from_record(cls, record, mol):
         """The holder `to_record` wrote, its geometries placed on `mol`'s
-        basis (`gto.Mole.set_geom_`, Bohr)."""
+        basis (`gto.Mole.set_geom_`, Bohr). Empty for a record without
+        'checked', whose roots nothing checked: the next solve is cold and
+        checks its own."""
         out = cls(record['max_shift'])
+        if not record.get('checked', False):
+            return out
         for spin, (coords, mo, nocc, X, Y) in record['held'].items():
             at = mol.set_geom_(np.asarray(coords, float), unit='Bohr',
                                inplace=False)
@@ -352,8 +364,7 @@ def solve_casida_davidson(lr_solver, nocc, numerics=None,
     kernel: a `block_actions.ScreenedKernel` holding the ISDF action's
     screened grid kernel for the caller's next solve on the same factors and
     W_aux (the other spin); None forms it for this solve alone.
-    complete_lowest: under `tda`, check that the roots are the lowest
-    (`run_davidson`'s).
+    complete_lowest: check that the roots are the lowest (`run_davidson`'s).
     Returns (omega, X, Y) normalized <X|X>-<Y|Y>=1.
     """
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
@@ -584,10 +595,11 @@ def _tda_davidson_root(apply_AB, diag_d, nroots, conv_tol, max_cycle,
     'Y' of every tracked pair. `cycles` counts the batches the operator was
     applied to; the solver's restarts are its own (`collapses` 0).
 
-    complete_lowest: more than one requested root, all converged and none
+    complete_lowest: the requested roots, all converged and none
     unconfirmed, are checked to be the lowest ones
     (`Solvers.davidson.completed_lowest`): the solve can converge past a
-    root of another symmetry block although that block had a start vector.
+    root of another symmetry block, whether or not that block had a start
+    vector.
     Roots that pass keep their bits. A lower root found takes the place of
     the highest requested one, and `tracked` then holds the requested roots
     alone. A check that ends without a certificate marks every requested
@@ -652,7 +664,7 @@ def _tda_davidson_root(apply_AB, diag_d, nroots, conv_tol, max_cycle,
         lower = np.min(omega[extra] - r)
         unconfirmed = omega[:nroots] > lower
     cycles = applied['calls']
-    if (complete_lowest and 1 < nroots < n_pair and converged[:nroots].all()
+    if (complete_lowest and nroots < n_pair and converged[:nroots].all()
             and not unconfirmed.any()):
         before = applied['vectors']
         solved = omega[:nroots]
@@ -697,6 +709,122 @@ def _tda_davidson_root(apply_AB, diag_d, nroots, conv_tol, max_cycle,
             None, unconfirmed)
 
 
+def _root_below(apply_AB, precond_d, omega, X, Y, residual, max_memory=None):
+    """(vector, why, products, seconds): whether the full Casida problem has a root
+    below the top one of the converged roots `omega` that is not among them.
+
+    With M = [[A, B], [B, A]] positive definite (a stable reference) and
+    D = diag(1, -1), the roots are those of M z = omega D z, and M - s D has
+    as many negative eigenvalues as there are roots 0 < omega < s (Sylvester).
+    At s = the top root, sum_k c_k (D z_k)(D z_k)^T with c_k > s - omega_k
+    lifts the known roots z_k above zero and leaves the rest as it is, since
+    z^T D z' = 0 between roots. What stays negative is a missed root, or an
+    unstable reference. The lowest eigenvalue is searched from random vectors
+    (`Solvers.davidson.lowest_from_random`), as the Tamm-Dancoff check's is
+    and with its caveat: a strong test and no proof.
+
+    vector: (x, y) of the negative direction, None where there is none; why:
+    None, or what kept the search from an answer; seconds: the action's. A root lower than the top
+    one by less than `residual`, the search's, passes. precond_d: the pair
+    diagonal the corrections divide by, (nocc, nvir)."""
+    no, nv = precond_d.shape
+    n = no * nv
+    top = float(np.max(omega))
+    known = np.vstack([X, -Y])                            # D z_k
+    lift = top - np.asarray(omega) + 1.0
+    applied, seconds = [0], [0.0]
+
+    class _Shifted:
+        """M - top D with the known roots lifted, on columns (x, y)."""
+
+        def matmat(self, V):
+            k = V.shape[1]
+            x, y = (np.ascontiguousarray(v.T).reshape(k, no, nv)
+                    for v in (V[:n], V[n:]))
+            t0 = time.time()
+            u1, u2 = trial_pair(apply_AB, x, y, slice(0, n))
+            seconds[0] += time.time() - t0
+            applied[0] += 2 * k
+            return (np.vstack([np.asarray(u1).reshape(k, n).T - top * V[:n],
+                               np.asarray(u2).reshape(k, n).T + top * V[n:]])
+                    + known @ (lift[:, None] * (known.T @ V)))
+
+        def matvec(self, v):
+            return self.matmat(np.asarray(v, float).reshape(2 * n, 1))[:, 0]
+
+    p = np.asarray(precond_d, float).ravel()
+    mu, z, converged = lowest_from_random(
+        _Shifted(), np.concatenate([p - top, p + top]) + known ** 2 @ lift,
+        max(len(omega), 2), residual, max_memory=max_memory,
+        label='Casida Davidson (count of the roots)')
+    # a Ritz value lies above the lowest eigenvalue: a negative one is an
+    # answer whether or not its vector has converged
+    if mu < -residual:
+        return (z[:n], z[n:]), None, applied[0], seconds[0]
+    why = None if converged else ('the search for a root below them did not '
+                                  'converge')
+    return None, why, applied[0], seconds[0]
+
+
+def _lowest_casida(solve, below, settled, counters, stats):
+    """`solve(guess)`'s result (`_davidson_root`'s) for the full problem,
+    checked to hold its lowest roots by `below(omega, X, Y)` (`_root_below`'s
+    result). `settled`: the energy change that counts as none. Where a root
+    is missing the solve is run again from its roots and the direction found,
+    at most nroots + 1 times. Roots that pass keep their bits. `counters` receives
+    the products and seconds of every run and the check's outcome, `stats`
+    (a dict or None) the same products under its own names."""
+    keys = ('action_s', 'loop_s', 'vectors', 'iterations', 'collapses')
+    spent, checked, calls = dict.fromkeys(keys, 0), 0, 0
+    runs, ran, found, why, guess = 0, False, False, None, None
+    while True:
+        out = solve(guess)
+        runs += 1
+        for key in keys:
+            spent[key] += counters[key]
+        calls += 0 if stats is None else stats['davidson_vind_calls']
+        omega, X, Y, converged, _, limit, unconfirmed = out
+        nroots = len(omega)
+        dense = limit is not None and limit[2]        # the whole spectrum
+        if dense:
+            why = None
+        if (dense or not converged.all() or unconfirmed.any()
+                or nroots >= len(X)):
+            break
+        if found and omega.sum() > total - settled:
+            why = 'a root below them was found and the solve did not return it'
+            break
+        total = omega.sum()
+        t0 = time.time()
+        vector, why, products, seconds = below(omega, X, Y)
+        spent['loop_s'] += time.time() - t0
+        spent['action_s'] += seconds
+        ran, checked = True, checked + products
+        if vector is None or runs > nroots:
+            why = why if vector is None else 'more were found on every solve'
+            break
+        found, why = True, 'the solve from a root found below them did not settle'
+        guess = tuple(np.column_stack([v, w]) for v, w in zip((X, Y), vector))
+    if why is not None:
+        out = (*out[:6], np.ones(nroots, bool))
+    counters.update(spent, warm_start=0)
+    counters['vectors'] += checked
+    if stats is not None:
+        # the calls are the solves' own: the search's batches are counted in
+        # the products alone
+        stats.update(davidson_vind_calls=calls,
+                     davidson_block_actions=counters['vectors'],
+                     davidson_action_s=counters['action_s'],
+                     davidson_vind_s=max(counters['action_s'],
+                                         stats['davidson_vind_s']))
+    if ran:
+        counters.update(
+            lowest_check=('failed' if why is not None else
+                          'completed' if found else 'passed'),
+            lowest_check_why=why, lowest_check_vectors=checked)
+    return out
+
+
 def _davidson_counters():
     """Where one rank's Davidson time and traffic go.
 
@@ -725,8 +853,9 @@ def _davidson_counters():
     before the loop. `warm_start` counts the guess vectors the first batch
     kept, and `guess_truncated` whether the unit-vector guess was cut inside
     a degenerate cluster (`guess_indices`). `lowest_check`,
-    `lowest_check_why` and `lowest_check_vectors` are `_tda_davidson_root`'s
-    check that its roots are the lowest, None, None and 0 where none ran.
+    `lowest_check_why` and `lowest_check_vectors` are the check that the
+    roots are the lowest (`run_davidson`'s complete_lowest), None, None and 0
+    where none ran.
     """
     return {'action_s': 0.0, 'comm_s': 0.0, 'loop_s': 0.0, 'precond_s': 0.0,
             'warm_start': 0, 'guess_truncated': False,
@@ -888,15 +1017,19 @@ def run_davidson(apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym,
     the `tracked_roots` rule), for a problem whose diagonal is a poorer
     guide to its spectrum than the screened pair diagonal.
 
-    complete_lowest: under `tda`, more than one root asked for and all of
-    them converged, one more solve on their complement checks that they are
-    the lowest (`_tda_davidson_root`); the full problem has no such check and
-    refuses the request. Roots that pass keep their bits; a lower root found
-    is returned with them; a check that ends without a certificate leaves
+    complete_lowest: the roots are checked to be the lowest. For a solve
+    without a `guess`: one that starts from roots already checked needs no
+    second check. Under `tda`, one more solve on the complement of the
+    converged roots looks for a lower one (`_tda_davidson_root`), at a good
+    third of the solve's own products; roots that pass keep their bits, and a
+    lower root found is returned with them. The full problem counts the
+    roots below its top one the same way (`_root_below`) and solves again
+    from the direction found where one is missing; a pair symmetry (`x_sym`),
+    whose start carries labels, or a `guess` leaves its roots unchecked.
+    A check that ends without a certificate leaves
     every root unconfirmed: the verdict is 'unconfirmed', never 'converged',
     with the warning 'davidson_unconfirmed', or a refusal under
-    refuse_unconverged. For the first solve of a vertical spectrum: its cost
-    is a good third of the solve's own products. `timings` carries
+    refuse_unconverged. `timings` carries
     `davidson_lowest_check` ('passed'; 'completed' where a lower root was
     missing and is now among the roots; 'failed'; None where none ran),
     `davidson_lowest_check_why` (what stopped a failed one) and
@@ -905,10 +1038,6 @@ def run_davidson(apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym,
 
     `preconditioner` is checked by the entry points that reach here.
     """
-    if complete_lowest and not tda:
-        raise ValueError('complete_lowest checks the roots of the '
-                         'Tamm-Dancoff problem (tda=True); the full Casida '
-                         'Davidson has no such check')
     nranks = comm.Get_size() if comm is not None else 1
     counters = _davidson_counters()
     comm_clock = getattr(apply_AB, 'comm_clock', None)   # the ISDF action's
@@ -928,12 +1057,24 @@ def run_davidson(apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym,
                                tracked=held, extra_roots=extra_roots,
                                complete_lowest=complete_lowest))
     else:
-        omega, X, Y, converged, cycles, limit, unconfirmed = _davidson_root(
-            apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym, guess_factor,
-            stats, counters, comm=comm, pair_tile=pair_tile,
-            pair_rows=pair_rows, max_memory=max_memory,
-            preconditioner=preconditioner, guess=guess, tracked=held,
-            extra_roots=extra_roots)
+        def solve(start):
+            return _davidson_root(
+                apply_AB, diag_d, nroots, conv_tol, max_cycle, x_sym,
+                guess_factor, stats, counters, comm=comm, pair_tile=pair_tile,
+                pair_rows=pair_rows, max_memory=max_memory,
+                preconditioner=preconditioner, guess=start, tracked=held,
+                extra_roots=extra_roots)
+        if complete_lowest and guess is None and x_sym is None:
+            def below(omega, X, Y):
+                return _root_below(
+                    apply_AB,
+                    preconditioner_diagonal(apply_AB, diag_d, preconditioner),
+                    omega, X, Y, max(conv_tol, DAVIDSON_COUNT_RESIDUAL),
+                    max_memory)
+            solved = _lowest_casida(solve, below, conv_tol, counters, stats)
+        else:
+            solved = solve(guess)
+        omega, X, Y, converged, cycles, limit, unconfirmed = solved
     if piece_clock is not None:
         for piece in ACTION_PIECES:
             counters['action_by_piece'][piece] = (piece_clock.by_piece[piece]

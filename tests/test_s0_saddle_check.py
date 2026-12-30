@@ -36,6 +36,7 @@ import pytest
 
 from src.photophysics import stages
 from src.photophysics.declaration import DeclarationRefused
+from src.photophysics.records import StageRefused
 from src.properties.hessian import ForceCache
 from tests.photophysics_cases import (SCHEME_B_RUN, WATER_AUG, Stop,
                                       declaration, run_in)
@@ -96,6 +97,35 @@ def test_a_ground_state_saddle_is_left(tmp_path, checked):
         plain['e0_walk'] - check['energy_drop'], abs=1e-7)
     # every later stage stands on the new minimum
     assert np.array_equal(run.mol0.atom_coords(), record['coords_bohr'])
+
+
+def test_an_escape_walk_whose_start_did_not_evaluate_is_no_r0(
+        tmp_path, monkeypatch, checked):
+    """The saddle is known and nothing beyond it: the stage stops with the
+    cause, where it stored the displaced start as R0. The first walk stays, and
+    a relaunch leaves its saddle."""
+    d, whole = checked[0].declaration, checked[1]
+    real, walks = stages.relax, []
+
+    def singular(*_, **__):
+        raise np.linalg.LinAlgError('singular')
+
+    def relax(surface, start, *args, **kw):
+        walks.append(start)
+        if len(walks) == 2:
+            with monkeypatch.context() as m:
+                m.setattr(surface, 'total_gradient', singular)
+                return real(surface, start, *args, **kw)
+        return real(surface, start, *args, **kw)
+    monkeypatch.setattr(stages, 'relax', relax)
+    run = run_in(tmp_path, d)
+    with pytest.raises(StageRefused, match='off the saddle'):
+        stages.ground_minimum(run)
+    assert run.store.has('s0_walked') and not run.store.has('s0')
+    record = stages.ground_minimum(run_in(tmp_path, d))
+    assert len(walks) == 3 and record['saddle_check']['status'] == 'escaped'
+    assert record['e0_walk'] == pytest.approx(whole['e0_walk'],
+                                              abs=WALK_ENERGY_TOL)
 
 
 def test_a_stop_inside_the_check_goes_on_there(tmp_path, monkeypatch, checked):

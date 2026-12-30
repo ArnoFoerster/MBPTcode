@@ -306,7 +306,7 @@ def test_a_weight_above_one_after_the_continuation():
     z = 0.05 + level + 1j * np.array([0.1, 0.4, 1.0, 3.0])
     sigma = np.sum(residue / (z[:, None] - level - np.array([-0.3, 0.205])), axis=1)
     with pytest.warns(RuntimeWarning, match=r'outside \(0, 1\]'):
-        root = gw._level_with_head(np.array([level]), 0, 0.0, z, sigma)
+        root = gw._level_with_signed_weights(np.array([level]), 0, 0.0, z, sigma)
     assert abs(root - level + 0.0430937) < 1e-6
 
 

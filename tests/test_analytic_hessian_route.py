@@ -46,11 +46,12 @@ from src.photophysics import stages
 from src.photophysics.declaration import DeclarationRefused
 from src.photophysics.rate_models import RateRefused
 from src.photophysics.records import (StageRefused, flag_response,
-                                      require_one_response)
+                                      reference_force, require_one_response)
 from src.photophysics.store import StoreRefused
 from src.properties import hessian
-from src.properties.hessian import (isdf_grid_counts, require_hessian_grid,
-                                    solvent_hessians, surface_hessian)
+from src.properties.hessian import (ForeignForceCache, isdf_grid_counts,
+                                    require_hessian_grid, solvent_hessians,
+                                    surface_hessian)
 from src.properties.optimize import cartesian_hessian
 from src.properties.vibronic import ground_mode_check, normal_modes
 from tests.photophysics_cases import (FORMALDEHYDE_B, SCHEME_B_RUN,
@@ -258,6 +259,35 @@ def test_the_displaced_forces_are_spread_over_the_ranks(monkeypatch):
             assert np.abs(got[response][0] - hess).max() < RANK_BAR
 
 
+def test_the_reference_geometry_is_solved_twice(tmp_path, monkeypatch):
+    """Both Hessians by differences solve the loop at their geometry once
+    each: the held charges' own term reads the second, and the first gives
+    the force there. A relaunch reads both references back, says that it has
+    no force of its own, and solves for the term again."""
+    mol, solved, own = solvated_water().mol0, [], SolvatedSurface._solve
+
+    def counted(surface, at=None, *args, **kw):
+        here = surface.mol0 if at is None else at
+        if np.array_equal(here.atom_coords(), mol.atom_coords()):
+            solved.append(surface)
+        return own(surface, at, *args, **kw)
+    monkeypatch.setattr(SolvatedSurface, '_solve', counted)
+    first = solvent_hessians(solvated_water, mol, cache_dir=tmp_path / 'f')
+    assert len(solved) == 2
+    force = reference_force(first)
+    there = solvated_water().untied().total_gradient(mol)[0]
+    assert np.abs(force - there).max() < 1e-9
+    solved.clear()
+    again = solvent_hessians(solvated_water, mol, cache_dir=tmp_path / 'f')
+    assert len(solved) == 3
+    assert reference_force(again) is None
+    for response, (hess, _) in first.items():
+        assert np.array_equal(again[response][0], hess)
+    with pytest.raises(ForeignForceCache, match='names no declaration'):
+        solvent_hessians(solvated_water, mol, cache_dir=tmp_path / 'f',
+                         identity={'stamp': 'a declared one'})
+
+
 class Captured(Exception):
     """Raised by a stub that keeps what it was handed."""
 
@@ -298,6 +328,84 @@ def test_the_forces_of_the_mean_field_stand_on_the_declared_hessian_grid(
     counts = isdf_grid_counts(mf.with_df)
     assert {el: tuple(c) for el, c in counts.items()} == named_counts(run)
     assert mf.conv_tol_grad == run.declaration.hessian_numerics.scf.conv_tol_grad
+
+
+@pytest.mark.parametrize('medium', ['loop', 'scheme-a', 'scheme-a dRPA'])
+def test_r0_is_judged_on_the_grid_of_the_displaced_forces(tmp_path,
+                                                          monkeypatch, medium):
+    """The force `ground_force` takes in a continuum stands on the mean field
+    the Hessian's displaced forces stand on, not on the coarser one R0 was
+    relaxed on, where it is zero by construction."""
+    scheme = (() if medium == 'loop' else (
+        '--solvent-scheme', 'scheme-a', '--relaxed-solvation',
+        'nonequilibrium'))
+    run = run_at_r0(tmp_path, declaration(
+        *SCHEME_B_RUN, *scheme, '--scf', 'isdf', '--scf-grid', 'G1',
+        '--ground', 'rpa' if medium.endswith('dRPA') else 'dft',
+        '--hessian', 'numerical', '--hessian-grid', 'GH'))
+    built, asked, factory = [], [], run.mean_field_factory
+
+    def capture(surface):
+        built.append(surface)
+        raise Captured
+
+    def named(numerics, **kw):
+        asked.append(numerics.scf.grid_level)
+        return factory(numerics, **kw)
+    monkeypatch.setattr(stages, 'force_surface', capture)
+    monkeypatch.setattr(run, 'mean_field_factory', named)
+    with pytest.raises(Captured):
+        stages.ground_force(run)
+    if medium != 'loop':
+        assert asked == ['GH']
+        return
+    mf = built[0].make_state(run.mol0, built[0].make_field(
+        run.mol0)).make_scf(run.mol0)
+    counts = isdf_grid_counts(mf.with_df)
+    assert {el: tuple(c) for el, c in counts.items()} == named_counts(run)
+
+
+def test_the_forces_of_another_hessian_grid_are_not_taken_back(
+        tmp_path, monkeypatch):
+    """A hess stage in the solvent loop that stopped after its forces, started
+    again in the same store with another --hessian-grid: the surface's own
+    identity names no exchange grid, so the stage's stamp has to refuse the
+    forces and the reference kept beside them. The same grid reads them."""
+    class Stopped(Exception):
+        """Raised after the forces, before the record."""
+
+    def stop(*_, **__):
+        raise Stopped
+    mol = solvated_water().mol0
+    monkeypatch.setattr(stages, 'normal_modes', stop)
+    made, own = [], hessian.evaluate
+
+    def counted(surface, at):
+        made.append(at)
+        return own(surface, at)
+    monkeypatch.setattr(hessian, 'evaluate', counted)
+
+    def hess(grid):
+        run = run_at_r0(tmp_path, declaration(
+            *SCHEME_B_RUN, '--scf', 'isdf', '--scf-grid', 'G1', '--ground',
+            'dft', '--hessian', 'numerical', '--hessian-grid', grid))
+        run.mol0 = mol
+        run.loop_surface = lambda *_, **__: solvated_water()
+        made.clear()
+        stages.ground_modes(run)
+    with pytest.raises(Stopped):
+        hess('G1')
+    assert len(made) == 2 * (6 * mol.natm + 1)
+    with pytest.raises(Stopped):
+        hess('G1')
+    assert len(made) == 2               # the two references, no force
+    with pytest.raises(ForeignForceCache,
+                       match='reference.*under another declaration'):
+        hess('GH')
+    for path in tmp_path.rglob(hessian.REFERENCE_SURFACE):
+        path.unlink()
+    with pytest.raises(ForeignForceCache, match='force'):
+        hess('GH')
 
 
 def test_the_forces_on_drpa_in_a_solvent_stay_on_the_grid_of_the_walk(

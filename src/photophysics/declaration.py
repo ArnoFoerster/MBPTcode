@@ -748,7 +748,9 @@ def refuse_choices(d):
                 "model's poles, which the continuation does not build "
                 '(--no-qp-hamiltonian)')
     unsolvated = solvated_window_refusal(d.numerics.qp)
-    if unsolvated is not None and not d.gas:
+    # the bare arms' charges act through the mean field alone
+    bare = d.scheme_b and not d.scheme_b_lr
+    if unsolvated is not None and not d.gas and not bare:
         raise DeclarationRefused(
             f'environment {d.environment!r}: {unsolvated}')
     cut = d.numerics.span.cut

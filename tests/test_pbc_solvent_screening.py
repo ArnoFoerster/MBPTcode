@@ -373,10 +373,36 @@ def test_the_density_outside_counts_both_spins(cell, mf):
     # filled differently: spin up as the closed shell, spin down in the next level
     up, down = 0.5 * whole, 0.5 * whole[:, ::-1]
     c = np.asarray(mf.mo_coeff)
-    apart = SimpleNamespace(kpts=mf.kpts, mo_coeff=(c, c), mo_occ=(up, down))
-    together = SimpleNamespace(kpts=mf.kpts, mo_coeff=c, mo_occ=up + down)
+    apart = SimpleNamespace(cell=cell, kpts=mf.kpts, mo_coeff=(c, c), mo_occ=(up, down))
+    together = SimpleNamespace(cell=cell, kpts=mf.kpts, mo_coeff=c, mo_occ=up + down)
     got, want = (env.leaked_density_fraction(x) for x in (apart, together))
     assert check(abs(got - want) < 1e-12, 'and so has one with other levels in each spin', f'{got:.6f}')
+
+
+def _two_atoms(distance, height=30.0):
+    return pgto.M(atom=[('H', (0, 0, 0)), ('H', (0, 0, distance))], a=np.diag([8.0, 8.0, height]), unit='B', dimension=2,
+                  basis='gth-szv', pseudo='gth-pade', verbose=0, mesh=[13, 13, 61])
+
+
+def test_a_cavity_kept_while_the_atoms_move():
+    """Two hydrogen atoms 1.4 bohr apart fill the cavity; pulled to 4.6 bohr in the same cavity a fifth of the density is
+    outside, and it is refused as with an environment made there. One made for another height of the cell is refused."""
+    moved = _two_atoms(4.6)
+    kpts = moved.make_kpts([1, 1, 1])
+    s, c = np.linalg.eigh(moved.pbc_intor('int1e_ovlp', kpts=kpts)[0])
+    bonding = (c / np.sqrt(s))[:, ::-1]
+    mf = SimpleNamespace(cell=moved, kpts=kpts, mo_coeff=np.array([bonding]), mo_occ=np.array([[2.0, 0.0]]),
+                         mo_energy=np.array([[-0.5, 0.1]]))
+    kept, new, other = (SlabDielectricEnvironment(cell, solvent='water', z_center=0.7, z_half_width=4.0)
+                        for cell in (_two_atoms(1.4), moved, _two_atoms(4.6, height=34.0)))
+    leak = kept.leaked_density_fraction(mf)
+    assert check(leak == new.leaked_density_fraction(mf) and 0.2 < leak < 0.22, 'the atoms are those of the mean field', f'{leak:.1%}')
+    with mock.patch.object(pbc_solvent_screening, 'gspace_ri_factors', side_effect=AssertionError('integrals were built')):
+        with pytest.raises(ValueError, match='outside the cavity'):
+            build_dfintegrals_screened(mf, kept)
+        with pytest.raises(ValueError, match='lattice vectors') as err:
+            build_dfintegrals_screened(mf, other)
+    assert '34.0' in str(err.value) and '30.0' in str(err.value)
 
 
 def test_the_density_outside_a_cavity_in_closed_form():

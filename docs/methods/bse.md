@@ -68,6 +68,14 @@ that product cheap. A few points the user may want to know:
   Both give the same roots. A root that does not converge within the cycle
   cap is kept, warned about and named in `info['davidson_flags']`
   ([Warnings, flags and refusals](../warnings.md)).
+- **Lowest roots.** The iteration starts from the orbital pairs with the
+  lowest energies. In a symmetric molecule none of them may have the symmetry
+  of the lowest state, and the solve then converges to higher states. Every
+  solve that starts from scratch therefore looks for a lower root once more:
+  the Tamm-Dancoff solve outside the space of the roots it found, the full
+  problem by counting the roots below its highest one. The search starts from
+  random vectors, so it is a strong test and no proof; one that does not
+  finish is named `'davidson_unconfirmed'`.
 - **Stability check.** The BSE as solved here assumes that the ground state is
   stable. With `probe=True` the code checks this after the solve and refuses
   the roots if the reference is unstable, the usual situation for some
@@ -88,6 +96,10 @@ that product cheap. A few points the user may want to know:
   (`chain.davidson_warm_start`, a `DavidsonWarmStart`; set it to None to
   solve every geometry cold). It changes how many iterations a solve takes,
   not the roots it converges to; a step larger than 0.5 Bohr starts cold.
+  A warm solve is not checked for a lower root, so it starts only from roots
+  that were: after a solve that left a root unconverged or unconfirmed, or
+  from a saved chain that does not say its roots were checked, the next solve
+  does not take them as its start.
 
 ## The equations
 

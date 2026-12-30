@@ -403,6 +403,22 @@ def test_scgw_over_ranks_is_the_serial_run(si_hf):
         assert np.abs(res.dm - ref.dm).max() < 1e-10
 
 
+def test_the_record_says_that_the_head_is_that_of_a_stack():
+    """Once, whether the run makes the screening or takes one made before, and not where a run without the head takes that one:
+    layers of H2 9 Angstrom apart."""
+    cell = gto.M(a=np.diag([3.6, 3.6, 9.0]), atom='H 0 0 0; H 0.74 0 0', basis='gth-szv', pseudo='gth-pade', verbose=0)
+    mf = scf.KRHF(cell, cell.make_kpts([2, 2, 2])).density_fit()
+    mf.kernel()
+    num = numerics(max_cycle=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        made = KPointDFScreening(mf, head=True, numerics=num)
+        assert [entry['flag'] for entry in made.head_flags] == ['pbc_head_vacuum']
+        for head, screening in ((True, None), (True, made), (False, made)):
+            res = scgw_k(mf, head=head, screening=screening, numerics=num)
+            assert [entry['flag'] for entry in res.numerical_flags].count('pbc_head_vacuum') == int(head)
+
+
 def test_both_band_edges_come_from_one_continuation(si_hf):
     mf, scr = si_hf
     res = scgw_k(mf, numerics=numerics(max_cycle=2), screening=scr)
@@ -855,6 +871,41 @@ def test_a_stored_correction_of_a_less_accurate_run_is_built_again(si_211, tmp_p
             assert not new
         else:
             assert 0 < len(new) < len(whole.builds) and new[0]['change'] < NESTED['correction_tol']
+
+
+def test_a_correction_of_another_route_at_the_cap_is_said_not_to_be_built_again(si_211, si_checkpoint, tmp_path, monkeypatch):
+    """The file holds as many builds as the run allows: no further one is made, and the message names the reason and the way out.
+    With one more allowed the correction is built. A run with the settings of the file says what the first one said."""
+    path, res = si_checkpoint
+    own = str(tmp_path / 'own.npz')
+    shutil.copy(path, own)
+    used = numerics().pbc_scgw.vertex_solver
+    other = dict(NESTED, vertex_solver='tau' if used == 'dense' else 'dense')
+
+    def said(result):
+        message, = [entry['message'] for entry in result.numerical_flags if entry['flag'] == 'pbc_scgw_vertex_unconverged']
+        return message
+
+    assert 'no earlier correction' in said(res) and 'inf' not in said(res)
+
+    class Built(Exception):
+        pass
+
+    def built(*args, **kwargs):
+        raise Built
+
+    monkeypatch.setattr(pbc_scgw, 'gw_gamma_inf_self_energy_k', built)
+    with pytest.warns(pbc_scgw.PeriodicScGWNotConverged, match='NOT built again'):
+        kept = scgw_k(si_211, vertex=True, checkpoint=own, numerics=numerics(**other, max_builds=1))
+    message = said(kept)
+    assert 'Raise max_builds' in message and own in message and 'inf' not in message.replace(own, '')
+    assert not kept.converged and len(kept.builds) == 1 and np.array_equal(kept.correction, res.correction)
+    with pytest.raises(Built):
+        scgw_k(si_211, vertex=True, checkpoint=own, numerics=numerics(**other, max_builds=2))
+    shutil.copy(path, own)
+    with pytest.warns(pbc_scgw.PeriodicScGWNotConverged, match='did not settle'):
+        same = scgw_k(si_211, vertex=True, checkpoint=own, numerics=numerics(**NESTED, max_builds=1))
+    assert 'NOT built again' not in said(same) and said(same) == said(res)
 
 
 @pytest.mark.parametrize('name, value, head', [('head_shells', 1, True), ('lindep_tol', 1e-3, False)])

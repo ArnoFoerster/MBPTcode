@@ -39,7 +39,8 @@ def test_every_keyword_reaches_the_loop(mf, monkeypatch):
 
     def loop(mf_, mol, **kw):
         seen.update(kw)
-        return np.asarray(mf_.mo_energy, float), {}
+        return (np.asarray(mf_.mo_energy, float),
+                {'held': np.zeros(0, int)})
 
     monkeypatch.setattr(evGW, 'evgw_eigenvalues', loop)
     dm = mf.make_rdm1()

@@ -44,8 +44,10 @@ class DensityFittedChain:
         return factorization
 
     def require_gas_phase(self):
-        if dresses_interaction(self.environment, None):
-            raise ValueError('the density-fitted surface is the gas phase')
+        if dresses_interaction(self.environment, self.auxmol(self.mol0)):
+            raise ValueError('the density-fitted surface is the gas phase: '
+                             'in a continuum take the separable factors '
+                             "(chi0='space-time', factorization='isdf')")
 
     # ------------------------------------------------------------ factors
     def df_factors_at(self, mol, mf):

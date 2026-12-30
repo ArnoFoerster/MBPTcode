@@ -252,13 +252,13 @@ class SlabDielectricEnvironment:
         percent; `build_dfintegrals_screened` flags more than PBC_CAVITY_LEAK_WARN and
         refuses more than PBC_CAVITY_LEAK_MAX.
 
-        From the orbitals and occupations of `mf`, each k-point with its own, of both spins
-        if it has two. The
+        From the atoms, orbitals and occupations of `mf`, each k-point with its own, of both spins
+        if it has two: the atoms may have moved since the environment was made. The
         average of the density over the plane is a Fourier series in z, from its
         transforms at G = (0, 0, G_z), and the part of each term in the cavity is
         known in closed form. Being periodic along z like the reaction field, it does
         not depend on which image of the slab the cavity is around."""
-        cell = self.cell
+        cell = mf.cell
         lz = abs(cell.lattice_vectors()[2, 2])
         points = 4 * cell.mesh[2]              # the sharp edge needs more than the integrals
         gz = 2.0 * np.pi / lz * np.fft.fftfreq(points, 1.0 / points)
@@ -390,7 +390,8 @@ def build_dfintegrals_screened(mf, env, coulG_fn=None, auxbasis=EVEN_TEMPERED,
     A cavity that leaves more than PBC_CAVITY_LEAK_MAX of the electron density outside is
     refused before anything is built, and one that leaves more than PBC_CAVITY_LEAK_WARN is
     flagged 'slab_density_outside_cavity' (`SlabDielectricEnvironment.leaked_density_fraction`),
-    unless eps = 1 on both sides, where there is no reaction field.
+    unless eps = 1 on both sides, where there is no reaction field. An environment may be kept
+    while the atoms move, with the cavity it was made with; one made for another lattice is refused.
 
     The bare part is the kernel of `pbc_slab_limit.make_coulG_slab(cell, kmesh)`, which
     the integrals without the environment need too where the two are compared
@@ -409,6 +410,10 @@ def build_dfintegrals_screened(mf, env, coulG_fn=None, auxbasis=EVEN_TEMPERED,
     mf = without_placeholders(mf)
     kpts = np.asarray(mf.kpts)
     cell = kernel_cell(mf.cell, kpts, mesh=mesh)[0]
+    made, here = env.cell.lattice_vectors(), cell.lattice_vectors()
+    if not np.allclose(made, here, rtol=1e-8, atol=1e-6):
+        raise ValueError(f"the environment was made for a cell with the lattice vectors {np.round(made, 4).tolist()} bohr, "
+                         f"and the mean field has {np.round(here, 4).tolist()} bohr. Make it with the cell of the mean field.")
     if env.cell.nao_nr() != cell.nao_nr():
         raise ValueError("the environment was built for a different cell")
     # without a dielectric there is no reaction field to leave anything out

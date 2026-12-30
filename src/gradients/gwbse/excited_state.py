@@ -105,7 +105,8 @@ from src.Base.curve_layout import refreeze_pass_number
 from src.Base.utils.timing import stage as timed_stage
 from src.Base.numerical_flags import collecting, flag
 from src.Base.numerics.constants import (CD_NFREQ, CONTINUATION_ROUTE,
-                                         KAPPA, ROOT_FOLLOW_MARGIN_MIN,
+                                         GEOMETRIC_START_TOL, KAPPA,
+                                         ROOT_FOLLOW_MARGIN_MIN,
                                          ROOT_FOLLOW_WEIGHT_MIN,
                                          ZERO_FREQUENCY_ROUTES)
 from src.Base.numerics.constants import (QP_MODE_A_RESUMED,
@@ -150,7 +151,8 @@ from src.gradients.gwbse.qp_space_time import qp_gradient_space_time
 from src.SingleReference.GW.qp_solve import (add_reaction_field,
                                              static_exchange_diagonal)
 from src.gradients.gwbse.adaptive_selection import QuasiparticleSelection
-from src.gradients.gwbse.qp_set import QPHamiltonian, QuasiparticleSet
+from src.gradients.gwbse.qp_set import (QPHamiltonian, QuasiparticleSet,
+                                        pole_condition_cuts)
 from src.gradients.gwbse.reverse_fold import (HeldReverse, ReversePass,
                                               negated_adjoint, riding_sums)
 from src.gradients.gwbse.state_following import StateFollower
@@ -359,9 +361,6 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
     HOLDS_QP_SET = True
 
     first_point = HandedOverPoint()
-    #: The mark of a vertical evaluation (`check_vertical_roots`), None on a
-    #: chain whose roots are not checked to be the lowest.
-    vertical_check = None
 
     # The settings the kernels read, each one choice of the chain's
     # `Numerics` (`settings`), written by replacing it and nowhere
@@ -1887,6 +1886,8 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             # an admitted set that holds every orbital keeps its own rules
             # (`surface_factory.potential_energy_surface`)
             chain.conventions.set_up(qp_every=None)
+        if self.conventions.qp_as_named:
+            chain.conventions.set_up(qp_as_named=True)
         if carried['lost']:
             # one way: an orbital whose branch a walk lost leaves the set at
             # the new reference (`QuasiparticleSet.demote_low_weight`)
@@ -1896,6 +1897,30 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             # quasiparticle stays out (`QuasiparticleSet.demote_low_weight`)
             chain.conventions.set_up(qp_cut_before=carried['cut'])
         return chain
+
+    def rebuild_repeats(self, mol, recovers=True):
+        """Whether a chain rebuilt at the nuclei of `mol` for a
+        `ConventionsLost` that names edge links alone (`links`, no `mixing`)
+        would hold the conventions of this one again: this chain was frozen
+        at these nuclei (within GEOMETRIC_START_TOL), and nothing sends a
+        linked edge out of the explicit set there. Two cuts can: that of the
+        pole condition where it cuts this set (`pole_condition_cuts`), which
+        reads the links carried beside an absorbed group (`absorb_groups`),
+        and that of the orbitals without a quasiparticle
+        (`demote_low_weight`), which reads the links of the refusal the
+        rebuild recovers from. That cut never takes the HOMO or the LUMO
+        (`frontier_kept`): where the edge is one of them the answer is False
+        and the rebuild can still repeat, which `optimize.reproduces_refusal`
+        finds after it. recovers: whether the rebuild knows that refusal, as
+        `refreeze` does."""
+        here = np.asarray(mol.atom_coords(), float)
+        if np.abs(here - self.mol0.atom_coords()).max() > GEOMETRIC_START_TOL:
+            return False
+        beyond_reach = (bool(self.conventions.absorbed)
+                        and pole_condition_cuts(self))
+        low_weight = (recovers and self.qp_low_weight_outside
+                      and self.qp_select is None)
+        return not (beyond_reach or low_weight)
 
     def absorb_groups(self, groups, tied=(), links=()):
         """Before the first forward: each of `groups` (orbital tuples here)

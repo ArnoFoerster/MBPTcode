@@ -32,8 +32,8 @@ each flag test shows the warning and the named flag.
   - a state model refuses an SCF whose orbital gradient is not converged
   - an older record without the later settings resumes in the arm it ran in
   - a walk writes its progress to the walks' store after every accepted
-    step and a rerun restarts it there, not nudged, from the stored Hessian,
-    recorded as restarted_from; the progress of another state is refused, a
+    step and a rerun goes on with it there, not nudged, from the stored
+    state, recorded as resume; the progress of another state is refused, a
     finished walk's is set aside, and a checkpoint of the earlier form is
     refused
 """
@@ -583,10 +583,10 @@ def test_an_older_record_resumes_without_the_later_settings(tmp_path):
         mod._start_record(default)
 
 
-def test_walk_restarts_from_its_progress(tmp_path, monkeypatch):
+def test_walk_goes_on_from_its_progress(tmp_path, monkeypatch):
     """The first walk writes its progress after an accepted step; a rerun
-    starts there, not nudged, on the stored Hessian, and records
-    restarted_from; another state's progress is refused; a finished walk's
+    hands `relax` that state, not nudged, and records where it was taken up
+    (the walk itself: tests/test_walk_drivers_resume.py); another state's progress is refused; a finished walk's
     progress is set aside; a checkpoint of the earlier form is refused."""
     from src.photophysics.store import StoreRefused
     mod = driver()
@@ -610,15 +610,17 @@ def test_walk_restarts_from_its_progress(tmp_path, monkeypatch):
     seen = {}
 
     def resumed(surf, at, **kw):
-        seen.update(kw, at=at.atom_coords())
+        seen.update(kw)
         return at, dict(converged=True, cycles=1, opt_grad_max=0.0,
-                        refreeze='not measured')
+                        refreeze='not measured',
+                        resume=dict(evaluations_reused=2))
     monkeypatch.setattr(mod, 'relax', resumed)
     out = mod._minimum(args, _Surface(-1.0), start, 0.02, 'triplet',
                        progress=(store, name))[1]
-    assert np.allclose(seen['at'], moved) and seen['nudge'] == 0
-    assert np.array_equal(seen['hess_init'], hessian)
-    assert out['restarted_from'] == dict(walk_pass=0, accepted_steps=2, G=-1.5)
+    assert seen['nudge'] == 0 and 'hess_init' not in seen
+    assert np.allclose(seen['resume']['coords'], moved)
+    assert np.array_equal(seen['resume']['hessian'], hessian)
+    assert out['resume'] == dict(evaluations_reused=2, G=-1.5)
     with pytest.raises(StoreRefused, match='another declaration'):
         mod._minimum(args, _Surface(-1.0), start, 0.02, 'singlet', progress=(store, name))
     mod._set_progress_aside(store, name)

@@ -64,7 +64,7 @@ import numpy as np
 from scipy.special import expit
 
 from src.Base.factorization.separable_ri import write_json_atomic
-from src.Base.numerical_flags import flag
+from src.Base.numerical_flags import collecting, flag
 from src.Base.numerics.constants import (IR_EPS, PBC_OCCUPATION_THRESHOLD,
                                          PBC_RPA_NFREQ)
 from src.Base.pyscf.kpoint_mean_field import only_levels, without_placeholders
@@ -72,7 +72,7 @@ from src.Base.utils.grids.grids import gap_scaled_w0, gauss_legendre_grid
 from src.Base.utils.grids.matsubara import thermal_e_min
 from src.Base.utils.grids.time_frequency import TimeFrequencyGrid
 from src.SingleReference.Periodic.pbc_integrals import get_momentum_transfer_map
-from src.SingleReference.Periodic.pbc_isdf import (build_isdf_kpts,
+from src.SingleReference.Periodic.pbc_isdf import (InterpolationIncomplete, build_isdf_kpts,
                                                    has_own_inverse,
                                                    isdf_prepare, isdf_vq,
                                                    resolve_grid,
@@ -80,7 +80,7 @@ from src.SingleReference.Periodic.pbc_isdf import (build_isdf_kpts,
 from src.SingleReference.Periodic.pbc_occupations import (
     fermi_level_from_mf, is_fermi_smearing, is_integer_occupation, levels_of_orbitals,
     split_transition_window, transition_pairs, transition_window)
-from src.SingleReference.LinearResponse.space_time import dielectric_log_determinant
+from src.SingleReference.LinearResponse.space_time import NonPositiveDielectric, dielectric_log_determinant
 from src.SingleReference.Periodic.pbc_rpa import (check_reference_filling, fermi_beta_from_mf,
                                                  warn_if_grid_misses_window)
 from src.SingleReference.Periodic.pbc_rpa_damping import (kmesh_from_kpts,
@@ -315,27 +315,35 @@ def rpa_spectral_bound(Pi_high, V, nu, e_max):
     return float(np.sqrt(e_max ** 2 + (nu ** 2 + e_max ** 2) * max(top, 0.0)))
 
 
+# the flags that making a transfer can raise, and the class each warns with when it comes from a file
+TRANSFER_FLAGS = {'nonpositive_det': NonPositiveDielectric, 'pbc_isdf_points_incomplete': InterpolationIncomplete}
+
+
 def _checkpoint_path(checkpoint_dir, q):
     return os.path.join(checkpoint_dir, f'ec_q{int(q):04d}.json')
 
 
 def _read_checkpoint(checkpoint_dir, q):
-    """The per-q record, or None if absent. A CORRUPT file is not 'absent'."""
+    """The per-q record, or None if absent. A CORRUPT file is not 'absent'. `raised`: the entries of the flags
+    raised while the transfer was made; `nonpositive`: the (q, w) of 'nonpositive_det'. Both are empty for a file
+    that does not name them."""
     path = _checkpoint_path(checkpoint_dir, q)
     if not os.path.exists(path):
         return None
     try:
         with open(path) as fh:
             rec = json.load(fh)
-        return {'ec_q': float(rec['ec_q']), 'signature': str(rec['signature'])}
-    except (ValueError, KeyError, OSError) as exc:
+        return {'ec_q': float(rec['ec_q']), 'signature': str(rec['signature']),
+                'raised': [{'flag': str(entry['flag']), 'message': str(entry['message'])} for entry in rec.get('numerical_flags', [])],
+                'nonpositive': [tuple(where) for where in rec.get('nonpositive_det', [])]}
+    except (ValueError, KeyError, TypeError, OSError) as exc:
         raise ValueError(
             f"checkpoint {path} exists but could not be read ({exc}). Treating "
             f"it as missing would silently recompute one transfer with no "
             f"record of why; delete it deliberately instead.") from exc
 
 
-def _write_checkpoint(checkpoint_dir, q, ec_q, signature):
+def _write_checkpoint(checkpoint_dir, q, ec_q, signature, raised=(), nonpositive=()):
     """Write atomically: a half-written file read by a merge job is a wrong
     energy, not a crash, and an array job is exactly where that happens.
 
@@ -343,7 +351,8 @@ def _write_checkpoint(checkpoint_dir, q, ec_q, signature):
     directory, so the temporary name must be unique across machines, not just
     processes -- see `write_json_atomic`."""
     path = _checkpoint_path(checkpoint_dir, q)
-    write_json_atomic(path, {'q': int(q), 'ec_q': float(ec_q), 'signature': signature})
+    write_json_atomic(path, {'q': int(q), 'ec_q': float(ec_q), 'signature': signature,
+                             'numerical_flags': list(raised), 'nonpositive_det': [list(where) for where in nonpositive]})
 
 
 def _run_signature(cell, kpts, mo, mo_energy, mo_occ, npoints, freqs, mesh, occ_cut,
@@ -417,7 +426,8 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
     (`rpa_ecorr_thc`). The molecular counterpart (`GW/space_time.py`) measures
     its equivalent exact to 6e-15.
 
-    flags: a dict that receives the numerical flags, as in `pbc_rpa.ri_rpa_ecorr`.
+    flags: a dict that receives the numerical flags, as in `pbc_rpa.ri_rpa_ecorr`. What was flagged while a
+    transfer was made is in its file in `checkpoint_dir`, and is flagged again by a run that reads it.
     """
     mf = without_placeholders(mf)
     kpts = np.asarray(mf.kpts)
@@ -449,7 +459,7 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
     npoints = resolve_npoints(npoints, alpha, np.shape(mo[0])[1])
     _, mesh = resolve_grid(cell, mesh, ke_cutoff)
 
-    per_q, todo = {}, list(q_list)
+    per_q, todo, read = {}, list(q_list), []
     if checkpoint_dir is not None:
         os.makedirs(checkpoint_dir, exist_ok=True)
         sig = _run_signature(cell, kpts, mo, mo_energy, mo_occ, npoints, freqs, mesh,
@@ -467,25 +477,42 @@ def rpa_ecorr_thc_streaming(cell, mf, npoints=None, alpha=None, nw=PBC_RPA_NFREQ
                     f"Point checkpoint_dir somewhere else, or delete it.")
             else:
                 per_q[q] = rec['ec_q']
+                read.append(rec)
 
+    said = []                      # the flags of this run's own transfers
     if todo:                       # only build the factorization if needed
-        ctx = isdf_prepare(cell, mo, kpts, npoints=npoints, mesh=mesh,
-                           coulG_fn=coulG_fn)
-        X = ctx['X']
+        with collecting(said):                           # of the points, which every transfer has
+            ctx = isdf_prepare(cell, mo, kpts, npoints=npoints, mesh=mesh,
+                               coulG_fn=coulG_fn)
+        X, of_points = ctx['X'], list(said)
         for q in todo:
-            Vq = isdf_vq(ctx, q, coulG_fn=coulG_fn)      # M^2, kept for this q
-            acc = 0.0
-            for lo in range(0, nw, blk):                 # omega block
-                hi = min(lo + blk, nw)
-                Pi = polarizability_q_frequency(X, mo_energy, mo_occ,
-                                                    kplus, q, freqs[lo:hi],
-                                                    **kw)
-                acc += ecorr_q_from_pi(Pi, Vq, wts[lo:hi], q=q, flags=flags)
-                del Pi                                   # and DISCARD
+            raised, own = [], {}
+            with collecting(raised):
+                Vq = isdf_vq(ctx, q, coulG_fn=coulG_fn)  # M^2, kept for this q
+                acc = 0.0
+                for lo in range(0, nw, blk):             # omega block
+                    hi = min(lo + blk, nw)
+                    Pi = polarizability_q_frequency(X, mo_energy, mo_occ,
+                                                        kplus, q, freqs[lo:hi],
+                                                        **kw)
+                    acc += ecorr_q_from_pi(Pi, Vq, wts[lo:hi], q=q, flags=own)
+                    del Pi                               # and DISCARD
             per_q[q] = acc
             del Vq
+            said += raised
+            nonpositive = own.get('nonpositive_det', [])
+            if flags is not None and nonpositive:
+                flags.setdefault('nonpositive_det', []).extend(nonpositive)
             if checkpoint_dir is not None:
-                _write_checkpoint(checkpoint_dir, q, acc, sig)
+                _write_checkpoint(checkpoint_dir, q, acc, sig, of_points + raised, nonpositive)
+
+    for rec in read:                                     # what the runs that wrote the files said, each once
+        for entry in rec['raised']:
+            if entry not in said:
+                said.append(entry)
+                flag(entry['flag'], entry['message'], TRANSFER_FLAGS.get(entry['flag'], RuntimeWarning))
+        if flags is not None and rec['nonpositive']:
+            flags.setdefault('nonpositive_det', []).extend(rec['nonpositive'])
 
     e_c = sum(per_q.values()) / nq
     if return_per_q:

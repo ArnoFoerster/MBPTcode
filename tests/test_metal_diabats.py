@@ -267,6 +267,14 @@ def test_a_molecule_is_put_together_however_it_is_written(seed):
     assert np.array_equal(back, moved[order[0]] - moved[order])
 
 
+def test_atoms_in_a_tuple_are_those_in_a_list():
+    mf = two_molecules(4.5, 3.5)
+    assert np.array_equal(whole_molecule(mf.cell, (2, 3)), whole_molecule(mf.cell, [2, 3]))
+    got, want = (MolecularOrbitals.from_mf(mf, fragments) for fragments in (((0, 1), (2, 3)), [[0, 1], [2, 3]]))
+    for name in ('coefficients', 'combinations', 'levels', 'dispersion', 'filling'):
+        assert np.array_equal(getattr(got, name), getattr(want, name)), name
+
+
 def test_a_molecule_without_one_image_is_refused():
     chain = np.diag([2.5, 12.0, 12.0])
     zigzag = [('C', (0, 0, 0)), ('C', (1.2, 0.6, 0))]
@@ -325,6 +333,11 @@ def test_levels_a_few_mev_apart_at_k_and_minus_k(tda):
     """As the continuation from imaginary frequencies leaves them: the operator holds their mean; the diabats are refused beyond
     the error of a continuation; levels with time reversal stay as they are."""
     mf, interaction = water_on_a_row()
+    if not tda:
+        # As many points as there are independent products of the orbitals make the interpolating vectors, and V with them, less
+        # symmetric. W at -Q misses the complex conjugate of W at Q by 1.0e-6 of its largest element with the 105 points of alpha 12,
+        # 1.9e-7 with 100, 5e-9 with 80 and 6e-13 with 40; the full problem refuses 1e-6.
+        interaction = static_interaction(mf, alpha=8, ke_cutoff=30)
     minus, e = conj_mapping(mf.cell, mf.kpts), np.asarray(mf.mo_energy)
     noise = 1e-4 * np.random.default_rng(3).normal(size=e.shape)
     levels = e + noise - noise[minus]                        # the mean keeps the order of levels and occupations

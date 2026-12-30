@@ -459,6 +459,42 @@ def _complete_lowest(matvec, block, diag, e, X, warn, opts):
     return e, X, np.full(len(e), why is None)
 
 
+def _lowest_from_random(op, diag, top, x0, opts):
+    """solve_symmetric for the lowest root of `op` alone, from the random
+    vectors x0, every correction aimed below `top` and the diagonal's minimum
+    until the root has settled (`_completed`)."""
+    shift = DAVIDSON_COMPLETION_SHIFT
+    aim = min(top, diag.min()) - shift
+    correct = opts['precond'] or jacobi_davidson_precond(diag)
+
+    def precond(r, theta, x):
+        settled = np.linalg.norm(r) < shift
+        return correct(r, theta if settled else min(theta, aim), x)
+
+    return solve_symmetric(op, diag, nroots=1, x0=x0, warn_unconverged=False,
+                           complete_lowest=False, **{**opts, 'precond': precond})
+
+
+def lowest_from_random(op, diag, count, tol_residual, max_subspace=None,
+                       max_memory=None, label='Davidson'):
+    """(mu, y, converged): the lowest eigenpair of a symmetric `op` (matvec
+    and matmat) whose sign is asked for, from `count` random vectors and no
+    unit vector, for at most DAVIDSON_MAX_CYCLE cycles: the search of
+    `completed_lowest` on an operator that is deflated already."""
+    diag = np.asarray(diag, float).ravel()
+    room = _default_subspace(count)
+    room = int(min(room if max_subspace is None else min(room, max_subspace),
+                   diag.size))
+    x0 = np.linalg.qr(np.random.default_rng(DAVIDSON_COMPLETION_SEED)
+                      .standard_normal((diag.size, count)))[0]
+    mu, y, converged = _lowest_from_random(op, diag, 0.0, x0, dict(
+        tol_residual=tol_residual, tol_eig=tol_residual,
+        max_cycle=DAVIDSON_MAX_CYCLE, max_subspace=room, precond=None,
+        lindep=_lindep_for(tol_residual), verbose=0, label=label,
+        max_memory=max_memory))
+    return float(mu[0]), np.asarray(y)[:, 0], bool(np.all(converged))
+
+
 def _completed(matvec, block, diag, e, X, opts):
     """(e, X, why) of a converged lowest-k set, completed: the lowest
     root of A on the complement of X (X lifted above the top root) replaces the
@@ -486,25 +522,16 @@ def _completed(matvec, block, diag, e, X, opts):
     A certificate from random vectors is no proof: a start with almost no
     weight on the missed root can converge past it."""
     n, k = X.shape
-    tol, shift = opts['tol_residual'], DAVIDSON_COMPLETION_SHIFT
+    tol = opts['tol_residual']
     rng = np.random.default_rng(DAVIDSON_COMPLETION_SEED)
     for _ in range(k + 1):
         if n - k < 1:
             return e, X, None
         top = e[-1]
         lift = top + abs(top) + (top - e[0]) + 1.0
-        lifted = diag + X ** 2 @ (lift - e)
-        aim = min(top, lifted.min()) - shift
-        correct = opts['precond'] or jacobi_davidson_precond(lifted)
-
-        def precond(r, theta, x, aim=aim, correct=correct):
-            settled = np.linalg.norm(r) < shift
-            return correct(r, theta if settled else min(theta, aim), x)
-
-        mu, Y, cconv = solve_symmetric(
-            _Deflated(matvec, block, X, lift), lifted, nroots=1,
-            x0=_off(rng.standard_normal((n, k)), X), warn_unconverged=False,
-            complete_lowest=False, **{**opts, 'precond': precond})
+        mu, Y, cconv = _lowest_from_random(
+            _Deflated(matvec, block, X, lift), diag + X ** 2 @ (lift - e), top,
+            _off(rng.standard_normal((n, k)), X), opts)
         if not cconv.all():
             return e, X, 'the solve on their complement did not converge'
         if mu[0] >= top - tol:

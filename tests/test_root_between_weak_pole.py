@@ -20,8 +20,9 @@ acetylene case itself is the `qb_jump` diagnostic of the force audit.
 import numpy as np
 import pytest
 
-from src.Solvers.qp_equation import (PoleSum, _bracketed_newton, root_between,
-                                     secular)
+from src.Solvers.qp_equation import (PoleSum, _bracketed_newton, find_qp_root,
+                                     root_between, secular,
+                                     solve_qp_equation_poles)
 
 #: Ha: the root of a bisection in floating point is good to a few ulp; this is
 #: the bar the solver's own tolerance (QB_QP_ROOT_TOL = 1e-12) sets
@@ -79,6 +80,63 @@ def test_the_pole_sum_solves_the_same_interval():
     poles = PoleSum(num, pol, 0.5)
     (w, z), = poles.solve(int(np.searchsorted(poles.pol, ROOT)) - 1)
     assert abs(w - ROOT) < ROOT_BAR
+
+
+@pytest.mark.parametrize('weight', [-1e-34, 1e-34, -1e-30, 1e-25])
+def test_a_pole_of_no_weight_has_no_quasiparticle(weight):
+    """With weights of both signs: symmetry leaves poles whose weight is zero
+    but for rounding, and next to each a root of no weight, closer to it than
+    a double resolves. Its Z came out as 0.9988, where f is -5.1 Ha."""
+    num, pol = [0.05, -0.03, weight], [-0.5, 0.4, -5.1]
+    w, z = solve_qp_equation_poles(num, pol, 0.0)
+    assert (w, z) == solve_qp_equation_poles(num[:2], pol[:2], 0.0)
+    assert abs(secular(np.array(num), np.array(pol), 0.0, w)[0]) < 1e-12
+
+
+@pytest.mark.parametrize('pole', [0.25, 0.7, -0.4])
+def test_a_pole_of_no_weight_beside_a_strong_one(pole):
+    """The two an ulp apart: no number lies between them, and the strong pole
+    is no root."""
+    a = pole - 0.02
+    w, z = solve_qp_equation_poles(
+        [0.05, -1e-35], [pole, np.nextafter(pole, 1.0)], a)
+    r = np.roots([1.0, -(a + pole), a * pole - 0.05])
+    assert np.abs(r - w).min() < 1e-10
+    assert abs(z - 1.0 / (1.0 + 0.05 / (w - pole) ** 2)) < 1e-10
+
+
+def test_a_followed_root_does_not_end_on_a_pole_of_no_weight():
+    """The pole passes the root between two geometries."""
+    num, a = [0.05, 0.05, -0.002, 1e-34], 0.0
+    first = find_qp_root(PoleSum(num, [-0.2, 0.2, 1.5, 9.0], a), a)
+    for side in (0.003, -0.003):
+        pol = [-0.2, 0.2, 1.5, first.w + side]
+        there = find_qp_root(PoleSum(num, pol, a), a)
+        got = find_qp_root(PoleSum(num, [*pol[:3], first.w - side], a), a,
+                           follow=(there.w, there.labels))
+        assert abs(got.w - first.w) < 1e-10 and abs(got.z - first.z) < 1e-10
+
+
+def test_poles_of_no_weight_change_no_quasiparticle():
+    """300 random sums with weights of both signs, three such poles added to
+    each: the same root in every bit wherever the sum has one with Z in
+    (0, 1]."""
+    rng = np.random.default_rng(3)
+    compared = 0
+    for _ in range(300):
+        n = rng.integers(3, 9)
+        num = rng.uniform(0.002, 0.06, n) * rng.choice([1, 1, -1], n)
+        num[0] = -abs(num[0])
+        pol, a = np.sort(rng.uniform(-3, 3, n)), rng.uniform(-1, 1)
+        w0, z0 = solve_qp_equation_poles(num, pol, a)
+        weak = 10.0 ** rng.uniform(-36, -30, 3) * rng.choice([1, -1], 3)
+        got = solve_qp_equation_poles(
+            np.concatenate([num, weak]),
+            np.concatenate([pol, rng.uniform(-6, 6, 3)]), a)
+        if 0.0 < z0 <= 1.0:
+            compared += 1
+            assert got == (w0, z0)
+    assert compared > 200
 
 
 STEEP = 1e-15

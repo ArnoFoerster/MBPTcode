@@ -219,13 +219,17 @@ class ForceCache:
     file per displacement, each carrying what it is a force of: the
     geometry the Hessian is taken at (Bohr), the step and the hash of the
     surface's conventions (`surface_identity.force_identity`). A file whose header
-    differs is refused, not overwritten: it is a force of another Hessian."""
+    differs is refused, not overwritten: it is a force of another Hessian.
+    identity: beside a surface, the caller's own name of the Hessian, for what
+    the surface's conventions leave out (`surface_hessian`)."""
 
     def __init__(self, directory, mol, step, surface, frames=None,
                  identity=None, numerics=None):
         self.dir = pathlib.Path(directory)
         if surface is not None:
             record = force_identity(surface)
+            if identity is not None:
+                record = {'surface': record, 'identity': identity}
         elif identity is None:
             record = None
         else:
@@ -694,7 +698,8 @@ def force_surface(surface):
     return surface if untied is None else untied()
 
 
-def reference_surface(surface, mol, frames, cache_dir=None):
+def reference_surface(surface, mol, frames, cache_dir=None, identity=None,
+                      fresh=None):
     """`surface` holding its reference at `mol`, before any displacement.
 
     A surface that writes a record (`surface_record`) freezes its
@@ -716,14 +721,29 @@ def reference_surface(surface, mol, frames, cache_dir=None):
     stands on now (a surface in another medium names its forces otherwise
     and is refused by the cache), and the declaration is checked. The
     record is written after the reference evaluation, where none was.
+
+    identity: as `surface_hessian`'s, kept beside the record; a record of
+    another one, or of none, is refused before the surface takes it in.
+    fresh: a dict that takes the evaluated 'surface' and its 'force' at `mol`
+    where the reference was made here and not read back.
     """
     if not provides(surface, 'to_record'):
         return surface
     path = (None if cache_dir is None
             else pathlib.Path(cache_dir) / REFERENCE_SURFACE)
     held = path is not None and bool(lockstep(np.array([path.exists()]))[0])
+    name = None if identity is None else record_hash(identity)
     if held:
-        record = read_record(path)['surface']
+        kept = read_record(path)
+        record = kept['surface']
+        if kept.get('identity') != name:
+            why = ('it was written under another declaration'
+                   if 'identity' in kept else
+                   'it names no declaration, as those of older code: which '
+                   'mean field its forces stand on is not known')
+            raise ForeignForceCache(
+                f'{path} holds the reference of another Hessian ({why}): '
+                f'move the directory aside or point the cache elsewhere')
         if record_hash(surface_record(surface)) == record_hash(record):
             return surface
         rebuilt = (restored_surface(surface, record)
@@ -742,18 +762,22 @@ def reference_surface(surface, mol, frames, cache_dir=None):
                 evaluate(rebuilt, mol)
         return rebuilt
     with frozen_frames(frames):
-        evaluate(surface, mol)
+        force = evaluate(surface, mol)[0]
+    if fresh is not None:
+        fresh.update(surface=surface, force=np.array(force, float))
     record = surface_record(surface)
     if path is not None and record is not None and writes():
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_record(path, {'surface': record})
+        write_record(path, {'surface': record,
+                            **({} if name is None else {'identity': name})})
     return surface
 
 
 def surface_hessian(surface, mol, step=None, verbose=False,
                     info=None, asymmetry_tol=HESSIAN_FD_ASYMMETRY_TOL,
                     cache_dir=None, frames=REFERENCE_FRAMES,
-                    route=NUMERICAL, make=None, map_fn=None):
+                    route=NUMERICAL, make=None, map_fn=None, identity=None,
+                    fresh=None):
     """(natm, natm, 3, 3) Hessian of a surface's total energy at `mol`, on
     the conventions the surface froze, by central differences of its force.
 
@@ -805,6 +829,12 @@ def surface_hessian(surface, mol, step=None, verbose=False,
     surface rebuilt from it. Rank 0 writes; every rank reads.
     `info['forces_reused']` counts what was read, `info['pole_counts']` the
     reference's {orbital: poles} ({} without a pole model).
+    identity: what the kept forces depend on beside the surface's identity,
+    which names the run's `Numerics` and no exchange grid of a mean field
+    handed to it: a stage passes its stamp, and a directory written under
+    another one is refused.
+    fresh: as `reference_surface`'s; with `make` its surface still stands at
+    `mol`, since every displaced force is another surface's.
     frames: the atomic frames the surface's ISDF-K mean field places its
         points on at each displaced geometry, as `numerical_hessian`'s, and in
         the cache's header; the surface's own factors keep the frames they
@@ -821,9 +851,11 @@ def surface_hessian(surface, mol, step=None, verbose=False,
     step = fd_step(step, holder=surface)
     jobs = displacement_list(mol.natm)
     frames = stencil_frames(mol, frames)
-    surface = reference_surface(force_surface(surface), mol, frames, cache_dir)
+    surface = reference_surface(force_surface(surface), mol, frames, cache_dir,
+                                identity, fresh)
     cache = (None if cache_dir is None
-             else ForceCache(cache_dir, mol, step, surface, frames))
+             else ForceCache(cache_dir, mol, step, surface, frames,
+                             identity=identity))
     gradients, patterns, reused = {}, {}, 0
     events = ForceEvents()
 
@@ -926,7 +958,7 @@ FAST, EQUILIBRIUM = 'fast', 'equilibrium'
 
 
 def solvent_hessians(make, mol, route=NUMERICAL, verbose=False,
-                     cache_dir=None, map_fn=None):
+                     cache_dir=None, map_fn=None, identity=None):
     """{FAST: (Hessian, info), EQUILIBRIUM: (Hessian, info)} at `mol` of the
     solvated surface `make()` builds (`surface_hessian`'s, checks and all).
     Vibrations are taken on the fast one; whether `mol` is a minimum only the
@@ -935,9 +967,15 @@ def solvent_hessians(make, mol, route=NUMERICAL, verbose=False,
     route: 'analytic' takes both off one evaluation; the differences run the
     equilibrium loop's forces and then those in the slow charges of `mol`
     (`SolvatedSurface.held_slow`), both through `map_fn` (`surface_hessian`)
-    and kept in `cache_dir` and in the directory beside it named with '_fast'.
+    and kept in `cache_dir` and in the directory beside it named with '_fast',
+    under `identity` (`surface_hessian`).
     The held charges' own term, singular where a cavity site is about to
-    vanish, is left out of those forces and its curvature added."""
+    vanish, is left out of those forces and its curvature added.
+    info['reference_force'] of the equilibrium one is the force at `mol`, on
+    the mean fields of the displaced ones; a relaunch that read its reference
+    back has none, and solves the loop at `mol` again for the held charges'
+    term: its Hessian is the uninterrupted one's to the convergence of that
+    loop and its SCF, which may start from another density."""
     out = {}
     if route == ANALYTIC:
         surface = make()
@@ -949,16 +987,20 @@ def solvent_hessians(make, mol, route=NUMERICAL, verbose=False,
                 surface, mol, one, info, HESSIAN_FD_ASYMMETRY_TOL), info)
         return out
     for response in (EQUILIBRIUM, FAST):
-        build, info, kept = make, {}, cache_dir
+        build, info, kept, fresh = make, {}, cache_dir, {}
         if response == FAST:
             def build():
                 return make().held_slow(self_energy=False)
             kept = None if cache_dir is None else f'{cache_dir}_fast'
         surface = build()
         h = surface_hessian(surface, mol, verbose=verbose, info=info,
-                            cache_dir=kept, make=build, map_fn=map_fn)
+                            cache_dir=kept, make=build, map_fn=map_fn,
+                            identity=identity, fresh=fresh)
         if response == FAST:
-            h = h + symmetrized(surface.slow_self_hessian(mol), mol.natm, {})
+            at_mol = fresh.get('surface', surface)
+            h = h + symmetrized(at_mol.slow_self_hessian(mol), mol.natm, {})
+        elif fresh:
+            info['reference_force'] = fresh['force']
         out[response] = (h, info)
     return out
 

@@ -615,6 +615,9 @@ class QPNumerics:
         on the explicit residues (or a calibrated shift, `scissor`);
         'outside' leaves the set for the frozen scissor beyond it, warned
         about and flagged, so nothing of the set is solved on the real axis.
+        With `continued_points` or `exact_poles` it acts on an admitted set
+        alone, which the pole condition defines; a set declared by name
+        ('valence', 'all') is solved whole.
     curve_core: an orbital energy (Ha), or None: with outside_scissor
         'curve', an orbital below it is a core level and no knot of the
         outside curve (a core level from a continuation route is not

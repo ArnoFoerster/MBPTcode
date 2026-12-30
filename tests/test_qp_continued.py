@@ -42,7 +42,10 @@ factor and the G1 separable factors.
     solved;
   * a declared set with a member the pole model does not reach is solved,
     and its force is the central difference; two such members close to each
-    other are coupled as in the set of every orbital;
+    other are coupled as in the set of every orbital; it keeps every member
+    with `beyond_reach` 'outside' too, at the reference, after a refreeze and
+    read back from its record, where an admitted set handed on with such a
+    member loses it;
   * a surface read back from its record holds its grids and its energy, and
     a solvated surface rebuilt at a refreeze, in its loop or from the loop's
     checkpoint keeps its time points;
@@ -499,6 +502,42 @@ def test_a_declared_set_beyond_the_pole_model(scheme):
     assert grid['fit_error'] <= CONTINUED_TAU_TARGET
 
 
+def test_beyond_reach_cuts_an_admitted_set_alone():
+    """The pole condition defines the admitted set and no declared one: O 2s
+    (orbital 1) stays in the valence set of water and leaves an admitted set
+    that was handed it."""
+    mol, whole = surface('diagonal', 'valence', 'df')
+    _, s = surface('diagonal', 'valence', 'df', beyond_reach='outside')
+    energy = s.total_energy(mol)
+    chain = driven_chain(s)
+    members = [int(p) for p in chain.resolved.qp_set]
+    assert energy == whole.total_energy(mol)
+    assert members == [int(p) for p in driven_chain(whole).resolved.qp_set]
+    assert 1 in members and len(members) > chain.nocc
+    moved = molecule(WATER, (0, 2, 0.02))
+    rebuilt = s.refreeze(moved)
+    rebuilt.total_energy(moved)
+    # a walk resumed from its record, then rebuilt: a reference of its own
+    back = type(chain).from_record(chain.to_record(), mol, factory)
+    resumed = back.refreeze(moved)
+    resumed.total_energy(moved)
+    for other in (rebuilt, resumed):
+        assert [int(p) for p in driven_chain(other).resolved.qp_set] == members
+    mf = factory(mol)
+    handed = potential_energy_surface(
+        mol, factory, mf=mf, ground_state=GroundState('dft', 'pbe0'),
+        excitation=Excitation('singlet', kernel='bse-tda'), chi0='space-time',
+        factorization='df', residues='sop', qp_states=QPStates('admitted'),
+        qp_explicit=tuple(members), numerics=Numerics(qp=dict(
+            SCHEMES['diagonal'], continued_points=POINTS,
+            beyond_reach='outside')))
+    with pytest.warns(RuntimeWarning, match='does not admit explicit'):
+        handed.total_energy(mol)
+    left = [int(p) for p in driven_chain(handed).resolved.qp_set]
+    assert 1 not in left and set(left) < set(members)
+    assert {chain.nocc - 1, chain.nocc} <= set(left)
+
+
 def test_a_deep_level_without_a_quasiparticle_keeps_a_frozen_shift(monkeypatch):
     """O 2s of water counted as none, by a bound above its Z."""
     monkeypatch.setattr(
@@ -712,8 +751,16 @@ def test_the_solvated_window_is_refused():
     toluene = ('--environment', 'toluene', '--solvent-scheme', 'scheme-a')
     with pytest.raises(DeclarationRefused, match='in a continuum'):
         declaration(*toluene, *window, *points)
+    looped = ('--qp-states', 'admitted', '--environment', 'toluene',
+              '--solvent-scheme')
+    with pytest.raises(DeclarationRefused, match='in a continuum'):
+        declaration(*looped, 'scheme-b-eq', *window, *points)
+    # the bare arms' charges act through the mean field alone
     for allowed in ((*window, *points), (*toluene, *window),
-                    (*toluene, *points)):
+                    (*toluene, *points),
+                    (*looped, 'scheme-b-eq-bare', *window, *points),
+                    (*looped, 'scheme-b-noneq-bare', '--relaxed-solvation',
+                     'nonequilibrium', *window, *points)):
         declaration(*allowed)
 
 

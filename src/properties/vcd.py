@@ -49,8 +49,6 @@ Atomic units; the field B carries the 1/c.
 from dataclasses import dataclass
 
 import numpy as np
-from pyscf.scf import hf as pyscf_hf
-from pyscf.scf import uhf as pyscf_uhf
 
 from src.Base.factorization.isdf_jk import exchange_realization
 from src.Base.numerics.constants import (DIPOLE_STRENGTH_CGS,
@@ -58,7 +56,8 @@ from src.Base.numerics.constants import (DIPOLE_STRENGTH_CGS,
                                          ROTATIONAL_STRENGTH_CGS)
 from src.Base.pyscf import cphf
 from src.Base.pyscf.pyscf_interface import noccs_of, rsh_split
-from src.gradients.orbital_tangents import MOTangents, density_tangent
+from src.gradients.orbital_tangents import (MOTangents, density_tangent,
+                                            refuse_unsupported_mean_field)
 from src.gradients.rpa.magnetic_curvature import MagneticGround
 from src.SingleReference.BSE.unrestricted_response import (
     UnrestrictedMeanFieldPairs)
@@ -123,26 +122,14 @@ def nuclear_response(mf, numerics, tangents=None):
 
 def refuse_unrestricted_mean_field(mf, what):
     """Refuse an unrestricted mean field whose Fock derivative pyscf's
-    Hessian forms only in part: a continuum, a core Hamiltonian of its own, a
-    meta-GGA or VV10 functional, interpolated exchange, the attenuated
-    exchange of a density fit, or fewer orbitals than atomic ones."""
-    ks = hasattr(mf, 'xc')
+    Hessian forms only in part: what no Hessian differentiates
+    (`orbital_tangents.refuse_unsupported_mean_field`), interpolated exchange
+    and the attenuated exchange of a density fit."""
+    refuse_unsupported_mean_field(mf, what, unrestricted=True)
     fit = exchange_realization(mf)
     for refused, why in (
-            (not isinstance(mf, pyscf_uhf.UHF), 'not a UHF or UKS object'),
-            (getattr(mf, 'with_solvent', None) is not None, 'a continuum'),
-            ('get_hcore' in vars(mf)
-             or type(mf).get_hcore is not pyscf_hf.SCF.get_hcore,
-             'a core Hamiltonian of its own'),
-            (np.shape(mf.mo_coeff)[-1] != mf.mol.nao,
-             'fewer orbitals than atomic ones'),
-            (not np.isin(mf.mo_occ, (0.0, 1.0)).all(),
-             'fractional occupations'),
-            (ks and mf._numint._xc_type(mf.xc) not in ('HF', 'LDA', 'GGA'),
-             'a functional beyond LDA and GGA'),
-            (ks and mf.do_nlc(), 'a VV10 kernel'),
             (fit == 'isdf', 'interpolated exchange'),
-            (ks and fit == 'df' and rsh_split(mf)[0] != 0.0,
+            (hasattr(mf, 'xc') and fit == 'df' and rsh_split(mf)[0] != 0.0,
              'range-separated exchange on a density fit')):
         if refused:
             raise NotImplementedError(f'{what}: {why}, on an unrestricted '

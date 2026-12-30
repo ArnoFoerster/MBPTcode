@@ -594,6 +594,8 @@ class DeclaredChain:
 
         qp.beyond_reach 'explicit': the members stay in the set and take the
         fallback residue route here (`qp_space_time.pole_model_route`).
+        With a self-energy that stands in for the pole model they are solved
+        like every other member, and nothing is flagged.
         'outside': they leave the set for the outside scissor (the curve
         beyond the window), read at the start point the solve reads
         (`frozen_start`), and the set is cut as a window: on each side of the
@@ -611,6 +613,8 @@ class DeclaredChain:
         outside = (getattr(d.numerics.qp, 'beyond_reach', 'explicit')
                    == 'outside'
                    and d.numerics.qp.residue_route == 'sop')
+        if not outside and d.numerics.qp.replaces_pole_model:
+            return carried
         if outside:
             out = window_cut(carried, eps, nocc)
             kept = frontier_kept([p for p, _ in out], carried, nocc, eps)

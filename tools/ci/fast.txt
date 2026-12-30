@@ -458,6 +458,7 @@ pytest test_chain_reads_numerics.py
 pytest test_scf_pivots_in_record.py
 pytest test_conventions_lost_report.py
 pytest test_curvilinear.py
+pytest test_curvilinear_planar_centre.py
 pytest test_ee_adc_state_specific.py
 pytest test_force_identity.py
 pytest test_frozen_conventions.py
@@ -476,6 +477,9 @@ pytest test_gca_views_own_keys.py
 pytest test_geometric_step_failed_retry.py
 pytest test_walk_convention_events.py
 pytest test_walk_convention_budget.py
+pytest test_walk_refused_steps.py
+pytest test_walk_resumed_steps.py
+pytest test_walk_drivers_resume.py
 pytest test_walk_round_carry.py
 pytest test_walk_qp_root_switch.py
 pytest test_walk_switch_at_refreeze.py
@@ -700,6 +704,8 @@ pytest test_unhooked_flags_recorded.py
 pytest test_isr_operator.py
 pytest test_nondyson_restricted.py
 pytest test_qp_scan_weight_sum.py
+pytest test_qp_core_windows.py  # the root of a core level is searched about its bare level too, and evGW goes on where a level has no root
+pytest test_qp_root_all_windows.py  # a level without a quasiparticle keeps its strongest root whichever scan window finds it
 pytest test_isdf_fit_ranks.py
 pytest test_solvated_ground_surface.py
 # Placed by the 60 s rule on workstation wall times (8 threads): test_eigh_device 0.4 s, test_bse2_static_kernel 33 s
@@ -797,6 +803,6 @@ pytest test_open_shell_screening.py  # one screened interaction for both spins o
 pytest test_walk_start_charges.py  # a scheme-B walk starts from the solvent charges its vertical kept
 pytest test_adiabatic_energies_record.py  # adiabatic S1, T1 and dE_ST in the t1 record
 pytest test_vcd.py  # polar and axial tensors, vibrational circular dichroism
-pytest test_vcd_mean_fields.py  # the mean fields the vibrational tensors follow whole or refuse
+pytest test_vcd_mean_fields.py  # the mean fields the vibrational tensors follow whole
 pytest test_rpa_berry_curvature.py  # the direct-RPA magnetic curvature on a site model
 pytest test_rpa_magnetic_curvature.py  # the same on the density-fitted and separable chains

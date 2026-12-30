@@ -205,3 +205,12 @@ def test_chi0_summed_in_frequency_has_no_time_grid_to_size(ground, excitation):
     if excitation is not None:
         curve = with_setting(asked, 'qp.outside_scissor', 'curve')
         refuse_unread_numerics(direct, curve, {})
+    # the numbers of points of the same grids, whatever the self-energy reads
+    for count in (('ntau_rpa',) if excitation is None
+                  else ('ntau_w', 'ntau_gw')):
+        for qp in ({}, {'outside_scissor': 'curve'}, {'continued_points': 16}):
+            asked = Numerics(quadrature={count: 10},
+                             qp=qp if excitation is not None else {})
+            refuse_unread_numerics(on_time, asked, {})
+            with pytest.raises(TypeError, match=f'quadrature.{count}'):
+                refuse_unread_numerics(direct, asked, {})

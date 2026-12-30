@@ -128,7 +128,7 @@ class State:
 
 
 def make_state(log):
-    def builder(kind, check_roots=False):
+    def builder(kind):
         first = []
 
         def build(m, field):

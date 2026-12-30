@@ -2281,7 +2281,8 @@ def _qp_root(weights, omega, eps, nocc, eps_p, static):
     sigma = SigmaEvaluator([(weights, omega)], lambda sums: sums[0], eps,
                            nocc, DEFAULT_BROADENING_ETA, False)
     root = solve_qp_equation_pole_strength(
-        lambda x: x - eps_p - static - sigma(x), eps_p, vectorized=True)
+        lambda x: x - eps_p - static - sigma(x), eps_p, vectorized=True,
+        bare=eps_p + static)
     if not np.isfinite(root):
         return np.nan, np.nan
     h = 1e-5

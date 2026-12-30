@@ -551,7 +551,7 @@ def _solve_davidson(space, eps, B, W_aux, nocc, tda, numerics, timings=None):
                                conv_tol, max_cycle, None, guess_factor,
                                timings=timings,
                                preconditioner=preconditioner, tda=tda,
-                               complete_lowest=tda)
+                               complete_lowest=True)
     return omega, X, Y, None
 
 

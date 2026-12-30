@@ -834,6 +834,15 @@ class SolvatedSurface(PotentialEnergySurface):
         out.loop_log = self.loop_log
         return out
 
+    def rebuild_repeats(self, mol):
+        """Whether `refreeze(mol)`, for a refusal that names edge links alone,
+        would freeze the model on the conventions that refused
+        (`ExcitedStateChain.rebuild_repeats`). The new chain is built in the
+        loop of the next evaluation, which does not know the refusal
+        (`recovering_refusal`). False for a model without a frozen chain."""
+        ask = getattr(self._surface_key, 'rebuild_repeats', None)
+        return ask is not None and ask(mol, recovers=False)
+
     def to_record(self):
         """The record a walk's checkpoint keeps (module docstring, A
         checkpoint); None before the first evaluation, and for a model

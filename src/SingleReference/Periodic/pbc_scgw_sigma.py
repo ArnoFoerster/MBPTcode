@@ -105,7 +105,8 @@ class KPointDFScreening:
     (`pbc_gdf_build`): the GDF file of mf.with_df by default, or a
     DistributedGDF that builds them over the ranks without a file.
     It keeps the k-points and the overlaps, which say what crystal it is of, and in
-    `numerical_flags` what was flagged about the factors, for the runs it is handed to.
+    `numerical_flags` what was flagged about the factors, for the runs it is handed to; in `head_flags`
+    what was flagged about the head, for those of them that use it.
     With head=True, for a three-dimensional cell only, it also holds, for every
     nonzero transfer, the G = 0 plane-wave pair density rho[q][k] at the
     minimal image of q, its |q| and the fit to q -> 0 (`limit`, a
@@ -120,7 +121,9 @@ class KPointDFScreening:
         cell, kpts = mf.cell, np.asarray(mf.kpts)
         nao = cell.nao_nr()
         self.head = bool(head)
-        self.limit = head_limit(cell, kpts, self.settings.head_shells) if head else None
+        self.numerical_flags, self.head_flags = [], []
+        with collecting(self.head_flags):
+            self.limit = head_limit(cell, kpts, self.settings.head_shells) if head else None
         self.nkpts, self.kpts = len(kpts), kpts
         self.kplus = get_momentum_transfer_map(cell, kpts)        # [q, k] -> k + q
         self.symmetry = kmesh_symmetry(cell, kpts, False) if symmetry is None else symmetry
@@ -129,7 +132,6 @@ class KPointDFScreening:
         self.owned = (np.arange(self.nkpts) if all_transfers
                       else self.transfers if current_comm() is None else self.mine())
         self.B = [None] * self.nkpts
-        self.numerical_flags = []
         with collecting(self.numerical_flags):
             held = (FileGDF(mf.with_df) if factors is None else factors)(kpts, self.kplus, self.owned)
         for q in self.owned:

@@ -677,7 +677,9 @@ def scgw_k(mf, vertex=False, head=False, symmetry=False, numerics=None, grid=Non
         with a scGW cycle that had not converged, or that had a larger energy_tol, density_tol,
         count_tol or ir_eps than this run, or that does not say. A vertex correction of such a file
         is built again at least once, as is one of another vertex_solver, a larger vertex_gmres_tol
-        or a smaller omega_max, and one that does not say; one whose GMRES had stopped short is
+        or a smaller omega_max, and one that does not say, all as long as the file holds fewer than
+        max_builds builds: with as many the correction is used as it is, and the flag
+        'pbc_scgw_vertex_unconverged' says so; one whose GMRES had stopped short is
         flagged again where it is kept. A file of another cell, basis,
         mesh, temperature, lindep_tol, head (with it head_shells) or Hamiltonian is refused. The
         mean field may differ: only its Hamiltonian enters.
@@ -704,7 +706,7 @@ def scgw_k(mf, vertex=False, head=False, symmetry=False, numerics=None, grid=Non
     flags = []
     with collecting(flags):
         if screening is not None:
-            flags.extend(screening.numerical_flags)
+            flags.extend(screening.numerical_flags + (screening.head_flags if head else []))
         else:
             screening = KPointDFScreening(mf, head=head, all_transfers=vertex, numerics=numerics,
                                           symmetry=kmesh_symmetry(cell, kpts, symmetry))
@@ -780,6 +782,7 @@ def _nested_vertex(cycle, start, held, checkpoint, kpts, result):
     built_at = mu
     unconverged = []        # the messages of the GMRES solves behind `correction` that stopped short
     resumed = held is not None and 'correction' in held
+    stands = not resumed or _correction_stands(held, cycle)
     if resumed:
         G_tau, correction = (_on_grid(grid, held['tau'], held[key])
                              for key in ('G_tau', 'correction'))
@@ -787,9 +790,9 @@ def _nested_vertex(cycle, start, held, checkpoint, kpts, result):
         builds = [{'energy': float(e), 'change': float(c)}
                   for e, c in zip(held['build_energy'], held['build_change'])]
         unconverged = [str(text) for text in held.get('build_unconverged', ())]
-        if not _correction_stands(held, cycle):
+        if not stands:
             builds[-1]['change'] = np.inf       # a first guess, to be built again
-            if cycle.verbose and is_root():
+            if cycle.verbose and is_root() and len(builds) < s.max_builds:
                 print(f'  {checkpoint}: its vertex correction is of another route, less accurate, or does not say; '
                       'it is built again', flush=True)
     elif checkpoint is not None:
@@ -821,9 +824,16 @@ def _nested_vertex(cycle, start, held, checkpoint, kpts, result):
                   f"max |d correction| = {builds[-1]['change']:.2e}", flush=True)
         settled = dE < s.energy_tol and builds[-1]['change'] < s.correction_tol
     if not settled:
-        flag('pbc_scgw_vertex_unconverged',
-             f'k-point scGW with the vertex did not settle in {s.max_builds} vertex builds (last '
-             f"change of the correction {builds[-1]['change']:.2e} Ha); the last iterate is used.",
+        change = builds[-1]['change']
+        if from_file and not stands:
+            why = (f': {checkpoint} holds {len(builds)} vertex builds, no fewer than max_builds={s.max_builds}, and its correction is of '
+                   'another vertex_solver, less accurate than this run asks, or does not say. It was NOT built again and is used as it is. '
+                   'Raise max_builds to have it built.')
+        elif np.isfinite(change):
+            why = f' in {s.max_builds} vertex builds (last change of the correction {change:.2e} Ha); the last iterate is used.'
+        else:
+            why = f' in {s.max_builds} vertex builds (there is no earlier correction to compare the last one with); the last iterate is used.'
+        flag('pbc_scgw_vertex_unconverged', f'k-point scGW with the vertex did not settle{why}',
              PeriodicScGWNotConverged)
     if from_file:       # this run did no solve that could have said it
         for text in unconverged:

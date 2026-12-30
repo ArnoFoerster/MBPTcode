@@ -142,12 +142,12 @@ minimum again (e.g. with a larger --maxiter) and drops what was built on it.
 A walk interrupted part way (a job's time limit) is not lost: every accepted
 step writes the walk's state to the store `<out>.walks/` (`store.Store.at`),
 one progress record per medium and state (`gas_S1_progress`,
-`solvent_T1_progress`, ...), and a rerun starts that walk again from its
-last accepted geometry, on its optimizer Hessian, not nudged, on a surface
-built there (`walks.restart_from`). The minimum records `restarted_from` (the
-pass, the accepted steps and G at the restart geometry); the progress is set
-aside into `<out>.walks/finished/` once the minimum is in the record. Progress of another calculation (settings, medium
-or state: the record's settings, the code apart, and the state are its
+`solvent_T1_progress`, ...), and a rerun goes on with that walk where it
+stood, on its optimizer Hessian and trust radius and on the surface its
+progress keeps (`walks.resumed`). The minimum records `resume` (the pass, the
+length of the history taken over and G where it was taken up); the progress is set
+aside into `<out>.walks/finished/` once the minimum is in the record. Progress
+of another calculation (settings, medium or state: the record's settings, the code apart, and the state are its
 stamp) is refused (`store.StoreRefused`); progress from another start is
 walked again from this one. A checkpoint of the earlier form beside the
 record (`<out>.walk.<medium>.<state>.json`) is refused: remove it, and that
@@ -162,7 +162,7 @@ names it (`device`: 'cpu', or the GPU, its CUDA runtime, cuBLAS and CuPy), and
 so does each progress record. A walk's progress written on another device is
 resumed only where it holds nothing in an orbital gauge (an ADC(2) walk's
 geometry, Hessian and history: `walks.device_resume_check`); its
-`restarted_from` then names that device.
+`resume` then names that device.
 
 The mean field is density-fitted Hartree-Fock (--jk-auxbasis). Every
 molecule's memory budget (MB per rank, its max_memory, which pyscf and the
@@ -218,7 +218,7 @@ from src.Base.geometry.geometry import molecule_at
 from src.photophysics import cli
 from src.photophysics.store import Store, on_root
 from src.photophysics.walks import (checked_minimum, progress_writer,
-                                    restart_from, walk_progress)
+                                    resume_record, resumed, walk_progress)
 from src.photophysics.state_specific import vertical, walk_vs_vertical
 
 #: How an ADC(2) state meets the continuum: the state-specific loop with the
@@ -673,33 +673,27 @@ def _minimum(args, surf, start, nudge, kind, progress=None):
     `saddle_verdict`). The saddle check, its escape walk and G are taken on
     the surface the last walk ran on.
     progress: (store, name) of the progress record the first walk writes
-    after every accepted step and restarts from (module docstring); None
+    after every accepted step and goes on from (module docstring); None
     keeps none."""
     t = time.time()
-    first, restarted = {}, None
+    first, state = {'nudge': nudge}, None
     if progress is not None:
         store, name = progress
         stamp = _walk_stamp(args, kind)
         device = getattr(args, 'device', None) or 'cpu'
-        first['checkpoint'] = progress_writer(store, name, stamp, start, device)
         state = walk_progress(store, name, stamp, start, device)
-        if state is not None:
-            template = start
-            start, first['hess_init'], restarted = restart_from(
-                state, lambda coords: molecule_at(template, coords))
-            if 'resumed_from_device' in state:
-                restarted['device'] = state['resumed_from_device']
-            nudge = 0
+        first.update(resumed(state), checkpoint=progress_writer(
+            store, name, stamp, start, device))
 
     def walk(s, at, nudge=0, **kw):
         return relax(s, at, nudge=nudge, refreeze=0,
                      numerics=derived_walk(s, 'the command line caps the walk',
                                            max_cycle=args.maxiter), **kw)
-    m, info = walk(surf, start, nudge, **first)
+    m, info = walk(surf, start, **first)
     final = info.get('final_surface', surf)
     out = _walk_record(info)
-    if restarted is not None:
-        out['restarted_from'] = restarted
+    if state is not None:
+        out['resume'] = resume_record(state, info)
     flags = relaxation_flags(kind, info)
     if args.saddle_check and out['converged']:
         m, again, chk, checked = checked_minimum(final, m, walk, kind)

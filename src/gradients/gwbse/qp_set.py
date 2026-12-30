@@ -229,6 +229,19 @@ def grown_with_groups(cut, members, groups, eps, nocc, kept=()):
         cut = grown
 
 
+def pole_condition_cuts(chain):
+    """Whether the pole condition cuts the explicit set of `chain` at its
+    reference (`QuasiparticleSet.demote_beyond_reach`): with qp.beyond_reach
+    'outside' on the pole model or a self-energy that stands in for it, and
+    neither for the set of every orbital nor for one declared by name on such
+    a self-energy."""
+    held = chain.conventions
+    return (getattr(chain, 'qp_beyond_reach', 'explicit') == 'outside'
+            and chain.residue_route == 'sop'
+            and not getattr(held, 'qp_every', None)
+            and not getattr(held, 'qp_as_named', None))
+
+
 def linked_edges_leave(cut, members, groups, links, eps, nocc, kept=()):
     """(`cut` closed over the edge links, {edge: partner it left with}).
 
@@ -3104,9 +3117,9 @@ class QuasiparticleSet:
 
     def demote_beyond_reach(self, eps):
         """Before the reference's first solve of the whole set, with
-        qp.beyond_reach 'outside' on the pole model: every member the pole
-        condition does not admit at its start point, which the
-        solve would send to the fallback residue route (`pole_model_route`),
+        qp.beyond_reach 'outside': every member the pole
+        condition does not admit at its start point, which the pole model
+        would send to the fallback residue route (`pole_model_route`),
         leaves the set for the outside treatment (the outside curve beyond
         the window, or its nearest solved orbital's frozen scissor), decided
         once here, so nothing of the set is solved on the real axis. The set
@@ -3123,10 +3136,14 @@ class QuasiparticleSet:
         and each of its other members stays or leaves by the window rule.
         An orbital of a group that mixed on a walk with an orbital the cut
         takes (`FrozenConventions.absorbed_links`) leaves with it, one way
-        (`linked_edges_leave`), flagged 'qp_absorbed_link_left'."""
-        if (getattr(self.chain, 'qp_beyond_reach', 'explicit') != 'outside'
-                or self.chain.residue_route != 'sop'
-                or getattr(self.chain.conventions, 'qp_every', None)):
+        (`linked_edges_leave`), flagged 'qp_absorbed_link_left'.
+
+        On a self-energy that stands in for the pole model the cut holds for
+        an admitted set alone, which the pole condition defines, so the two
+        self-energies are solved on one set. A set declared by name keeps
+        every member there (`FrozenConventions.qp_as_named`), and so does the
+        set of every orbital."""
+        if not pole_condition_cuts(self.chain):
             return []
         view = self.chain.resolved
         kw = self.qp_kw()
@@ -3305,6 +3322,16 @@ class QuasiparticleSet:
                 qp_h.h = qp_h.h + weights * qp_h.reaction
         return eps_qp, qp_h, tape
 
+    @staticmethod
+    def continuation_factors(x_mo, d_sigma):
+        """The factors an analytic continuation screens bare with (W_solv
+        would count the continuum again beside Eq. (18)): the density-fitted
+        factor as its own handle, sliced separable factors as they are, else
+        (X, D)."""
+        if getattr(x_mo, 'density_fitted', False):
+            return x_mo
+        return d_sigma if is_sliced(d_sigma) else (x_mo, d_sigma)
+
     def continued_set_solve(self, mol, mf, x_mo, d_sigma, eps, xc_correction,
                             env):
         """((eps^QP values, None), route_out) of the set by the analytic
@@ -3333,12 +3360,11 @@ class QuasiparticleSet:
         with self.chain.phase('qp_continuation'):
             xc_all = (np.asarray(xc_correction, float) if solved is states
                       else self.chain.xc_correction(mf, solved, env))
-            factors = (d_sigma if is_sliced(d_sigma)
-                       else (x_mo, d_sigma))
             failed = {}
             with timed_stage(None, 'qp_sigma'):
                 roots, z = ac_quasiparticle_roots(
-                    mf, mol, self.chain.nocc, solved, factors=factors,
+                    mf, mol, self.chain.nocc, solved,
+                    factors=self.continuation_factors(x_mo, d_sigma),
                     xc_diagonal=xc_all, numerics=self.chain.settings,
                     failures=failed)
             roots, z, failed = lockstep((roots, z, failed))
@@ -3697,15 +3723,11 @@ class QuasiparticleSet:
                                                failed)
                 return ContinuedRoots(mf, x_mo, d_sigma, env, states, roots, z,
                                       failed).shifts(states, mf)
-            # W_solv would count the continuum again beside Eq. (18); the
-            # density-fitted factor is handed over as its own handle
-            factors = (x_mo if getattr(x_mo, 'density_fitted', False)
-                       else d_sigma if is_sliced(d_sigma)
-                       else (x_mo, d_sigma))
             failed = {}
             with timed_stage(None, 'qp_sigma'):
                 a, z = ac_quasiparticle_shifts(
-                    mf, mol, self.chain.nocc, states, factors=factors,
+                    mf, mol, self.chain.nocc, states,
+                    factors=self.continuation_factors(x_mo, d_sigma),
                     xc_diagonal=xc, numerics=self.chain.settings,
                     failures=failed, reaction_field=env)
             return lockstep((a, z, failed))

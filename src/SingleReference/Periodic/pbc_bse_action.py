@@ -240,11 +240,11 @@ def static_interaction(mf, coulG_fn=None, head=False, numerics=None, **points):
 def against_time_reversal(mf, orbitals, matrix):
     """M(k) - M(-k)^* of Hermitian matrices (nk, n, n) between the `orbitals` at each k-point, zero where there is no orbital."""
     out, matrix = [], np.array(matrix)
-    there = ~np.isnan(mf.mo_energy)
+    there, overlap = ~np.isnan(mf.mo_energy), mf.get_ovlp()  # of all k-points in one call
     for at, own in zip(there, matrix):
         own[~at] = own[:, ~at] = 0.0
     for k, m in enumerate(conj_mapping(mf.cell, mf.kpts)):
-        turn = orbitals[k].conj().T @ mf.get_ovlp()[k] @ orbitals[m].conj()
+        turn = orbitals[k].conj().T @ overlap[k] @ orbitals[m].conj()
         out.append(matrix[k] - turn @ matrix[m].conj() @ turn.conj().T)
     return np.array(out)
 
@@ -270,7 +270,8 @@ def refuse_broken_time_reversal(mf, energies, w=None):
         off = max(np.abs(w[q] - w[m].conj()).max() for q, m in enumerate(minus_transfer(mf.cell, mf.kpts)))
         if off > KPOINT_TIME_REVERSAL_TOL * max(np.abs(x).max() for x in w):
             raise ValueError('the screened interaction at -Q is not the complex conjugate of that at Q, which the full '
-                             'Bethe-Salpeter problem needs')
+                             'Bethe-Salpeter problem needs. Fewer interpolation points make this difference smaller: a smaller alpha, '
+                             'or npoints, of static_interaction. The Tamm-Dancoff approximation does not need it.')
 
 
 def quasiparticle_states(mf, h):

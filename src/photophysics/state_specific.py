@@ -57,11 +57,9 @@ from src.gradients.state_models import SurfaceFrames
 
 def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
                  lr=True, absorbed=None, ground='dft', transitions=None):
-    """make_state(kind, check_roots=False) of GW-BSE (module docstring): each
-    call is one surface, its first model built at the first geometry and moved
-    to every later one; check_roots: that surface picks its root by index at
-    a vertical and checks in the first cycle it solves that its Tamm-Dancoff
-    roots are the lowest (`GWBSEState.vertical`).
+    """make_state(kind) of GW-BSE (module docstring): each call is one
+    surface, its first model built at the first geometry and moved to every
+    later one.
     make_scf(mol): the reference's configured, unconverged mean
     field; numerics: the one `Numerics` every model holds; bse_tda: the
     Tamm-Dancoff kernel; roots: {'singlet': k, 'triplet': k}, the zero-based
@@ -82,7 +80,7 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     transitions = dict(transitions or {})
     absorbed = dict(absorbed or {})
 
-    def make_state(kind, check_roots=False):
+    def make_state(kind):
         first = []
         own = 'dft' if kind == 'reference' else ground
         # the reference's surface: its mean field's conventions (an ISDF-K
@@ -112,14 +110,13 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
                                     absorbed=absorbed.get(kind, ()),
                                     ground=ground,
                                     transition=transitions.get(kind)))
-            first[0].vertical = check_roots
             return first[0]
         return build
     return make_state
 
 
 def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None,
-             settle=True, checkpoint_of=None, check_roots=False):
+             settle=True, checkpoint_of=None):
     """Vertical S0 -> kind energies of m in the slow charges of S0 (and the reverse).
     Both loops of the state stand on one surface: its second model is the first's moved
     to the same nuclei (a GW-BSE chain is built and its conventions frozen once), unless
@@ -135,11 +132,9 @@ def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None
     (`solvation_loop.vertical_energies`, as is settle). checkpoint_of(name)
     -> a path or None: each loop's checkpoint, named '<kind>.<loop>'
     (`solvation_loop.VERTICAL_LOOPS`), so a relaunch resumes the loops
-    (`solvation_loop.vertical_energies`). check_roots: each surface built for
-    the state checks its first cycle's roots (`gwbse_states`)."""
+    (`solvation_loop.vertical_energies`)."""
     f = make_field(m)
-    checked = {'check_roots': True} if check_roots else {}
-    build = make_state(kind, **checked)
+    build = make_state(kind)
     held = {'ground': [], 'state': []}
 
     def ground():
@@ -160,7 +155,7 @@ def vertical(make_field, make_state, kind, m, loop_kw, starts=None, partner=None
         # equilibrium loop's first surface did
         eq = held['state'][0] if held['state'] else None
         if getattr(eq, 'rebuilds', 0):
-            held['state'].append(make_state(kind, **checked)(m, f))
+            held['state'].append(make_state(kind)(m, f))
             return held['state'][-1]
         return state()
     make_partner = (None if partner is None

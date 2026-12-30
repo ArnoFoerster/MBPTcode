@@ -282,7 +282,11 @@ Marcus-Levich-Jortner and spin-vibronic rates, `photoluminescence`, and
 minima a run relaxed. The Huang-Rhys factors of the rate tables are taken in
 valence internal coordinates (`properties.curvilinear`), so a rotated methyl
 or amino group does not show up as a fake displacement along the C-H
-stretches.
+stretches. An atom with three bonds whose out-of-plane motion no torsion holds
+(the carbon of formaldehyde, the nitrogen of ammonia) is described like an
+umbrella: how far its bonds stand out of the plane of its neighbours, and the
+angles between them about the axis. So is a planar atom with four bonds,
+such as the platinum of a square-planar complex.
 
 **ISC and RISC of any method** — `src/photophysics/rate_chain.py` computes
 intersystem crossing S1 -> T1 and its reverse from one method's S1 and T1

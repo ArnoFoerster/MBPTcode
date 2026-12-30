@@ -1612,8 +1612,8 @@ def _outcomes(mine, comm, frame, error, ran):
         waited = time.monotonic() - start
         if not told and waited > RANK_FAILURE_REPORT_S:
             told = True
-            # a closed or full stderr must not end the wait
-            with contextlib.suppress(OSError):
+            # a closed (ValueError) or full stderr must not end the wait
+            with contextlib.suppress(OSError, ValueError):
                 _print_error(comm, 'this rank raised and waits for the others, '
                              f'at most {limit:.0f} s',
                              type(error), error, error.__traceback__)

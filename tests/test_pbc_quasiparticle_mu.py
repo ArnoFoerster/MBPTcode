@@ -4,6 +4,8 @@
   * the self-energies at many levels, and at complex frequencies, against those of one level and of the pole sum;
   * aluminium on 5x1x1: a constant drops out, the electrons are kept, both routes agree, the levels that hang on the
     continuation are named;
+  * a second solution that nearly was the one taken: equations with known roots, one in a crystal with a gap, and a level of aluminium;
+  * a quasiparticle of a metal with a pole strength above 1 is taken before a satellite, and with a gap the bound stays 1;
   * a crystal with a gap, and what is refused.
 """
 import copy
@@ -22,9 +24,11 @@ from pyscf.pbc.scf import addons
 from scipy.optimize import brentq
 
 from src.Base.numerical_flags import collecting
-from src.Base.numerics.constants import HARTREE_TO_EV, PBC_QP_CONTINUATION_SPREAD, PBC_QP_MU_SPREAD, PBC_QP_MU_WINDOW
+from src.Base.numerics.constants import HARTREE_TO_EV, PBC_QP_CONTINUATION_SPREAD, PBC_QP_MU_SPREAD, PBC_QP_MU_WINDOW, PBC_QP_Z_MAX
 from src.Base.utils.grids.analytic_continuation import PadeFit
 from src.SingleReference.Periodic import pbc_isdf_gw as gw
+from src.SingleReference.Periodic import pbc_occupations
+from src.SingleReference.Periodic import pbc_quasiparticle_mu as quasiparticle_mu
 from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals, get_momentum_transfer_map
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts
 from src.SingleReference.Periodic.pbc_isdf_rpa import chemical_potential_from_mf
@@ -32,6 +36,7 @@ from src.SingleReference.Periodic.pbc_quasiparticle_mu import (ROUTES, Alignment
                                                                _over_the_surface, _what_leaves_it_open, align, fermi_surface_shift,
                                                                is_metal, quasiparticle_levels)
 from src.SingleReference.Periodic.pbc_self_energy import get_exchange_minus_vxc, sigma_c_diag, solve_rpa_all_q
+from src.Solvers.qp_equation import SampledEquation, find_qp_root
 
 from tests.test_pbc_isdf_gw import _sigma_from_poles, _sigma_of_equal_pairs
 
@@ -215,6 +220,90 @@ def test_a_half_that_a_few_nodes_reproduce_leaves_the_spread_open():
     pole = spread(w, 1.0 / (1j * w - 3.0))                # whether a half is exact here is a matter of rounding
     print('one pole:', pole)
     assert pole == np.inf or pole < 1e-6
+
+
+# --- a second solution ------------------------------------------------------
+
+def with_roots(z, e, *roots):
+    """Sigma_c for which z = e + Sigma_c(z) has the solutions e + x of pole strength Z, roots = (x, Z), ...; the Z add up to 1."""
+    return z - e - 1.0 / sum(Z / (z - e - x) for x, Z in roots)
+
+
+@pytest.mark.parametrize('roots, halves, z_max, taken, others', [
+    # one clear quasiparticle, with satellites
+    (((-0.05, 0.8), (-0.45, 0.15), (0.3, 0.05)), [], 1.0, 0, []),
+    (((-0.05, 0.8), (-0.45, 0.15), (0.3, 0.05)), [-0.05, -0.05], 1.0, 0, []),
+    # two as strong as each other, none of them a quasiparticle, and both of them one, which a continuation can have
+    (((-0.05, 0.42), (-0.35, 0.47), (0.3, 0.11)), [], 1.0, 1, [0]),
+    (((-0.05, 0.609), (-0.35, 0.593), (0.3, -0.202)), [], 1.0, 0, [1]),
+    # the quasiparticle is refused for a pole strength above 1, and a satellite outside the narrowest window is taken
+    (((-0.05, 1.05), (-0.8, 0.35), (0.3, -0.4)), [], 1.0, 1, [0]),
+    (((-0.05, 1.3), (-0.8, 0.35), (0.3, -0.65)), [], 1.0, 1, [0]),
+    # it is accepted, in the narrowest window, and a fit on half of the frequencies takes the satellite
+    (((-0.05, 0.87), (-0.8, 0.35), (0.3, -0.22)), [], 1.0, 0, []),
+    (((-0.05, 0.87), (-0.8, 0.35), (0.3, -0.22)), [-0.06, np.nan], 1.0, 0, []),
+    (((-0.05, 0.87), (-0.8, 0.35), (0.3, -0.22)), [-0.06, -0.79], 1.0, 0, [1]),
+    # a fit on half of the frequencies takes a root that the equation does not have, far from the satellite nearest to it
+    (((-0.05, 0.85), (0.3, 0.15)), [-0.05, 0.9], 1.0, 0, []),
+    (((-0.05, 0.85), (0.3, 0.15)), [-0.05, 0.4], 1.0, 0, [1]),
+    # a stronger root in a window that the search did not reach
+    (((-0.05, 0.55), (-0.8, 0.7), (0.3, -0.25)), [], 1.0, 0, [1]),
+    # with a bound of 2 the quasiparticle is taken, and a Z above 1 is no reason for a flag
+    (((-0.05, 1.05), (-0.8, 0.35), (0.3, -0.4)), [], PBC_QP_Z_MAX, 0, []),
+    (((-0.05, 1.6), (-0.8, 0.35), (0.3, -0.95)), [-0.05, -0.06], PBC_QP_Z_MAX, 0, []),
+    # but one up to 1 goes before it, and one far above 1 is no better than a satellite
+    (((-0.05, 1.05), (-0.35, 0.55), (0.3, -0.6)), [], PBC_QP_Z_MAX, 1, [0]),
+    (((-0.05, 1.9), (-0.35, 0.47), (0.3, -1.37)), [], PBC_QP_Z_MAX, 0, [1]),
+    # the search changes over at Z = 1: from close below it the quasiparticle falls behind another, and is refused with a bound of 1
+    (((-0.05, 0.98), (-0.35, 0.6), (0.3, -0.58)), [], PBC_QP_Z_MAX, 0, [1]),
+    (((-0.05, 0.88), (-0.35, 0.6), (0.3, -0.48)), [], PBC_QP_Z_MAX, 0, []),
+    (((-0.05, 0.98), (-0.35, 0.35), (0.3, -0.33)), [], PBC_QP_Z_MAX, 0, []),
+    (((-0.05, 0.98), (-0.35, 0.35), (0.3, -0.33)), [], 1.0, 0, [1]),
+    (((-0.05, 0.88), (-0.35, 0.35), (0.3, -0.23)), [], 1.0, 0, []),
+    # at Z = 0.5, above which a root goes before one above 1
+    (((-0.05, 1.3), (-0.35, 0.48), (0.3, -0.78)), [], PBC_QP_Z_MAX, 0, [1]),
+    (((-0.05, 1.3), (-0.35, 0.38), (0.3, -0.68)), [], PBC_QP_Z_MAX, 0, []),
+    (((-0.05, 1.3), (-0.35, 0.55), (0.3, -0.85)), [], PBC_QP_Z_MAX, 1, [0]),
+    (((-0.05, 1.3), (-0.35, 0.65), (0.3, -0.95)), [], PBC_QP_Z_MAX, 1, []),
+    # and at a bound of 2
+    (((-0.05, 1.95), (-0.35, 0.35), (0.3, -1.3)), [], PBC_QP_Z_MAX, 0, [1]),
+    (((-0.05, 1.85), (-0.35, 0.35), (0.3, -1.2)), [], PBC_QP_Z_MAX, 0, []),
+    (((-0.05, 2.05), (-0.35, 0.35), (0.3, -1.4)), [], PBC_QP_Z_MAX, 1, [0]),
+])
+def test_a_second_solution_is_found_where_it_nearly_was_the_first(roots, halves, z_max, taken, others):
+    e = -0.4
+    source = SampledEquation(lambda x: x - e - with_roots(x, e, *roots), vectorized=True, z_max=z_max)
+    got = find_qp_root(source, e)
+    seconds = gw.second_roots(source, e, got, [e + x for x in halves])
+    print(got.w - e, got.z, seconds)
+    assert abs(got.w - e - roots[taken][0]) < 1e-6 and abs(got.z - roots[taken][1]) < 1e-3
+    assert np.allclose(seconds, [(e + roots[i][0], roots[i][1]) for i in others], rtol=0, atol=1e-3) and len(seconds) == len(others)
+
+
+def test_a_solution_as_close_as_the_continuation_leaves_open_is_not_named():
+    e = -0.4
+    source = SampledEquation(lambda x: x - e - with_roots(x, e, (-0.05, 0.47), (-0.35, 0.42), (0.3, 0.11)), vectorized=True)
+    got = find_qp_root(source, e)
+    for away, others in ((0.5, [-0.35]), (1.5, [-0.05, -0.35])):
+        seconds = gw.second_roots(source, e, got._replace(w=got.w + away * PBC_QP_CONTINUATION_SPREAD), [])
+        assert np.allclose([x - e for x, _ in seconds], others, rtol=0, atol=1e-6) and len(seconds) == len(others)
+
+
+def test_many_second_solutions_are_counted_in_one_message():
+    """Eight of ten levels: those nearest to the Fermi level are named, all are returned."""
+    levels, distance = [(0, n) for n in range(10)], np.array([-0.9, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.05])
+    seconds = [[(1.0, 0.4)]] * 8 + [[], []]
+    flags = []
+    with collecting(flags), pytest.warns(gw.SecondRoot):
+        got = gw.warn_of_second_roots(levels, distance, np.full(10, 0.45), seconds, distance)
+    assert set(got) == set(levels[:8]) and len(flags) == 1
+    text = flags[0]['message']
+    places = [text.index(f'level {n} at') for n in range(1, 7)]
+    assert places == sorted(places) and 'level 0 at' not in text and 'level 7 at' not in text
+    assert '8 of 10 levels' in text and 'and 2 more' in text
+    assert 'level 1 at k-point 0: 2.72 eV (Z 0.45) is taken, beside 27.21 eV (Z 0.40)' in text
+    with collecting(flags):
+        assert gw.warn_of_second_roots(levels, distance, np.full(10, 0.45), [[]] * 10, distance) == {} and len(flags) == 1
 
 
 # --- aluminium --------------------------------------------------------------
@@ -408,6 +497,57 @@ def test_the_pole_sum_at_complex_frequencies():
 
 # --- a gap, and what is refused ---------------------------------------------
 
+def test_a_level_of_aluminium_with_two_solutions_is_named():
+    """4.3 and 7.1 eV from the Fermi level with Z = 0.39 and 0.37, over density-fitted integrals. The lowest level, whose quasiparticle at -23 eV
+    is taken on either side of Z = 1, has one, and so has a level at the Fermi level."""
+    got = quasiparticle_levels(aluminium(), {0: [0, 1], 1: [1]}, route='gdf', exchange_minus_vxc=exchange())
+    assert list(got.second_roots) == [(0, 1)] and abs(got.energies[0] * HARTREE_TO_EV + 23.1) < 1.0
+    (second, weight), = got.second_roots[0, 1]
+    own = np.sort([got.energies[1], second]) * HARTREE_TO_EV
+    print('from the Fermi level (eV):', own, 'Z', got.weights[1], weight)
+    assert np.allclose(own, [4.3, 7.1], rtol=0, atol=0.3)
+    said = [entry['message'] for entry in got.numerical_flags if entry['flag'] == 'pbc_qp_second_root']
+    assert len(said) == 1 and '1 of 3 levels' in said[0] and 'level 1 at k-point 0:' in said[0]
+    assert all(f'{energy:.2f} eV' in said[0] for energy in own)
+
+
+def test_the_lowest_level_of_aluminium_is_kept_with_a_weight_above_one(monkeypatch):
+    """With the Fermi function in the static screening its Z comes out at 1.05. A bound of 1 took the satellite at -45.6 eV."""
+    monkeypatch.setattr(pbc_occupations, 'PBC_STATIC_FILLING_CUT', 1e-30)
+    got = quasiparticle_levels(aluminium(), {0: [0]}, route='gdf', exchange_minus_vxc=exchange())
+    print(f'{got.energies[0] * HARTREE_TO_EV:.3f} eV, Z {got.weights[0]:.3f}')
+    assert abs(got.energies[0] * HARTREE_TO_EV + 23.3) < 1.0 and 0.5 < got.weights[0] < PBC_QP_Z_MAX
+
+
+def above_one(z, e, outer):
+    """A quasiparticle of Z = 1.3 at e + outer, and a satellite of 0.35 at e - 0.8 Ha."""
+    return with_roots(z, e, (outer, 1.3), (-0.8, 0.35), (0.6, -0.65))
+
+
+def test_a_metal_takes_a_quasiparticle_of_weight_above_one_before_a_satellite(monkeypatch):
+    mf, x = aluminium(), exchange()
+    e = np.asarray(mf.mo_energy)[0, 0]
+    monkeypatch.setitem(ROUTES, 'thc', swapped(ROUTES['thc'], 3, 0, 0, OUTER, static=x.value[0, 0] - x.shift[0, 0], made=above_one))
+    got = quasiparticle_levels(mf, {0: [0]}, exchange_minus_vxc=x, alpha=ALPHA)
+    root = got.energies[0] + got.mu - got.shift - x.shift[0, 0]
+    print(f'root {root - e:.4f} Ha from the level, Z {got.weights[0]:.3f}, shift {got.shift:.4f} Ha')
+    # the shift of the Fermi surface moves both solutions a little
+    assert abs(root - e - OUTER) < 0.05 and 1.0 < got.weights[0] < PBC_QP_Z_MAX
+    assert 'pbc_qp_second_root' not in [entry['flag'] for entry in got.numerical_flags]
+    assert any('level 0 at k-point 0 ' in entry['message'] for entry in got.numerical_flags if entry['flag'] == 'z_outside')
+    # `qp_energy_thc` takes the same one of the same equation
+    whole = gw.sigma_c_matsubara_thc
+
+    def route(*args, mu, **kw):
+        sigma, w, *rest = whole(*args, mu=mu, **kw)
+        return above_one(mu + 1j * w, e, OUTER)[None] - (x.value[0, 0] - x.shift[0, 0]), w, *rest
+
+    monkeypatch.setattr(gw, 'sigma_c_matsubara_thc', route)
+    today = gw.qp_energy_thc(mf.cell, mf, exchange_minus_vxc=x[0, [0]].aligned(got.shift), alpha=ALPHA, states=[0], kn=0, beta=50.0)
+    print(f'the two functions differ by {today[0] - got.mu - got.energies[0]:.1e} Ha')
+    assert abs(today[0] - got.mu - got.energies[0]) < 1e-6
+
+
 def diamond(**smearing):
     cell = gto.M(atom='C 0 0 0; C 0.8917 0.8917 0.8917', a=1.7834 * (np.ones((3, 3)) - np.eye(3)), basis='gth-szv',
                  pseudo='gth-pade', verbose=0)
@@ -445,16 +585,54 @@ def without_a_quasiparticle(z, e, outer):
     return z - e - 1.0 / green
 
 
-def swapped(whole, place, k, n, outer, static=0.0):
-    """The route `whole`, which has mu as argument `place`, with Sigma_c of level n at k replaced by `without_a_quasiparticle`.
+def swapped(whole, place, k, n, outer, static=0.0, made=without_a_quasiparticle):
+    """The route `whole`, which has mu as argument `place`, with Sigma_c of level n at k replaced by `made`.
     static: what else the level's equation holds."""
     def route(mf, *args, **kwargs):
         sigma, w, *rest = whole(mf, *args, **kwargs)
         e, sigma = np.asarray(mf.mo_energy), np.array(sigma)
-        sigma[k * e.shape[1] + n] = without_a_quasiparticle(args[place - 1] + 1j * w, e[k, n], outer) - static
+        sigma[k * e.shape[1] + n] = made(args[place - 1] + 1j * w, e[k, n], outer) - static
         return sigma, w, *rest
 
     return route
+
+
+def two_as_strong(z, e, outer):
+    """Two solutions of nearly the same weight, 0.47 at e + outer and 0.42 at e + outer - 0.3."""
+    return with_roots(z, e, (outer, 0.47), (outer - 0.3, 0.42), (outer - 0.6, 0.11))
+
+
+def test_a_second_solution_in_a_crystal_changes_no_number(monkeypatch):
+    mf = diamond(sigma=0.003, method='fermi')
+    e, asked = np.asarray(mf.mo_energy), {0: [0, 3], 1: [3, 4]}
+    build = swapped(ROUTES['thc'], 3, 0, 0, OUTER, made=two_as_strong)
+    made = []
+
+    def route(*args, **kw):                              # one build for both
+        made.extend([] if made else [build(*args, **kw)])
+        return made[0]
+
+    monkeypatch.setitem(ROUTES, 'thc', route)
+    got = quasiparticle_levels(mf, asked, alpha=12)
+    assert abs(got.energies[0] + got.mu - e[0, 0] - OUTER) < 1e-6 and abs(got.weights[0] - 0.47) < 1e-3
+    assert list(got.second_roots) == [(0, 0)]
+    assert np.allclose(got.second_roots[0, 0], [(e[0, 0] + OUTER - 0.3 - got.mu, 0.42)], rtol=0, atol=1e-3)
+    assert [entry['flag'] for entry in got.numerical_flags].count('pbc_qp_second_root') == 1
+    monkeypatch.setattr(quasiparticle_mu, 'second_roots', lambda *args: [])
+    without = quasiparticle_levels(mf, asked, alpha=12)
+    assert without.second_roots == {} and 'pbc_qp_second_root' not in [entry['flag'] for entry in without.numerical_flags]
+    for name in ('energies', 'weights', 'continuation', 'mu', 'shift'):
+        assert np.array_equal(getattr(got, name), getattr(without, name)), name
+
+
+def test_with_a_gap_a_weight_above_one_is_refused_as_before(monkeypatch):
+    """The satellite is returned, as by `qp_energy_thc`, and the flag names the quasiparticle."""
+    mf = diamond(sigma=0.003, method='fermi')
+    e = np.asarray(mf.mo_energy)
+    monkeypatch.setitem(ROUTES, 'thc', swapped(ROUTES['thc'], 3, 0, 0, OUTER, made=above_one))
+    got = quasiparticle_levels(mf, {0: [0]}, alpha=12)
+    assert abs(got.energies[0] + got.mu - e[0, 0] + 0.8) < 1e-6 and abs(got.weights[0] - 0.35) < 1e-3
+    assert np.allclose(got.second_roots[0, 0], [(e[0, 0] + OUTER - got.mu, 1.3)], rtol=0, atol=1e-3)
 
 
 def test_a_satellite_does_not_move_the_middle_of_a_gap(monkeypatch):
@@ -480,6 +658,17 @@ def test_an_edge_of_the_gap_without_a_quasiparticle_is_said(monkeypatch):
     edge = e[k, n] + without_a_quasiparticle(e[k, n], e[k, n], OUTER)
     print(f'mu {got.mu:.5f} Ha, {want.mu:.5f} with the quasiparticle')
     assert abs(got.mu - 0.5 * (edge + want.mu + want.energies.min())) < 1e-6 and got.mu - want.mu > 0.02
+
+
+@pytest.mark.parametrize('k, n', [(0, -1), (-1, 0), (0, 10 ** 6), (10 ** 6, 0)])
+def test_a_level_that_is_not_there_is_refused_at_the_start(monkeypatch, k, n):
+    """Counted from the end as well, and before any self-energy."""
+    def made(*args, **kwargs):
+        raise AssertionError('the self-energy was made')
+
+    monkeypatch.setitem(ROUTES, 'thc', made)
+    with pytest.raises(ValueError, match=f'no level {n} at k-point {k}'):
+        quasiparticle_levels(aluminium(), {0: [0], k: [n]}, exchange_minus_vxc=exchange(), alpha=8)
 
 
 def test_a_fermi_level_needs_a_temperature():

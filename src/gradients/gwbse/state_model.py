@@ -197,7 +197,6 @@ from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.rpa.factor_chain import (FrozenFactorization, PivotsShort,
                                             same_factorization)
 from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
-from src.gradients.gwbse.state_following import check_vertical_roots
 from src.gradients.gwbse import one_shot_force
 from src.gradients.gwbse.one_shot_solvation import one_shot, one_shot_ground
 from src.gradients.rpa.df_factorization import DFFactorization
@@ -354,12 +353,6 @@ class GWBSEState:
 
     #: The surfaces this model rebuilt in a loop (`refreeze_here`).
     rebuilds = 0
-    #: Whether the chain built next checks on its first mean field that its
-    #: Tamm-Dancoff roots are the lowest (`check_vertical_roots`): the first
-    #: cycle of a vertical's loop. A chain that replaces it is handed the
-    #: followed state and checks nothing, one that takes its root by index
-    #: checks as the first did.
-    vertical = False
     #: A named transition the first chain is anchored on (`transition_anchor`)
     #: and the root it picked at its first evaluation.
     _transition = None
@@ -775,9 +768,6 @@ class GWBSEState:
                     self.mol, self.numerics, pivot_floor=floor)))
         if self._time_floor is not None:
             self.chain.keep_time_points(self._time_floor)
-        if self.vertical:
-            check_vertical_roots(self.chain)
-            self.vertical = getattr(self.chain, 'track', None) is None
         if self._handover is not None:
             # by overlap whoever built the chain: a builder is given the index
             self.chain.follower.hand_over(self._handover)

@@ -39,6 +39,15 @@ def log(msg, t0=None):
     stamped(msg + ('' if t0 is None else f'   [{time.time() - t0:.1f} s]'))
 
 
+def reference_force(hessians):
+    """The force at the reference geometry that the displaced forces of
+    `properties.hessian.solvent_hessians` were taken beside, None where they
+    hold none (no such Hessians, the analytic route, a reference read
+    back)."""
+    return (None if hessians is None
+            else hessians[EQUILIBRIUM][1].get('reference_force'))
+
+
 def response_fields(hessians):
     """What a Hessian stage's record holds beside its own (fast) Hessian where
     the solvent answers it (`properties.hessian.solvent_hessians`)."""

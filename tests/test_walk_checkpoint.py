@@ -20,9 +20,9 @@ thresholds ten times looser to keep the walk short:
     refreeze drift the uninterrupted walk measured.
 
 The same on a mean-field surface (water/STO-3G Hartree-Fock, which writes
-no record: the walk goes on on the surface it is handed), and through
-geomeTRIC, which restarts from the last accepted geometry and reaches the
-same minimum to its convergence criteria.
+no record: the walk goes on on the surface it is handed), in both engines:
+geomeTRIC takes the run it was stopped in again on the points the checkpoint
+holds, without an evaluation, and goes on from there.
 
 Every walk here runs with the BLAS and OpenMP pools at one thread
 (`one_thread`): OpenBLAS at two threads is not run-to-run deterministic
@@ -53,9 +53,6 @@ LOOSE = {k: 10.0 * v for k, v in GEOM_OPT_CONV.items()}
 KILLED_AFTER = 2
 #: Bohr / Ha: how close the resumed walk must land.
 SAME = 1e-10
-#: Bohr / Ha: how close a restarted geomeTRIC walk must land, within the
-#: reach of the GAU criteria both walks converge to.
-GEOMETRIC_SAME = (1e-2, 1e-6)
 
 
 @pytest.fixture(autouse=True)
@@ -189,7 +186,7 @@ def test_a_mean_field_walk_resumes_bitwise_in_either_pass(tmp_path):
         same_walk(mol_again, info, mol_ref, info_ref)
 
 
-def test_a_killed_geometric_walk_reaches_the_same_minimum(tmp_path):
+def test_a_killed_geometric_walk_takes_the_same_steps(tmp_path):
     pytest.importorskip('geometric')
     mol, factory = bent_water()
     whole = tmp_path / 'whole'
@@ -209,10 +206,11 @@ def test_a_killed_geometric_walk_reaches_the_same_minimum(tmp_path):
     assert info['converged']
     assert info['resume'] == {'pass': 0,
                               'evaluations_reused': len(state['history']),
-                              'geometric_restarted': True}
+                              'geometric_restarted': False}
+    assert info['cycles'] == info_ref['cycles']
     moved = aligned_displacement(mol_ref.atom_coords(),
                                  mol_again.atom_coords())
     de = abs(info['energy'] - info_ref['energy'])
-    print(f'geomeTRIC restarted after {len(state["history"])} evaluations: '
+    print(f'geomeTRIC resumed after {len(state["history"])} evaluations: '
           f'{moved:.1e} Bohr, {de:.1e} Ha from the uninterrupted minimum')
-    assert moved < GEOMETRIC_SAME[0] and de < GEOMETRIC_SAME[1]
+    assert moved <= SAME and de <= SAME

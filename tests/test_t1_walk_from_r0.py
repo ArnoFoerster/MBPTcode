@@ -58,9 +58,8 @@ def test_t1_walks_the_declared_triplet_from_r0(tmp_path, monkeypatch):
             return surface
 
     monkeypatch.setattr(run, 'reference',
-                        lambda gradients=(), check_roots=False: (
-                            asked.update(gradients=gradients,
-                                         checked=check_roots)
+                        lambda gradients=(): (
+                            asked.update(gradients=gradients)
                             or (Manifold(), 'ev')))
 
     def walked(run_, stage, surface, start, resume, hess_init=None):
@@ -77,7 +76,6 @@ def test_t1_walks_the_declared_triplet_from_r0(tmp_path, monkeypatch):
     assert asked['stage'] == 't1' and asked['surface'] == ('triplet', 1)   # T2, zero-based
     assert asked['surface_walked'] is surface and asked['resume'] is None
     assert asked['hess_init'] is None
-    assert asked['checked']   # T2 is picked by its number at R0
     assert np.array_equal(asked['start'], run.mol0.atom_coords())
     # the walk from S1 is still refused without the S1 minimum
     monkeypatch.setattr(type(plain), 'reusable', lambda self, name: False)

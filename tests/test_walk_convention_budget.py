@@ -15,8 +15,8 @@ surface accepts the first trial geometry it sees away from its own and
 refuses the second, a fixed number of surfaces in a row; its refreeze is the
 next surface, lifted by a given energy:
 
-  - six ties in a row, each lift within REFREEZE_TOL_MEV, are six free
-    refreezes and the walk converges, past a budget of four (both walkers);
+  - five ties in a row, each lift within REFREEZE_TOL_MEV, are five free
+    refreezes and the walk converges, past a budget of three (both walkers);
   - refusals that grow nothing (a pole model refitted, which counts) past
     the budget are ordinary rejected steps; refusing at every radius, they
     collapse the trust radius, and the status says the budget was used;
@@ -142,19 +142,19 @@ def run(walker, surface, start, tmp_path):
 @pytest.mark.parametrize('walker', ['cartesian', 'geometric'])
 def test_ties_within_the_tolerance_are_free_past_the_budget(
         water, walker, tmp_path, monkeypatch):
-    monkeypatch.setattr(optimize_module, 'WALK_CONVENTION_REFREEZES_MAX', 4)
+    monkeypatch.setattr(optimize_module, 'WALK_CONVENTION_REFREEZES_MAX', 3)
     start, minimum = water
-    s = RefusingSpring(start, distances(minimum), 6, 'tie', SMALL)
+    s = RefusingSpring(start, distances(minimum), 5, 'tie', SMALL)
     mol, info = run(walker, s, start, tmp_path)
     assert info['converged'], info['status']
     events = info['convention_refreezes']
-    assert len(events) == 6
+    assert len(events) == 5
     assert all(e['refrozen'] and e['counted'] is False for e in events)
     assert all(e['round'] is None for e in events) and info['rounds'] == 1
-    assert info['final_surface'].generation == 6
+    assert info['final_surface'].generation == 5
     assert np.abs(distances(mol.atom_coords())
                   - distances(minimum)).max() < SAME_DISTANCE
-    assert abs(info['energy'] - 6 * SMALL / HARTREE_TO_MEV) < SAME_ENERGY
+    assert abs(info['energy'] - 5 * SMALL / HARTREE_TO_MEV) < SAME_ENERGY
 
 
 @pytest.mark.parametrize('walker', ['cartesian', 'geometric'])

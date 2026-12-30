@@ -14,6 +14,7 @@
   * a metal: the levels are those of `quasiparticle_levels`, and a constant in the exchange drops out;
   * a gap at T = 0: the levels are those of `qp_energy_thc`, both routes agree, and what the place of mu in the gap changes;
   * one evaluation makes one build of the self-energy, in `qp_energy_thc` too;
+  * a second solution of the equation of a level is named, with and without a gap, and moves nothing;
   * what is refused, and what is flagged.
 """
 import copy
@@ -43,7 +44,7 @@ from src.SingleReference.Periodic.pbc_scgw import ir_pair
 from src.SingleReference.Periodic.pbc_scgw_sigma import KPointDFScreening, gw_self_energy_k, reference_greens_function_k
 
 from tests.test_pbc_head_one_shot import interpolated, solved
-from tests.test_pbc_quasiparticle_mu import OUTER, aluminium, swapped, without_a_quasiparticle
+from tests.test_pbc_quasiparticle_mu import OUTER, above_one, aluminium, swapped, two_as_strong, without_a_quasiparticle
 from tests.test_pbc_slab_head import solved as layer
 
 pytestmark = pytest.mark.filterwarnings('ignore::RuntimeWarning')
@@ -319,27 +320,29 @@ def flags(h):
     return [entry['flag'] for entry in h.numerical_flags]
 
 
-def with_and_without_a_quasiparticle(monkeypatch, n, outer):
-    """H of the crystal, and H with `without_a_quasiparticle` in the place of level n at the first k-point. Both from one self-energy and one
-    exchange matrix: the continuation magnifies what two builds of either differ by in their last digits, by eight orders of magnitude."""
-    mf, d, _ = solved(ROW)
-    x, route, made = qph.exchange_minus_vxc_matrix(mf, 'ewald'), qph.GAP_ROUTES['thc'], []
+def with_and_without_a_quasiparticle(monkeypatch, n, outer, made=without_a_quasiparticle, start=()):
+    """H of the crystal, and H with the self-energy `made` in the place of that of level n at the first k-point. Both from one self-energy and one
+    exchange matrix: the continuation magnifies what two builds of either differ by in their last digits, by eight orders of magnitude.
+    start: (None,) for a mean field without the exchange term of q = 0, which then shifts every
+    occupied level. The head at q = 0 is refused for it and left out."""
+    mf, d, _ = solved(ROW, *start)
+    x, route, build = qph.exchange_minus_vxc_matrix(mf, 'ewald'), qph.GAP_ROUTES['thc'], []
 
     def once(*args, **kw):
-        made.extend([] if made else [route(*args, **kw)])
-        return made[0]
+        build.extend([] if build else [route(*args, **kw)])
+        return build[0]
 
     def run(sigma):
         monkeypatch.setitem(qph.GAP_ROUTES, 'thc', sigma)
-        return qph.quasiparticle_hamiltonian(mf, exchange_minus_vxc=x, head=True, npoints=ALPHA * d.nmo, ntau=18)
+        return qph.quasiparticle_hamiltonian(mf, exchange_minus_vxc=x, head=not start, npoints=ALPHA * d.nmo, ntau=18)
 
-    return run(once), run(swapped(once, 1, 0, n, outer, x.value[0, n, n].real))
+    return run(once), run(swapped(once, 1, 0, n, outer, (x.value - x.shift)[0, n, n].real, made)), x.shift[0, n, n].real
 
 
 def test_a_satellite_does_not_move_the_scale_of_h(monkeypatch):
     """The deepest level with its heaviest root above the lowest empty level: mu, and with it every other element, stays."""
     e = np.asarray(solved(ROW)[0].mo_energy)
-    want, got = with_and_without_a_quasiparticle(monkeypatch, 0, e[:, 4].min() + 0.1 - e[0, 0])
+    want, got, _ = with_and_without_a_quasiparticle(monkeypatch, 0, e[:, 4].min() + 0.1 - e[0, 0])
     moved = np.abs(got.energies - want.energies)
     moved[0, 0] = 0.0
     assert abs(got.mu - want.mu) < 1e-9 and moved.max() < 1e-9
@@ -349,12 +352,34 @@ def test_a_satellite_does_not_move_the_scale_of_h(monkeypatch):
 def test_an_edge_without_a_quasiparticle_gives_mu_and_a_flag(monkeypatch):
     """mu is the middle between the energies on the diagonal of H, also where one is no quasiparticle's."""
     e = np.asarray(solved(ROW)[0].mo_energy)
-    want, got = with_and_without_a_quasiparticle(monkeypatch, 3, OUTER)
+    want, got, _ = with_and_without_a_quasiparticle(monkeypatch, 3, OUTER)
     assert np.argmax(want.energies[:, :4]) == 3
     assert abs(got.energies[:, :4].max() + got.energies[:, 4:].min()) < 1e-12
     assert abs(got.energies[0, 3] + got.mu - e[0, 3] - without_a_quasiparticle(e[0, 3], e[0, 3], OUTER)) < 1e-6
     assert abs(got.energies[0, 4] + got.mu - want.energies[0, 4] - want.mu) < 1e-9 and abs(got.mu - want.mu) > 0.02
     assert 'pbc_qp_mu_uncertain' in flags(got) and 'pbc_qp_mu_uncertain' not in flags(want)
+
+
+def test_a_second_solution_of_a_level_is_named(monkeypatch):
+    """That of a level of a crystal with a gap, where nothing else moves, and of a level of aluminium 4 eV above the Fermi level."""
+    e = np.asarray(solved(ROW, None)[0].mo_energy)
+    want, got, shift = with_and_without_a_quasiparticle(monkeypatch, 0, OUTER, two_as_strong, start=(None,))
+    assert (0, 0) not in want.second_roots and (0, 0) in got.second_roots
+    assert abs(got.weights[0, 0] - 0.47) < 1e-3 and flags(got).count('pbc_qp_second_root') == 1
+    # the exchange at q = 0 moves the level and both of its solutions
+    (second, weight), = got.second_roots[0, 0]
+    assert abs(weight - 0.42) < 1e-3 and abs(shift) > 0.1
+    assert abs(second + got.mu - (e[0, 0] + shift + OUTER - 0.3)) < 1e-3
+    said = next(entry['message'] for entry in got.numerical_flags if entry['flag'] == 'pbc_qp_second_root')
+    assert f'level 0 at k-point 0: {(second + 0.3) * HARTREE_TO_EV:.1f}' in said and f'{second * HARTREE_TO_EV:.2f} eV (Z 0.42)' in said
+    moved = np.abs(got.energies - want.energies)
+    moved[0, 0] = 0.0
+    assert moved.max() < 1e-9
+    monkeypatch.setattr(qph, 'second_roots', lambda *args: [])
+    without = with_and_without_a_quasiparticle(monkeypatch, 0, OUTER, two_as_strong, start=(None,))[1]
+    assert without.second_roots == {} and np.allclose(without.matrix, got.matrix, rtol=0, atol=1e-6)
+    h = metal()
+    assert 'pbc_qp_second_root' in flags(h) and (0, 1) in h.second_roots and (0, 0) not in h.second_roots
 
 
 def test_the_head_is_on_the_diagonal_alone():
@@ -452,6 +477,20 @@ def test_the_mean_field_in_the_atomic_orbitals():
 def metal():
     mf = aluminium()
     return qph.quasiparticle_hamiltonian(mf, exchange_minus_vxc=pse.exchange_minus_vxc_matrix(mf), alpha=ALPHA)
+
+
+def test_h_of_a_metal_holds_a_quasiparticle_of_weight_above_one(monkeypatch):
+    """The matrix has the level that `quasiparticle_levels` gives, and nothing says that it has no quasiparticle."""
+    mf, x = aluminium(), pse.exchange_minus_vxc_matrix(aluminium())
+    build = swapped(ROUTES['thc'], 3, 0, 0, OUTER, (x.value[0, 0, 0] - x.shift[0, 0, 0]).real, above_one)
+    monkeypatch.setitem(ROUTES, 'thc', build)
+    h = qph.quasiparticle_hamiltonian(mf, exchange_minus_vxc=x, alpha=8)
+    own = pse.ExchangeCorrection(np.einsum('knn->kn', x.value).real, np.einsum('knn->kn', x.shift).real, x.exxdiv)
+    want = quasiparticle_levels(mf, {0: [0]}, exchange_minus_vxc=own, alpha=8)
+    assert h.weights[0, 0] > 1.0 and abs(h.energies[0, 0] - want.energies[0]) * MEV < 0.1
+    assert abs(h.matrix[0, 0, 0] - h.energies[0, 0]) < 1e-10
+    said = [entry['message'] for entry in h.numerical_flags if entry['flag'] == 'pbc_qp_hamiltonian']
+    assert not any('level 0 at k-point 0,' in text for text in said)
 
 
 def test_the_levels_of_a_metal_are_those_of_its_fermi_level():

@@ -92,8 +92,7 @@ def run_with(tmp_path, *extra, vert=True, far=False, noneq=False):
 
 
 def asked_of(run, stage, monkeypatch):
-    """The keywords the walk of `stage` builds its loop surface with, but for
-    check_roots, which says nothing about the charges."""
+    """The keywords the walk of `stage` builds its loop surface with."""
     asked = {}
 
     def loop_surface(kind, mol, where, absorbed=(), **more):
@@ -103,7 +102,6 @@ def asked_of(run, stage, monkeypatch):
     with pytest.raises(Stop):
         {'s1': stages.s1_minimum, 't1': stages.t1_minimum}[stage](run)
     asked.pop('kind')
-    asked.pop('check_roots', None)
     return asked
 
 

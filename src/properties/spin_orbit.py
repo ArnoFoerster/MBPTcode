@@ -674,7 +674,7 @@ def isdf_manifolds(mf, mol, nocc, numerics=None, **kwargs):
     om_t, x_t, y_t = solve_casida_davidson(
         lr, nocc, numerics=numerics, polarizability='BSE',
         W_aux=info['W_aux'], isdf_factors=info['factors'], spin='triplet',
-        timings=timings)
+        timings=timings, complete_lowest=True)
     stamp = info['numerics_identity']
     singlet = Stamped((om_s, x_s, y_s), stamp)
     triplet = Stamped((om_t, x_t, y_t), stamp)

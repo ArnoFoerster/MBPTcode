@@ -40,6 +40,7 @@ import numpy as np
 from pyscf import hessian as _pyscf_hessian  # registers mf.Hessian()
 from pyscf.qmmm import itrf as qmmm_itrf
 from pyscf.scf import hf as pyscf_hf
+from pyscf.scf import uhf as pyscf_uhf
 
 from src.Base.numerics.constants import (BYTES_PER_GB, DENSE_HESSIAN_MAX_GB,
                                          HESSIAN_DEGENERATE_ORBITAL_TOL)
@@ -133,7 +134,8 @@ def is_kohn_sham(mf):
     return hasattr(mf, 'xc') and mf._numint._xc_type(mf.xc) != 'HF'
 
 
-def refuse_unsupported_mean_field(mf, what, held_operator=False):
+def refuse_unsupported_mean_field(mf, what, held_operator=False,
+                                  unrestricted=False):
     """Refuse a mean field the Hessian would differentiate only in part.
 
     Covered: a restricted closed-shell Hartree-Fock or Kohn-Sham reference
@@ -152,6 +154,8 @@ def refuse_unsupported_mean_field(mf, what, held_operator=False):
       * a mean field in a continuum, whose reaction field moves with the
         cavity;
       * a meta-GGA or a VV10 kernel.
+    unrestricted: the caller differentiates a UHF or UKS reference in place
+    of the restricted one (`properties.vcd`), under the same rules.
     """
     mol = mf.mol
     if getattr(mf, 'with_solvent', None) is not None:
@@ -166,15 +170,21 @@ def refuse_unsupported_mean_field(mf, what, held_operator=False):
                                   'core Hamiltonian, which the second '
                                   'derivative does not see')
     C, occ = np.asarray(mf.mo_coeff), np.asarray(mf.mo_occ)
-    if C.ndim != 2 or occ.ndim != 1:
+    if unrestricted:
+        if not isinstance(mf, pyscf_uhf.UHF):
+            raise NotImplementedError(f'{what}: {type(mf).__name__} is not a '
+                                      'UHF or UKS object')
+    elif C.ndim != 2 or occ.ndim != 1:
         raise NotImplementedError(f'{what}: restricted references only')
-    if C.shape[1] != mol.nao:
+    if C.shape[-1] != mol.nao:
         raise NotImplementedError(
-            f'{what}: {C.shape[1]} orbitals for {mol.nao} AOs (a linear '
+            f'{what}: {C.shape[-1]} orbitals for {mol.nao} AOs (a linear '
             'dependence was removed); the orbital rotations would not span '
             'the coefficients\' change')
-    if not np.all((occ == 0.0) | (occ == 2.0)):
-        raise NotImplementedError(f'{what}: closed-shell occupations only')
+    if not np.isin(occ, (0.0, 1.0 if unrestricted else 2.0)).all():
+        raise NotImplementedError(
+            f'{what}: ' + ('fractional occupations' if unrestricted
+                           else 'closed-shell occupations only'))
     if not hasattr(mf, 'xc'):
         return
     if is_kohn_sham(mf) and mf._numint._xc_type(mf.xc) not in ('LDA', 'GGA'):

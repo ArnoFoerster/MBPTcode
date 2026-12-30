@@ -275,8 +275,9 @@ def _qp_energy_evgw(mf, mol, mode_key, selfenergy, polarizability, state,
 
     The loop returns the whole converged spectrum, so the requested states are
     read straight out of it: an evGW quasiparticle energy IS the fixed point,
-    not a further correction applied to one. `screening` is the loop's:
-    'updated' for evGW, 'fixed' for evGW0.
+    not a further correction applied to one; NaN for a level that had no root
+    in the last cycle (`info['held']`). `screening` is the loop's: 'updated'
+    for evGW, 'fixed' for evGW0.
     """
     if str(selfenergy).upper() != 'GW' or str(polarizability).upper() != 'RPA':
         raise NotImplementedError(
@@ -298,7 +299,11 @@ def _qp_energy_evgw(mf, mol, mode_key, selfenergy, polarizability, state,
     else:
         nocc = mol.nelectron // 2
     states = resolve_states(state, nocc)
-    out = {p: {'GW': float(eps_qp[p]) * HARTREE_TO_EV} for p in states}
+    # a level the loop held for want of a root has none to report
+    first = spin_index(spin_channel) * len(eps_qp) if is_uhf else 0
+    held = {p - first for p in info['held'].tolist()}
+    out = {p: {'GW': np.nan if p in held
+               else float(eps_qp[p]) * HARTREE_TO_EV} for p in states}
     out['evgw_info'] = info
     if not isinstance(state, list):
         return out[states[0]]['GW']
@@ -1108,8 +1113,8 @@ def qp_energies_from_spectrum(se_solver, nocc, spectrum, method_infos, methods,
             func = lambda w, e0=e0, x=x, sigma=sigma: w - e0 - x - sigma(w)
             # the root of largest weight; no root at all is NaN with a
             # QPNoRoot warning (refuse inputs, warn numerics)
-            out[method] = solve_qp_equation_pole_strength(func, e0,
-                                                          vectorized=True)
+            out[method] = solve_qp_equation_pole_strength(
+                func, e0, vectorized=True, bare=e0 + x)
         return p, out
 
     results = {}

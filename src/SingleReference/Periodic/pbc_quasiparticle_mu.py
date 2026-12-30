@@ -35,7 +35,7 @@ is read. For two layers of Al(111) on a 6x6 mesh, T = 0.01 Ha, it moved mu by -2
 """
 import copy
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 import numpy as np
@@ -44,7 +44,7 @@ from scipy.optimize import brentq
 from scipy.special import expit
 
 from src.Base.numerical_flags import collecting, flag
-from src.Base.numerics.constants import (HARTREE_TO_EV, PBC_DLIN_SAME_LEVEL_TOL, PBC_HEAD_Z_MAX,
+from src.Base.numerics.constants import (HARTREE_TO_EV, PBC_DLIN_SAME_LEVEL_TOL, PBC_QP_Z_MAX,
                                          PBC_OCCUPATION_THRESHOLD, PBC_QP_MU_SPREAD, PBC_QP_MU_WINDOW)
 from src.Base.pyscf.kpoint_mean_field import only_levels, refuse_no_orbital, without_placeholders
 from src.Base.utils.grids.analytic_continuation import PadeFit
@@ -56,9 +56,9 @@ from src.SingleReference.Periodic.pbc_integrals import PBCDFIntegrals, get_momen
 from src.SingleReference.Periodic.pbc_isdf import build_isdf_kpts, isdf_prepare, isdf_vq
 from src.SingleReference.Periodic.pbc_isdf_gw import (BandMatrix, bosonic_to_tau, continuation_spread, fermi_level_rules, matsubara_polarizability,
                                                       self_energy_fit_ranges_k, self_energy_range_k,
-                                                      sigma_c_matsubara_levels, tau_to_fermionic, warn_of_continuation)
+                                                      second_roots, sigma_c_matsubara_levels, tau_to_fermionic, warn_of_continuation, warn_of_second_roots)
 from src.SingleReference.Periodic.pbc_isdf_rpa import chemical_potential_from_mf, green_function_tau_matsubara
-from src.SingleReference.Periodic.pbc_occupations import has_fermi_surface, stacked_Lw, transition_pairs
+from src.SingleReference.Periodic.pbc_occupations import has_fermi_surface, is_metal, stacked_Lw, transition_pairs
 from src.SingleReference.Periodic.pbc_rpa import check_reference_filling
 from src.SingleReference.Periodic.pbc_rpa_damping import kmesh_from_kpts
 from src.SingleReference.Periodic.pbc_self_energy import (GW_WITHOUT_HEAD, as_exchange_correction, fermi_surface_change,
@@ -90,7 +90,13 @@ class QuasiparticleLevels:
     make it up, each counted by its weight -df/de. Both nan without a Fermi surface.
     surface: the levels (k, n) whose electrons were counted to find Delta, empty for a gap or where the nearest
     levels gave it. numerical_flags: what was flagged on the way. screening: the `SlabScreeningReport` of a slab with head=True, the Drude weight
-    that this mesh has beside the true one among it."""
+    that this mesh has beside the true one among it. second_roots: {(k, n): [(E - mu, Z), ...]}, the other solutions of the levels whose
+    choice hangs on little (`pbc_isdf_gw.second_roots`).
+
+    With a gap, a level without a quasiparticle, no root of pole strength in (0.5, 1], has two energies. `energies` holds the root found
+    for it, a satellite or one of pole strength above 1. mu, where such a level is an edge of the gap, is made with its energy with Sigma_c
+    at its level of the mean field. So it can stand on the wrong side of mu, a filled one above it or an empty one below.
+    `pbc_qp_hamiltonian.quasiparticle_hamiltonian` has the second energy in both places."""
     levels: list
     energies: np.ndarray
     weights: np.ndarray
@@ -104,11 +110,17 @@ class QuasiparticleLevels:
     surface: list
     numerical_flags: list
     screening: SlabScreeningReport | None = None
+    second_roots: dict = field(default_factory=dict)
+
+
+def _equation(e, static, sigma, z_max=1.0):
+    """x = e + static + sigma(x), sigma a real function of an array of energies."""
+    return SampledEquation(lambda x: x - e - static - sigma(x), vectorized=True, z_max=z_max)
 
 
 def _root(e, static, sigma, label='', z_max=1.0):
     """The quasiparticle root of x = e + static + sigma(x), sigma a real function of an array of energies."""
-    return find_qp_root(SampledEquation(lambda x: x - e - static - sigma(x), vectorized=True, z_max=z_max), e, label=label)
+    return find_qp_root(_equation(e, static, sigma, z_max), e, label=label)
 
 
 def fermi_surface_shift(levels, occupations, width, mu, static, sigma, z_max=1.0):
@@ -148,14 +160,6 @@ class Alignment:
     off: float
     sampled: bool
     unresolved: np.ndarray
-
-
-def is_metal(levels, occupations, mu, width):
-    """Whether the levels (nk, nmo) are those of a metal: the number filled with more than one electron changes with k, or a
-    level lies within PBC_QP_MU_WINDOW smearing widths of mu. A narrow smearing on a coarse mesh leaves a metal without
-    any level at its Fermi surface; the changing number still tells it from an insulator."""
-    filled = (np.asarray(occupations) > 1.0).sum(axis=1)
-    return bool(np.ptp(filled) > 0 or np.abs(only_levels(levels) - mu).min() < PBC_QP_MU_WINDOW * width)
 
 
 def align(levels, occupations, width, mu, static, sigma, z_max=1.0):
@@ -296,10 +300,12 @@ def quasiparticle_levels(mf, states=None, route='thc', exchange_minus_vxc=None, 
     a smearing that leave no level at the Fermi surface; a shift that differs too much over it.
 
     The flag 'pbc_qp_continuation' names the levels asked for whose energy hangs on the continuation by more than
-    PBC_QP_CONTINUATION_SPREAD, and what mu takes from it is not in it.
+    PBC_QP_CONTINUATION_SPREAD, and what mu takes from it is not in it. The flag 'pbc_qp_second_root' names those whose equation has a
+    second solution that a small change can put in the place of the one taken; `second_roots` of the result has them all.
 
     A system is a metal by `is_metal`, whatever the smearing. For one with a gap mu is the midgap of the quasiparticles,
-    flagged 'pbc_qp_mu_in_gap', and the levels are those of `qp_energy_thc`.
+    flagged 'pbc_qp_mu_in_gap', and the levels are those of `qp_energy_thc`. An edge of the gap without a quasiparticle is flagged
+    'pbc_qp_mu_uncertain': its energy can lie on the wrong side of mu (`QuasiparticleLevels`).
 
     Read the module docstring for what the missing q -> 0 term of a metal leaves in E - mu: adsorbate levels on small slab
     cells are not usable without head=True."""
@@ -310,6 +316,9 @@ def quasiparticle_levels(mf, states=None, route='thc', exchange_minus_vxc=None, 
         mf = without_placeholders(mf)
         e = np.asarray(mf.mo_energy)
         for k, n in asked:
+            if not (0 <= k < len(e) and 0 <= n < e.shape[1]):
+                raise ValueError(f'states: there is no level {n} at k-point {k}: the k-points count from 0 to {len(e) - 1}, and the '
+                                 f'levels from 0 to {e.shape[1] - 1}')
             refuse_no_orbital(e, k, n)
         held = 'slab' if exchange_minus_vxc is None else as_exchange_correction(exchange_minus_vxc, mf).exxdiv
         beta, mu0, slab = start_from_metal(mf, route, coulG_fn, head, held)
@@ -385,11 +394,14 @@ def flag_uncertain(reasons):
 
 def levels_from_sigma(mf, asked, beta, mu0, x, sigma, w, flags, slab=None):
     """(`QuasiparticleLevels` of the levels `asked`, [(root, Re Sigma_c on the real axis) of each]) from sigma, Sigma_c of `levels_there` at mu0 + i w, one row for each, and the `ExchangeCorrection` x (nk, nmo).
-    flags: the list that `collecting` fills around this call. slab: the `MetalSlab` in sigma: the rule behind its average has weights of both signs,
-    so that a pole strength can come out above 1 (PBC_HEAD_Z_MAX)."""
-    z_max = 1.0 if slab is None else PBC_HEAD_Z_MAX
+    flags: the list that `collecting` fills around this call. slab: the `MetalSlab` in sigma.
+
+    A root of a metal is accepted with a pole strength up to PBC_QP_Z_MAX: the continuation, and for a slab the rule behind the average
+    around q = 0, have weights of both signs, which can lift the Z of a quasiparticle above 1. One up to 1 goes first, a satellite last.
+    For a system with a gap the bound is 1."""
     e, f = np.asarray(mf.mo_energy, dtype=float), np.asarray(mf.mo_occ, dtype=float)
     metal = is_metal(e, f, mu0, 1.0 / beta)
+    z_max = PBC_QP_Z_MAX if metal or slab is not None else 1.0
     levels = levels_there(e)
     place = {level: i for i, level in enumerate(levels)}
     bare, *others = only_levels(e, x.value - x.shift, x.shift, f)
@@ -436,21 +448,28 @@ def levels_from_sigma(mf, asked, beta, mu0, x, sigma, w, flags, slab=None):
     for i in sorted({place[level] for level in asked + surface}):
         roots[i] = _root(bare[i], static[i] - shift, real[i], label=f'level {levels[i][1]} at k-point {levels[i][0]}', z_max=z_max)
     wanted = [place[level] for level in asked]
-    spreads = []
+    spreads, seconds = [], []
     for i in wanted:
-        def level(z, values, i=i):
+        halves = []
+
+        def level(z, values, i=i, halves=halves):
             fit = PadeFit(z, values)
-            return _root(bare[i], static[i] - shift, lambda energy: fit(np.asarray(energy, dtype=complex)).real, z_max=z_max).w
+            halves.append(_root(bare[i], static[i] - shift, lambda energy: fit(np.asarray(energy, dtype=complex)).real, z_max=z_max).w)
+            return halves[-1]
 
         spreads.append(continuation_spread(fits[i].z, fits[i].f, level, roots[i].w))
+        seconds.append([(x + shift + c[i] - mu, z) for x, z in
+                        second_roots(_equation(bare[i], static[i] - shift, real[i], z_max), bare[i], roots[i], halves)])
     warn_of_continuation(asked, spreads)
+    energies = np.array([roots[i].w + shift + c[i] for i in wanted], dtype=float) - mu
+    weights = np.array([roots[i].z for i in wanted], dtype=float)
+    seconds = warn_of_second_roots(asked, energies, weights, seconds, bare[wanted] - mu0)
     found = [(roots[i], real[i]) for i in wanted]
     return QuasiparticleLevels(
-        levels=asked, energies=np.array([roots[i].w + shift + c[i] for i in wanted], dtype=float) - mu,
-        weights=np.array([roots[i].z for i in wanted], dtype=float), continuation=np.array(spreads), mu=mu, shift=shift,
+        levels=asked, energies=energies, weights=weights, continuation=np.array(spreads), mu=mu, shift=shift,
         mu_mean_field=float(mu0), temperature=1.0 / beta, spread=spread, stars=stars, surface=surface,
         numerical_flags=list({(entry['flag'], entry['message']): entry for entry in flags}.values()),
-        screening=None if slab is None else slab.report), found
+        screening=None if slab is None else slab.report, second_roots=seconds), found
 
 
 def _over_the_surface(values, levels, weight):

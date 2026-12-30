@@ -165,8 +165,10 @@ DF_RPA_GROUND_READS = (RPA_GROUND_READS | WALK_READS
 #: chi0 on the separable chain's time grid, or summed in frequency.
 DF_CHI0_MODES = {'space-time': 'time_grid', 'imagfrequency': 'frequency'}
 #: What a row with chi0 summed in frequency does not read of those: it has no
-#: time grid to size, but a self-energy's (`space_time_reads`).
-TIME_GRID_READS = frozenset({'quadrature.tau_target'})
+#: time grid to size or to count the points of, but a self-energy's
+#: (`space_time_reads`).
+TIME_GRID_READS = frozenset({'quadrature.tau_target', 'quadrature.ntau_gw',
+                             'quadrature.ntau_w', 'quadrature.ntau_rpa'})
 
 #: The fields this entry point resolves for the chain from its own axes
 #: (`residues`, `solver`, `qp_states`): a caller's object may hold them at
@@ -1304,6 +1306,14 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         frozen = getattr(driven_chain(surface), 'conventions', None)
         if getattr(frozen, 'qp_every', None):
             frozen.set_up(qp_every=None)
+    if (spec is not None and spec.kind not in ('admitted', 'adaptive')
+            and numerics.qp.replaces_pole_model):
+        # the pole condition defines the admitted set and the candidates of
+        # an adaptive one; it says nothing of a set declared by name on a
+        # self-energy without poles to admit
+        frozen = getattr(driven_chain(surface), 'conventions', None)
+        if frozen is not None:
+            frozen.set_up(qp_as_named=True)
     declare_physics(surface, physics)
     surface.realization = Realization(
         chi0=chi0 if row.post_scf else None, residues=used_residues,

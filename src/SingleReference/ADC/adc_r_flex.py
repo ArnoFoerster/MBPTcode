@@ -414,7 +414,7 @@ class FlexSelfEnergy:
         def fprime(w):
             return 1.0 - sig(p, w)[1]
 
-        # No root in the widest scan is (NaN, NaN) with a QPNoRoot warning.
+        # No root in any scan window is (NaN, NaN) with a QPNoRoot warning.
         w, z = solve_qp_equation_scan(residual, fprime,
                                       float(self.eps[p] + static),
                                       follow=w0, tol=tol, max_iter=max_iter,

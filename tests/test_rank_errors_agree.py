@@ -26,6 +26,7 @@ itself with a nonzero status and the text 'aborting every rank'.
 """
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -278,6 +279,34 @@ def test_a_rebuild_with_an_error_on_one_rank_keeps_the_minimum():
         assert np.array_equal(coords, got[0][0])
         assert refreeze == 'not converged' and after == 2
         assert reason == got[0][2] and 'RanksDisagree' in reason
+
+
+@pytest.mark.parametrize('error', [ValueError, OSError])
+def test_an_unwritable_stderr_does_not_end_the_wait(error, monkeypatch):
+    """A rank that raised prints its error while it waits. A closed stderr
+    raises ValueError and a full one OSError: neither may replace the outcome
+    the ranks are about to compare."""
+    printed = []
+
+    def unwritable(*args):
+        printed.append(args)
+        raise error('stderr')
+    mine = (1, ('LinAlgError', 'singular', None, False))
+
+    class Apart:
+        def Iallreduce(self, here, most, op):
+            most[:] = here
+            return SimpleNamespace(Test=lambda: bool(printed))
+
+        def allgather(self, x):
+            return [x, (1, None)]
+    monkeypatch.setitem(sys.modules, 'mpi4py.MPI', SimpleNamespace(MAX=None))
+    monkeypatch.setattr(mpi_grid, 'genuine_mpi', lambda comm: True)
+    monkeypatch.setattr(mpi_grid, 'RANK_FAILURE_REPORT_S', 0.0)
+    monkeypatch.setattr(mpi_grid, '_print_error', unwritable)
+    said = mpi_grid._outcomes(mine, None, SimpleNamespace(apart=Apart()),
+                              np.linalg.LinAlgError('singular'), 0.0)
+    assert said == [mine, (1, None)] and len(printed) == 1
 
 
 def main(stuck):
