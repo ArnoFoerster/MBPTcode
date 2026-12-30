@@ -321,6 +321,14 @@ def require_closed_shell_or_unrestricted(mf, who, mol=None):
             f'pattern. Run an open shell as UHF/UKS.')
 
 
+def require_closed_shell(mf, who, mol=None):
+    """Refuse every reference but a closed-shell, aufbau, restricted one: the
+    routes that read one set of orbitals split at `nelectron // 2` (the forces,
+    the relaxed densities and the couplings). A mean field that has not run yet
+    is judged by its spin alone."""
+    require_restricted(mf, who)
+    require_closed_shell_or_unrestricted(mf, who, mol=mol)
+
 
 def require_gas_phase_ground_state(mf, who, mol=None, unrestricted=False):
     """Refuse every reference a gas-phase, T = 0 ground-state route would

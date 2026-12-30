@@ -273,13 +273,15 @@ by the Z-vector or the linearized Dyson equation; see
 
 Every route solves the diagonal quasiparticle equation of orbital p,
 
-    w = e_p + <p| Sigma_x - v_xc |p> + Re Sigma_c(w),
+```math
+\omega = \varepsilon_p + \langle p | \Sigma_x - v_{xc} | p \rangle + \mathrm{Re}\, \Sigma_c(\omega) ,
+```
 
-with e_p the mean-field orbital energy, Sigma_x the exact exchange and v_xc
+with $\varepsilon_p$ the mean-field orbital energy, $\Sigma_x$ the exact exchange and $v_{xc}$
 the mean field's exchange-correlation potential (nothing is subtracted for a
 Hartree-Fock start). The quasiparticle weight at the root is
-Z = 1 / (1 - dSigma_c/dw). The self-energy is a sum over the excitations of a
-Casida problem, Sigma_c(w) = sum_k |amp_k|^2 / (w - e_k - ...), and the
+$Z = 1 / (1 - \mathrm{d}\Sigma_c/\mathrm{d}\omega)$. The self-energy is a sum over the excitations of a
+Casida problem, $\Sigma_c(\omega) = \sum_k |a_k|^2 / (\omega - \varepsilon_k - \ldots)$, and the
 `selfenergy=` argument of `calc_qp_energy` chooses the amplitudes:
 
 | `selfenergy=` | what it is | screening (`polarizability=`) | routes |
@@ -348,7 +350,7 @@ unknown field names.
 ## Quasiparticle windows, A_sw and mode B
 
 The surfaces and the staged runs ([Analytic nuclear
-gradients](gradients.md#the-quasiparticle-scheme)) solve a window of orbitals
+gradients](gradients.md), [Quasiparticle schemes](quasiparticle-schemes.md)) solve a window of orbitals
 explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
 
 - `window='admitted'` (default), `'all'`, or orbital indices: the explicitly
@@ -383,9 +385,10 @@ explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
 intermediate-representation (IR) grids until Sigma and F = h + 2J - K of
 the density agree. One cycle is
 
-    G(i w) -> G(tau) -> chi(tau) -> chi(i w) -> W(i w) -> W(tau)
-           -> Sigma(tau) = G(tau) W(tau) -> Sigma(i w)
-    G(i w) = [(i w + mu) - F - Sigma(i w)]^-1,
+```math
+\begin{gathered}G(i\omega) \to G(\tau) \to \chi(\tau) \to \chi(i\omega) \to W(i\omega) \to W(\tau) \to \Sigma(\tau) = G(\tau) W(\tau) \to \Sigma(i\omega) \\
+G(i\omega) = \left[ (i\omega + \mu) - F - \Sigma(i\omega) \right]^{-1} ,\end{gathered}
+```
 
 with mu adjusted so that the density integrates to the electron count. A
 fermionic grid holds G and Sigma and a bosonic one chi and W, both at the

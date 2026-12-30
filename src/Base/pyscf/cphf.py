@@ -150,7 +150,12 @@ def solve_many(coupling, diag, rhs, numerics, flags=None):
     max(1, |rhs_j|), on true residuals recomputed from x. It stops on the
     round-off floor by ORBITAL_MULTIPLIER_STALL_RATIO alone. A recomputed
     residual has a part inside the space again, which no new direction
-    removes: it is minimized over the whole space first."""
+    removes: it is minimized over the whole space first.
+    A direction is new by what is left of its image outside the space, against
+    the whole of it: once the space holds all the right-hand sides reach (a
+    small molecule, block by block of its symmetry), what is left is round-off.
+    Without a new direction the true residual is taken again, and where it no
+    longer falls the solve ends."""
     s = required_numerics(numerics, 'cphf.solve_many').scf
     rhs = np.asarray(rhs, float)
     shape, k = rhs.shape, len(rhs)
@@ -164,16 +169,17 @@ def solve_many(coupling, diag, rhs, numerics, flags=None):
     scale = np.maximum(1.0, np.linalg.norm(b, axis=1))
     x, r = np.zeros_like(b), b.copy()
     Z, W = np.zeros((0, b.shape[1])), np.zeros((0, b.shape[1]))
-    true, previous = True, np.full(k, np.inf)
+    true, spanned, previous = True, False, np.full(k, np.inf)
     for _ in range(s.multiplier_max_iter):
         res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
         open_ = res > s.multiplier_tol
         if true:
             open_ &= ~((res <= s.multiplier_residual_tol)
                        & (res > ORBITAL_MULTIPLIER_STALL_RATIO * previous))
-            if not open_.any():
+            if not open_.any() or spanned and not np.any(
+                    open_ & (res <= ORBITAL_MULTIPLIER_STALL_RATIO * previous)):
                 break
-            previous = res
+            previous, spanned = res, False
             if len(W):
                 c = r @ W.T
                 x, r, true = x + c @ Z, r - c @ W, False
@@ -186,11 +192,16 @@ def solve_many(coupling, diag, rhs, numerics, flags=None):
             continue
         z = r[open_] / np.linalg.norm(r[open_], axis=1)[:, None] / d
         w = apply(z)
+        size = lockstep(float(np.linalg.norm(w, axis=1).max()))
         for _ in range(2):
             c = w @ W.T
             w, z = w - c @ W, z - c @ Z
-        u, sv, vt = np.linalg.svd(w, full_matrices=False)
-        kept = sv > BLOCK_SOLVE_DEPENDENCE_TOL * sv[0]
+        # one choice of directions on every rank
+        u, sv, vt = lockstep(tuple(np.linalg.svd(w, full_matrices=False)))
+        kept = sv > BLOCK_SOLVE_DEPENDENCE_TOL * max(size, sv[0])
+        if not kept.any():
+            r, true, spanned = b - apply(x), True, True
+            continue
         w = vt[kept]
         z = (u[:, kept] / sv[kept]).T @ z
         Z, W = np.vstack([Z, z]), np.vstack([W, w])

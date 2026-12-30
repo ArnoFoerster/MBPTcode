@@ -8,6 +8,8 @@ wavefunction-method packages: no parameter of a function, method or lambda carri
 `SIGNATURE_NAMES`, except
 
   * `derive`, the one sanctioned way to change a field, and `src/Base/numerics/numerics.py`;
+  * the modules a user writes with the ADC code generators (`GENERATED`): they are not part of
+    the repository, and their order of quadrature is an argument by the generator's design;
   * the rows of `numerics_signature_debt.json`, the signatures not yet converted. The list can only
     shrink: a signature that gains a name fails, and an entry whose name has left its signature
     fails until the row is deleted.
@@ -45,6 +47,8 @@ SIGNATURE_NAMES = frozenset(
 #: Functions and modules exempt by construction.
 EXEMPT_FUNCTIONS = frozenset({'derive'})
 EXEMPT_MODULES = frozenset({'src/Base/numerics/numerics.py'})
+#: Where the ADC code generators write; git ignores it.
+GENERATED = 'src/SingleReference/ADC/generatedADC/'
 
 DEBT = json.loads((REPO / 'tests' / 'numerics_signature_debt.json').read_text())
 
@@ -72,7 +76,7 @@ def violations():
     for package in PACKAGES:
         for path in sorted((REPO / package).rglob('*.py')):
             rel = str(path.relative_to(REPO))
-            if rel in EXEMPT_MODULES:
+            if rel in EXEMPT_MODULES or rel.startswith(GENERATED):
                 continue
             for name, hit in numerical_parameters(ast.parse(path.read_text())).items():
                 out[f'{rel}::{name}'] = sorted(hit)

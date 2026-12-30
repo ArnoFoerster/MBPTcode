@@ -32,6 +32,14 @@ from tests.pins import (RECORDING_BLAS, SOP_FIT_STEP_MOVE_EV,
                         SOP_FIT_STEP_MOVE_Z, assert_same, blas_identity)
 from tests.molecules import WATER_ROUNDED
 
+#: How far the two passes may be apart on the recording BLAS with the pole
+#: model, in eV and in Z. They build the screening by different products, equal
+#: to rounding, and the pole fit enlarges that. Over 59 changes of the factors
+#: in their last digit: 4.7e-11 eV and 2.0e-12 at most; one pass alone moves by
+#: 2.9e-11 eV. Ten times the measured.
+SOP_TWO_PASSES_EV = 5e-10
+SOP_TWO_PASSES_Z = 2e-11
+
 EPS = np.array([-0.95, -0.62, -0.48, 0.12, 0.31, 0.77])
 NOCC = 3
 
@@ -79,8 +87,9 @@ def test_both_passes_solve_every_state_alike(water, continuation, route):
     pole strengths for a window of states on one grid: two solves of each
     root, so to a few ulp (`assert_same` of tests/pins.py), not bitwise.
     The two passes build the screening the pole fit reads by different
-    products, so under another BLAS than the recording one a sop root may
-    take the fit's other step (`SOP_FIT_STEP_MOVE_EV` of tests/pins.py)."""
+    products, so a sop root is held to `SOP_TWO_PASSES_EV`, and under another
+    BLAS than the recording one, where it may take the fit's other step, to
+    `SOP_FIT_STEP_MOVE_EV` of tests/pins.py."""
     w = water
     states = [w['nocc'] - 2, w['nocc'] - 1, w['nocc'], w['nocc'] + 1]
     energies, z_fwd, _ = cd.solve_qp_energy_contour(
@@ -94,11 +103,14 @@ def test_both_passes_solve_every_state_alike(water, continuation, route):
                         mu=w['mu'], xc_correction=xc, route_out=out,
                         keep_tape=False)
     roots = np.array([out['roots'][p] for p in states])
-    if route == 'sop' and blas_identity() != RECORDING_BLAS:
+    if route == 'sop':
+        bar_ev, bar_z = ((SOP_TWO_PASSES_EV, SOP_TWO_PASSES_Z)
+                         if blas_identity() == RECORDING_BLAS
+                         else (SOP_FIT_STEP_MOVE_EV, SOP_FIT_STEP_MOVE_Z))
         gap = np.abs(roots * HARTREE_TO_EV - energies).max()
-        assert gap <= SOP_FIT_STEP_MOVE_EV, ('roots', f'{gap:.3e} eV')
+        assert gap <= bar_ev, ('roots', f'{gap:.3e} eV')
         gap = np.abs(np.asarray(out['z']) - z_fwd).max()
-        assert gap <= SOP_FIT_STEP_MOVE_Z, ('Z', f'{gap:.3e}')
+        assert gap <= bar_z, ('Z', f'{gap:.3e}')
         return
     assert_same(roots * HARTREE_TO_EV, energies, unit='eV', quantity='energy',
                 label='roots')

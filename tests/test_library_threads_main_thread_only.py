@@ -74,6 +74,9 @@ def test_without_an_openmp_library_the_count_is_the_threads_of_the_run(
     monkeypatch.setattr(threads, 'threadpool_info',
                         lambda: [{'user_api': 'blas', 'num_threads': 5}])
     monkeypatch.setenv('OMP_NUM_THREADS', '2')
+    # the count is capped at the CPUs of the process; macOS has no such call
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: set(range(4)),
+                        raising=False)
     assert in_a_worker(threads.openmp_threads) == 1
     assert threads.openmp_threads() == 2
     assert in_a_worker(threads.openmp_threads) == 2

@@ -94,7 +94,7 @@ def test_what_has_no_analytic_hessian_is_refused():
     ground_moves.one_shot = False
     with pytest.raises(NotImplementedError, match='G_eq'):
         surface_hessian(ground_moves, water(), route='analytic')
-    with pytest.raises(NotImplementedError, match='STEOM'):
+    with pytest.raises(MissingIngredient, match='STEOM'):
         surface_hessian(object.__new__(STEOMSurface), water(),
                         route='analytic')
     surface = object.__new__(DFRPAGroundStateChain)

@@ -3,8 +3,9 @@
 Each file is self-contained and runnable: `python examples/01_adc3.py`.
 Most use H2O/cc-pVDZ, so the numbers are directly comparable. The others:
 `05` is cc-pVQZ, `06` the OH radical in STO-3G, `11` cc-pVTZ, `17`, `19` and `24`
-aug-cc-pVDZ; `14`, `15`, `17`, `20` and `24` are formaldehyde, and `18` is a
-periodic H2 slab.
+aug-cc-pVDZ; `14`, `15`, `17`, `20`, `24` and `27` to `29` are formaldehyde, `31` is
+hydrogen peroxide, `33` two ethylene molecules, and `18` is a periodic H2 slab. `34` is
+diamond, `35` aluminium, `36` a layer of hydrogen atoms and `37` a chain of H2 molecules.
 
 | file | what it shows |
 |---|---|
@@ -34,6 +35,17 @@ periodic H2 slab.
 | `24_gw_bse_many_nodes.py` | S1, T1 and Delta-E_ST by BSE@G0W0 the way a large molecule runs over many nodes: an LRC-wPBEh ISDF mean field, its fit reused for the GW and BSE factors, G0W0 on every orbital with the singlet BSE in one call, the triplet on the same W(0); the `srun` line and the environment for four nodes |
 | `25_ucc_satellites.py` | satellite states of the water cation named by symmetry and dominant 2h1p configuration: the labelled satellites of IP-UCCSD on 1h + 2h1p, and the same labels on Dyson-UCCSD with 2h1p + 2p1h satellites, whose cation roots are interior eigenvalues found by the harmonic Davidson |
 | `26_ucc_ip_ea.py` | ionization potential and electron affinity of water by UCCSD: IP-UCCSD on 1h + 2h1p and 1h + 2h1p + 3h2p, Dyson-UCCSD for the IP and the EA from one matrix with their pole strengths, and pyscf EOM-IP/EA-CCSD on the same reference for comparison |
+| `27_quasiparticle_schemes.py` | the first excited singlet of formaldehyde and the force on it with the switched, diagonal, full and linearized quasiparticle schemes, and with the self-energy from the pole model, a Padé continuation and the exact poles |
+| `28_solvated_excited_states.py` | absorption and emission in the gas phase, toluene and water: the self-consistent solvation loop beside the one-shot scheme |
+| `29_solvated_excited_state_minimum.py` | an excited state relaxed in a solvent, the optimization stored after every step and resumed from a file |
+| `30_vibrations_in_gas_and_solvent.py` | harmonic frequencies of water: the dRPA ground state analytically and by differences, an excited state, and a solvent whose slow part follows or is held |
+| `31_vibrational_circular_dichroism.py` | infrared intensities, dipole and rotational strengths of hydrogen peroxide and of its mirror image |
+| `32_steom_gw_bse.py` | excitation energies by STEOM-GW-BSE on two surfaces, the analytic force against a finite difference, and an open-shell molecule |
+| `33_triplet_annihilation.py` | the coupling of two triplets to an excited singlet on diabatic BSE@GW states, and a rate |
+| `34_crystal_gw_bse.py` | the gap of diamond by G0W0 with and without the term a finite k-mesh misses, its lowest singlet and triplet excitons, and the RPA energy |
+| `35_metal_quasiparticles.py` | quasiparticle levels of aluminium relative to the Fermi level, and the eigenvalues of the quasiparticle Hamiltonian between the bands |
+| `36_metal_slab.py` | levels of a layer of hydrogen, a model metal, with and without the screening of long waves, and how well the k-mesh knows the Fermi surface |
+| `37_periodic_scgw.py` | self-consistent GW with k-points, without and with a vertex correction |
 
 The auxiliary basis is a choice, not a detail. `<basis>-ri` is an MP2
 correlation-fitting set for occupied-virtual products, while J, K and the BSE
@@ -129,6 +141,9 @@ only valid for the bare amplitude.
     EOM-IP-CCSD IP = 11.644 eV, EOM-EA-CCSD EA = -5.185 eV (pyscf)
     (water/6-31G, 1s frozen, two commutators; the 6-31G anion is unbound)
 ```
+
+The outputs of `27` to `37` are quoted on the pages that explain them; the guide in
+[docs/index.md](../docs/index.md#which-feature-for-which-question) names the page of each.
 
 ## Large systems
 

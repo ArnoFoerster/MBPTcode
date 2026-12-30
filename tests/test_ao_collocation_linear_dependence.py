@@ -12,8 +12,8 @@ X_ao only through orbitals in that span. Water/aug-cc-pVDZ (HF, G1 ISDF),
 with every overlap eigenvalue below 3e-2 dropped (41 AOs, 37 MOs):
 
   * the left inverse gives back X_mo, and is not the fit's X_ao;
-  * the AC roots and pole strengths on (X_mo, D) are those on the fit's
-    (X_mo, D, X_ao);
+  * the self-energy on the imaginary axis, the AC roots and the pole
+    strengths on (X_mo, D) are those on the fit's (X_mo, D, X_ao);
   * the curve chain's forward places both outside curves.
 """
 import warnings
@@ -23,7 +23,9 @@ import pytest
 from pyscf import gto, scf
 from pyscf.scf import hf as scf_hf
 
+from src.Base.numerics.constants import QP_GRAPHICAL_TOL
 from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW import qp_solve
 from src.SingleReference.GW.space_time import (_ao_collocation,
                                                separable_factors,
                                                solve_qp_energy_space_time)
@@ -34,6 +36,9 @@ from tests.molecules import WATER
 ATOM = WATER
 #: Drops the four overlap eigenvalues of water/aug-cc-pVDZ below it.
 LINDEP = 3e-2
+#: Sigma_c(i omega) of a state on the two collocations, relative to its
+#: largest value: rounding, at most 1.3e-14 over the 37 states.
+SIGMA_BAR = 1e-13
 
 
 def factory(mol):
@@ -80,10 +85,17 @@ def test_the_left_inverse_gives_back_the_mo_collocation(water):
     assert np.abs(x_left - x_ao).max() > 1e-2
 
 
-def test_the_ac_reads_the_mo_collocation_as_the_fits(water):
+def test_the_ac_reads_the_mo_collocation_as_the_fits(water, monkeypatch):
     mol, mf, (x_mo, d, x_ao, _) = water
     nocc = mol.nelectron // 2
     states = np.arange(mf.mo_coeff.shape[1])
+    sampled, solve = [], qp_solve.solve_qp_from_imaginary_axis
+
+    def kept(eps, p, xc, z_fit, sigma_iw, **kw):
+        sampled.append(np.array(sigma_iw))
+        return solve(eps, p, xc, z_fit, sigma_iw, **kw)
+
+    monkeypatch.setattr(qp_solve, 'solve_qp_from_imaginary_axis', kept)
     left, z_left = solve_qp_energy_space_time(
         mf, mol, nocc, states, factors=(x_mo, d), with_z=True,
         distribute=False)
@@ -91,7 +103,14 @@ def test_the_ac_reads_the_mo_collocation_as_the_fits(water):
         mf, mol, nocc, states, factors=(x_mo, d, x_ao), with_z=True,
         distribute=False)
     assert np.all(np.isfinite(left))
-    np.testing.assert_allclose(left, fit, rtol=0, atol=1e-12)
+    n = len(states)
+    assert len(sampled) == 2 * n
+    for p, (a, b) in enumerate(zip(sampled[:n], sampled[n:])):
+        assert np.abs(a - b).max() < SIGMA_BAR * np.abs(b).max(), p
+    # The search halves its bracket down to QP_GRAPHICAL_TOL. A root that lies
+    # on one of the points it halves at (one here does, to 8e-12 Ha) comes out
+    # on either side of it by rounding, two answers 6.4e-9 Ha apart.
+    np.testing.assert_allclose(left, fit, rtol=0, atol=QP_GRAPHICAL_TOL)
     # Z is a central difference of the continuation: rounding amplified
     np.testing.assert_allclose(z_left, z_fit, rtol=0, atol=1e-8)
 

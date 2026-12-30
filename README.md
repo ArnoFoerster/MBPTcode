@@ -29,7 +29,14 @@ run with k-point sampling, for crystals and slabs.
   dRPA and BSE@GW gradients on a frozen ISDF factorization and their dense
   counterparts, with an adjoint for every continuation and environment;
   ADC(2) and MP2 forces. Every excited-state run uses the quasiparticle
-  scheme A_sw unless another is named.
+  scheme A_sw unless another is named
+  ([Quasiparticle schemes](docs/methods/quasiparticle-schemes.md)).
+- **[Excited states in a solvent](docs/methods/solvated-excited-states.md)** — energies,
+  forces and geometry optimization, self-consistent or in one shot.
+- **[Vibrations](docs/methods/vibrations.md)** — analytic and numerical Hessians in the
+  gas phase and in a solvent, infrared spectra, vibrational circular dichroism.
+- **[STEOM-GW-BSE](docs/methods/steom.md)** — excitation energies and forces without a
+  quasiparticle equation.
 - **[Potential-energy surfaces](docs/methods/properties.md)** — geometry
   optimization, vibronic analysis, conformers, spin-orbit and nonadiabatic
   couplings, band shapes, rates, and command lines for the photophysics of an
@@ -48,7 +55,9 @@ run with k-point sampling, for crystals and slabs.
 - **[Finite temperature](docs/methods/finite-temperature.md)** — Matsubara-axis
   grids via the intermediate representation.
 - **[Periodic systems](docs/methods/periodic.md)** — k-point RPA, BSE and GW
-  for crystals, metals and slabs.
+  for crystals, [metals, slabs and molecules on
+  surfaces](docs/methods/periodic-metals-and-slabs.md), and [self-consistent GW with a
+  vertex](docs/methods/periodic-scgw.md).
 
 ## Install
 

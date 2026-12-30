@@ -108,23 +108,29 @@ def test_amplitudes_are_squared_couplings_in_the_sop_layout(n_bosons):
 
 #: How far from the contour (meV) the AB route and the fitted pole model may
 #: put water's oxygen 1s. Measured: AB 4e-5 meV; the fit, whose least squares
-#: eliminates the amplitudes, 0.30 meV at M = 12 and 3.9 meV at M = 24 (4.8
-#: meV under another BLAS). A fit that ran the full least squares instead lost
-#: two directions to its rank cut there and missed the state by 106 eV at
-#: M = 24, which this bar fails. The M = 24 fit's pole count after the merge
-#: moves with the thread count (21 poles at one thread, 20 at two: -6.09 and
-#: -6.43 meV on one machine), and a flip under two threads' run-to-run round-
-#: off cost 117.8 meV once: a discrete step of the fit on a state outside the
-#: compression wall, which the pole condition keeps out of production. The
-#: bar holds at one thread, where the CI runs.
+#: eliminates the amplitudes, -6.03 meV at M = 12, the default. A fit that ran
+#: the full least squares instead lost two directions to its rank cut at
+#: M = 24 and missed the state by 106 eV, which this bar fails.
+#:
+#: At M = 24 rounding decides which poles the fit keeps, 17 to 24 of them.
+#: Over 300 changes of the input in its last digit it lands between -10.6 and
+#: 13.5 meV, three of them beyond the bar, where M = 12 gives -6.03 meV every
+#: time (nothing moves by 0.01 meV up to M = 16). One fit is therefore one
+#: draw, and M = 24 is judged by the middle one of CORE_STATE_DRAWS: -6.8 to
+#: -0.5 meV over 33 such sets. The HOMO and the LUMO stay within 1e-4 meV of
+#: the contour at both counts; only a state this far outside the compression
+#: wall scatters, and the pole condition keeps those out of production.
 CORE_STATE_BAR_MEV = 10.0
+CORE_STATE_DRAWS = 9
 
 
 def test_a_core_state_is_reached_by_the_bosons_and_by_the_fit():
     """Water's oxygen 1s, many gaps outside the compression wall, against the
-    contour: the AB route and the fitted pole model at M = 12 and 24 both land
-    within CORE_STATE_BAR_MEV. The pole condition still excludes the state from
-    the production route; this is the fit's conditioning, not that guard."""
+    contour: the AB route, the fitted pole model at M = 12, and its middle
+    answer over CORE_STATE_DRAWS last-digit changes of the input at M = 24
+    land within CORE_STATE_BAR_MEV. The pole condition still excludes the
+    state from the production route; this is the fit's conditioning, not that
+    guard."""
     pyscf = pytest.importorskip('pyscf')
     from pyscf import gto, scf
     from src.Base.numerics.constants import HARTREE_TO_MEV
@@ -157,9 +163,16 @@ def test_a_core_state_is_reached_by_the_bosons_and_by_the_fit():
     w_ab, _ = qp_energy_sop(p, amp, poles, eps, nocc)
     assert abs(w_ab - w_cd) * HARTREE_TO_MEV < CORE_STATE_BAR_MEV, (
         f'AB on the core state: {(w_ab - w_cd) * HARTREE_TO_MEV:.1f} meV')
-    for n_poles in (12, 24):
-        sop_poles, sop_amp = sop_from_wc(wc, nu, eps, nocc, n_poles=n_poles)
-        w_sop, _ = qp_energy_sop(p, sop_amp, sop_poles, eps, nocc)
-        assert abs(w_sop - w_cd) * HARTREE_TO_MEV < CORE_STATE_BAR_MEV, (
-            f'the {n_poles}-pole fit on the core state: '
-            f'{(w_sop - w_cd) * HARTREE_TO_MEV:.1f} meV')
+    rng = np.random.default_rng(0)
+    eps_f = np.finfo(float).eps
+    for n_poles, draws in ((12, 1), (24, CORE_STATE_DRAWS)):
+        missed = []
+        for k in range(draws):
+            moved = wc * (1.0 + eps_f * rng.standard_normal(wc.shape) * (k > 0))
+            sop_poles, sop_amp = sop_from_wc(moved, nu, eps, nocc,
+                                             n_poles=n_poles)
+            w_sop, _ = qp_energy_sop(p, sop_amp, sop_poles, eps, nocc)
+            missed.append((w_sop - w_cd) * HARTREE_TO_MEV)
+        assert abs(np.median(missed)) < CORE_STATE_BAR_MEV, (
+            f'the {n_poles}-pole fit on the core state, meV: '
+            + ' '.join(f'{m:.1f}' for m in missed))

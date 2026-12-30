@@ -43,7 +43,7 @@ import scipy.linalg
 from pyscf import df as pyscf_df
 
 from src.Base.pyscf.cphf import kernel_on_device
-from src.Base.pyscf.pyscf_interface import auxmol_of, response_kernel
+from src.Base.pyscf.pyscf_interface import auxmol_of, require_closed_shell, response_kernel
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.common.df_amplitudes import (PAIR, amplitude_fock,
                                                       doubles_denominator, singlet_pairs)
@@ -124,7 +124,21 @@ def jk_fit(mf):
     """The auxiliary basis of mf's JK fit. A correlation force takes the
     Fock skeleton of that fit and solves its Z-vector on that fit's kernel,
     so a mean field without one is refused, and so is an interpolated
-    (ISDF-K) one: its exchange is not the fit the force differentiates."""
+    (ISDF-K) one: its exchange is not the fit the force differentiates.
+    Refused as well: an open shell (one set of orbitals, split at nelectron //
+    2, is read) and a mean field wrapped in pyscf's PCM, whose reaction field
+    answers a density in neither the Z-vector kernel nor the skeleton. A
+    solvent enters through a held external operator in the core Hamiltonian
+    (`state_models.HFState`), which passes."""
+    require_closed_shell(mf, 'the DF correlation force')
+    if getattr(mf, 'with_solvent', None) is not None:
+        raise ValueError('the DF correlation force does not take a mean field '
+                         'converged inside pyscf\'s PCM: its orbital response '
+                         'and its skeleton leave the reaction field out, so the '
+                         'force would not be the energy\'s derivative. Run the '
+                         'state through the solvent loop '
+                         '(src.environments.solvation_loop) on a gas-phase mean '
+                         'field')
     with_df = getattr(mf, 'with_df', None)
     if with_df is None:
         raise ValueError('the DF correlation force needs a density-fitted mean '

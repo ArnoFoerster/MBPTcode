@@ -38,7 +38,9 @@ the potential-energy surface of one root on it, E_0 the mean field's energy.
 import numpy as np
 
 from src.Base.utils.parallel.mpi_grid import lockstep
-from src.gradients.gwbse.steom_adjoint import bloch_multipliers, soft_mu_weight
+from src.Base.pyscf.pyscf_interface import require_closed_shell
+from src.gradients.gwbse.steom_adjoint import (bloch_multipliers, refuse_dressed_interaction,
+                                               soft_mu_weight)
 from src.gradients.surface import PotentialEnergySurface
 from src.SingleReference.ADC.eeADC.ee_follow import (FollowedRoot, pick_followed,
                                                      transition_amplitudes)
@@ -241,14 +243,6 @@ def steom_backward_projected(line, l, r, spin='singlet', k_block=sw.FBAR_K_BLOCK
 #: guard: a cut there can fall between two nearly equal eigenvalues, where the
 #: frozen dimension makes the surface nearly non-smooth.
 STEOM_SUBSPACE_PRUNE_TOL = 1e-10
-
-
-def window_identity(window):
-    """The record of a window: core, buffer, tau (Ha) of a SmoothWindow, the
-    orbitals of an index window."""
-    if isinstance(window, sw.SmoothWindow):
-        return dict(core=window.core, buffer=window.buffer, tau=window.tau)
-    return [int(p) for p in window]
 
 
 def steom_numerics(**sections):
@@ -464,6 +458,8 @@ class STEOMProjectedSurface(PotentialEnergySurface):
 
     def force(self, mol=None, mf=None):
         mol, mf = self.mean_field(mol, mf)
+        require_closed_shell(mf, 'STEOMProjectedSurface', mol)
+        refuse_dressed_interaction(mf, 'STEOMProjectedSurface')
         if self.follow == 'index':
             return STEOMProjectedForce(mol, mf, self.window, self.spin, self.root, self.frozen,
                                        self.numerics)
@@ -576,7 +572,7 @@ class STEOMProjectedSurface(PotentialEnergySurface):
 
     def identity(self):
         out = {'class': f'{type(self).__module__}:{type(self).__qualname__}',
-               'window': window_identity(self.window), 'spin': self.spin, 'root': self.root,
+               'window': sw.window_identity(self.window), 'spin': self.spin, 'root': self.root,
                'numerics': self.numerics.identity(),
                'subspace': {k: int(v) for k, v in self.frozen.record.items()}}
         return out if self.follow == 'index' else dict(out, follow=self.follow)

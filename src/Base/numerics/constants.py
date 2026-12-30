@@ -1217,7 +1217,8 @@ ORBITAL_MULTIPLIER_FLOOR_GAIN = 0.5
 
 # A block solve of many orbital-response equations (`cphf.solve_many`) drops
 # the new search directions whose image lies in the span of the others within
-# this ratio of singular values.
+# this ratio: the singular values of what is left of the images outside the
+# space, against the largest whole image.
 BLOCK_SOLVE_DEPENDENCE_TOL = 1e-6
 
 # BSE Casida solver on the gradient chain: the ISDF Davidson's root count and

@@ -36,6 +36,7 @@ pytest test_steom_window.py
 pytest test_steom_singles.py
 pytest test_bse_steom_unrestricted.py
 pytest test_steom_gradient.py
+pytest test_force_reference_refusals.py
 pytest test_steom_root_following.py
 pytest test_subspace_rpa_adjoint.py
 script test_base.py

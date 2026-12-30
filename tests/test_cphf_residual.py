@@ -143,6 +143,34 @@ def test_a_block_solve_ends_at_its_round_off_floor():
     assert res.max() < 1e-8
 
 
+@pytest.mark.parametrize('seed, sizes', [
+    (102, (7, 23, 31)), (111, (11, 19, 29, 41))])
+def test_a_block_solve_whose_space_is_spanned(seed, sizes):
+    """Uncoupled blocks, as the symmetries of a small molecule, under 8
+    right-hand sides, with the round-off of a response: the space holds one
+    block whole while the others are solved. A direction made of round-off
+    taken for a new one would keep the solve going until it diverges."""
+    rng = np.random.default_rng(seed)
+    n, k = sum(sizes), 8
+    d, M = 1.0 + 5.0 * rng.random(n) ** 2, np.zeros((n, n))
+    rhs, start = np.zeros((k, n)), 0
+    for i, m in enumerate(sizes):
+        block, mine = slice(start, start + m), slice(i, None, len(sizes))
+        a = rng.standard_normal((m, m))
+        M[block, block] = 6.0 * (a + a.T) / np.linalg.norm(a + a.T, 2)
+        rhs[mine, block] = rng.standard_normal((len(rhs[mine]), m))
+        start += m
+    calls = [0]
+
+    def coupling(x):
+        calls[0] += 1
+        assert calls[0] <= 80, 'the solve goes on in round-off'
+        y = x @ M
+        return y + 1e-13 * np.abs(y).max() * rng.standard_normal(y.shape)
+    x = cphf.solve_many(coupling, d, rhs, Numerics())
+    assert np.linalg.norm(rhs - d * x - x @ M, axis=1).max() < 1e-9
+
+
 def test_a_block_solve_restarts_from_its_true_residual():
     """The first five responses are off by a matrix of norm 1e-6, so the
     recursion ends on a solution whose true residual is far above it."""

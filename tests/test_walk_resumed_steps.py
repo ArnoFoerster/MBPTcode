@@ -19,6 +19,10 @@ also rebuilds itself once); from its guess geomeTRIC rejects one step of its
 own on the way. The resumed walk is handed the checkpoint as read back from
 disk.
 
+The Cartesian walk is compared bit for bit. geomeTRIC computes its steps
+again, and on some machines the repeated linear algebra rounds otherwise: its
+geometries are compared to REPEAT_BOHR.
+
 Run: python -m pytest -q tests/test_walk_resumed_steps.py
 """
 import warnings
@@ -44,6 +48,14 @@ WALKERS = pytest.mark.parametrize('walker', ['cartesian', 'geometric'])
 JUMP = 10.0
 #: the evaluation refused: late enough that the walk has learned something
 REFUSED = 10
+#: Bohr: how far geomeTRIC's geometries of a resumed walk may be from the whole
+#: walk's. Largest measured on a machine that does not repeat its bits: 8.2e-14
+#: over 41 cut walks. Without the held points a walk cut after its second
+#: evaluation or later is at least 2.6e-4 off
+REPEAT_BOHR = 1e-11
+#: Hartree: the same for the energy at the end, 1.2e-14 above the minimum's
+#: (measured: 2.4e-22; without the held points at least 2.6e-15)
+REPEAT_HARTREE = 1e-16
 
 
 @pytest.fixture(autouse=True)
@@ -96,11 +108,17 @@ def whole_walk(walker, s, start, tmp_path, **kw):
     return mol, info, states
 
 
-def assert_the_same_from(at, at_ref, n):
+def assert_repeated(walker, x, y, bar=REPEAT_BOHR):
+    """`x` is `y`: every bit of a Cartesian walk, to `bar` with geomeTRIC."""
+    off = np.abs(np.asarray(x) - y).max()
+    assert off <= (0.0 if walker == 'cartesian' else bar), off
+
+
+def assert_the_same_from(walker, at, at_ref, n):
     """The geometries `at` are those of the whole walk after its first `n`."""
     assert len(at) == len(at_ref) - n
     for x, y in zip(at, at_ref[n:]):
-        assert np.array_equal(x, y), np.abs(x - y).max()
+        assert_repeated(walker, x, y)
 
 
 @pytest.mark.parametrize('hess', [False, True], ids=['guess', 'given'])
@@ -120,10 +138,11 @@ def test_a_resumed_walk_takes_the_steps_of_the_whole_one(
         s = Spring(start, distances(minimum))
         mol, info = walk(walker, s, start, tmp_path, hess=hess,
                          resume=read_record(path))
-        assert_the_same_from(s.at, whole.at, n)
-        assert np.array_equal(mol.atom_coords(), mol_ref.atom_coords())
+        assert_the_same_from(walker, s.at, whole.at, n)
+        assert_repeated(walker, mol.atom_coords(), mol_ref.atom_coords())
         assert info['converged'] and info['cycles'] == info_ref['cycles']
-        assert info['energy'] == info_ref['energy']
+        assert_repeated(walker, info['energy'], info_ref['energy'],
+                        REPEAT_HARTREE)
         if walker == 'geometric':
             assert info['resume']['geometric_restarted'] is False
 
@@ -146,7 +165,7 @@ def test_a_walk_resumed_after_a_rebuild_takes_the_same_steps(water, walker,
         mol, info = walk(walker, s, start, tmp_path, hess=False,
                          resume=read_record(path))
         converged_at_minimum(mol, info, minimum, JUMP)
-        assert_the_same_from(s.at, whole.at, n)
+        assert_the_same_from(walker, s.at, whole.at, n)
 
 
 @WALKERS
@@ -163,12 +182,12 @@ def test_a_walk_cut_twice_takes_the_same_steps(water, walker, tmp_path):
     first = Spring(start, distances(minimum), refused_at=(REFUSED - n,))
     _, _, later = whole_walk(walker, first, start, tmp_path, hess=False,
                              resume=read_record(path))
-    assert_the_same_from(first.at, whole.at, n)
+    assert_the_same_from(walker, first.at, whole.at, n)
     path, more = next(s for s in later if n + s[1] > REFUSED + 1)
     second = Spring(start, distances(minimum))
     _, info = walk(walker, second, start, tmp_path, hess=False,
                    resume=read_record(path))
-    assert_the_same_from(second.at, whole.at, n + more)
+    assert_the_same_from(walker, second.at, whole.at, n + more)
     assert info['cycles'] == info_ref['cycles']
     assert info['rejected'] == info_ref['rejected']
 
@@ -354,5 +373,5 @@ def test_every_rank_repeats_the_run(water, tmp_path):
                          resume=dict(state))
         return s.at, mol.atom_coords(), info['resume']
     for at, _, resumed in run_simulated(one_rank, 2):
-        assert_the_same_from(at, whole.at, n)
+        assert_the_same_from('geometric', at, whole.at, n)
         assert resumed['geometric_restarted'] is False

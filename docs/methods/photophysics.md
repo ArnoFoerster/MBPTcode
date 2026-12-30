@@ -22,6 +22,8 @@ another grid, another commit of the settings) is refused.
 | `t1` | the T1 walk from the S1 minimum (`--t1-start s1`, the default), from R0 (`r0`) or from a far start (`far`) |
 | `vib` | the promoting-mode derivatives of the spin-orbit element (the `uisc` rate model only) |
 | `rate` | the rate table from the records |
+| `hess_s1`, `hess_t1` | the analytic Hessians of S1 and T1 at their minima ([Vibrations](vibrations.md)); they run only when named |
+| `point` | the energies of the states named by `--point-states` at one geometry (R0, or the input with `--r0 input`) in a `scheme-b` solvent, each in equilibrium with it; runs only when named |
 
 `--stages s0,hess,vert` runs a subset. `--dry-run` builds the run and makes
 every early refusal (the memory a rank needs, options that exclude one
@@ -44,7 +46,8 @@ complete command is in
 
 An excited-state walk relaxes the geometry on the surface of one state. The
 surface is the BSE@GW (or ADC(2)) energy of the state, with an analytic force
-([Analytic nuclear gradients](gradients.md)). The optimizer is geomeTRIC in
+([Analytic nuclear gradients](gradients.md)); [Geometry
+optimization](geometry-optimization.md) explains the walk for Python callers. The optimizer is geomeTRIC in
 internal coordinates when it is installed, and a trust-region walk in
 Cartesian coordinates otherwise; `--engine auto|geometric|cartesian` names
 one. The record says which optimizer produced the geometry.
@@ -83,7 +86,7 @@ checkpoint with a fresh budget. A walk that did not converge is walked again
 on a relaunch, and the records built on it are set aside.
 
 Which quasiparticle roots the walk follows is the walk recipe described under
-[the quasiparticle scheme](gradients.md#the-quasiparticle-scheme): the pole
+[Quasiparticle schemes](quasiparticle-schemes.md): the pole
 model for the residues, the admitted set of orbitals, the quasiparticle
 Hamiltonian with its switched pairs, and refreeze on. Any stage beyond the
 single points (`s0`, `vert`) takes the recipe unless the run names
@@ -99,7 +102,7 @@ single points (`s0`, `vert`) takes the recipe unless the run names
 | `scheme-a` | the linear-response (solvated BSE) screening of Duchemin et al.; the solvent answers the transition density |
 | `scheme-b-eq` | every state, S0 included, self-consistent with its own orbital-relaxed density in the continuum; each excited minimum carries the solvent relaxed around it |
 | `scheme-b-noneq` | the same states, with the slow part of the solvent left as the ground state had it |
-| `one-shot-ss` | S0 as in `scheme-b-eq`; an excited state is solved once in the surface charges of S0, and the solvent's answer to its change of density is added through the screened interaction ([Environments](environments.md)). With `--ground rpa` the charges are those of the Kohn-Sham or Hartree-Fock density. Stages `s0`, `s1` and `t1` only |
+| `one-shot-ss` | S0 as in `scheme-b-eq`; an excited state is solved once in the surface charges of S0, and the solvent's answer to its change of density is added through the screened interaction. With `--ground rpa` the charges are those of the Kohn-Sham or Hartree-Fock density. Stages `s0`, `s1` and `t1` only |
 
 Each scheme-B name also exists with a `-bare` suffix, which leaves out the
 singlets' linear response. In a continuum the option is required.
@@ -111,11 +114,14 @@ stationary where the charges answer the relaxed density, so a nuclear force
 adds only the derivative of the medium's own terms. The fast (optical) and
 slow (orbital and nuclear) parts of the response follow the Marcus partition:
 
-    absorption   G_neq(X | S0) - G_eq(S0)      at the S0 minimum
-    emission     G_eq(X) - G_neq(S0 | X)       at the X minimum
+```math
+\begin{aligned}
+\text{absorption:}\quad & G_{\mathrm{neq}}(X | S_0) - G_{\mathrm{eq}}(S_0) && \text{at the } S_0 \text{ minimum} \\
+\text{emission:}\quad & G_{\mathrm{eq}}(X) - G_{\mathrm{neq}}(S_0 | X) && \text{at the } X \text{ minimum}\end{aligned}
+```
 
 (Cammi and Mennucci, J. Chem. Phys. 110, 9877 (1999)). Adiabatic energies
-are differences of G_eq, each at its own minimum.
+are differences of $G_{\mathrm{eq}}$, each at its own minimum.
 
 The loop can have two solutions for one state, for example when a charge-transfer
 state lies close to a local one: each is lowest in its own charges, and the
@@ -127,7 +133,8 @@ solution when it refreezes, and its record is flagged
 `walk_start_non_default`. A T1 walk that ran before the vertical started from
 S0's charges; its stored record is used as it is and flagged
 `walk_start_upper_solution` if the vertical then finds a lower solution. The
-loop and its state models are described in [Environments](environments.md). Loop settings
+loop, its state models and the one-shot scheme are described in [Excited states in a
+solvent](solvated-excited-states.md). Loop settings
 (`--loop-tol-q`, `--loop-tol-energy`, `--loop-density`, `--loop-qp-branch`,
 `--loop-starts`) default to the production values.
 
@@ -265,10 +272,10 @@ A Hessian from a file or from another route in a solvent is flagged
 | `--ground` | `dft` (the mean field's energy), `rpa` (E_HF + E_c^dRPA) | `rpa` |
 | `--scf` | `isdf` (ISDF-J/K mean field), `df` | `isdf` |
 | `--realization` | `isdf`, `df`, `df_tau` | `isdf` |
-| `--residues` | `sop`, `explicit`, `pade` | `sop` |
+| `--residues` | `sop`, `explicit`, `pade`, `linearized`, `static` ([Quasiparticle schemes](quasiparticle-schemes.md)) | `sop` |
 | `--tda` | Tamm-Dancoff BSE | full BSE |
 | `--qp-states` | `admitted`, `valence`, `all`, `adaptive` | `adaptive` |
-| `--track` | how the state is followed: `overlap`, `anchor` | `overlap` |
+| `--track` | how the state is followed: `overlap`, `anchor`, `index` | `overlap` |
 | `--grid-accuracy` | the ISDF grid level, for example `G1`, `G2`, `G3` | none: required |
 
 The default reference functional is LRC-wPBEh (`--reference`), with the
