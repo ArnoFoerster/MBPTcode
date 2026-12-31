@@ -5,7 +5,7 @@ keeps the same vectors (`subspace_points.sketch_pivots`, `orbital_draw`)."""
 import numpy as np
 import pytest
 from pyscf import gto, scf
-from threadpoolctl import threadpool_limits
+from threadpoolctl import threadpool_info, threadpool_limits
 
 from src.Base.numerics.numerics import Numerics
 from src.gradients.gwbse.subspace_rpa_adjoint import freeze_subspace
@@ -55,12 +55,18 @@ def test_orbital_signs_and_degenerate_rotations_pick_the_same_points(reference):
     _same(freeze_subspace(mol, C, e, nocc, ISDF), freeze_subspace(mol, D, e, nocc, ISDF))
 
 def test_thread_count_picks_the_same_points(reference):
+    # never above the count the process started with: OpenBLAS raised from one
+    # thread to eight inside a process crashed in the pivoted QR (GitHub's runner)
+    most = max([p['num_threads'] for p in threadpool_info()] + [1])
+    if most == 1:
+        pytest.skip('compares thread counts: needs a process started with two or more')
     mol, C, e, nocc = reference
-    with threadpool_limits(limits=2):
-        a = freeze_subspace(mol, C, e, nocc, ISDF)
-    with threadpool_limits(limits=8):
-        b = freeze_subspace(mol, C, e, nocc, ISDF)
-    _same(a, b)
+    found = []
+    for threads in sorted({t for t in (1, 2, 8) if t <= most} | {most}):
+        with threadpool_limits(limits=threads):
+            found.append(freeze_subspace(mol, C, e, nocc, ISDF))
+    for other in found[1:]:
+        _same(found[0], other)
 
 def test_points_stop_at_the_sketch_rank():
     # water cc-pVDZ: 5 x 19 pairs bound the sketch's rank below the 96 points
