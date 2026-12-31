@@ -53,6 +53,10 @@ PACKAGES = ('src/gradients', 'src/properties')
 #: loop or broadcast appears. Everything else under PACKAGES is the physics
 #: layer.
 KERNEL_MODULES = frozenset({'src/gradients/gwbse/qp_space_time.py',
+                            'src/gradients/gwbse/qp_zero_frequency.py',
+                            'src/gradients/gwbse/qp_continued.py',
+                            'src/gradients/gwbse/qp_elements.py',
+                            'src/gradients/gwbse/qp_exact_poles.py',
                             'src/gradients/gwbse/qp_factors.py',
                             'src/gradients/rpa/space_time_adjoint.py',
                             'src/gradients/gwbse/reaction_field_adjoint.py'})
@@ -80,7 +84,7 @@ MPI_GRID = 'src.Base.utils.parallel.mpi_grid'
 
 #: What the physics layer may take from it.
 ALLOWED_MPI_GRID = frozenset({'lockstep', 'lockstep_mean_field',
-                              'current_comm'})
+                              'current_comm', 'agreed'})
 
 MODULES = sorted(path for package in PACKAGES
                  for path in (REPO / package).rglob('*.py'))
@@ -485,7 +489,7 @@ def test_the_layer_scanner_sees_an_upward_import(planted, rank, bad):
     ('from src.gradients.gwbse.conventions import x\n', 'src.gradients.cc2.reference', True),
     ('from src.gradients.cc2.reference import CC2Reference\n', 'src.gradients.cc2.cc2_gradient', False),
     ('from src.SingleReference.Periodic import pbc_rpa\n', 'src.SingleReference.GW.qp_solve', True),
-    ('from src.SingleReference.Periodic import pbc_rpa\n', 'src.SingleReference.Periodic.pbc_wav', False),
+    ('from src.SingleReference.Periodic import pbc_rpa\n', 'src.SingleReference.Periodic.pbc_isdf', False),
 ])
 def test_the_sideways_scanner_sees_a_sibling_or_a_walled_package(planted, own, bad):
     assert bool(sideways_edges(ast.parse(planted), own)) is bad

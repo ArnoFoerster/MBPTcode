@@ -4,6 +4,9 @@
     the run is (the enclosing labels), the stage, its cycle and its wall
     time, and one more line when it ends; a later pass replaces the label of
     the pass before (keyed labels) instead of nesting it;
+  * a cycle given to `Stage.report` prints its line at once in a stage that
+    has run PROGRESS_FIRST_SECONDS, and none in a shorter one; an
+    orbital-response solve reports every restart so;
   * the wait between two lines of a stage grows by PROGRESS_GROWTH a line up
     to PROGRESS_LONGEST_SECONDS, and the lines do not stop while it runs;
   * with no sink installed, nothing is printed and nothing runs;
@@ -28,6 +31,8 @@ from src.Base import progress
 from src.Base.numerics.constants import (PROGRESS_EVERY_SECONDS,
                                          PROGRESS_GROWTH,
                                          PROGRESS_LONGEST_SECONDS)
+from src.Base.numerics.numerics import Numerics
+from src.Base.pyscf import cphf
 from src.Base.pyscf.scf_convergence import SCFHistory
 
 
@@ -64,6 +69,38 @@ def test_a_short_stage_prints_nothing():
         with progress.stage('scf'):
             progress.beat()
     assert lines == []
+
+
+def test_a_reported_cycle_prints_its_line(at_once):
+    lines = []
+    with progress.reporting(lines.append):
+        with progress.stage('orbital response') as s:
+            s.report(1, '28 applications')
+            s.report(2, '39 applications')
+    assert [line.split(',')[0] for line in lines] == [
+        f'progress: orbital response cycle {k}' for k in (1, 2, 2)]
+    assert '(28 applications)' in lines[0] and 'done after' in lines[2]
+
+
+def test_a_reported_cycle_of_a_short_stage_prints_nothing():
+    lines = []
+    with progress.reporting(lines.append):
+        with progress.stage('orbital response') as s:
+            s.report(1, '28 applications')
+    assert lines == [] and (s.cycle, s.text) == (1, '28 applications')
+
+
+def test_an_orbital_response_solve_reports_its_restarts(at_once):
+    rng = np.random.default_rng(4)
+    d = np.linspace(1.0, 5.0, 30)
+    a = np.diag(d) + 0.05 * rng.standard_normal((30, 30))
+    lines = []
+    with progress.reporting(lines.append):
+        cphf.solve_operator(lambda v: a @ v, rng.standard_normal(30), d,
+                            Numerics())
+    assert lines[0].startswith('progress: orbital response cycle 1, running')
+    assert 'applications, residual' in lines[0]
+    assert 'accepted below' in lines[0] and 'done after' in lines[-1]
 
 
 def test_the_wait_between_lines_grows_and_the_lines_do_not_stop(monkeypatch):

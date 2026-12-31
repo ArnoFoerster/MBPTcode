@@ -1,7 +1,6 @@
 """Analytic CC3 forces on the dense oracle Lagrangian (gradients.cc3.cc3_gradient): the finite-difference gate.
 
-Water 6-31G (bent, non-symmetric), one frozen core; formaldehyde twisted and pyramidalized (test_cc2_gradient's
-geometry), cc-pVDZ, two frozen cores; correlation fit cc-pvdz-ri, JK fit cc-pvdz-jkfit. The energies are E_CC3 = E_HF
+Water 6-31G (bent, non-symmetric), one frozen core; correlation fit cc-pvdz-ri, JK fit cc-pvdz-jkfit. The energies are E_CC3 = E_HF
 + E_c (S0) and E_CC3 + omega of the lowest root of each spin (S1, T1). The analytic forces stand on the oracle
 (ground state and roots polished on it); the differenced energies come from the production ee-cc3 solvers
 (cc3.model.CC3) converged to 1e-11 (ground-state residual and root residual norm), which reproduce the oracle's energies
@@ -11,8 +10,7 @@ to about 1e-13 Ha on water, so the gate also checks the oracle against the produ
      gradient 1e-12) on four coordinates, to 1e-8 Ha/Bohr;
   2. water: the relaxed CC3 density of S0, S1 and T1 (D_HF + gamma) is the five-point finite-field derivative of the
      energy along a dipole field (h -> h + F mu_z, F step 1e-3 au), to 1e-9;
-  3. formaldehyde (twisted, cc-pVDZ, slow): the S0, S1 and T1 forces against five-point differences on four
-     coordinates, to 1e-8 Ha/Bohr.
+The same forces on formaldehyde: tests/test_cc3_forces_formaldehyde.py.
 
 Run: python -m pytest tests/test_cc3_gradient.py
 """
@@ -23,17 +21,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 import numpy as np
 import pytest
-from pyscf import gto, scf
 
 from src.Base.numerics.numerics import Numerics
 from src.SingleReference.CC.cc2.model import CC2
 from src.SingleReference.CC.cc3.model import CC3
 from src.gradients.cc3.cc3_gradient import CC3Reference, cc3_force, lagrangian_pieces
 from src.gradients import df_correlation_force as dcf
-from tests.adc_common import ATOMS, AUX, JKFIT, NF, five_point, make_scf_tight, molecule
+from tests.adc_common import ATOMS, AUX, NF, five_point, make_scf_tight, molecule
 
-H2CO_TWIST = 'C 0 0 0.0; O 0.05 -0.03 1.25; H 0.12 0.943 -0.588; H -0.20 -0.943 -0.588'
-NF_H2CO = 2
 FD_STEP = 1e-3
 FIELD_STEP = 1e-3
 FORCE_TOL = 1e-8
@@ -43,17 +38,6 @@ KINDS = (None, 'singlet', 'triplet')
 NUMERICS = Numerics(cc3={'ground_conv_tol': 1e-11, 'root_residual_tol': 1e-11, 'cc2_root_residual': 1e-11})
 # (atom, axis) of the checked coordinates
 WATER_COORDS = ((0, 0), (0, 2), (1, 1), (2, 2))
-H2CO_COORDS = ((0, 2), (1, 0), (2, 1), (3, 2))
-
-
-def h2co(shift=None):
-    m = gto.M(atom=H2CO_TWIST, basis='cc-pvdz', verbose=0)
-    if shift is not None:
-        m.set_geom_(m.atom_coords() + shift, unit='Bohr')
-    mf = scf.RHF(m).density_fit(auxbasis=JKFIT)
-    mf.conv_tol, mf.conv_tol_grad, mf.max_cycle, mf.verbose = 1e-14, 1e-11, 200, 0
-    mf.kernel()
-    return m, mf
 
 
 def water(shift=None, field=0.0):
@@ -127,8 +111,3 @@ def test_water_relaxed_density_is_the_field_derivative(kind):
     fd = five_point(fn, FIELD_STEP)
     print(f'  {kind or "S0"} dipole: analytic {analytic:.12f} FD {fd:.12f} diff {analytic - fd:.2e}')
     assert abs(analytic - fd) < DENSITY_TOL
-
-
-@pytest.mark.parametrize('kind', KINDS)
-def test_formaldehyde_forces_are_finite_differences(kind):
-    assert fd_gate(h2co, NF_H2CO, H2CO_COORDS, kind) < FORCE_TOL

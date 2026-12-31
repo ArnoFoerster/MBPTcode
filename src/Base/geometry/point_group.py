@@ -139,9 +139,10 @@ def held_point_group(mol):
     HOLD_POINT_GROUP_TOL_BOHR.
 
     Refused (`PointGroupNotHeld`) where the geometry has no symmetry element
-    (C1), where it is linear or an atom, and where the group's images of the
-    atoms are not unique (a geometry within the tolerance of two
-    arrangements)."""
+    (C1), where it is linear or an atom, where pyscf's abelian subgroup of the
+    group has no operations of order two to hold (S6 gives C3, S8 gives C4),
+    and where the group's images of the atoms are not unique (a geometry
+    within the tolerance of two arrangements)."""
     tol = HOLD_POINT_GROUP_TOL_BOHR
     atoms = [(mol.atom_symbol(i), np.asarray(mol.atom_coord(i), float))
              for i in range(mol.natm)]
@@ -152,11 +153,17 @@ def held_point_group(mol):
             f'the start is {"linear" if group != "SO3" else "an atom"} '
             f'({group}): a linear walk keeps its axis frame, not a held group')
     # the largest abelian subgroup, the group the roots are labelled in
-    group, axes = geom.get_subgroup(group, axes)
+    full = group
+    group, axes = geom.get_subgroup(full, axes)
     if group == 'C1':
         raise PointGroupNotHeld(
             f'the start has no point-group symmetry within {tol} Bohr: there '
             'is no group to hold')
+    if group not in geom.OPERATOR_TABLE:
+        raise PointGroupNotHeld(
+            f'the start is {full}, which pyscf labels in its subgroup {group}: '
+            'only D2h and its subgroups can be held. Start from a geometry of '
+            'lower symmetry, or walk without holding the point group')
     table = geom.symm_ops(group)
     # pyscf gives the inversion 'i' as the scalar -1, every other operation
     # as a 3x3 matrix

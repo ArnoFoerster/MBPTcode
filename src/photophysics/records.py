@@ -2,8 +2,12 @@
 walk's record keeps of its optimizer's."""
 import time
 
+import numpy as np
+
+from src.Base.numerical_flags import flag
 from src.Base.utils.parallel.mpi_grid import is_root
 from src.properties.excitations import relaxation_fields
+from src.properties.hessian import EQUILIBRIUM, FAST
 
 
 class StageRefused(RuntimeError):
@@ -35,6 +39,54 @@ def log(msg, t0=None):
     stamped(msg + ('' if t0 is None else f'   [{time.time() - t0:.1f} s]'))
 
 
+def reference_force(hessians):
+    """The force at the reference geometry that the displaced forces of
+    `properties.hessian.solvent_hessians` were taken beside, None where they
+    hold none (no such Hessians, the analytic route, a reference read
+    back)."""
+    return (None if hessians is None
+            else hessians[EQUILIBRIUM][1].get('reference_force'))
+
+
+def response_fields(hessians):
+    """What a Hessian stage's record holds beside its own (fast) Hessian where
+    the solvent answers it (`properties.hessian.solvent_hessians`)."""
+    hess, info = hessians[EQUILIBRIUM]
+    return {'response': FAST, 'hess_equilibrium': np.asarray(hess),
+            'info_equilibrium': info}
+
+
+def flag_response(response, where):
+    """Warn, and flag 'hess_solvent_follows', where a Hessian the rates read
+    does not hold the solvent's slow charges; {flag: message}."""
+    message = (f'{where}: its Hessian in the continuum is '
+               + ('of a file that does not say how the solvent answers a '
+                  'vibration' if response is None else
+                  'one whose slow charges follow the nuclei')
+               + '; the rates take the solvent\'s reorganization apart, so '
+               'their vibrations should hold those charges')
+    flag('hess_solvent_follows', message, RuntimeWarning, stacklevel=3)
+    return {'hess_solvent_follows': message}
+
+
+def require_one_response(records):
+    """Refuse a rate on Hessians {state: record} of which some hold the
+    solvent's slow charges and some do not."""
+    fast = {state: r.get('response') == FAST for state, r in records.items()}
+    if len(set(fast.values())) > 1:
+        held = ', '.join(s for s, f in fast.items() if f)
+        follow = ', '.join(s for s, f in fast.items() if not f)
+        raise StageRefused(f'rate: the Hessians of {held} hold the slow '
+                           f'solvent charges, those of {follow} do not: one '
+                           'Duschinsky model takes one response')
+
+
+def shown(value, spec):
+    """`value` formatted by `spec`, 'none' for None: a walk whose start did not
+    evaluate has no energy and no residual."""
+    return 'none' if value is None else format(value, spec)
+
+
 def stamped(msg):
     """`msg` printed as a time-stamped line, on whichever rank calls it
     (`log` is the rank-0 one)."""
@@ -55,7 +107,7 @@ def walk_fields(info):
     `numerical_flags`), the rounds of the walk returned and its convention
     refreezes, each with the round it started and its jump
     (`optimize.refreeze_round`), and the refrozen walk's own convergence again
-    under `last_walk`."""
+    under `last_walk` (the last pass's, also where that pass failed)."""
     last = info.get('refreeze_info') or info
     return dict(
         relaxation_fields(info),

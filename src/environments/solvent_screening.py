@@ -1220,6 +1220,22 @@ class SolventScreening:
         de += 2.0 * self._aux_potential_gradient(auxmol, (Y @ A) @ Q.T)
         return de
 
+    def aux_density_potential(self, auxmol, p):
+        """(ngrids,) the potential on the cavity of the electron density
+        sum_P p_P chi_P, the electrons' sign in it."""
+        return -(np.asarray(p, float) @ self.aux_grid_potential(auxmol))
+
+    def aux_charge_potential(self, auxmol, q):
+        """(naux,) the potential of the charges q on the cavity on each
+        auxiliary function as an electron density: l with l . p = q . V[p],
+        V[p] the `aux_density_potential`."""
+        return -(self.aux_grid_potential(auxmol) @ np.asarray(q, float))
+
+    def aux_charge_force(self, auxmol, p, q):
+        """(natm, 3) of d/dR [q . V] at fixed p and q, V the
+        `aux_density_potential` of p and q charges on the cavity."""
+        return -self._aux_potential_gradient(auxmol, np.multiply.outer(p, q))
+
     def _aux_potential_gradient(self, auxmol, L):
         """(natm, 3) of sum_Pk L[P,k] dA[P,k]/dR for A = (chi_P | g_k).
 

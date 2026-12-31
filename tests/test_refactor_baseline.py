@@ -218,7 +218,9 @@ def test_mean_field_surface_is_bitwise_what_was_recorded(baseline, water):
     """The mean field every chain in the record reads, bitwise the
     record's energy and gradient at both geometries. The gradient is
     re-recorded on the workstation for the mean field's force in fixed tiles
-    (5e-15, its sums in tile order); the energies are the record's own."""
+    (5e-15, its sums in tile order), at the displaced geometry again for the
+    Fock skeleton's Coulomb and exchange halves contracted one after the
+    other (4.0e-15); the energies are the record's own."""
     recorded = baseline['surfaces']['water']['MeanFieldSurface']
     assert recorded['status'] == 'ok'
     surface = MeanFieldSurface(water, lambda mol: scf_factory(mol, baseline), numerics=Numerics())

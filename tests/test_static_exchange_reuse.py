@@ -36,7 +36,9 @@ What is gated:
   * the AO operator under the matrix is built once per mean field and
     density and read by the static term and by the orbital responses of the
     Kohn-Sham correction and the EXX double counting
-    (`mean_field_static_operator`).
+    (`mean_field_static_operator`);
+  * over ranks too, whether a consumer reads it inside `distributed_fock`,
+    where a handle stands in for the mean field's fit, or outside.
 
 What breaks each gate:
 
@@ -79,6 +81,7 @@ import numpy as np
 import pytest
 from pyscf import dft, gto, scf
 
+from src.Base.factorization.distributed_df import distributed_mean_field
 from src.Base.numerics.numerics import Numerics
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.GW import qp_solve
@@ -333,6 +336,35 @@ def test_one_operator_serves_the_term_and_its_orbital_responses(xc):
     assert len(calls) == 2, 'the held operator was read at a new density'
     if xc != 'hf':                             # zero on HF at any density
         assert not np.allclose(moved, matrix)
+
+
+@pytest.mark.parametrize('size', SIZES)
+def test_one_operator_inside_and_outside_the_distributed_block(size):
+    """The static term reads the operator inside `distributed_fock`, the
+    off-diagonal block and the orbital response outside.
+
+    Breaks if the key holds the handle: four builds where one serves."""
+    from src.gradients.gwbse.static_correction import (qp_xc_correction_matrix,
+                                                       qp_xc_correction_Y)
+    mfs = [mean_field('pbe0')[0] for _ in range(size)]
+
+    def one_rank(comm):
+        mf = mfs[comm.Get_rank()]
+        distributed_mean_field(mf, comm)
+        states = range(mf.mo_coeff.shape[1])
+        first = static_exchange_mean_field_matrix(mf, mf.mol)
+        held = mean_field_operators._STATIC_OPERATORS[mf][1]
+        block = qp_xc_correction_matrix(mf, states)
+        again = static_exchange_mean_field_matrix(mf, mf.mol)
+        qp_xc_correction_Y(mf, np.linspace(0.1, 1.0, len(states)),
+                           mf.mol.nelectron // 2)
+        kept = mean_field_operators._STATIC_OPERATORS[mf][1] is held
+        return first, block, again, kept
+
+    for first, block, again, kept in run_simulated(one_rank, size):
+        assert kept, 'the operator was built again'
+        assert np.array_equal(first, again)
+        assert_same(block, first, quantity='root', label='block')
 
 
 if __name__ == '__main__':

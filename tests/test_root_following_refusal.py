@@ -66,7 +66,7 @@ def forward(mol, mf, x):
 
 def plant(chain, columns, calls):
     """The chain's Casida step returns `columns` of the planted roots."""
-    def casida(x_mo, d, eps_qp, w_aux, at=None):
+    def casida(x_mo, d, eps_qp, w_aux, **kwargs):
         calls.append(chain.nroots)
         x = columns
         return np.arange(x.shape[1], dtype=float), x, np.zeros_like(x), {}

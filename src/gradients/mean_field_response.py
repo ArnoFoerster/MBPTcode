@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 from pyscf.grad import rhf as grad_rhf
 
-from src.Base.factorization.isdf_jk import exchange_realization
+from src.Base.factorization.isdf_jk import exchange_realization, interpolated_exchange
 from src.environments.pcm_derivatives import reaction_field_fock_skeleton
 from src.Base.pyscf.pyscf_interface import fock_mo, response_kernel
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
@@ -240,7 +240,9 @@ def exchange_skeleton(mf, gamma, nocc, channels=None, coulomb=True,
       * 'exact': four-centre Coulomb and one `exchange_channel_skeleton` per
         channel, so a range-separated hybrid carries its erf-attenuated term.
 
-    pending: as `fock_partial_skeleton`'s, on the 'df' and 'exact' routes.
+    pending: as `fock_partial_skeleton`'s, on the 'df' and 'exact' routes; on
+    'isdf' the Coulomb half leaves the mean field's own there
+    (`fock_partial_skeleton_df`).
     No exchange-correlation and no continuum term: the caller's.
     """
     realization = exchange_realization(mf)
@@ -251,6 +253,7 @@ def exchange_skeleton(mf, gamma, nocc, channels=None, coulomb=True,
             return exchange
         return fock_partial_skeleton_df(mf, auxmol_of(mf), gamma, nocc,
                                         channels=(), coulomb=True,
+                                        pending=pending,
                                         numerics=numerics) + exchange
     if realization == 'df':
         return fock_partial_skeleton_df(
@@ -307,7 +310,8 @@ def xc_skeleton(mf, gamma, weight=1.0, pending=None):
     if pending is not None and pending.open:
         pending.hold_skeleton(('xc', None), g_ao, D)
         return np.zeros((mf.mol.natm, 3))
-    return xc_grid_skeleton(mf.mol, mf.grids, mf._numint, mf.xc, g_ao, D)
+    return xc_grid_skeleton(mf.mol, mf.grids, mf._numint, mf.xc, g_ao, D,
+                            max_memory=mf.max_memory)
 
 
 def held_skeletons(mf, pending):
@@ -325,7 +329,7 @@ def held_skeletons(mf, pending):
             passed = exchange_skeleton_pass(mf.mol, g_ao, D, omega, 1.0)
         else:
             passed = xc_grid_pass(mf.mol, mf.grids, mf._numint, mf.xc, g_ao,
-                                  D)
+                                  D, max_memory=mf.max_memory)
         # a functional without a grid part holds a pass of no tiles
         parts.append(len(passes) if passed is not None else None)
         if passed is not None:
@@ -484,7 +488,10 @@ def fock_partial_skeleton_df(mf, auxmol, gamma, nocc, channels=((0.0, 1.0),),
     exchange alone, which is what the Sigma_x - v_xc correction needs. On a
     Kohn-Sham reference the XC half comes from `xc_skeleton`, which the caller
     adds. pending: the force's open fit-adjoint window, which then holds the
-    long-range channels (`exchange_channel_skeleton`).
+    long-range channels (`exchange_channel_skeleton`). Where the mean field's
+    own force follows in that window and takes its fitted Coulomb term alone
+    (an interpolated exchange), this pass makes that term beside its own and
+    leaves it there (`PendingFitAdjoint.hold_coulomb`).
     """
     C = mf.mo_coeff
     g_ao = C @ (0.5 * (gamma + gamma.T)) @ C.T
@@ -494,10 +501,16 @@ def fock_partial_skeleton_df(mf, auxmol, gamma, nocc, channels=((0.0, 1.0),),
         if omega == 0.0:
             full += weight
     occ = mf.mo_occ
+    with_own = (coulomb and pending is not None and pending.open
+                and pending.mean_field and interpolated_exchange(mf))
     grad = fitted_fock_skeleton(
         mf.mol, auxmol, g_ao, D,
         occ=C[:, occ > 0] * np.sqrt(occ[occ > 0]) if full else None,
-        coulomb=coulomb, exchange=full, numerics=numerics)
+        coulomb=coulomb, exchange=full, numerics=numerics,
+        coulomb_energy=with_own)
+    if with_own:
+        grad, own = grad
+        pending.hold_coulomb(auxmol, D, own)
     for omega, weight in channels:
         if omega != 0.0 and weight != 0.0:
             grad = grad + exchange_channel_skeleton(mf, g_ao, D, omega,

@@ -42,7 +42,8 @@ from src.Base.numerical_flags import flag
 from src.Base.factorization.isdf_exchange_guard import guard_exchange
 from src.Base.numerics.constants import (CONVENTION_SPAN_MIN, ISDF_TEST_SETS,
                                          SCF_NEWTON_FINISH_FROM,
-                                         SOLVENT_RI_RESIDUAL_MAX, ISDF_HEAVY_Z)
+                                         SOLVENT_RI_RESIDUAL_MAX, ISDF_HEAVY_Z,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.declaration import Excitation, GroundState
 from src.Base.numerics.numerics import Numerics, SolventNumerics
 from src.Base.geometry.geometry import elements_of, molecule_at
@@ -542,6 +543,9 @@ class DeclaredChain:
         if pivot_floor is not None:
             spec = replace(spec, options=dict(spec.options,
                                               pivot_floor=int(pivot_floor)))
+        if not self.has_set:
+            return driven_chain(surface_of(spec, excitation, mol,
+                                           _in_the_loop, mf=mf))
         if not self.carried.empty:
             self.carried.settle(now=True)
         carried = None if self.carried.empty else self.carried.at(mol, mf)
@@ -569,8 +573,17 @@ class DeclaredChain:
 
     def follow(self, chain):
         """A walk accepted a step on `chain`: the run's set follows it
-        (`CarriedQPSet.follow`)."""
-        self.carried.follow(chain)
+        (`CarriedQPSet.follow`), where the scheme has one (`has_set`)."""
+        if self.has_set:
+            self.carried.follow(chain)
+
+    @property
+    def has_set(self):
+        """Whether the scheme solves an explicit quasiparticle set. The
+        zero-frequency routes treat every orbital alike, so no set is
+        resolved, carried or kept in the store."""
+        return (self.declaration.numerics.qp.residue_route
+                not in ZERO_FREQUENCY_ROUTES)
 
     def _beyond_reach(self, mol, mf, carried, spin, state):
         """The carried set this chain takes (`carried`, indices of `mf`),
@@ -581,6 +594,8 @@ class DeclaredChain:
 
         qp.beyond_reach 'explicit': the members stay in the set and take the
         fallback residue route here (`qp_space_time.pole_model_route`).
+        With a self-energy that stands in for the pole model they are solved
+        like every other member, and nothing is flagged.
         'outside': they leave the set for the outside scissor (the curve
         beyond the window), read at the start point the solve reads
         (`frozen_start`), and the set is cut as a window: on each side of the
@@ -598,6 +613,8 @@ class DeclaredChain:
         outside = (getattr(d.numerics.qp, 'beyond_reach', 'explicit')
                    == 'outside'
                    and d.numerics.qp.residue_route == 'sop')
+        if not outside and d.numerics.qp.replaces_pole_model:
+            return carried
         if outside:
             out = window_cut(carried, eps, nocc)
             kept = frontier_kept([p for p, _ in out], carried, nocc, eps)

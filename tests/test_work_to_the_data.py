@@ -184,7 +184,8 @@ def test_run_blocks_stay_with_their_owners(water, monkeypatch):
 
     def refused(*args, **kwargs):
         raise AssertionError('a run block was broadcast')
-    monkeypatch.setattr(apf, 'broadcast_rows', refused)
+    monkeypatch.setattr(mpi_grid, 'broadcast_rows', refused)
+    monkeypatch.setattr(apf, 'broadcast_rows', refused, raising=False)
     held = {}
     for part in run_simulated(projection, 5):
         assert not set(part) & set(held)

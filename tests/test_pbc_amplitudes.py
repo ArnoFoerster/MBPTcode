@@ -95,7 +95,7 @@ if __name__ == '__main__':
     A_bse, B_bse = pc.build_bse_matrices(dfints, 0, W_all, mo_energy=e)
     Om_b, Xb, Yb = CasidaSolver(A_bse, B_bse).solve()
     Xb, Yb = Xb.real, Yb.real
-    chi_b_pbc = pa.get_chi_b_vertex(dfints, 0, W_all, Xb, Yb, 0)
+    chi_b_pbc = sum(pa.get_chi_b_vertex(dfints, 0, W_all, Xb, Yb, 0))
     chi_b_mol = mol.get_chi_b_vertex(nocc, Xb, Yb, eri_w=W_all[0].real)
     db = np.abs(chi_b_pbc - chi_b_mol).max()
     ok = db < 1e-10
@@ -135,7 +135,7 @@ if __name__ == '__main__':
         rho3 = pa.project_XpY(dfints3, dfints3.kconserv_pair[q], X3, Y3)
         for kp in range(nk_prim):
             ca = pa.get_chi_a(dfints3, q, rho3, kp)
-            cb = pa.get_chi_b_vertex(dfints3, q, W_all3, X3, Y3, kp)
+            cb = sum(pa.get_chi_b_vertex(dfints3, q, W_all3, X3, Y3, kp))
             if ca.shape != (len(Om3), nmo3, nmo3) or cb.shape != (len(Om3), nmo3, nmo3):
                 smoke_ok = False
             if not (np.all(np.isfinite(ca)) and np.all(np.isfinite(cb))):

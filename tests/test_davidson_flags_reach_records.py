@@ -90,6 +90,7 @@ def test_the_df_check_names_an_unconverged_root(tmp_path, monkeypatch):
     run = run_of(tmp_path, '--df-check', '1')
     mol = gto.M(atom=WATER, basis='sto-3g', verbose=0)
     record = {'props': {'coords_bohr': mol.atom_coords(),
+                        'emitter': 'S1', 'reservoir': 'T1',
                         'root': {'S1': 0, 'T1': 0},
                         'omega': {'S1': 0.3, 'T1': 0.2}},
               'qp_bookkeeping': {}, 'span': {}}

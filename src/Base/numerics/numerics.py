@@ -34,6 +34,12 @@ The fields:
     downfolding the static environment self-energy of the RPA downfolding
     ucc         the unitary coupled-cluster ground state and cation roots
     cc3         the density-fitted EE-CC3 ground states and frozen natural virtuals
+    scgw_vertex the vertex correction of self-consistent GW: solver, tolerances,
+                truncations and the nested cycle
+    pbc_scgw    self-consistent GW with k-points: temperature, tolerances, DIIS,
+                the head fit and the search for the band edges
+    pbc_dlin    one-shot GWGammaInf with k-points: the subspace of its BSE, the
+                screened exchange on points and the quasiparticle roots
 
 The excited-state chain and the composed surfaces hold one and read every
 setting from it (`chain_settings.chain_setting`); the drivers build it
@@ -52,7 +58,8 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          BSE_SOLVERS, CD_NTAU,
                                          DAVIDSON_GUESS_FACTOR,
                                          DEFAULT_BROADENING_ETA,
-                                         DEFAULT_NPADE, DEFAULT_TAU_TARGET,
+                                         CONTINUED_TAU_TARGET, DEFAULT_NPADE,
+                                         DEFAULT_TAU_TARGET,
                                          DOWNFOLDING_CONTINUATION_MARGIN,
                                          DOWNFOLDING_POLE_MARGIN, DOWNFOLDING_SRG_S,
                                          EVGW_DAMPING, EVGW_DIIS_SIZE, EVGW_DIIS_START,
@@ -75,7 +82,7 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          QP_DEGENERACY_TOL, QP_OFFDIAGONAL_CUT,
                                          QP_OFFDIAGONAL_ETA, QP_SWITCH,
                                          QP_KS_BLOCK_SWITCH,
-                                         CONTINUATION_ROUTE,
+                                         CONTINUATION_ROUTE, ZERO_FREQUENCY_ROUTES,
                                          ROOT_FOLLOWING,
                                          RPA_ENERGY_NFREQ, RPA_ENERGY_NFREQ_MINIMAX,
                                          SCF_DIFFERENTIABLE_CONV_TOL,
@@ -92,6 +99,32 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          WALK_TRUST_MAX_BOHR, WALK_TRUST_MIN_BOHR,
                                          XC_GRID_LEVEL)
 from src.Base.numerics.constants import (WALK_GROUND_MAX_CYCLE, WALK_GROUND_TRUST_BOHR)
+from src.Base.numerics.constants import (ISDF_TILE_GB, SCGW_BSE_SCREENING_MAX_CYCLE,
+                                         SCGW_BSE_SCREENING_TOL, SCGW_VERTEX_CORRECTION_TOL,
+                                         SCGW_VERTEX_DLR_EPS, SCGW_VERTEX_ENERGY_TOL,
+                                         SCGW_VERTEX_EXCHANGE_TOL, SCGW_VERTEX_GMRES_TOL,
+                                         SCGW_VERTEX_MAX_BUILDS, SCGW_VERTEX_QUAD_POINTS,
+                                         SCGW_VERTEX_QUAD_RATIO, SCGW_VERTEX_RANK_TOL,
+                                         SCGW_VERTEX_SOLVERS)
+from src.Base.numerics.constants import (PBC_DLIN_CONVOLUTION_GB,
+                                         PBC_DLIN_DEPENDENCE_MIN,
+                                         PBC_DLIN_EXCHANGE_SPACING,
+                                         PBC_DLIN_FIT_CUTOFF,
+                                         PBC_DLIN_ROOT_STEPS,
+                                         PBC_DLIN_ROOT_TOL,
+                                         PBC_DLIN_SKETCH_OVERSAMPLE,
+                                         PBC_DLIN_SKETCH_SEED,
+                                         PBC_DLIN_SUBSPACE_SPACING,
+                                         PBC_DLIN_SYMMETRY_BREAK_MAX,
+                                         PBC_DLIN_TIME_POINTS)
+from src.Base.numerics.constants import (IR_EPS, PBC_SCGW_BETA, PBC_SCGW_CORRECTION_TOL,
+                                         PBC_SCGW_COUNT_TOL, PBC_SCGW_DENSITY_TOL,
+                                         PBC_SCGW_DIIS_SIZE, PBC_SCGW_DIIS_START,
+                                         PBC_SCGW_ENERGY_TOL, PBC_SCGW_HEAD_SHELLS,
+                                         PBC_SCGW_LINDEP_TOL, PBC_SCGW_MAX_BUILDS,
+                                         PBC_SCGW_MAX_CYCLE, PBC_SCGW_NPADE, PBC_SCGW_PEAK_ETA,
+                                         PBC_SCGW_PEAK_MIN_WEIGHT, PBC_SCGW_PEAK_STEP,
+                                         PBC_SCGW_PEAK_WINDOW, PBC_SCGW_VERTEX_SOLVER)
 from src.Base.numerics.constants import (ISDF_AO_PRODUCTS, ISDF_GRID_PIVOTS_PER_ATOM,
                                          ISDF_PIVOT_FRACTION, ISDF_PIVOT_PARENT_FACTOR,
                                          ISDF_PIVOT_POINTS_PER_ATOM)
@@ -396,9 +429,9 @@ class ScfNumerics:
     XC_GRID_LEVEL), and its convergence; and
     the orbital-response (Z-vector) solve of every relaxed density and every
     gradient (`src.Base.pyscf.cphf.solve`, which `src.gradients.multipliers`
-    wraps): its lgmres tolerance (multiplier_tol), iteration ceiling
-    (multiplier_max_iter) and the true residual it must reach
-    (multiplier_residual_tol), each relative to max(1, |rhs|). On the
+    wraps): its lgmres tolerance (multiplier_tol) and the true residual it
+    must reach (multiplier_residual_tol), each relative to max(1, |rhs|), and
+    the most operator applications it may take (multiplier_max_iter). On the
     ISDF-K route, its own fit apart from the factors': test_set (None, the
     level's tabulated fit; or one of ISDF_TEST_SETS) and pivot_points (the
     AO-product fit's points pivoted from the grid_level's parent; a count
@@ -457,6 +490,12 @@ QP_WINDOWS = ('admitted', 'all')
 #: The default `QPNumerics` is A_sw; D runs only where it is named.
 QP_SCHEME_D = {'hamiltonian': False, 'switch': None}
 
+#: The two schemes at zero imaginary frequency, by name (ZERO_FREQUENCY_ROUTES):
+#: the whole quasiparticle Hamiltonian from Sigma_c(0), without and with the
+#: slope of Sigma_c there. No explicit set, no root and no switched pairs.
+QP_SCHEME_STATIC = {'residue_route': 'static', **QP_SCHEME_D}
+QP_SCHEME_LINEARIZED = {'residue_route': 'linearized', **QP_SCHEME_D}
+
 #: Where the off-diagonal quasiparticle elements take Sigma^c
 #: (`QPNumerics.offdiagonal_at`): 'mu' (mode B), or QP_MODE_A_RESUMED, the
 #: retired mode A, which only a record written in it carries.
@@ -469,9 +508,20 @@ def qp_scheme_name(qp):
     window, or the continuation, which solves every member itself."""
     if qp.residue_route == CONTINUATION_ROUTE:
         return 'the continuation (every member of the set by its own Pade)'
+    if qp.residue_route in ZERO_FREQUENCY_ROUTES:
+        return (f'{qp.residue_route} (the self-energy at zero imaginary '
+                f'frequency, every orbital)')
     if qp.places_offdiagonal and qp.offdiagonal_at == QP_MODE_A_RESUMED:
         return qp_scheme_name(replace(qp, offdiagonal_at=QP_OFFDIAGONAL_AT)) + \
             ', off-diagonal elements at the roots (mode A, resumed from its record)'
+    if qp.replaces_pole_model:
+        return (('D (diagonal)' if not qp.hamiltonian else
+                 'A_sw' if qp.offdiagonal is None else
+                 f'the off-diagonal window of {qp.offdiagonal:g} Ha (of every '
+                 f'orbital where the set is every orbital)')
+                + (' on the exact poles of the RPA' if qp.exact_poles else
+                   f' on the self-energy continued from '
+                   f'{qp.continued_points} points'))
     if qp.offdiagonal is not None:
         return (f'the off-diagonal window of {qp.offdiagonal:g} Ha'
                 + (' with the groups' if qp.hamiltonian else ''))
@@ -481,6 +531,43 @@ def qp_scheme_name(qp):
     if qp.hamiltonian:
         return 'A (the groups, no switched pairs)'
     return 'D (diagonal)'
+
+
+def continued_tau_target(quadrature):
+    """The minimax target the time grid of a continued self-energy
+    (`QPNumerics.continued_points`) is sized at: the `tau_target` of a
+    `QuadratureNumerics`, at most CONTINUED_TAU_TARGET. The grid is built to
+    this number and the identity of such a calculation holds it."""
+    return min(quadrature.tau_target, CONTINUED_TAU_TARGET)
+
+
+def solvated_window_refusal(qp):
+    """Why the scheme of a `QPNumerics` does not run in a continuum that
+    dresses the interaction, or None: the off-diagonal window on the
+    continued self-energy, for the chain, the window and a run's
+    declaration."""
+    if qp.continued_points is None or qp.offdiagonal is None:
+        return None
+    return ('qp continued_points with the off-diagonal window '
+            "(qp.offdiagonal) in a continuum: the reaction field's part of "
+            "the window's elements is not built on the continued self-energy. "
+            'Take the switched pairs (qp.switch, the default A_sw), the '
+            'diagonal scheme (qp.hamiltonian False), the pole model '
+            '(continued_points None) or the gas phase')
+
+
+def refuse_surface_self_energy(numerics, who, instead):
+    """Refuse a `Numerics` (or None) whose quasiparticle self-energy stands in
+    for the pole model (`QPNumerics.replaces_pole_model`) in the entry `who`,
+    which solves quasiparticles on a route of its own and would return those
+    without a word; `instead` names what the entry offers."""
+    if numerics is None or not numerics.qp.replaces_pole_model:
+        return
+    name = 'exact_poles' if numerics.qp.exact_poles else 'continued_points'
+    raise ValueError(
+        f'{who} does not read numerics.qp {name}, which names the self-energy '
+        f'of the GW-BSE surfaces (potential_energy_surface). Leave it at its '
+        f'default here; {instead}')
 
 
 #: QPNumerics.curve_core omitted: decided from outside_scissor at construction
@@ -513,7 +600,11 @@ class QPNumerics:
     residue_route: how the real-axis residues of Sigma^c are taken
         ('explicit', 'laplace', 'sop', or 'none' where there are none), or
         'pade' (CONTINUATION_ROUTE): the set's energies by the analytic
-        continuation of Sigma^c(i.omega), with no residues and no adjoint.
+        continuation of Sigma^c(i.omega), with no residues and no adjoint;
+        or 'static' and 'linearized' (ZERO_FREQUENCY_ROUTES, QP_SCHEME_STATIC
+        and QP_SCHEME_LINEARIZED): one Hamiltonian of every orbital from
+        Sigma^c(i.omega) at omega = 0, for which `window`, `scissor`,
+        `outside_scissor` and the pole model's settings are not read.
     scissor: 'calibrate' freezes a shift for each set member the pole model
         does not admit, from its root at the reference geometry; None keeps
         those on the fallback route.
@@ -524,6 +615,9 @@ class QPNumerics:
         on the explicit residues (or a calibrated shift, `scissor`);
         'outside' leaves the set for the frozen scissor beyond it, warned
         about and flagged, so nothing of the set is solved on the real axis.
+        With `continued_points` or `exact_poles` it acts on an admitted set
+        alone, which the pole condition defines; a set declared by name
+        ('valence', 'all') is solved whole.
     curve_core: an orbital energy (Ha), or None: with outside_scissor
         'curve', an orbital below it is a core level and no knot of the
         outside curve (a core level from a continuation route is not
@@ -592,6 +686,20 @@ class QPNumerics:
         the log-spaced start poles instead, warned about and flagged
         'sop_qp_root_refit'.
 
+    continued_points: another numerical route to the pole model's schemes,
+        energy and force: the same scheme on the self-energy continued from this many points of the
+        imaginary axis (`gwbse/qp_continued`); None, the pole model. A root
+        is accepted with a pole strength up to `CONTINUED_Z_MAX` = 2, since
+        the weights of a continuation are not all positive; each above 1 is
+        flagged 'z_outside'. Its time grid is sized at `continued_tau_target`,
+        tighter than the other routes'. In a continuum the switched pairs and the
+        diagonal scheme run; the off-diagonal window (offdiagonal) is refused.
+    exact_poles: the same schemes with the self-energy on every pole of the
+        direct RPA, no fit and no quadrature (`gwbse/qp_exact_poles`): the
+        reference for the explicit set and the outside curve on a small
+        molecule. Density-fitted factors, one rank, gas phase; its cost grows
+        with the fifth to sixth power of the size. False, the pole model.
+
     The quasiparticle problem of `calc_qp_energy` on a window, on every route
     (both 'none' is the route's own diagonal equation):
     f_ov: 'none' (the route's own orbitals and energies, Sigma_x - v_xc
@@ -627,10 +735,18 @@ class QPNumerics:
     n_poles: int = SOP_N_POLES
     sop_stride: Optional[int] = None
     sop_refit_z_min: float = SOP_QP_REFIT_Z_MIN
+    continued_points: Optional[int] = None
+    exact_poles: bool = False
     f_ov: str = 'none'
     static_update: str = 'none'
     matrix_levels: int = FOV_WINDOW_LEVELS
     matrix_valence: float = FOV_VALENCE_WINDOW_HA
+
+    @property
+    def replaces_pole_model(self):
+        """Whether another self-energy stands in for the pole model
+        (`continued_points`, `exact_poles`)."""
+        return self.continued_points is not None or self.exact_poles
 
     @property
     def places_offdiagonal(self):
@@ -733,6 +849,32 @@ class QPNumerics:
                                  f'below zero, or None; got '
                                  f'{self.curve_core!r}')
             object.__setattr__(self, 'curve_core', float(self.curve_core))
+        if not isinstance(self.exact_poles, bool):
+            raise ValueError(f'qp exact_poles is True or False; got '
+                             f'{self.exact_poles!r}')
+        if self.exact_poles and self.continued_points is not None:
+            raise ValueError('qp exact_poles and continued_points each replace '
+                             'the pole model: name one')
+        if self.replaces_pole_model:
+            if (self.residue_route != 'sop'
+                    or self.hamiltonian != ((self.switch is None)
+                                            != (self.offdiagonal is None))
+                    or (self.switch is not None
+                        and self.offdiagonal is not None)
+                    or self.offdiagonal_at != QP_OFFDIAGONAL_AT):
+                name = ('exact_poles' if self.exact_poles
+                        else 'continued_points')
+                raise ValueError(f'qp {name} replaces the pole model '
+                                 'of the scheme A_sw, of the diagonal scheme '
+                                 'or of the off-diagonal window under the '
+                                 'quasiparticle Hamiltonian, and of no '
+                                 'other')
+        if self.continued_points is not None:
+            if not int(self.continued_points) > 1:
+                raise ValueError('qp continued_points is a number of points '
+                                 'above one')
+            object.__setattr__(self, 'continued_points',
+                               int(self.continued_points))
         if not float(self.offdiagonal_eta) > 0.0:
             raise ValueError(f'qp offdiagonal_eta is a broadening (Ha) above '
                              f'zero; got {self.offdiagonal_eta!r}')
@@ -751,6 +893,12 @@ class QPNumerics:
                                  f'0 < Delta1 < Delta2, or None; got '
                                  f'{self.ks_block!r}')
             object.__setattr__(self, 'ks_block', d)
+        if self.residue_route in ZERO_FREQUENCY_ROUTES:
+            # here the rule is the switch of the mid-gap energy and of a
+            # continuum's element between two orbitals, always on
+            if self.ks_block is None:
+                object.__setattr__(self, 'ks_block', tuple(QP_KS_BLOCK_SWITCH))
+            return
         if self.offdiagonal_at == QP_MODE_A_RESUMED or not self.places_offdiagonal:
             # mode A solves its groups, and without off-diagonal elements
             # there is no pair to take at one energy: the rule is moot
@@ -770,7 +918,8 @@ class QuadratureNumerics:
     ('auto': sized from the spectrum), `npade` Pade points on the
     Gauss-Legendre grid of scale `w0_gl`; every 'auto' tau grid -- the
     self-energy's, the static W's (`ntau_w` None, `isdf_bse_factors`) -- is
-    sized at the one minimax target `tau_target`."""
+    sized at the one minimax target `tau_target`, a continued self-energy's
+    at `continued_tau_target` of it."""
     ntau_gw: int = CD_NTAU
     ntau_w: Optional[int] = None
     nfreq_cd: Optional[int] = None
@@ -1018,6 +1167,189 @@ class GWDensityNumerics:
                                  "window and has none (grid='minimax')")
             if not self.w0_gl > 0:
                 raise ValueError(f'w0_gl={self.w0_gl!r}: a positive energy, Hartree')
+
+
+@dataclass(frozen=True)
+class ScGWVertexNumerics:
+    """The vertex correction of self-consistent GW (`GW.scgw_vertex`).
+
+    solver: 'tau', the rows of the BSE response by GMRES with L0 applied in imaginary
+        time, or 'dense', one (n^2, n^2) solve per bosonic frequency; they agree to gmres_tol.
+    gmres_tol; screening_tol and screening_max_cycle, the fixed point of W0 from the BSE's
+        own response; exchange_tol, the interpolation points of the exchange on ISDF
+        factors (0: all of them).
+    window, pair_tol: the vertex in that many natural orbitals of G on each side of the gap
+        (None: all), and on the pairs (t, u) with max[(1 - n_t) n_u, (1 - n_u) n_t] above
+        pair_tol; GW stays complete.
+    rows, rows_born: the ladder of the response on the leading `rows` eigenvectors of W0 only
+        (an int, or a float in (0, 1] as a fraction; None: all), with RPA and, with
+        rows_born, one exchange rung on the rest.
+    line_rank: the screened line of the dynamical vertex on that many leading eigenvectors of
+        W~(0) (int or fraction; None: all).
+    quad_points, quad_ratio, dlr_eps, rank_tol: the time quadrature and the pole
+        representation of the dynamical vertex.
+    memory_gb: the working set of one block of its exchange contractions.
+    energy_tol, correction_tol (Ha), max_builds: the nested cycle ends when a rebuilt
+        correction moves the energy and itself by less, or after max_builds.
+    """
+    solver: str = SCGW_VERTEX_SOLVERS[0]
+    gmres_tol: float = SCGW_VERTEX_GMRES_TOL
+    screening_tol: float = SCGW_BSE_SCREENING_TOL
+    screening_max_cycle: int = SCGW_BSE_SCREENING_MAX_CYCLE
+    exchange_tol: float = SCGW_VERTEX_EXCHANGE_TOL
+    window: Optional[int] = None
+    pair_tol: float = 0.0
+    rows: Optional[float] = None
+    rows_born: bool = True
+    line_rank: Optional[float] = None
+    quad_points: int = SCGW_VERTEX_QUAD_POINTS
+    quad_ratio: float = SCGW_VERTEX_QUAD_RATIO
+    dlr_eps: float = SCGW_VERTEX_DLR_EPS
+    rank_tol: float = SCGW_VERTEX_RANK_TOL
+    memory_gb: float = ISDF_TILE_GB
+    energy_tol: float = SCGW_VERTEX_ENERGY_TOL
+    correction_tol: float = SCGW_VERTEX_CORRECTION_TOL
+    max_builds: int = SCGW_VERTEX_MAX_BUILDS
+
+    def __post_init__(self):
+        if self.solver not in SCGW_VERTEX_SOLVERS:
+            raise ValueError(f'solver={self.solver!r} not in {SCGW_VERTEX_SOLVERS}')
+        for name in ('gmres_tol', 'screening_tol', 'quad_ratio', 'dlr_eps', 'memory_gb',
+                     'energy_tol', 'correction_tol'):
+            if not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number')
+        for name in ('exchange_tol', 'pair_tol', 'rank_tol'):
+            if not getattr(self, name) >= 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: zero or positive')
+        for name in ('screening_max_cycle', 'quad_points', 'max_builds'):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
+                raise ValueError(f'{name}={value!r}: a positive count')
+        if not self.quad_ratio > 1:
+            raise ValueError(f'quad_ratio={self.quad_ratio!r}: panels grow by more than 1')
+        if self.window is not None and (isinstance(self.window, bool)
+                                        or not isinstance(self.window, Integral)
+                                        or self.window <= 0):
+            raise ValueError(f'window={self.window!r}: a positive number of orbitals, or None')
+        for name in ('rows', 'line_rank'):
+            value = getattr(self, name)
+            fraction = isinstance(value, float) and 0.0 < value <= 1.0
+            count = (isinstance(value, Integral) and not isinstance(value, bool)
+                     and value >= 0)
+            if value is not None and not (fraction or count):
+                raise ValueError(f'{name}={value!r}: a count, a fraction in (0, 1], or None')
+
+
+@dataclass(frozen=True)
+class PeriodicScGWNumerics:
+    """Self-consistent GW with k-points (`Periodic.pbc_scgw`).
+
+    beta: inverse temperature, Ha^-1. omega_max: the IR bandwidth, Ha (None: from the spread of
+        the reference's orbital energies). ir_eps: the truncation of the IR basis.
+    max_cycle, energy_tol (Ha per cell), density_tol: the GW cycle ends when the energy and the
+        density in Lowdin orbitals change by less.
+    count_tol: mu is held while the electron count is right to this.
+    lindep_tol: overlap eigenvalues at or below it are left out.
+    head_shells: the shells of smallest |q| in the fit of the head to q -> 0; a crystal that is not cubic takes
+        more where these do not determine it (`Periodic.pbc_head_limit`).
+    diis_size, diis_start: kept iterates, and plain steps before the extrapolation.
+    npade, peak_window, peak_eta, peak_step, peak_min_weight: the continuation behind the band
+        edges and the scan of the spectral function (Ha).
+    correction_tol (Ha), max_builds: the nested vertex cycle.
+    vertex_solver: 'dense', one solve in the pair space of a momentum sector per bosonic
+        frequency, or 'tau', rows of the BSE solution by GMRES with L0 applied in imaginary
+        time, without a matrix in the pair space; they agree to vertex_gmres_tol.
+    vertex_gmres_tol, vertex_memory_gb: of 'tau', the relative residual and the working set of
+        one block of rows on a rank.
+    """
+    beta: float = PBC_SCGW_BETA
+    omega_max: Optional[float] = None
+    ir_eps: float = IR_EPS
+    max_cycle: int = PBC_SCGW_MAX_CYCLE
+    energy_tol: float = PBC_SCGW_ENERGY_TOL
+    density_tol: float = PBC_SCGW_DENSITY_TOL
+    count_tol: float = PBC_SCGW_COUNT_TOL
+    lindep_tol: float = PBC_SCGW_LINDEP_TOL
+    head_shells: int = PBC_SCGW_HEAD_SHELLS
+    diis_size: int = PBC_SCGW_DIIS_SIZE
+    diis_start: int = PBC_SCGW_DIIS_START
+    npade: int = PBC_SCGW_NPADE
+    peak_window: int = PBC_SCGW_PEAK_WINDOW
+    peak_eta: float = PBC_SCGW_PEAK_ETA
+    peak_step: float = PBC_SCGW_PEAK_STEP
+    peak_min_weight: float = PBC_SCGW_PEAK_MIN_WEIGHT
+    correction_tol: float = PBC_SCGW_CORRECTION_TOL
+    max_builds: int = PBC_SCGW_MAX_BUILDS
+    vertex_solver: str = PBC_SCGW_VERTEX_SOLVER
+    vertex_gmres_tol: float = SCGW_VERTEX_GMRES_TOL
+    vertex_memory_gb: float = ISDF_TILE_GB
+
+    def __post_init__(self):
+        if self.vertex_solver not in SCGW_VERTEX_SOLVERS:
+            raise ValueError(f'vertex_solver={self.vertex_solver!r} not in {SCGW_VERTEX_SOLVERS}')
+        for name in ('beta', 'ir_eps', 'energy_tol', 'density_tol', 'count_tol', 'lindep_tol',
+                     'peak_eta', 'peak_step', 'peak_min_weight', 'correction_tol',
+                     'vertex_gmres_tol', 'vertex_memory_gb'):
+            if not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number')
+        if self.omega_max is not None and not self.omega_max > 0:
+            raise ValueError(f'omega_max={self.omega_max!r}: a positive energy (Ha), or None')
+        for name, least in (('max_cycle', 1), ('head_shells', 1), ('diis_size', 1),
+                            ('diis_start', 0), ('npade', 2), ('peak_window', 1),
+                            ('max_builds', 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < least:
+                raise ValueError(f'{name}={value!r}: an integer, at least {least}')
+
+
+@dataclass(frozen=True)
+class PeriodicDlinNumerics:
+    """One-shot GWGammaInf with k-points (`Periodic.pbc_dlin`).
+
+    per_orbital: vectors per orbital of the space-time subspace the BSE is solved in (None: the
+        whole pair space).
+    points_per_orbital: interpolation points per orbital of the screened exchange (None: the
+        density-fitted integrals of every pair of k-points); needs per_orbital.
+    root_tol (Ha), root_steps: Newton iteration of a quasiparticle root.
+    symmetry_break_max: the largest asymmetry of a mean field on which the mesh symmetry is used.
+    time_points, subspace_spacing (Bohr), sketch_oversample, sketch_seed, dependence_min: the
+        choice of the space-time vectors.
+    exchange_spacing (Bohr), fit_cutoff, convolution_gb: the fit on points and the working set of
+        its convolutions.
+    """
+    per_orbital: Optional[float] = None
+    points_per_orbital: Optional[float] = None
+    root_tol: float = PBC_DLIN_ROOT_TOL
+    root_steps: int = PBC_DLIN_ROOT_STEPS
+    symmetry_break_max: float = PBC_DLIN_SYMMETRY_BREAK_MAX
+    time_points: Tuple[float, ...] = PBC_DLIN_TIME_POINTS
+    subspace_spacing: float = PBC_DLIN_SUBSPACE_SPACING
+    sketch_oversample: float = PBC_DLIN_SKETCH_OVERSAMPLE
+    sketch_seed: int = PBC_DLIN_SKETCH_SEED
+    dependence_min: float = PBC_DLIN_DEPENDENCE_MIN
+    exchange_spacing: float = PBC_DLIN_EXCHANGE_SPACING
+    fit_cutoff: float = PBC_DLIN_FIT_CUTOFF
+    convolution_gb: float = PBC_DLIN_CONVOLUTION_GB
+
+    def __post_init__(self):
+        object.__setattr__(self, 'time_points', tuple(float(t) for t in self.time_points))
+        if not self.time_points or min(self.time_points) < 0:
+            raise ValueError(f'time_points={self.time_points!r}: nonnegative times')
+        for name in ('per_orbital', 'points_per_orbital'):
+            if getattr(self, name) is not None and not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number, or None')
+        if self.points_per_orbital is not None and self.per_orbital is None:
+            raise ValueError('points_per_orbital needs per_orbital')
+        for name in ('root_tol', 'symmetry_break_max', 'subspace_spacing', 'dependence_min',
+                     'exchange_spacing', 'fit_cutoff', 'convolution_gb'):
+            if not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive number')
+        if not self.sketch_oversample >= 1:
+            raise ValueError(f'sketch_oversample={self.sketch_oversample!r}: at least 1')
+        for name, least in (('root_steps', 1), ('sketch_seed', 0)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < least:
+                raise ValueError(f'{name}={value!r}: an integer, at least {least}')
 
 
 @dataclass(frozen=True)
@@ -1538,7 +1870,9 @@ SECTIONS = {'isdf': IsdfNumerics, 'scf': ScfNumerics, 'span': SpanNumerics,
             'gwdensity': GWDensityNumerics, 'adc': ADCNumerics,
             'properties': PropertiesNumerics,
             'downfolding': DownfoldingNumerics, 'ucc': UCCNumerics,
-            'cc3': CC3Numerics, 'ccsdt': CCSDTNumerics}
+            'cc3': CC3Numerics, 'ccsdt': CCSDTNumerics,
+            'scgw_vertex': ScGWVertexNumerics, 'pbc_scgw': PeriodicScGWNumerics,
+            'pbc_dlin': PeriodicDlinNumerics}
 
 #: The chain's flat setting names (the keywords a `SurfaceSpec` row and the
 #: chain's attributes use) and the field of `Numerics` each one is.
@@ -1839,6 +2173,9 @@ class Numerics:
     ucc: UCCNumerics = field(default_factory=UCCNumerics)
     cc3: CC3Numerics = field(default_factory=CC3Numerics)
     ccsdt: CCSDTNumerics = field(default_factory=CCSDTNumerics)
+    scgw_vertex: ScGWVertexNumerics = field(default_factory=ScGWVertexNumerics)
+    pbc_scgw: PeriodicScGWNumerics = field(default_factory=PeriodicScGWNumerics)
+    pbc_dlin: PeriodicDlinNumerics = field(default_factory=PeriodicDlinNumerics)
     parent: Optional[str] = None
     change: tuple = ()
     reason: Optional[str] = None
@@ -1901,6 +2238,12 @@ class Numerics:
         if not self.qp.places_offdiagonal:
             values['qp'].pop('offdiagonal_at', None)
             values['qp'].pop('ks_block', None)
+        # the accuracy the continued self-energy's time grid is sized at is no
+        # field: written where that route runs, so another accuracy is another
+        # identity, and on no other route
+        if self.qp.continued_points is not None:
+            values['qp']['continued_tau_target'] = continued_tau_target(
+                self.quadrature)
         for section, name in IDENTITY_AT_DEFAULT_OMITTED:
             default = getattr(SECTIONS[section](), name)
             if is_dataclass(default):

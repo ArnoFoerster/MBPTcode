@@ -17,11 +17,12 @@ One fit adjoint per force: the interpolated exchange skeletons of a force (the
 relaxed density's, Sigma_x - v_xc's and the ISDF-K mean field's own)
 differentiate the same row fit as the chain wherever their grid is its points,
 and that adjoint is linear in its seeds. Inside a force's `one_fit_adjoint`
-window each skeleton leaves its seeds (`PendingFitAdjoint`), and the chain's
-assembly contracts them with its own in one `fit_rows_adjoints` call per fit:
-the seed-free work (Gram factor, three-centre pass, collocations, derivative
-integrals) once, the seed-linear part per point chain and per separately
-reported force.
+window each skeleton leaves its request (`PendingFitAdjoint`), and the chain's
+assembly makes the seeds of all of them in one sweep over the grid
+(`skeleton_tiles.isdf_exchange_sweep`) and contracts them with its own in one
+`fit_rows_adjoints` call per fit: the seed-free work (Gram factor,
+three-centre pass, collocations, derivative integrals) once, the seed-linear
+part per point chain and per separately reported force.
 
 X depends on the geometry three times: through the fit and the collocation,
 through the points translating with their atom, and through the local frames
@@ -72,7 +73,9 @@ from src.gradients.isdf_adjoint_pieces import (GaugeAdjoint, PointChain,
                                                point_chain, point_layout,
                                                sqrtm_adjoint,
                                                two_centre_adjoint)
-from src.gradients.skeleton_tiles import isdf_exchange_seeds
+from src.gradients.skeleton_tiles import (ExchangeRequest,
+                                          isdf_exchange_seeds,
+                                          isdf_exchange_sweep)
 from src.Base.factorization.ao_product_fit import three_centre_block
 from src.Base.factorization.shell_runs import functions_to_atoms, shell_runs
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
@@ -138,21 +141,23 @@ class FitKey:
 
 
 class PendingFitAdjoint:
-    """The row fit's adjoint seeds the exchange skeletons of one force leave
-    for its assembly instead of contracting them (`one_fit_adjoint`).
+    """The interpolated exchange skeletons of one force on `mf`, left for its
+    assembly instead of being evaluated one by one (`one_fit_adjoint`).
 
-    A skeleton inside the window deposits its seeds (`deposit`) and returns
-    what reaches the nuclei outside the fit. The assembly contracts them with
-    its own fit adjoint (`contract`, from `row_fit_adjoint`) in one
-    `fit_rows_adjoints` call per fit: deposits on the same fit and point chain
-    pool into one target, their seeds summed in deposit order
-    (`isdf_fit_adjoint.summed_seeds`), the chain's own first where its points
-    close the same way; the rest (the chain's frozen frames against the mean
-    field's turning ones, and the mean field's own force, reported apart)
-    ride the same call as targets of their own, sharing every seed-free part.
-    The deposits' share of the force is `settle`'s; the mean field's
-    skeleton, contracted ahead where its force follows (`mean_field`), waits
-    in `stash` for that force (`take`).
+    A skeleton inside the window deposits its `ExchangeRequest` (`deposit`)
+    and returns zeros. The assembly evaluates them (`contract`, from
+    `row_fit_adjoint`): one sweep over the grid makes the seeds of the
+    deposits, added up, and beside them those of the mean field's own
+    skeleton where its force follows (`mean_field`), which is reported apart
+    (`isdf_exchange_sweep`); then one `fit_rows_adjoints` call per fit
+    contracts them with the chain's. All of the mean field's stand on its one
+    fit and point chain. Where those are the chain's too the deposits' seeds
+    join the chain's own target, its seeds first
+    (`isdf_fit_adjoint.summed_seeds`); else (the chain's frozen frames
+    against the mean field's turning ones) they are a target of their own, as
+    the mean field's always are, sharing every seed-free part. The deposits'
+    share of the force is `settle`'s; the mean field's skeleton waits in
+    `stash` for that force (`take`).
 
     The window holds a second kind of term: a skeleton channel linear in its
     density at the SCF density (a four-centre exchange channel, the
@@ -161,6 +166,10 @@ class PendingFitAdjoint:
     summed, so the orbital response's skeleton and the static correction's
     take one pass between them; `take_skeletons` hands the sums to the
     assembly (`mean_field_response.held_skeletons`).
+
+    Third, the mean field's own fitted Coulomb skeleton, which the relaxed
+    density's pass makes beside its own (`hold_coulomb`) and the mean field's
+    force reads (`take_coulomb`).
     """
 
     def __init__(self, mf, mean_field=False):
@@ -171,6 +180,23 @@ class PendingFitAdjoint:
         self.share = None
         self.stash = None
         self.skeletons = {}
+        self.coulomb = None
+
+    def hold_coulomb(self, auxmol, D, skeleton):
+        """Keep the (natm, 3) skeleton of the mean field's Coulomb energy
+        fitted on `auxmol` at its density D for the mean field's own force."""
+        self.coulomb = (content_key(auxmol), np.array(D, dtype=float), skeleton)
+
+    def take_coulomb(self, auxmol, D):
+        """What `hold_coulomb` kept, once; None where nothing was kept or it
+        is another fit's or another density's, decided alike on every rank
+        (every rank calling)."""
+        held, self.coulomb = self.coulomb, None
+        if held is None:
+            return None
+        same = (held[0] == content_key(auxmol)
+                and np.array_equal(held[1], np.asarray(D, dtype=float)))
+        return held[2] if bool(lockstep(np.array([same]))[0]) else None
 
     def hold_skeleton(self, channel, g_ao, D):
         """Add g_ao (weight included) to the density held for `channel`,
@@ -193,72 +219,85 @@ class PendingFitAdjoint:
         held, self.skeletons = self.skeletons, {}
         return held
 
-    def deposit(self, key, chain, seeds):
-        """Hold one skeleton's seeds for the assembly's call."""
-        self.deposits.append((key, chain, seeds))
+    def deposit(self, request):
+        """Hold one skeleton's `ExchangeRequest` for the assembly's sweep."""
+        self.deposits.append(request)
 
     def take(self, request):
-        """The mean field's exchange skeleton for `request` (dm, dm_other,
-        prefactor, channels) where it was contracted ahead, once; else
-        None."""
+        """The mean field's exchange skeleton for the `ExchangeRequest`
+        `request` where it was contracted ahead, once; else None."""
         if self.stash is None or not _same_request(self.stash[0], request):
             return None
         value, self.stash = self.stash[1], None
         return value
 
     def contract(self, key=None, seeds=None, chain=None):
-        """The chain's own target's `RowFitAdjoint` (None without one), and
-        every deposit contracted in the call of its fit; the window closes.
+        """The chain's own target's `RowFitAdjoint` (None without one), with
+        every deposit evaluated in one sweep and contracted in the call of
+        its fit; the window closes.
 
-        A deposit whose fit and point chain are the chain's pools into the
-        chain's target, so its share is inside the chain's branches; the
-        others' (natm, 3) add into `share`. Where the mean field's force
-        follows and its exchange skeleton is on a fit this call contracts,
-        it rides along and waits in `stash`.
+        Where the deposits' fit and point chain are the chain's, their seeds
+        pool into the chain's target and their share is inside the chain's
+        branches but for the attenuated metrics' term; else all of it adds
+        into `share`. The mean field's skeleton rides along where its force
+        follows and its fit is one this call contracts, and waits in `stash`.
         """
         self.open = False
-        entries = []
-        if seeds is not None:
-            entries.append({'key': key, 'chain': chain, 'seeds': [seeds],
-                            'role': 'own'})
-        for k, c, s in self.deposits:
-            for entry in entries:
-                if entry['key'] == k and entry['chain'].same(c):
-                    entry['seeds'].append(s)
-                    break
-            else:
-                entries.append({'key': k, 'chain': c, 'seeds': [s],
-                                'role': 'deposit'})
-        self.deposits = []
-        if self.mean_field and self.stash is None:
-            ahead = _mean_field_exchange_target(
-                self.mf, {e['key'] for e in entries})
+        #: (fit, seeds, None) of the chain's own target, then (fit, seeds,
+        #: (whose, attenuated metrics' term)) of the swept ones
+        targets = [] if seeds is None else [(key, [seeds], None)]
+        requests, self.deposits = self.deposits, []
+        ahead = self._mean_field_request()
+        turning = None
+        if requests or ahead is not None:
+            fit, turning, mt, X = _exchange_rows_fit(self.mf)
+            on_own = seeds is not None and key == fit
+            if not requests and not on_own:
+                ahead = None        # no call of this fit for it to ride
+            asked = {}
+            if requests:
+                asked['deposits'] = requests
             if ahead is not None:
-                entries.append(ahead)
-        own, share = None, None
-        keys = []
-        for entry in entries:
-            if entry['key'] not in keys:
-                keys.append(entry['key'])
-        for k in keys:
-            group = [e for e in entries if e['key'] == k]
-            outs = k.contract([e['seeds'] for e in group])
-            for entry, out in zip(group, outs):
-                if entry['role'] == 'own':
+                asked['mean field'] = [ahead]
+            swept = [] if not asked else isdf_exchange_sweep(
+                fit.mol, fit.auxmol, fit.coords, fit.layout,
+                list(asked.values()), mt=mt, X=X, block=fit.block,
+                numerics=fit.numerics, test_set=fit.test_set)[0]
+            for whose, (left, two) in zip(asked, swept):
+                if whose == 'deposits' and on_own and chain.same(turning):
+                    targets[0][1].append(left)
+                    self._add_share(lockstep(two))
+                else:
+                    targets.append((fit, [left], (whose, two)))
+        own = None
+        for k in dict.fromkeys(k for k, _, _ in targets):
+            group = [t for t in targets if t[0] == k]
+            outs = k.contract([pool for _, pool, _ in group])
+            for (_, _, swept_one), out in zip(group, outs):
+                if swept_one is None:
                     own = out
                     continue
-                points = entry['chain'](k.mol, out.fit_points
-                                        + out.coll_points)
-                if entry['role'] == 'deposit':
-                    value = out.fit_centre + out.coll_centre + points
-                    share = value if share is None else share + value
+                whose, two = swept_one
+                value = lockstep(out.fit_centre + out.coll_centre + two
+                                 + turning(k.mol, out.fit_points
+                                           + out.coll_points))
+                if whose == 'deposits':
+                    self._add_share(value)
                 else:
-                    centre = out.fit_centre + out.coll_centre + entry['two']
-                    self.stash = (entry['request'], lockstep(centre + points))
-        if share is not None:
-            share = lockstep(share)
-            self.share = share if self.share is None else self.share + share
+                    self.stash = (ahead, value)
         return own
+
+    def _mean_field_request(self):
+        """The `ExchangeRequest` of the mean field's own force where that
+        force follows in this window and has none waiting, else None."""
+        if (not self.mean_field or self.stash is not None
+                or not mean_field_exchange_wanted(self.mf)):
+            return None
+        return ExchangeRequest(self.mf.make_rdm1(), None, 1.0,
+                               exchange_channels(self.mf))
+
+    def _add_share(self, value):
+        self.share = value if self.share is None else self.share + value
 
     def discard(self):
         """Drop the deposits uncontracted and close the window: the caller
@@ -893,10 +932,10 @@ def _exchange_skeleton_rows(mf, dm, dm_other, prefactor, channels):
     the one the SCF's fit kept: a walk's frozen layout (`ISDFJK.pair_layout`),
     else the row fit's own screen at these points.
 
-    Inside a force's `one_fit_adjoint` window the fit adjoint is not run
-    here: the seeds go to the window and this returns the attenuated
-    metrics' term alone, the rest arriving with the assembly's one call; a
-    mean-field skeleton that call contracted ahead is read from it. Where
+    Inside a force's `one_fit_adjoint` window nothing is run here: the
+    request goes to the window and this returns zeros, the skeleton arriving
+    with the assembly's one sweep and one call; a mean-field skeleton that
+    call contracted ahead is read from it. Where
     every operator's channels sum to a zero weight -- a pure functional's
     exchange, or Sigma_x - v_xc on Hartree-Fock -- E_K is zero and nothing
     is run.
@@ -908,17 +947,19 @@ def _exchange_skeleton_rows(mf, dm, dm_other, prefactor, channels):
         return np.zeros((mf.mol.natm, 3))
     pending = pending_fit_adjoint(mf)
     if pending is not None:
-        ahead = pending.take((dm, dm_other, prefactor, channels))
+        request = ExchangeRequest(dm, dm_other, prefactor, channels)
+        ahead = pending.take(request)
         if ahead is not None:
             return ahead
+        if pending.open:
+            require_placed_grid(mf.with_df, 'the ISDF exchange skeleton')
+            pending.deposit(request)
+            return np.zeros((mf.mol.natm, 3))
     key, chain, mt, X = _exchange_rows_fit(mf)
     seeds, two, _ = isdf_exchange_seeds(
         key.mol, key.auxmol, key.coords, key.layout, dm, dm_other=dm_other,
         prefactor=prefactor, channels=channels, mt=mt, X=X, block=key.block,
         numerics=key.numerics, test_set=key.test_set)
-    if pending is not None and pending.open:
-        pending.deposit(key, chain, seeds)
-        return lockstep(two)
     adjoint = key.contract([seeds])[0]
     centre = adjoint.fit_centre + adjoint.coll_centre + two
     return lockstep(centre + chain(key.mol, adjoint.fit_points
@@ -1053,28 +1094,8 @@ def mean_field_exchange_wanted(mf):
             and any(w != 0.0 for _, w in exchange_channels(mf)))
 
 
-def _mean_field_exchange_target(mf, keys):
-    """The mean-field force's exchange skeleton as a target of a pending
-    call -- its key, chain, seeds, attenuated term and the request it
-    answers -- where its fit is among `keys`; None otherwise."""
-    if not mean_field_exchange_wanted(mf):
-        return None
-    key, chain, mt, X = _exchange_rows_fit(mf)
-    if key not in keys:
-        return None
-    dm = mf.make_rdm1()
-    channels = exchange_channels(mf)
-    seeds, two, _ = isdf_exchange_seeds(
-        key.mol, key.auxmol, key.coords, key.layout, dm, prefactor=1.0,
-        channels=channels, mt=mt, X=X, block=key.block,
-        numerics=key.numerics, test_set=key.test_set)
-    return {'key': key, 'chain': chain, 'seeds': [seeds], 'role': 'mean_field',
-            'two': two, 'request': (dm, None, 1.0, channels)}
-
-
 def _same_request(a, b):
-    """Whether two exchange-skeleton requests (dm, dm_other, prefactor,
-    channels) ask for the same number."""
+    """Whether two `ExchangeRequest`s ask for the same number."""
     (dm_a, other_a, p_a, ch_a), (dm_b, other_b, p_b, ch_b) = a, b
     if (other_a is None) != (other_b is None):
         return False
@@ -1095,8 +1116,9 @@ def pending_fit_adjoint(mf):
 @contextmanager
 def one_fit_adjoint(mf, mean_field=False):
     """A window in which the exchange skeletons of one force on `mf` leave
-    their row-fit adjoint seeds for its assembly, which contracts them with
-    its own in one `fit_rows_adjoints` call per fit (`PendingFitAdjoint`).
+    their requests for its assembly, which makes their seeds in one sweep and
+    contracts them with its own in one `fit_rows_adjoints` call per fit
+    (`PendingFitAdjoint`).
 
     Opened around every skeleton that reaches a nuclear gradient and that
     gradient itself; a window already open on `mf` is joined. The first
@@ -1104,8 +1126,8 @@ def one_fit_adjoint(mf, mean_field=False):
     after the assembly runs its own adjoint again. mean_field: the mean
     field's own force follows inside this block, and its exchange skeleton
     rides the same call, read back when that force asks for it. Leaving the
-    block with seeds no assembly contracted raises: that force would miss
-    them.
+    block with requests no assembly evaluated, or with their share never
+    read (`PendingFitAdjoint.settle`), raises: that force would miss them.
     """
     outer = getattr(_PENDING, 'current', None)
     if outer is not None and outer.mf is mf and outer.open:
@@ -1120,9 +1142,13 @@ def one_fit_adjoint(mf, mean_field=False):
         _PENDING.current = outer
     if pending.deposits:
         raise RuntimeError(
-            f'{len(pending.deposits)} exchange skeleton(s) left row-fit '
-            'adjoint seeds that no nuclear assembly contracted: the force '
-            'would miss their fit and collocation terms')
+            f'{len(pending.deposits)} exchange skeleton(s) were left to a '
+            'nuclear assembly and no nuclear assembly contracted them: the '
+            'force would miss them')
+    if pending.share is not None:
+        raise RuntimeError(
+            'the exchange skeletons left to a nuclear assembly were '
+            'contracted and their share of the force was never read')
     if pending.skeletons:
         raise RuntimeError(
             f'skeleton channel(s) {sorted(pending.skeletons, key=str)} were '

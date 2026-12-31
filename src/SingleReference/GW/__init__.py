@@ -26,6 +26,9 @@
     evGW.py                   the eigenvalue-self-consistent loop over any of
                               the routes above
     qsGW.py                   quasiparticle self-consistent GW
+    scgw.py                   self-consistent GW on imaginary-axis IR grids
+    scgw_correction.py        a self-energy beyond GW added to its cycle
+    scgw_vertex.py            the static or dynamical GWGammaInf vertex
     qp_states.py              which orbitals carry an explicitly solved
                               quasiparticle energy
     qp_selection.py           which orbitals of the admitted window a surface

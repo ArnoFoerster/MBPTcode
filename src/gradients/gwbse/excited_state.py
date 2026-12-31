@@ -103,8 +103,12 @@ from src.Base.factorization.factor_storage import whole_shape
 from src.Base import progress
 from src.Base.curve_layout import refreeze_pass_number
 from src.Base.utils.timing import stage as timed_stage
-from src.Base.numerical_flags import flag
-from src.Base.numerics.constants import CD_NFREQ, CONTINUATION_ROUTE, KAPPA
+from src.Base.numerical_flags import collecting, flag
+from src.Base.numerics.constants import (CD_NFREQ, CONTINUATION_ROUTE,
+                                         GEOMETRIC_START_TOL, KAPPA,
+                                         ROOT_FOLLOW_MARGIN_MIN,
+                                         ROOT_FOLLOW_WEIGHT_MIN,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.numerics.constants import (QP_MODE_A_RESUMED,
                                          QP_SINGLE_LEVEL_BLOCK_TOL)
 from src.gradients.gwbse.qp_factors import is_density_fitted
@@ -112,22 +116,21 @@ from src.gradients.rpa.chain_settings import CarriedGrids, chain_setting
 from src.gradients.gwbse.diagnostics import chain_diagnostics
 from src.gradients.gwbse.excited_hessian import ExcitedStateHessian
 from src.Base.numerics.numerics import (numerics_identity, require_same_identity,
-                                        stamp_of)
+                                        solvated_window_refusal, stamp_of)
 from src.Base.declaration import Excitation, SurfacePhysics
-from src.environments.environment import environment_label
+from src.environments.environment import (dresses_interaction,
+                                          environment_label)
 from src.Base.environment_seam import attached_environment
 from src.Base.utils.record_io import record_hash
 from src.Base.geometry.geometry import molecule_at
-from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid,
-                                                 minimax_points_for_accuracy)
-from src.SingleReference.GW.imaginary_time import DEFAULT_TAU_TARGET
 from src.SingleReference.GW.qp_selection import contiguous_range, merged_blocks
 from src.SingleReference.LinearResponse.casida import solver_choice
 from src.SingleReference.LinearResponse.davidson import DavidsonWarmStart
 from src.SingleReference.LinearResponse.rpa_energy import declared_ground_state
+from src.SingleReference.LinearResponse.space_time import static_screening_grid
 from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
 from src.Base.orbital_spaces import get_occ_virt_indices
-from src.gradients.evaluation import GeometryCache, geometry_hash
+from src.gradients.evaluation import Evaluation, GeometryCache, geometry_hash
 from src.gradients.surface import PotentialEnergySurface, composed_force
 from src.gradients.surface_identity import chain_identity, force_identity
 from src.gradients.reference_mean_field import recorded_scf_fit
@@ -136,22 +139,26 @@ from src.gradients.rpa.factor_chain import (FactorChain, FrozenFactorization,
 from src.gradients.gwbse.reaction_field_adjoint import (added_reaction_field_adjoint,
                                                         reaction_field_backward,
                                                         reaction_field_shift,
-                                                        static_screening)
+                                                        static_screenings)
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint
 from src.gradients.mean_field_response import relaxed_multiplier
 from src.gradients.gwbse.static_correction import (qp_xc_correction_Y,
                                                    qp_xc_correction_skeleton)
 from src.gradients.gwbse.conventions import (FrozenConventions, ResolvedConventions,
-                                             refusal_recovered)
+                                             level_entry, refusal_recovered)
 from src.gradients.surface import followed_root
 from src.gradients.gwbse.qp_space_time import qp_gradient_space_time
 from src.SingleReference.GW.qp_solve import (add_reaction_field,
                                              static_exchange_diagonal)
 from src.gradients.gwbse.adaptive_selection import QuasiparticleSelection
-from src.gradients.gwbse.qp_set import QuasiparticleSet
+from src.gradients.gwbse.qp_set import (QPHamiltonian, QuasiparticleSet,
+                                        pole_condition_cuts)
 from src.gradients.gwbse.reverse_fold import (HeldReverse, ReversePass,
                                               negated_adjoint, riding_sums)
 from src.gradients.gwbse.state_following import StateFollower
+from src.gradients.gwbse.qp_continued import ContinuedGrid
+from src.gradients.gwbse.qp_exact_poles import EXACT_POLES
+from src.gradients.gwbse.qp_zero_frequency import ZeroFrequencyGrid
 
 
 def refuse_continuation_choices(numerics):
@@ -160,6 +167,11 @@ def refuse_continuation_choices(numerics):
     pole model's common poles, and the adaptive set, which budgets the pole
     model's cost against the continuation's own shifts."""
     qp = numerics.qp
+    if qp.residue_route in ZERO_FREQUENCY_ROUTES and qp.select is not None:
+        raise ValueError(
+            f'residues={qp.residue_route!r} with an adaptive set: the '
+            'Hamiltonian at zero imaginary frequency holds every orbital and '
+            'selects none.')
     if qp.residue_route != CONTINUATION_ROUTE:
         return
     if qp.hamiltonian:
@@ -220,17 +232,20 @@ def refuse_offdiagonal_choices(numerics):
             '--no-qp-switch)')
 
 
+def refuse_solvated_window(chain, numerics):
+    """Refuse a scheme that does not run in a continuum
+    (`numerics.solvated_window_refusal`) where the chain's environment
+    dresses the interaction; charges that act through the mean field alone
+    pass."""
+    why, mol = solvated_window_refusal(numerics.qp), chain.mol0
+    if why is not None and dresses_interaction(chain.environment_at(mol),
+                                               chain.auxmol(mol)):
+        raise NotImplementedError(why)
+
+
 #: The records `surface_of` stamps on the surface it returns, which
 #: `ExcitedStateChain.to_record` keeps beside the chain's own.
 STAMPED_RECORDS = ('numerics', 'realization')
-
-
-class SingleQPLevelCoupled(ValueError):
-    """A single-quasiparticle force carrying another target's adjoints
-    (`ExcitedStateChain.quasiparticle_gradient`, riding) of an orbital the
-    BSE's one-body operator couples to another at that geometry
-    (`_coupled_level`): that level is an eigenvalue of the coupled block,
-    whose reverse pass takes no riding adjoints."""
 
 
 class CoupledLevelEquilibrium(ValueError):
@@ -473,25 +488,35 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
         eps = np.asarray(self.mf0.mo_energy, float)
         occ, virt = get_occ_virt_indices(eps, self.nocc)
-        gap = eps[virt].min() - eps[occ].max()
-        e_max = eps[virt].max() - eps[occ].min()
-        self.gap = gap
+        self.gap = eps[virt].min() - eps[occ].max()
         self.quasiparticles.build_cd_grid(self.conventions.nfreq_cd, eps)
         ntau_w = (numerics.quadrature.ntau_w if carried.ntau_w is None
                   else carried.ntau_w)
-        self.conventions.set_up(ntau_w=(
-            minimax_points_for_accuracy(gap, e_max,
-                                        target=DEFAULT_TAU_TARGET)[0]
-            if ntau_w is None else int(ntau_w)))
-        self.w_grid = TimeFrequencyGrid.minimax_split(
-            self.ntau_w, gap, e_max, [0.0], [1.0],
-            with_sine=False, with_inverse=False)
-        self.conventions.set_up(qp_set=self.quasiparticles.resolve_qp_set(
-            eps, self.nocc,
-            numerics.qp.window if carried.window is None else carried.window,
-            numerics.qp.degeneracy_tol))
+        self.w_grid = static_screening_grid(
+            eps, self.nocc, ntau=None if ntau_w is None else int(ntau_w),
+            tau_target=numerics.quadrature.tau_target)
+        self.conventions.set_up(ntau_w=self.w_grid.ntau)
+        points = numerics.qp.continued_points
+        if points is not None:
+            # the continued route's quadratures, on this reference spectrum
+            self.conventions.set_up(qp_continued=ContinuedGrid.build(
+                eps, self.nocc, numerics.quadrature, points))
+        zero_frequency = numerics.qp.residue_route in ZERO_FREQUENCY_ROUTES
+        if zero_frequency:
+            # one Hamiltonian of every orbital: no orbital is solved on its
+            # own, so none is held as explicit and matched along a walk
+            self.conventions.set_up(zero_frequency=ZeroFrequencyGrid.build(
+                eps, self.nocc, numerics.quadrature))
+        self.conventions.set_up(
+            qp_set=np.arange(0) if zero_frequency else
+            self.quasiparticles.resolve_qp_set(
+                eps, self.nocc, numerics.qp.window if carried.window is None
+                else carried.window, numerics.qp.degeneracy_tol))
         self.conventions.set_up(
             window=tuple(int(p) for p in self.resolved.qp_set))
+        if (self.sigma_source is not None
+                and len(self.resolved.qp_set) == len(eps)):
+            self.conventions.set_up(qp_every=True)
         if carried.window is None and isinstance(numerics.qp.window, str) \
                 and numerics.qp.window == 'admitted':
             self.qp_low_weight_outside = True
@@ -503,6 +528,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         self.selection_owner = object()
         refuse_continuation_choices(numerics)
         refuse_offdiagonal_choices(numerics)
+        refuse_solvated_window(self, numerics)
         self.selection.init_adaptive(numerics.qp.select, qp_partition)
 
     @property
@@ -608,6 +634,29 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
     def ntau_w(self):
         """The static W's tau count, frozen in the conventions."""
         return self.conventions.ntau_w
+
+    @property
+    def qp_continued(self):
+        """The grids of the continued self-energy (`ContinuedGrid`), frozen in
+        the conventions; None on every other route."""
+        return self.conventions.qp_continued
+
+    @property
+    def sigma_source(self):
+        """The self-energy that stands in for the pole model
+        (`qp_elements`), None where the pole model is read."""
+        return (EXACT_POLES if self.settings.qp.exact_poles
+                else self.qp_continued)
+
+    def keep_time_points(self, count):
+        """Continue the self-energy on at least `count` time points, those
+        of the surface this one replaces: the energies of the two are
+        compared, and fewer points are another functional. Before the first
+        forward."""
+        if len(self.qp_continued.tau) < count:
+            self.conventions.set_up(qp_continued=ContinuedGrid.build(
+                self.mf0.mo_energy, self.nocc, self.settings.quadrature,
+                self.settings.qp.continued_points, ntau_floor=int(count)))
 
     @property
     def resolved(self):
@@ -761,6 +810,12 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                             record['factorization']) if factorization is None
                             else factorization))
         chain.__dict__.update(record['stamped'])
+        if (chain.qp_continued is not None
+                and 'qp_continued' not in record['conventions']):
+            raise ValueError(
+                'this record of a surface on the continued self-energy does '
+                'not hold its time grid, which was sized at another accuracy; '
+                'on the grid built now it is another surface: build it again')
         chain.conventions = FrozenConventions.from_record(
             dict(record['conventions'], ntau_w=record['ntau_w']), mol)
         chain.w_grid = record['w_grid']
@@ -901,6 +956,11 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         return (x_mo, d, eps, mu, auxmol, crd, x_ao,
                 self.bare_factor(mol, auxmol, crd))
 
+    def kernel_factors(self, shared):
+        """(X_mo, D, W_aux) the BSE kernel on `shared` is built from, in one
+        auxiliary gauge."""
+        return shared.x_mo, shared.d, shared.w_aux
+
     def reaction_field(self, x_mo, d, d_bare, eps, screening=None):
         """(Eq. (18) on this geometry's factors, the static screening it was
         built from), or (None, None) in the gas phase.
@@ -913,18 +973,37 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         if d_bare is None:
             return None, None
         if screening is None:
-            screening = (
-                static_screening(x_mo, d, eps, self.nocc, self.w_grid),
-                static_screening(x_mo, d_bare, eps, self.nocc, self.w_grid))
+            screening = tuple(static_screenings(x_mo, (d, d_bare), eps,
+                                                self.nocc, self.w_grid))
         return (reaction_field_shift(x_mo, d, d_bare, eps, self.nocc,
                                      grid=self.w_grid, screening=screening),
                 screening)
 
+    def release_work(self):
+        """Drop the arrays kept for a further question at a geometry already
+        evaluated: the forward passes with their unfinished reverse passes,
+        and the factors of every geometry but the reference. The roots, the
+        forces, the followed states and every frozen convention stay. A
+        geometry asked again is evaluated again."""
+        self.follower.release_forwards()
+        self.factorization.release_displaced(self.mol0, None)
+
+    def release_mean_field(self, mf):
+        """Drop what this chain keeps for a further question on the mean
+        field `mf`: the forward passes with their unfinished reverse passes,
+        and its factor rows. The fits stay, and so does all `release_work`
+        leaves."""
+        self.follower.release_forwards()
+        self.factorization.release_rows(mf)
+
     @property
     def conventions_frozen(self):
-        """Whether the first forward has fixed what every later one reads:
-        the contour-deformation quadrature sized and, outside the set, the
-        scissor calibrated."""
+        """Whether everything a later forward reads is fixed: the
+        contour-deformation quadrature sized and, outside the set, the
+        scissor calibrated, both by the first forward. The zero-frequency
+        routes have neither, and their grids are fixed at construction."""
+        if self.residue_route in ZERO_FREQUENCY_ROUTES:
+            return self.conventions.zero_frequency is not None
         view = self.resolved
         return (self.conventions.cd_sized and view.outside_shift is not None
                 and (self.qp_select is None or view.qp_partition is not None))
@@ -937,8 +1016,9 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         the first forward, so a copy made earlier would size its own grid and
         read a tape built on another frequency axis. Made afterwards it shares
         every convention, the factorization, the environment and its cache by
-        reference, and keeps its own root-following history and its own
-        record of the Davidsons it runs. `state` and `track` default to this
+        reference, and keeps its own root-following history (no state
+        followed yet, no band, no held irrep: its first evaluation sets
+        them) and its own record of the Davidsons it runs. `state` and `track` default to this
         chain's; the stage timer is shared.
         """
         if spin not in KAPPA:
@@ -952,7 +1032,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         view.spin = spin
         view.state = self.state if state is None else int(state)
         view.track = self.track if track is None else track
-        view.followed = view.anchor = None
+        view.followed = view.anchor = view.anchor_follow = None
         view.evaluations = GeometryCache()
         view.follow_log = []
         view.follow_coords = []
@@ -1152,39 +1232,170 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                 "equilibrium_environment(env, 'full')")
 
     def _coupled_level(self, orb, mol, mf):
-        """(the forward, (members, eigenvalue, eigenvector)) of orbital
-        `orb`'s level at (mol, mf) where the one-body operator the BSE reads
-        there (the forward's diag(eps_qp) + the quasiparticle Hamiltonian's
+        """(the orbital, the forward, (members, eigenvalue, eigenvector)) of
+        orbital `orb`'s level at (mol, mf) where the one-body operator the
+        BSE reads there (the forward's diag(eps_qp) + the quasiparticle Hamiltonian's
         elements: the switched pairs, the off-diagonal window, the groups)
         couples `orb` to other orbitals so that the eigenvalue of their block
-        (`QPHamiltonian.level`) lies more than QP_SINGLE_LEVEL_BLOCK_TOL from
-        `orb`'s own root; else None, and the single solve stands, which
-        describes the BSE's level there to within that tolerance.
+        (`_chosen_level`) lies more than QP_SINGLE_LEVEL_BLOCK_TOL from
+        `orb`'s own root; else (the orbital, None, None), and the single
+        solve of that orbital stands, which describes the BSE's level there
+        to within that tolerance. The orbital is `orb`, or the one outside
+        the explicit set that the level followed sits on alone: its energy in
+        the operator is the scissor's, the surface's is its own solve.
+
+        WHICH LEVEL IS A MATTER OF THE PATH. The first evaluation, at the
+        reference geometry or where a restored surface holds no level, takes
+        the one in the place `orb`'s own root holds among its block's
+        (`QPHamiltonian.level`). Every later one takes the level that
+        continues the one of the last accepted geometry, the reference's
+        before a step was accepted (`QPHamiltonian.level_like`):
+        where two coupled roots cross, the eigenvalue in a given place changes
+        its character, and the surface would step by up to twice the coupling.
+        Two paths around a crossing can therefore end on different levels at
+        one geometry; `chosen_at` in the conventions' `level_reference` names
+        the geometry the path started from. A quasiparticle of the block that
+        switches its root here changes the operator, and with it the energy
+        of the level, not which level is followed.
 
         The forward's quasiparticle tape is let go where the single solve
         follows, which sweeps its own; a coupled level keeps it for its
         reverse pass."""
+        couples = (self.qp_hamiltonian
+                   or self.residue_route in ZERO_FREQUENCY_ROUTES)
+        if couples:
+            self._level_at_reference(orb, mol, mf)
         shared = self.shared_forward(mol, mf)
         qp_h = getattr(shared, 'qp_h', None)
-        level = (None if qp_h is None
-                 else qp_h.level(orb, shared.eps_qp, self.nocc))
-        if level is not None and abs(
-                level[1] - float(shared.eps_qp[orb])) > QP_SINGLE_LEVEL_BLOCK_TOL:
-            return shared, level
-        shared.release()
-        return None
+        if not couples:
+            shared.release()
+            return orb, None, None
+        if qp_h is None:
+            # nothing is coupled at this geometry: every level is an
+            # orbital's own, and the one followed may be another orbital's
+            n = len(shared.eps_qp)
+            qp_h = QPHamiltonian(np.zeros((n, n)), [], [])
+        level, alone = self._chosen_level(qp_h, orb, shared.eps_qp, mol, mf)
+        if alone is not None:
+            shared.release()
+            return alone, None, None
+        return orb, shared, level
 
-    def _coupled_level_gradient(self, shared, level):
+    def _level_at_reference(self, orb, mol, mf):
+        """The level of `orb` chosen at the last accepted geometry (the
+        reference's before a step was accepted) where the conventions hold
+        none for it, or one carried over from another surface and not settled
+        there yet, before one at another geometry is asked for: what the
+        level at `mol` continues does not depend on which geometry asks
+        first."""
+        held = self.conventions
+        key = held.key_mol if held.commits else self.mol0
+        if key is None or np.array_equal(np.asarray(mol.atom_coords()),
+                                         np.asarray(key.atom_coords())):
+            return
+
+        def choose(slot):
+            at = (self.mean_field(key) if held.commits
+                  else (self.mol0, self.mf0))
+            index = (int(self.resolve_at(*at).index(slot)) if held.anchored
+                     else slot)
+            _, shared, _ = self._coupled_level(index, *at)
+            if shared is not None:
+                shared.release()
+
+        if not held.anchored:
+            choose(orb)
+        slot = int(self.resolve_at(mol, mf).slot(orb))
+        kept = (held.level_reference or {}).get(slot)
+        if kept is None or kept.get('carried'):
+            choose(slot)
+
+    def _chosen_level(self, qp_h, orb, eps_qp, mol, mf):
+        """((members, eigenvalue, eigenvector), the orbital whose single
+        solve describes it or None) of `orb`'s level at (mol, mf), held for
+        the next accepted step (`_coupled_level`)."""
+        held = self.conventions
+        view = self.resolve_at(mol, mf)
+        follows = self.track is not None and (
+            self.followed is not None
+            or any(e.followed for e in self.evaluations.values()))
+        if not follows and self.follower.held(mol, mf) is None:
+            # what `commit` finds an accepted step by; a chain following a
+            # state holds its own, which this must not push out
+            self.evaluations.put(mol, Evaluation(mf))
+        slot, here = int(view.slot(orb)), view.geometry
+        reference = (held.level_reference or {}).get(slot)
+        whole = self.residue_route in ZERO_FREQUENCY_ROUTES
+        by_place = reference is None
+        if by_place:
+            found = qp_h.level(orb, eps_qp, self.nocc)
+            if found is None:
+                found = (np.array([orb]), float(eps_qp[orb]), np.ones(1))
+        else:
+            found, spectrum = qp_h.level_like(
+                orb, eps_qp, self.nocc,
+                held.level_vector(slot, mol, mf.mo_coeff))
+            self._flag_unclear_level(orb, found[1], spectrum, here)
+        members, value, v = found
+        held.hold_level(view, orb, level_entry(
+            view, members, v, here if by_place else reference['chosen_at']),
+            mf.mo_coeff)
+        q = int(members[np.argmax(v ** 2)])
+        if q == orb:
+            own = abs(value - float(eps_qp[orb])) <= QP_SINGLE_LEVEL_BLOCK_TOL
+            alone = orb if own else None
+        else:
+            # another orbital's level at the same energy has another gradient
+            explicit = view.qp_set is None or q in view.qp_set
+            alone = q if len(members) == 1 and not explicit else None
+        return found, None if whole else alone
+
+    def _flag_unclear_level(self, orb, value, spectrum, here):
+        """Name a level continued on an overlap that does not single it out:
+        the levels at its energy `value` hold half of the reference or less,
+        or one of another energy holds as much to within
+        ROOT_FOLLOW_MARGIN_MIN. spectrum: (weight, energy) of every level."""
+        same = [abs(e - value) <= QP_SINGLE_LEVEL_BLOCK_TOL
+                for _, e in spectrum]
+        weight = sum(w for (w, _), s in zip(spectrum, same) if s)
+        second, other = max(((w, e) for (w, e), s in zip(spectrum, same)
+                             if not s), default=(0.0, None))
+        if weight > ROOT_FOLLOW_WEIGHT_MIN and (
+                weight - second >= ROOT_FOLLOW_MARGIN_MIN):
+            return
+        beside = ('' if other is None else
+                  f'; the next level, at {other:.10f} Ha, holds {second:.3f}')
+        raised = []
+        with collecting(raised):
+            flag('qp_level_ambiguous',
+                 f'the quasiparticle level of orbital {orb} at geometry '
+                 f'{str(here)[:12]} is continued on a weak or shared overlap: '
+                 f'the level kept, at {value:.10f} Ha, holds {weight:.3f} of '
+                 f'the level at the last accepted geometry{beside}. The '
+                 f'surface may have changed its state here; take shorter '
+                 f'steps', RuntimeWarning, stacklevel=5)
+        self.follower._log_flags(raised)
+
+    def _coupled_level_gradient(self, shared, level, riding=None, sign=1.0):
         """(d lambda/dR, diagnostics) of a coupled level (`_coupled_level`):
         d lambda = sum_p v_p^2 d eps^QP_p + sum_pq v_p v_q dh_pq on the
         members, carried to the nuclei by the reverse pass every BSE root
         takes (`ReversePass.fold_to_nuclei`), with no kernel, screening or
-        factor seed of its own."""
+        factor seed of its own.
+
+        riding, sign: as `quasiparticle_gradient`'s. The pass is linear in
+        its seeds, so `sign` times the level's join the riding adjoints as an
+        excitation's do, and the sum is divided by `sign` (+1 or -1)."""
+        if riding is not None and riding.mf is not shared.mf:
+            raise ValueError('the riding adjoints were taken on another mean '
+                             'field than this force')
+        scale = 1.0 if riding is None else float(sign)
         members, value, v = level
         x_mo, d = shared.x_mo, shared.d
         eqp_bar = np.zeros(len(shared.eps))
-        eqp_bar[members] = v * v
-        h_bar = shared.qp_h.level_adjoint(members, v)
+        eqp_bar[members] = scale * v * v
+        h_bar = (None if shared.qp_h is None
+                 else scale * shared.qp_h.level_adjoint(members, v))
         if is_density_fitted(x_mo):
             x_bar, d_bar = np.zeros(np.shape(x_mo.B)), None
         else:
@@ -1192,17 +1403,75 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             x_bar = np.zeros(whole_shape(x_mo, 'X_mo'))
             d_bar = np.zeros(whole_shape(d, 'D'))
         w_bar = np.zeros(np.shape(shared.w_aux))
-        grad, diags = self.reverse.fold_to_nuclei(
-            shared, eqp_bar, x_bar, d_bar, w_bar, h_bar=h_bar)
-        return grad, dict(diags, qp_energy=value, qp_level_members=[
+        self._riding = riding
+        try:
+            grad, diags = self.reverse.fold_to_nuclei(
+                shared, eqp_bar, x_bar, d_bar, w_bar, h_bar=h_bar)
+        finally:
+            self._riding = None
+        return scale * grad, dict(diags, qp_energy=value, qp_level_members=[
             int(p) for p in members], qp_level_weights=[
             float(c * c) for c in v], qp_route='coupled_level')
 
-    def _quasiparticle_solve(self, offset, mol, mf, want_grad):
+    def refuse_single_level_of_source(self):
+        """Refuse one quasiparticle level, or its force, of a chain on a
+        self-energy that stands in for the pole model: the single-state solve
+        knows the pole model and the explicit residues alone, and the poles
+        frozen for such a chain are the unfitted start of a fit."""
+        if self.sigma_source is not None:
+            raise NotImplementedError(
+                f'a single quasiparticle level is not implemented on '
+                f'{self.sigma_source.name}: it needs the pole '
+                f'model. Excitation energies and '
+                'their forces run on it.')
+
+    def _slot_mean_field(self):
+        """(mol, mf) of the last accepted geometry, the reference's before a
+        step was accepted, with the orbitals in slot order, so the view there
+        has every slot at its own index and a convention can be frozen."""
+        if not self.conventions.commits:
+            return self.mol0, self.mf0
+        mol, mf = self.mean_field(self.conventions.key_mol)
+        perm = self.resolve_at(mol, mf).perm
+        if perm is None:
+            return mol, mf
+        ordered = copy.copy(mf)
+        ordered.mo_coeff = np.asarray(mf.mo_coeff)[:, perm]
+        ordered.mo_energy = np.asarray(mf.mo_energy)[perm]
+        ordered.mo_occ = np.asarray(mf.mo_occ)[perm]
+        return mol, ordered
+
+    def level_carrier(self, orb, mol, mf):
+        """(index, orbital, weight) of the level a surface declared at
+        orbital `orb` of the reference geometry, at (mol, mf): the index its
+        slot holds, which every method here takes as the orbital asked for,
+        and the orbital that holds most of the level followed, with its
+        squared weight. The two differ where orbitals that keep their slots
+        as one unit have changed their order; the level goes on by overlap
+        (`_coupled_level`). None where levels are not followed: no orbital is
+        coupled on this chain."""
+        if not (self.qp_hamiltonian
+                or self.residue_route in ZERO_FREQUENCY_ROUTES):
+            return None
+        held = self.conventions
+        if not held.anchored or (held.level_reference or {}).get(orb) is None:
+            self.quasiparticle(orb - (self.nocc - 1),
+                               *self._slot_mean_field())
+        index = int(self.resolve_at(mol, mf).index(orb))
+        vector = held.level_vector(orb, mol, mf.mo_coeff)
+        orbital = int(np.argmax(vector ** 2))
+        return index, orbital, float(vector[orbital] ** 2)
+
+    def _quasiparticle_solve(self, offset, mol, mf, want_grad, at_keys=False):
         """(the route's output, its route_out, (X_mo, D, eps, auxmol, coords,
         D_bare, shift, screening)) of the orbital `offset` from the HOMO at
-        (mol, mf), on the set's quadrature widened by that orbital, repeated
-        until its Newton branch is frozen.
+        (mol, mf), on the quadrature it needs (`QuasiparticleSet.
+        level_quadrature`), repeated until its Newton branch is frozen: at the
+        last accepted geometry first (the reference's before a step was
+        accepted) where nothing of it is frozen yet, so its root and poles
+        are that geometry's whichever geometry asks first, and in slot order
+        (`_slot_mean_field`), the only one a convention is written in;
+        at_keys: this is that solve.
 
         The static correction belongs in the forward as much as in the
         gradient: omitting it from one makes the two describe different
@@ -1212,22 +1481,32 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         self._refuse_split_ion(mol)
         self.follower.anchored_first(mol, lambda: self._quasiparticle_solve(
             offset, self.mol0, self.mf0, False))
-        self.resolve_at(mol, mf)
+        view = self.resolve_at(mol, mf)
+        slot = int(view.slot(self.nocc - 1 + offset))
+        held = self.conventions
+        key = held.key_mol if held.commits else self.mol0
+        if (not at_keys and slot not in held.qp_seeds
+                and slot not in held.scissor_map
+                and (view.perm is not None or not np.array_equal(
+                    np.asarray(mol.atom_coords()),
+                    np.asarray(key.atom_coords())))):
+            self._quasiparticle_solve(slot - (self.nocc - 1),
+                                      *self._slot_mean_field(), False,
+                                      at_keys=True)
+            self.resolve_at(mol, mf)
         x_mo, d, eps, mu, auxmol, crd, _, d_bare = self.factors_for(mol, mf)
         shift, screening = self.reaction_field(x_mo, d, d_bare, eps)
         orb = self.nocc - 1 + offset
         d_sigma = d if d_bare is None else d_bare
-        # the grid is the set's, widened by the orbital asked for, so a chain
-        # reaches the same quadrature through a BSE excitation or one state
-        self.quasiparticles.fix_cd_grid(np.union1d(self.resolved.qp_set, [orb]), eps)
+        self.quasiparticles.fix_cd_grid(self.resolved.qp_set, eps)
+        gw_grid, nu, wt = self.quasiparticles.level_quadrature(orb)
         xc_orb = float(self.xc_correction(mf, [orb], shift)[0])
         while True:
             qp_out = {}
             with self.phase('t_qp_backward' if want_grad else 't_qp'):
-                grid = self.conventions
                 out = qp_gradient_space_time(
-                    x_mo, d_sigma, eps, self.nocc, grid.gw_grid, grid.nu,
-                    grid.wt, orb, mu=mu, want_grad=want_grad,
+                    x_mo, d_sigma, eps, self.nocc, gw_grid, nu, wt, orb,
+                    mu=mu, want_grad=want_grad,
                     xc_correction=xc_orb, route_out=qp_out, **self.quasiparticles.qp_kw())
             if not self.quasiparticles.freeze_qp_branch(qp_out, eps, xc_orb, [orb]):
                 break
@@ -1239,13 +1518,16 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
     def quasiparticle(self, offset=0, mol=None, mf=None):
         """eps^QP for the orbital `offset` from the HOMO (0 = HOMO, +1 = LUMO)."""
+        self.refuse_single_level_of_source()
         mol, mf = self.mean_field(mol, mf)
         self._refuse_split_ion(mol)
-        coupled = self._coupled_level(self.nocc - 1 + offset, mol, mf)
-        if coupled is not None:
-            coupled[0].release()
-            return coupled[1][1]
-        return float(self._quasiparticle_solve(offset, mol, mf, False)[0][0])
+        orb, shared, level = self._coupled_level(self.nocc - 1 + offset, mol,
+                                                 mf)
+        if level is not None:
+            shared.release()
+            return level[1]
+        return float(self._quasiparticle_solve(orb - (self.nocc - 1), mol, mf,
+                                               False)[0][0])
 
     def quasiparticle_gradient(self, offset=0, mol=None, mf=None,
                                riding=None, sign=1.0):
@@ -1263,27 +1545,19 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         different physical quantity with a different chain: no BSE adjoint and
         no screening adjoint, one state rather than a whole set.
         """
+        self.refuse_single_level_of_source()
         self.require_differentiable_environment()
         mol, mf = self.mean_field(mol, mf)
         self.require_scf_quality(mf, 'quasiparticle_gradient')
         self._refuse_split_ion(mol)
-        coupled = self._coupled_level(self.nocc - 1 + offset, mol, mf)
-        if coupled is not None:
-            if riding is not None:
-                coupled[0].release()
-                members = coupled[1][0]
-                raise SingleQPLevelCoupled(
-                    f'orbital {self.nocc - 1 + offset} is coupled to orbitals '
-                    f'{[int(p) for p in members]} in the one-body operator the '
-                    f'BSE reads at geometry {geometry_hash(mol)[:12]}: its level '
-                    f'is an eigenvalue of their block, whose reverse pass takes '
-                    f'no riding adjoints. Refused; the diagonal scheme D '
-                    f'(--no-qp-hamiltonian) has no such coupling')
-            return self._coupled_level_gradient(*coupled)
+        orb, shared, level = self._coupled_level(self.nocc - 1 + offset, mol,
+                                                 mf)
+        if level is not None:
+            return self._coupled_level_gradient(shared, level, riding=riding,
+                                                sign=sign)
         (w_star, z_fac, eps_bar, x_bar, d_bar), qp_out, factors = \
-            self._quasiparticle_solve(offset, mol, mf, True)
+            self._quasiparticle_solve(orb - (self.nocc - 1), mol, mf, True)
         x_mo, d, eps, auxmol, crd, d_bare, shift, screening = factors
-        orb = self.nocc - 1 + offset
         # THE CORRECTION CARRIES Z, NOT 1. The Newton condition is
         # w = eps_p + Delta_p + Sigma_c(w), so every term on the right is
         # renormalized by Z = [1 - dSigma_c/dw]^-1 on its way into dw --
@@ -1344,7 +1618,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
 
         The optical (dressed) and the static partner's gauge each screen the
         one chi0 in their own metric; the bare screening is shared by both
-        Eq. (18) terms, so three chi0(0) sweeps serve the difference.
+        Eq. (18) terms, and one chi0(0) sweep serves the three gauges.
         """
         if self.laid_out_in_rows():
             raise ValueError(
@@ -1358,25 +1632,24 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                 'interaction; this chain screens in the gas phase')
         partner, d_static = self.static_factor(mol, auxmol, crd)
         with self.phase('t_screening'):
-            bare = static_screening(x_mo, d_bare, eps, self.nocc, self.w_grid)
-            optical = (static_screening(x_mo, d, eps, self.nocc, self.w_grid),
-                       bare)
-            relaxed = (static_screening(x_mo, d_static, eps, self.nocc,
-                                        self.w_grid), bare)
+            bare, dressed, dressed_static = static_screenings(
+                x_mo, (d_bare, d, d_static), eps, self.nocc, self.w_grid)
+            optical, relaxed = (dressed, bare), (dressed_static, bare)
         return (x_mo, d, d_static, d_bare, eps, auxmol, crd, partner, optical,
                 relaxed)
 
     def _refuse_coupled_equilibrium(self, orb, mol, mf):
-        """Refuse (`CoupledLevelEquilibrium`) the equilibrium shift of a
-        coupled level (`_coupled_level`): the level is an eigenvalue of a
+        """The orbital the level of `orb` is solved on (`_coupled_level`);
+        refuses (`CoupledLevelEquilibrium`) the equilibrium shift of a
+        coupled level: the level is an eigenvalue of a
         block of the BSE's one-body operator, and Eq. (18) is solved per
         orbital, with no element between two orbitals, so no shift of that
         eigenvalue follows from it."""
-        coupled = self._coupled_level(orb, mol, mf)
-        if coupled is None:
-            return
-        coupled[0].release()
-        members = [int(p) for p in coupled[1][0]]
+        alone, shared, level = self._coupled_level(orb, mol, mf)
+        if level is None:
+            return alone
+        shared.release()
+        members = [int(p) for p in level[0]]
         raise CoupledLevelEquilibrium(
             f'orbital {orb} is coupled to orbitals {members} in the one-body '
             f'operator the BSE reads at geometry {geometry_hash(mol)[:12]}, so '
@@ -1401,7 +1674,7 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         orb = self.nocc - 1 + offset
         (x_mo, d, d_static, d_bare, eps, _, _, _, optical,
          relaxed) = self._equilibrium_pieces(mol, mf)
-        self._refuse_coupled_equilibrium(orb, mol, mf)
+        orb = self._refuse_coupled_equilibrium(orb, mol, mf)
         return float(
             reaction_field_shift(x_mo, d_static, d_bare, eps, self.nocc,
                                  grid=self.w_grid, screening=relaxed)[orb]
@@ -1422,9 +1695,9 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         self.flag_scf_quality(mf, 'equilibrium_shift_gradient')
         (x_mo, d, d_static, d_bare, eps, auxmol, crd, partner, optical,
          relaxed) = self._equilibrium_pieces(mol, mf)
-        self._refuse_coupled_equilibrium(self.nocc - 1 + offset, mol, mf)
+        orb = self._refuse_coupled_equilibrium(self.nocc - 1 + offset, mol, mf)
         weights = np.zeros(len(eps))
-        weights[self.nocc - 1 + offset] = 1.0
+        weights[orb] = 1.0
         with self.phase('t_reaction_field_backward'):
             e_s, x_s, d_s, b_s = reaction_field_backward(
                 weights, x_mo, d_static, d_bare, eps, self.nocc,
@@ -1562,6 +1835,12 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                 qp_selection=self.selection.selection_record())
         elif floor:
             chain.conventions.set_up(qp_floor=tuple(sorted(floor)))
+        if self.conventions.zero_frequency is not None:
+            chain.conventions.set_up(zero_frequency=ZeroFrequencyGrid.build(
+                chain.mf0.mo_energy, chain.nocc, self.settings.quadrature,
+                ntau_floor=len(self.conventions.zero_frequency.tau)))
+        if self.qp_continued is not None:
+            chain.keep_time_points(len(self.qp_continued.tau))
         # The shifts are not carried: this geometry calibrates its own, on its
         # own explicit roots. The old ones ride along only so the record can
         # say how far the frozen convention moved.
@@ -1590,6 +1869,10 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
         # its follow_log says how well the two surfaces' states agree.
         if self.follower.following() is not None:
             chain.follower.hand_over(self.follower.following())
+        # and the level a quasiparticle surface stands on
+        levels = self.conventions.levels_at(view, mol, chain.mf0.mo_coeff)
+        if levels is not None:
+            chain.conventions.set_up(level_reference=levels)
         # what shared a quasiparticle Hamiltonian here still does, and the
         # orbitals a group mixed with on the walk
         chain.conventions.set_up(carried_subspaces=carried['subspaces'])
@@ -1599,6 +1882,12 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
                                    ('links', carried['links'])) if v}
         chain.absorb_groups(carried['absorbed'], **extra)
         chain.qp_low_weight_outside = self.qp_low_weight_outside
+        if not self.conventions.qp_every:
+            # an admitted set that holds every orbital keeps its own rules
+            # (`surface_factory.potential_energy_surface`)
+            chain.conventions.set_up(qp_every=None)
+        if self.conventions.qp_as_named:
+            chain.conventions.set_up(qp_as_named=True)
         if carried['lost']:
             # one way: an orbital whose branch a walk lost leaves the set at
             # the new reference (`QuasiparticleSet.demote_low_weight`)
@@ -1608,6 +1897,30 @@ class ExcitedStateChain(ExcitedStateHessian, FactorChain,
             # quasiparticle stays out (`QuasiparticleSet.demote_low_weight`)
             chain.conventions.set_up(qp_cut_before=carried['cut'])
         return chain
+
+    def rebuild_repeats(self, mol, recovers=True):
+        """Whether a chain rebuilt at the nuclei of `mol` for a
+        `ConventionsLost` that names edge links alone (`links`, no `mixing`)
+        would hold the conventions of this one again: this chain was frozen
+        at these nuclei (within GEOMETRIC_START_TOL), and nothing sends a
+        linked edge out of the explicit set there. Two cuts can: that of the
+        pole condition where it cuts this set (`pole_condition_cuts`), which
+        reads the links carried beside an absorbed group (`absorb_groups`),
+        and that of the orbitals without a quasiparticle
+        (`demote_low_weight`), which reads the links of the refusal the
+        rebuild recovers from. That cut never takes the HOMO or the LUMO
+        (`frontier_kept`): where the edge is one of them the answer is False
+        and the rebuild can still repeat, which `optimize.reproduces_refusal`
+        finds after it. recovers: whether the rebuild knows that refusal, as
+        `refreeze` does."""
+        here = np.asarray(mol.atom_coords(), float)
+        if np.abs(here - self.mol0.atom_coords()).max() > GEOMETRIC_START_TOL:
+            return False
+        beyond_reach = (bool(self.conventions.absorbed)
+                        and pole_condition_cuts(self))
+        low_weight = (recovers and self.qp_low_weight_outside
+                      and self.qp_select is None)
+        return not (beyond_reach or low_weight)
 
     def absorb_groups(self, groups, tied=(), links=()):
         """Before the first forward: each of `groups` (orbital tuples here)

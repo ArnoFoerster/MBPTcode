@@ -40,8 +40,10 @@ same J/K and quadrature the loop used -- under ranks the distributed
 handles, with every decision taken on lockstepped numbers. Newton converges
 quadratically, so the finish lands where DIIS would have, to the tolerance.
 """
+import contextvars
 import os
 import time
+from contextlib import contextmanager
 
 from src.Base import progress
 
@@ -66,6 +68,27 @@ from src.Base.utils.parallel.mpi_grid import is_root, lockstep
 from src.Base.factorization.distributed_df import distributed_timings
 
 
+#: The list `kept_in` names for the block in flight.
+_HISTORIES = contextvars.ContextVar('scf_histories', default=None)
+
+
+@contextmanager
+def kept_in(histories):
+    """Inside the block, `current_histories()` is `histories`: the list a
+    run's factory appends each mean field's `SCFHistory` to, and a stage
+    counts."""
+    token = _HISTORIES.set(histories)
+    try:
+        yield histories
+    finally:
+        _HISTORIES.reset(token)
+
+
+def current_histories():
+    """The list of the enclosing `kept_in` block, None outside one."""
+    return _HISTORIES.get()
+
+
 class SCFHistory:
     """Every cycle of the pyscf SCF this is the `callback` of.
 
@@ -86,7 +109,26 @@ class SCFHistory:
         self.runs = []
         self._kernel_start = None
         self.first_dm = None
+        self.not_converged = False
         self.isdf_exchange = {}
+
+    def outcome(self):
+        """How the runs ended, without their cycles: what a stage counts of
+        this history, as plain values `from_outcome` reads back."""
+        return {'not_converged': bool(self.not_converged),
+                'runs': [{k: run[k] for k in ('phase', 'converged',
+                                              'grad_floor') if k in run}
+                         for run in self.runs],
+                'isdf_exchange': dict(self.isdf_exchange)}
+
+    @classmethod
+    def from_outcome(cls, outcome):
+        """A history that ended as `outcome` says, its cycles not known."""
+        history = cls()
+        history.not_converged = outcome['not_converged']
+        history.runs = [dict(run, cycles=[]) for run in outcome['runs']]
+        history.isdf_exchange = outcome['isdf_exchange']
+        return history
 
     def attach(self, mf):
         """Install on `mf` as its callback, keeping any it had; returns `mf`."""

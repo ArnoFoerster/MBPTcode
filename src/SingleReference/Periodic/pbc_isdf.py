@@ -47,12 +47,14 @@ import scipy.linalg
 from pyscf.pbc import tools
 from pyscf.pbc.dft import numint
 
+from src.Base.numerical_flags import flag
 from src.Base.numerics.constants import (PBC_ISDF_CHOLESKY_STOP,
                                          PBC_ISDF_REGULARIZATION,
                                          PBC_KERNEL_NEGATIVE_TOL)
 from src.SingleReference.Periodic.pbc_integrals import (get_momentum_transfer_map,
                                                         kpoint_matches)
 from src.SingleReference.Periodic.pbc_rpa_damping import assert_damping_fits
+from src.SingleReference.Periodic.pbc_slab_limit import refuse_other_cell
 
 
 def uniform_grid(cell, mesh=None):
@@ -150,6 +152,7 @@ def check_isdf_low_dim(cell, kpts, coulG_fn=None):
             "correspondence, no error. Use cell.dimension=2 with the default "
             "ft type and a damped kernel (pbc_rpa_damping.make_coulG_damped).")
     assert_damping_fits(cell, kpts, coulG_fn)
+    refuse_other_cell(coulG_fn, cell, kpts)
 
 
 def collocation(cell, coords, mo_coeff, kpt=None):
@@ -187,7 +190,7 @@ def pivoted_cholesky(d, column, npoints, stop, dtype):
 
     residuals[k] is the Schur-complement diagonal at the moment pivot k was
     taken; the loop stops early once it falls to `stop` times the first. `dtype`
-    is that of the Cholesky rows (real for a real S).
+    is that of the Cholesky rows R (real for a real S), S = R^T R^*.
     """
     ngrid = d.shape[0]
     R = np.zeros((npoints, ngrid), dtype=dtype)
@@ -203,7 +206,7 @@ def pivoted_cholesky(d, column, npoints, stop, dtype):
         points[k] = p
         col = column(p)
         if k:
-            col = col - R[:k].conj().T @ R[:k, p]
+            col = col - R[:k].T @ R[:k, p].conj()
         R[k] = col / np.sqrt(d[p])
         d = np.maximum(d - (R[k].real ** 2 + R[k].imag ** 2), 0.0)
     return points, residuals
@@ -369,7 +372,8 @@ def thc_eri(X, V):
 
 
 def kpoint_minus_map(cell, kpts, tol=1e-8):
-    """kminus[q, k] = index of (kpts[k] - kpts[q]) folded back into the mesh.
+    """kminus[q, k] = index of kpts[k] - Q folded back into the mesh, with the
+    transfer Q = kpts[q] - kpts[0].
 
     The inverse permutation of `get_momentum_transfer_map`'s rows.
     """
@@ -397,7 +401,8 @@ def select_points_cholesky_kpts(Phi_list, npoints=None,
     Morales 2023, Sec. 3.1), not a theorem, and it is the load-bearing one:
     q-dependent points would put a q index on X and destroy the separability
     of the k-indices, which is the entire reason for doing this. It is checked
-    directly in tests/test_pbc_isdf_kpts.py.
+    directly in tests/test_pbc_isdf_kpts.py. On a mesh without a k-point that is its own
+    inverse the pivots can run out too early: `points_of_every_transfer`.
     """
     ngrid = Phi_list[0].shape[0]
     if npoints is None or npoints > ngrid:
@@ -415,6 +420,83 @@ def select_points_cholesky_kpts(Phi_list, npoints=None,
         return col
 
     return pivoted_cholesky(d, column, npoints, tol, np.float64)
+
+
+class InterpolationIncomplete(RuntimeWarning):
+    """The interpolation points do not span the orbital products of every momentum transfer."""
+
+
+def has_own_inverse(cell, kpts):
+    """Whether some k-point is -k up to a reciprocal lattice vector, as Gamma is."""
+    twice = 2.0 * cell.get_scaled_kpts(kpts)
+    return bool((np.abs(twice - np.round(twice)).max(axis=1) < 1e-8).any())
+
+
+def points_of_every_transfer(Phi_list, kminus, points, residuals, npoints):
+    """(points, residuals) of `select_points_cholesky_kpts`, continued to at most npoints until the orbital
+    products of every transfer are complete, for a mesh without a k-point that is its own inverse.
+
+    With n orbitals at N k-points and time reversal, k and q - k give the same products, so those of
+    transfer q span (N n^2 + s n)/2 functions, s the number of k-points with 2 k = q. Zero transfer
+    has the largest s on every mesh that holds Gamma. On a mesh without a k-point that is its own inverse it has
+    s = 0 and others do not: for k = -1/4, 1/4 it spans n^2 functions and q = 1/2 spans n^2 + n. The
+    pivots of zero transfer end before the products of the others are complete.
+
+    So those that are left are eliminated from the Gram matrix S^q of every other transfer, each on its own, which
+    leaves the squared error of its fit, and the point with the largest error in any of them is taken next. The
+    end is that of the first selection, relative to its first pivot. Nothing is done where
+    zero transfer gives all npoints and spans more: the points are then short for every transfer alike, as
+    on any mesh. S^{-q} is the conjugate of S^q, so one of the two is enough. The cost is that of the fits
+    of these transfers, npoints^2 ngrid each, and npoints ngrid complex numbers each to hold.
+
+    What is left at npoints is flagged ('pbc_isdf_points_incomplete')."""
+    nk, ngrid = len(Phi_list), Phi_list[0].shape[0]
+    n = Phi_list[0].shape[1]
+    if nk == 1 or (len(points) == npoints and 2 * npoints < nk * n ** 2):
+        return points, residuals
+    transfers = [q for q in range(1, nk) if q <= kminus[q, 0]]           # kminus[q, 0] is -q
+    rho = np.array([np.einsum('ri,ri->r', Phi, Phi.conj()).real for Phi in Phi_list])
+    left = np.array([np.einsum('kr,kr->r', rho[kminus[q]], rho) for q in transfers])
+    stop = PBC_ISDF_CHOLESKY_STOP * residuals[0]
+    rows, count = np.empty((len(transfers), npoints, ngrid), dtype=np.complex128), [0] * len(transfers)
+
+    def eliminate(p):
+        A = np.array([Phi @ Phi[p].conj() for Phi in Phi_list])
+        for t, q in enumerate(transfers):
+            if left[t, p] <= stop:                                       # complete at this point
+                continue
+            done = rows[t, :count[t]]
+            column = np.einsum('kr,kr->r', A[kminus[q]], A.conj()) - done.T @ done[:, p].conj()
+            rows[t, count[t]] = row = column / np.sqrt(left[t, p])
+            count[t] += 1
+            left[t] = np.maximum(left[t] - row.real ** 2 - row.imag ** 2, 0.0)
+
+    for p in points:
+        eliminate(p)
+    points, residuals = list(points), list(residuals)
+    while left.max() > stop and len(points) < npoints:
+        p = int(np.argmax(left.max(axis=0)))
+        points.append(p)
+        residuals.append(left[:, p].max())
+        eliminate(p)
+    if left.max() > stop:
+        worst = left.max() / residuals[0]
+        flag('pbc_isdf_points_incomplete',
+             f'{npoints} interpolation points do not span the orbital products of every momentum transfer of this k-mesh, '
+             f'which has no k-point that is its own inverse: the largest squared error of a fit is {worst:.1e} of the largest '
+             f'value, against {PBC_ISDF_CHOLESKY_STOP:.0e} where it is complete. Take more points, a few more than '
+             f'{(nk * n ** 2 + nk * n) // 2} at most, or a mesh with Gamma.', InterpolationIncomplete, stacklevel=2)
+    return np.array(points), np.array(residuals)
+
+
+def select_points_kpts(cell, kpts, Phi_list, npoints):
+    """(points, residuals), the interpolation points of a k-mesh for every momentum transfer: the pivots of
+    zero transfer, and on a mesh without a k-point that is its own inverse what the others need beside
+    them (`points_of_every_transfer`). Phi_list: the orbitals on the candidate points, per k-point."""
+    points, residuals = select_points_cholesky_kpts(Phi_list, npoints)
+    if not has_own_inverse(cell, kpts):
+        points, residuals = points_of_every_transfer(Phi_list, kpoint_minus_map(cell, kpts), points, residuals, npoints)
+    return points, residuals
 
 
 def interpolating_vectors_q(Phi_list, kminus, q, points,
@@ -460,16 +542,12 @@ def assert_kernel_admissible(coulG, q=None, tol=PBC_KERNEL_NEGATIVE_TOL):
             f"Coulomb kernel is negative {where}{qs}: min v = {lo:.6g}. V^q "
             f"would be indefinite, and every consumer here assumes it is not. "
             f"For a 2D cell this is pyscf's v(G=0) = -pi L_z^2/2, which is a "
-            f"DISCARDED DIVERGENCE rather than the kernel: it keeps the finite "
-            f"part of the G_par -> 0 branch and drops the 2 pi L/q head. Two "
-            f"fixes, and they want opposite things -- "
-            f"(a) pbc_smallq.make_coulG_2d_head restores that head as its "
-            f"mini-BZ average, needs the mesh FINE relative to the vacuum "
-            f"(R < 8/L_z), and leaves the vacuum free; "
-            f"(b) pbc_rpa_damping.make_coulG_damped damps the kernel instead, "
-            f"needs the vacuum TALL relative to the mesh (its support must fit "
-            f"in L_z/2), which chains L_z to the k-mesh. Pass either as "
-            f"coulG_fn.")
+            f"discarded divergence: it keeps the finite part of the G_par -> 0 "
+            f"branch and drops the 2 pi L/q head. Pass as coulG_fn "
+            f"pbc_slab_limit.make_coulG_slab(cell, kmesh), which holds what the "
+            f"k-mesh sum misses there and leaves the vacuum free, or "
+            f"pbc_rpa_damping.make_coulG_damped, whose range has to fit into the "
+            f"vacuum and grows with the mesh.")
 
 
 def coulomb_matrix_q(cell, zeta, coords, weight, q, coulG_fn=None, mesh=None,
@@ -546,7 +624,7 @@ def isdf_prepare(cell, mo_coeff, kpts, npoints=None, alpha=None, mesh=None,
     coords, weight = uniform_grid(cell, mesh)
     Phi = collocation_kpts(cell, coords, mo_coeff, kpts)
     kminus = kpoint_minus_map(cell, kpts)
-    points, residuals = select_points_cholesky_kpts(Phi, npoints)
+    points, residuals = select_points_kpts(cell, kpts, Phi, npoints)
 
     nmo = np.shape(mo_coeff[0])[1]
     info = {'points': points, 'residuals': residuals, 'kminus': kminus,
@@ -560,12 +638,23 @@ def isdf_prepare(cell, mo_coeff, kpts, npoints=None, alpha=None, mesh=None,
 
 def isdf_vq(ctx, q, coulG_fn=None, regularization=PBC_ISDF_REGULARIZATION,
             check_kernel=True):
-    """V^q for ONE transfer, from an `isdf_prepare` context. (npoints, npoints)."""
+    """V^q for ONE transfer, from an `isdf_prepare` context. (npoints, npoints).
+    Transfer q is kpts[q] - kpts[0], also on a mesh that does not start at Gamma."""
     zeta = interpolating_vectors_q(ctx['Phi'], ctx['kminus'], q, ctx['points'],
                                    regularization)
     return coulomb_matrix_q(ctx['cell'], zeta, ctx['coords'], ctx['weight'],
-                            ctx['kpts'][q], coulG_fn=coulG_fn, mesh=ctx['mesh'],
-                            check_kernel=check_kernel)
+                            ctx['kpts'][q] - ctx['kpts'][0], coulG_fn=coulG_fn,
+                            mesh=ctx['mesh'], check_kernel=check_kernel)
+
+
+def waves_along_normal(ctx):
+    """(gz, B) at zero transfer, from an `isdf_prepare` context: the plane waves G_z of the grid with G_par = 0, and
+    B[mu, i] = int zeta_mu(r) e^{-i gz_i z} dr / sqrt(cell volume), so that they add B diag(v) B^+ to V^0."""
+    cell, mesh = ctx['cell'], ctx['mesh']
+    zeta = interpolating_vectors_q(ctx['Phi'], ctx['kminus'], 0, ctx['points'])
+    Gv = cell.get_Gv(mesh)
+    line = np.linalg.norm(Gv[:, :2], axis=1) < 1e-8
+    return Gv[line, 2], tools.fft(np.ascontiguousarray(zeta), mesh)[:, line] * (ctx['weight'] / np.sqrt(cell.vol))
 
 
 def thc_eri_kpts(X, V, kminus, k1, k2, k3, k4):
@@ -672,7 +761,6 @@ def mesh_invariant_operations(cell, kpts, R_cart, tol=1e-8):
     invariant.
     """
     scaled = cell.get_scaled_kpts(kpts)
-    scaled = scaled - scaled[0]
     binv = np.linalg.inv(cell.reciprocal_vectors())
     keep = []
     for s, R in enumerate(R_cart):
@@ -692,7 +780,8 @@ def q_star_map(cell, kpts, R_cart, tol=1e-8):
 
     ibz : indices of the irreducible transfers, ascending.
     rep[q] : position within `ibz` of the representative of q.
-    op[q]  : index s with R_cart[s] mapping kpts[q] onto that representative.
+    op[q]  : index s with R_cart[s] mapping that representative onto transfer q,
+             kpts[q] - kpts[0].
     """
     b = cell.reciprocal_vectors()
     binv = np.linalg.inv(b)
@@ -710,7 +799,7 @@ def q_star_map(cell, kpts, R_cart, tol=1e-8):
         ibz.append(q)
         rep[q], op[q] = here, 0
         for s, R in enumerate(R_cart):
-            rot = (R @ kpts[q]) @ binv                  # scaled coordinates
+            rot = (R @ (kpts[q] - kpts[0])) @ binv    # scaled coordinates
             hit = kpoint_matches(scaled, rot, tol)
             if len(hit) == 1 and rep[hit[0]] < 0:
                 rep[hit[0]], op[hit[0]] = here, s

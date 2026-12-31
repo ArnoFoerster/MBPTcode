@@ -61,6 +61,12 @@ SHAPE_SKEW = 2.0 ** -30
 #: How far a tile-shape change moves the result under the stand-in at the
 #: least; a last-bit reassociation moves it ~1e-15.
 TILE_SHAPE_MOVES = 1e-10
+#: The modules that move arrays between ranks. They flatten every piece they
+#: send, so a one-dimensional array there has rows x columns elements, which
+#: may equal the number of grid points by chance: ethylene has 2400 points,
+#: and at 8 ranks and 64-point tiles rank 2 receives 60 rows of its 40
+#: virtual orbitals. The caller's piece is scanned in its own shape.
+TRANSPORT = ('mpi_grid.py', 'simulated_comm.py')
 #: The one gather the scan allows.
 BOUNDARY = 'adjoints_at_the_boundary'
 
@@ -86,7 +92,8 @@ class ShapeSensitiveNumpy:
 class GridScan:
     """Every array with the whole grid on an axis that any frame under src/
     holds at any line of a call -- its locals and the containers they hold --
-    outside the named boundary gather and what it calls."""
+    outside the named boundary gather and what it calls. A flattened piece
+    in a transport module (`TRANSPORT`) does not count."""
 
     def __init__(self, npts):
         self.npts = int(npts)
@@ -95,9 +102,10 @@ class GridScan:
 
     def visit(self, frame, value, depth=0):
         if isinstance(value, np.ndarray):
-            if value.ndim and self.npts in value.shape:
-                key = (frame.f_code.co_name,
-                       os.path.basename(frame.f_code.co_filename), value.shape)
+            module = os.path.basename(frame.f_code.co_filename)
+            flat = value.ndim == 1 and module in TRANSPORT
+            if value.ndim and self.npts in value.shape and not flat:
+                key = (frame.f_code.co_name, module, value.shape)
                 self.found.setdefault(key, frame.f_lineno)
         elif depth < 3 and isinstance(value, dict):
             for v in value.values():

@@ -21,6 +21,12 @@ Gated on C1 water/cc-pVDZ, 150 points pivoted from the G1 parent, tiles of
     rows are the one-rank rows bit for bit; the pass reads each AO pair once
     (nu up to the end of mu's run) and gives the explicit sum over every AO
     product to rounding;
+  * the integrals' branch of the adjoint evaluates the derivative integrals
+    of each AO pair once and gives the explicit sum over every AO product to
+    rounding (1e-12 of its scale: the second AO's derivative is minus the sum
+    of the other two centres'), three ranks the one-rank bits;
+  * the adjoint's threaded contractions are the same bits at every thread
+    count;
   * `separable_factors(fit='rows')` on the AO-product test set gives the
     replicated factors to the same rounding;
   * the excited-state chain on the row fit (sliced) is the chain on the
@@ -39,6 +45,7 @@ from pyscf import gto, scf
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.Base.factorization import ao_product_fit as apf
+from src.Base.factorization.shell_runs import function_atoms
 from src.Base.geometry.body_frame import BodyFrame
 from src.Base.numerics.numerics import Numerics
 from src.Base.utils.parallel.mpi_grid import partition
@@ -47,6 +54,7 @@ from src.Base.utils.parallel.simulated_comm import (run_simulated,
                                                     simulated_world)
 from src.SingleReference.GW.space_time import separable_factors
 from src.environments.solvent_screening import SolventScreening
+from src.gradients import ao_product_fit_adjoint as adjoint
 from src.gradients.ao_product_fit_adjoint import (ao_product_fit_adjoint,
                                                   ao_product_fit_adjoint_gauges,
                                                   ao_product_fit_rows_adjoints)
@@ -241,6 +249,91 @@ def test_the_row_adjoint_is_the_replicated_adjoint(water, kind):
         np.abs(g - want).max() / np.abs(want).max()
     for other in run_simulated(force, 3):
         assert np.array_equal(other, g)
+
+
+def test_the_adjoint_reads_each_ao_pair_once(water, monkeypatch):
+    mol, auxmol, coords, _ = water
+    nk, nao, naux = len(coords), mol.nao_nr(), auxmol.nao_nr()
+    tiles = tiles_of(nk)
+    runs = apf.fit_shell_runs(mol, auxmol, MANY_RUNS, comp=3)
+    assert len(runs) > 4
+    rng = np.random.default_rng(5)
+    bars = [rng.standard_normal((nk, naux)) for _ in range(2)]
+    fetched = []
+    block = apf.three_centre_block
+
+    def counted(mol, auxmol, run, intor='int3c2e', *args, **kwargs):
+        out = block(mol, auxmol, run, intor, *args, **kwargs)
+        fetched.append((intor, out.shape[1] * out.shape[2]))
+        return out
+    monkeypatch.setattr(adjoint, 'three_centre_block', counted)
+
+    def force(comm):
+        rank, own = mine(comm, len(tiles))
+        size = 1 if comm is None else comm.Get_size()
+        owners = [[int(t) for t in partition(len(tiles), r, size)]
+                  for r in range(size)]
+        X_own = {t: tile_collocation(mol, coords[slice(*tiles[t])])
+                 for t in own}
+        Ub = [{t: b[slice(*tiles[t])].copy() for t in own} for b in bars]
+        return adjoint._projection_rows_adjoint(
+            mol, auxmol, coords, Ub, X_own, tiles, owners, rank, comm,
+            MANY_RUNS, 1e9, lambda *_: None)
+
+    serial = force(None)
+    for name in ('int3c2e_ip1', 'int3c2e_ip2'):
+        pairs = sum(n for intor, n in fetched if intor == name)
+        assert pairs == sum((a1 - a0) * a1 for _, _, a0, a1 in runs)
+        assert pairs < 0.6 * nao * nao
+    X = tile_collocation(mol, coords)
+    d1, d2 = (pyscf_df.incore.aux_e2(mol, auxmol, intor=intor, aosym='s1',
+                                     comp=3)
+              for intor in ('int3c2e_ip1', 'int3c2e_ip2'))
+    ao, aux = function_atoms(mol), function_atoms(auxmol)
+    for got, bar in zip(serial, bars):
+        G = np.einsum('gP,gm,gn->mnP', bar, X, X, optimize=True)
+        want = np.zeros((mol.natm, 3))
+        np.add.at(want, ao, -2.0 * np.einsum('xmnP,mnP->mx', d1, G))
+        np.add.at(want, aux, -np.einsum('xmnP,mnP->Px', d2, G))
+        assert (np.abs(got.reshape(-1, 3) - want).max()
+                < 1e-12 * np.abs(want).max())
+    for other in run_simulated(force, 3):
+        assert all(np.array_equal(a, b) for a, b in zip(other, serial))
+
+
+def test_the_adjoint_contractions_do_not_depend_on_the_threads(monkeypatch):
+    rng = np.random.default_rng(6)
+    naux, nao, g, a0, a1 = 23, 14, 9, 6, 11
+    nb = a1 - a0
+    operand = rng.standard_normal((naux * nb, nao))
+    X, u = rng.standard_normal((g, nao)), rng.standard_normal((naux, g))
+    d1, d2 = (np.asfortranarray(rng.standard_normal((nb, a1, naux, 3)))
+              .transpose(3, 0, 1, 2) for _ in range(2))
+    G = rng.standard_normal((a1, nb, naux))
+
+    def both(threads):
+        monkeypatch.setattr(adjoint, 'openmp_threads', lambda: threads)
+        return (adjoint._run_contractions(operand, X, [u, 2.0 * u], a0, a1,
+                                          lambda *_: None),
+                *adjoint._run_force(d1, d2, G))
+    ref = both(1)
+    T = (operand @ X.T).reshape(naux, nb, g)
+    assert np.allclose(ref[0][naux:naux + nb],
+                       2.0 * np.einsum('Pmg,Pg->mg', T, u), rtol=1e-13)
+    assert np.allclose(ref[0][naux + nb:], 2.0 * ref[0][naux:naux + nb],
+                       rtol=1e-13)
+    for threads in (2, 3, 7, 40):
+        for a, b in zip(both(threads), ref):
+            assert np.array_equal(a, b), threads
+
+
+def test_a_product_is_added_in_place():
+    rng = np.random.default_rng(8)
+    A, B = rng.standard_normal((17, 6)), rng.standard_normal((17, 21))
+    out = rng.standard_normal((6, 21))
+    kept, want = out, out + A.T @ B
+    adjoint.add_product(out, A, B)
+    assert kept is out and np.abs(out - want).max() < 1e-13
 
 
 def test_the_factors_on_the_row_fit():

@@ -26,8 +26,9 @@ held,
 and the last term, summed over the points first, is a matrix product of AO
 values. No array holds points x orbitals x directions: a second derivative
 costs a few AO matrix products per tile, npts nao^2, and an AO matrix
-derivative one per direction. The functional's own derivatives come from libxc
-(to third order where a kernel is differentiated twice).
+derivative one per direction, the directions dealt over the threads, each on
+its own matrix. The functional's own derivatives come from libxc (to third
+order where a kernel is differentiated twice).
 
 With the AO densities held fixed:
 
@@ -44,6 +45,8 @@ from pyscf.dft import numint
 
 from src.Base.numerics.constants import (BYTES_PER_GB, XC_DERIVATIVE_TILE,
                                          XC_DERIVATIVE_TILE_GB)
+from src.Base.utils.parallel.threads import (blas_single_threaded,
+                                             openmp_threads, row_map)
 from src.gradients.skeleton_tiles import becke_adjustment
 
 # pyscf's eval_ao component order up to third derivatives
@@ -225,8 +228,9 @@ class Tile:
         self.becke = (BeckeWeights(mol, coords, owner, adjust) if moving
                       else None)
 
-    def by_atom(self, a, b):
-        """(n, natm): sum_{m in atom} a_km b_km."""
+    def by_atom(self, a, b, k):
+        """(points of the slice k, natm): sum_{m in atom} a_km b_km."""
+        a, b = a[k], b[k]
         return np.stack([np.einsum('km,km->k', a[:, s], b[:, s])
                          for s in self.slices], axis=1)
 
@@ -261,12 +265,16 @@ class Density:
         t, ao = self.tile, self.tile.ao
         n = len(t.w)
         out = np.empty((self.nvar, n, t.natm, 3))
-        for c in range(3):
-            out[0, :, :, c] = -2.0 * t.by_atom(ao[comp(c)], self.t[0])
-            for i in range(self.nvar - 1):
-                out[i + 1, :, :, c] = -2.0 * (
-                    t.by_atom(ao[comp(i, c)], self.t[0])
-                    + t.by_atom(ao[comp(c)], self.t[i + 1]))
+
+        def rows(p, q):
+            k = slice(p, q)
+            for c in range(3):
+                out[0, k, :, c] = -2.0 * t.by_atom(ao[comp(c)], self.t[0], k)
+                for i in range(self.nvar - 1):
+                    out[i + 1, k, :, c] = -2.0 * (
+                        t.by_atom(ao[comp(i, c)], self.t[0], k)
+                        + t.by_atom(ao[comp(c)], self.t[i + 1], k))
+        row_map(rows, n, openmp_threads())
         return out
 
     def second(self, c):
@@ -421,21 +429,28 @@ def _add_matrix_derivative(tile, c, c_x, out):
             second = sum(c[i + 1][:, None] * ao[comp(i, x)]
                          for i in range(nvar - 1))
             z[x] += second.T @ ao[0]
-    total = np.zeros((3, nao, nao))
-    for b, s in enumerate(tile.slices):
-        if tile.moving and b == tile.owner:
-            continue                      # by translational invariance, below
-        for x in range(3):
+    # the owner's row follows by translational invariance, below
+    rows = [(b, x) for b in range(natm) for x in range(3)
+            if not (tile.moving and b == tile.owner)]
+    held = {}
+
+    def directions(p, q):
+        for b, x in rows[p:q]:
             a = 0.5 * c_x[0, :, b, x, None] * ao[0]
             for i in range(nvar - 1):
                 a += c_x[i + 1, :, b, x, None] * ao[comp(i)]
             m = a.T @ ao[0]
+            s = tile.slices[b]
             m[s] -= z[x][s]
-            m = m + m.T
-            out[b, x] += m
-            total[x] += m
-    if tile.moving:
-        out[tile.owner] -= total
+            held[b, x] = m + m.T
+
+    with blas_single_threaded():
+        row_map(directions, len(rows), openmp_threads())
+    for b, x in rows:
+        m = held.pop((b, x))
+        out[b, x] += m
+        if tile.moving:
+            out[tile.owner, x] -= m
 
 
 def _coefficients(tile, F0, F_x):

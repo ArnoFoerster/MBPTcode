@@ -53,11 +53,12 @@ stamp refuses. A stage whose record is held is not run again. Inside a walk
 stage:
 
     <stage>_progress   the walk after its last accepted step; a relaunch
-                       resumes a new walk there (`walks.restart_from`)
+                       goes on with the walk there (`walks.resumed`)
     <stage>_walked     the walk's minimum and its record, written before the
                        evaluation there: a relaunch evaluates again without
                        walking
-    hess_forces/       each displaced force of the S0 Hessian
+    hess_forces/       each displaced force of the S0 Hessian; in a continuum
+                       hess_forces_fast/ those in held slow charges
 
 The saddle check runs at the end of the S1 and T1 walks and its verdict is in
 '<stage>_walked' and the stage record, which carry it in their stamp; the
@@ -87,7 +88,9 @@ its record, and with them the rate table.
 IN A CONTINUUM (environment a medium of `src.environments.medium`) every
 state stands in its equilibrium state-specific loop (`solvation_loop`), the
 equilibrium analogue of the GW-BSE stages' scheme-b-eq: the walks run on
-G_eq of their state (`SolvatedSurface`), the Hessians are those of G_eq,
+G_eq of their state (`SolvatedSurface`), the Hessians are taken twice, with
+the slow charges of the minimum held for the vibrations and as those of G_eq
+for whether it is a minimum (`properties.hessian.solvent_hessians`),
 and each geometry's properties are ONE evaluation in a frozen reaction
 field, that of one state's equilibrium charges (S0's at R0, the minimum's
 own state's at S1 and T1), the field's own nuclear derivative left out, as
@@ -110,7 +113,9 @@ solvent_scheme:
               plug-in whose S0 model has the response of its relaxed density
               (`MethodPlugin.noneq_walks`, `solvation_loop` loop_response;
               ADC(2)'s MP2 ground state by lambda differences of its loop's
-              force, `MP2State.loop_response`)
+              force, `MP2State.loop_response`); its Hessians are those of the
+              walked surfaces, the slow charges following (flagged
+              'hess_solvent_follows')
 
 Several loop starts (the Numerics' solvent.loop_multi_start,
 `solvation_loop.equilibrate_starts`): each vertical's equilibrium loop of S1
@@ -125,12 +130,14 @@ import hashlib
 import pathlib
 import time
 from dataclasses import asdict, replace
+from functools import partial
 
 import numpy as np
 
 from src.Base.numerical_flags import collecting, flag, gathered
 from src.Base.numerics.constants import (EXTERNAL_HESSIAN_GEOMETRY_TOL_BOHR, HARTREE_TO_CM,
                                          HARTREE_TO_EV, SOC_REDO_ROOT_TOL, START_NUDGE_BOHR)
+from src.Base.utils.parallel.mpi_grid import current_comm, mpi_map
 from src.Base.geometry.geometry import molecule_at
 from src.environments.medium import parse as parse_medium
 from src.environments.reaction_field import ContinuumField, NoMedium
@@ -147,15 +154,17 @@ from src.photophysics.minimum import (SOC_DERIVATIVE_FIELDS, SOC_OPERATOR_KEY, G
 from src.photophysics.store import commit as store_commit
 from src.Base.utils.record_compat import S0_MINIMUM, stamp_unless
 from src.Base.utils.record_io import record_hash
-from src.photophysics.records import StageRefused, log
-from src.photophysics.walks import (checked_minimum, progress_writer, restart_from,
-                                    walk_progress)
+from src.photophysics.records import (StageRefused, flag_response, log, reference_force,
+                                      require_one_response, response_fields)
+from src.photophysics.walks import (checked_minimum, progress_writer, resume_record,
+                                    resumed, walk_progress)
 from src.properties.duschinsky import read_orca_hessian
 from src.properties.excitations import relaxation_fields, relaxation_flags
-from src.properties.hessian import surface_hessian, translation_residual
+from src.properties.hessian import (EQUILIBRIUM, FAST, force_surface, solvent_hessians,
+                                    surface_hessian, translation_residual)
 from src.properties.optimize import relax, resolved_conv, saddle_test
-from src.properties.vibronic import (flag_ground_modes, ground_mode_check,
-                                     ground_mode_words,
+from src.properties.vibronic import (UNKNOWN, flag_ground_modes,
+                                     ground_mode_check, ground_mode_words,
                                      imaginary_modes, normal_modes)
 
 #: The stages in the order they run.
@@ -312,6 +321,10 @@ class MethodRun:
                                'Hessians: one Duschinsky block, from one of them')
         self.hessians = hessians
         self.excited_hessians = bool(excited_hessians)
+        if excited_hessians and hessian == 'external' and self.fast_response:
+            raise StageRefused('an external S0 Hessian beside the run\'s own excited ones in a '
+                               'continuum: these hold the solvent\'s slow charges, the file '
+                               'does not say; take hessian=\'numerical\'')
         if rate_model is not None and not isinstance(rate_model, UiscModel):
             raise StageRefused(f'rate_model={rate_model!r}: None (the TADF table) or a '
                                f'UiscModel')
@@ -330,6 +343,12 @@ class MethodRun:
                                'the redo does not rebuild; set the stage aside and run '
                                'it again')
         self.redo_soc_derivatives = bool(redo_soc_derivatives)
+
+    @property
+    def fast_response(self):
+        """Whether the Hessians this run differentiates hold the solvent's slow
+        charges: in its equilibrium loop (module docstring)."""
+        return self.medium is not None and not self.noneq
 
     # ------------------------------------------------------------ stamps
     def stamp(self, stage):
@@ -362,6 +381,11 @@ class MethodRun:
                         'excited_hessians': self.excited_hessians,
                         'rate_model': (None if self.rate_model is None
                                        else asdict(self.rate_model))}}
+        if self.fast_response:
+            for name in EXCITED_HESSIANS:
+                stamp_unless(own[name], 'solvent_response', FAST)
+            if self.hessian == 'numerical':
+                stamp_unless(own['hess'], 'solvent_response', FAST)
         # a stage's own records (<stage>_walked, <stage>_progress) carry its stamp
         walk = stage if stage in own else stage.rsplit('_', 1)[0]
         # every stage after s0 is computed from the S0 minimum the store holds
@@ -435,24 +459,21 @@ class MethodRun:
         t0 = time.time()
         name = f'{stage}_progress'
         stamp = self.stamp(name)
-        first, restarted = {'checkpoint': progress_writer(self.store, name, stamp, start)}, None
         state = walk_progress(self.store, name, stamp, start)
-        at = start
-        if state is not None:
-            at, first['hess_init'], restarted = restart_from(state, self.molecule)
-            nudge = 0
+        first = {'nudge': nudge, **resumed(state),
+                 'checkpoint': progress_writer(self.store, name, stamp, start)}
         surf = self.surface(kind, start)
 
         def go(s, mol, nudge=0, **kw):
             return relax(s, mol, nudge=nudge, refreeze=0,
                          numerics=self.plugin.loop_numerics(self.n_states), **kw)
-        m, info = go(surf, at, nudge, **first)
+        m, info = go(surf, start, **first)
         final = info.get('final_surface', surf)
         # the surface the walk ended on, before the check moves its loop
         ended = None if self.medium is None else final.to_record()
         out = relaxation_fields(info)
-        if restarted is not None:
-            out['restarted_from'] = restarted
+        if state is not None:
+            out['resume'] = resume_record(state, info)
         flags = relaxation_flags(stage, info)
         if self.saddle_check and kind != 'S0' and out['converged']:
             m, again, chk, checked = checked_minimum(final, m, go, stage)
@@ -585,7 +606,8 @@ class MethodRun:
             built = BUILT_ON[stage]
             own = (tuple(f'{s}_walked' for s in built) + tuple(f'{s}_progress' for s in built)
                    + tuple(f'{s}_trajectory' for s in built)
-                   + tuple(f'{s}_forces' for s in built if s.startswith('hess')))
+                   + tuple(f'{s}_forces{end}' for s in built if s.startswith('hess')
+                           for end in ('', '_fast')))
             names = [n for n in self.store.names()
                      if n.split('.')[0] in built + own and n.split('.')[0] not in kept]
             under = walk_policy.set_aside_under(stage)
@@ -615,14 +637,10 @@ def ground_modes(run):
     """hess: the S0 Hessian at R0 and its normal modes (module docstring)."""
     t0 = time.time()
     mol = run.molecule(run.read('s0')['coords_bohr'])
-    info, flags = {}, {}
+    info, flags, solvent = {}, {}, None
     if run.hessian == 'numerical':
         log(f'hess: {6 * mol.natm} displaced forces of the {run.plugin.name} ground state at R0')
-        got = []
-        with collecting(got):
-            hess = surface_hessian(run.surface('S0', mol), mol, verbose=run.store.root_rank,
-                                   info=info, cache_dir=run.store.workdir('hess_forces'))
-        flags.update({f['flag']: f['message'] for f in got})
+        hess, info, solvent, flags = _differentiated(run, 'hess', 'S0', mol)
     else:
         held = read_orca_hessian(str(run.external_hessian), mol,
                                  source=f'external file {run.external_hessian}')
@@ -640,11 +658,19 @@ def ground_modes(run):
         flags['hess_ground_mismatch'] = msg
     hess = np.asarray(hess, float)
     omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
-    saddle = ground_mode_check(hess, mol.atom_coords(), omega, modes, masses)
+    # in a medium the Hessian's rotations do not hold the force
+    force = reference_force(solvent)
+    if run.medium is not None and force is None:
+        force = (UNKNOWN if run.hessian != 'numerical' else np.asarray(
+            force_surface(run.surface('S0', mol)).total_gradient(mol)[0]))
+    judged = hess if solvent is None else solvent[EQUILIBRIUM][0]
+    saddle = ground_mode_check(judged, mol.atom_coords(),
+                               *normal_modes(None, mol, hess=judged)[:3], force=force)
     flags.update(flag_ground_modes(saddle))
+    fields = _response(run, 'hess', solvent, flags, run.hessian == 'external')
     record = {'hess': hess, 'omega': omega, 'modes': modes, 'masses': masses,
               'route': run.hessian, 'translation': translation_residual(hess),
-              'info': info, 'saddle': saddle, 'numerical_flags': flags}
+              'info': info, 'saddle': saddle, 'numerical_flags': flags, **fields}
     run.write('hess', record)
     log(f'hess: {run.hessian}, {len(omega)} modes, lowest '
         f'{(np.sort(omega) * HARTREE_TO_CM)[:3].round(1).tolist()} cm^-1, '
@@ -652,14 +678,45 @@ def ground_modes(run):
     return record
 
 
-def _hessian_record(mol, hess, info, flags):
-    """A Hessian stage's record: the matrix, its normal modes and checks."""
+def _differentiated(run, stage, kind, mol):
+    """(Hessian, info, `solvent_hessians` or None, flags) of `kind` at mol by
+    central differences, the forces kept in <stage>_forces/: in a solvent whose
+    slow charges are held the first is the one with them held."""
+    got, solvent, info = [], None, {}
+    cache = run.store.workdir(f'{stage}_forces')
+    with collecting(got):
+        if run.fast_response:
+            solvent = solvent_hessians(lambda: run.surface(kind, mol), mol,
+                                       verbose=run.store.root_rank, cache_dir=cache,
+                                       map_fn=partial(mpi_map, comm=current_comm()))
+            hess, info = solvent[FAST]
+        else:
+            hess = surface_hessian(run.surface(kind, mol), mol, verbose=run.store.root_rank,
+                                   info=info, cache_dir=cache)
+    return hess, info, solvent, {f['flag']: f['message'] for f in got}
+
+
+def _response(run, stage, solvent, flags, external=False):
+    """The record's fields on how the solvent answers the Hessian; one whose
+    slow charges are not held is flagged into `flags`."""
+    if run.medium is None:
+        return {}
+    if solvent is not None:
+        return response_fields(solvent)
+    response = None if external else EQUILIBRIUM
+    flags.update(flag_response(response, stage))
+    return {'response': response}
+
+
+def _hessian_record(mol, hess, info, flags, judged):
+    """A Hessian stage's record: the matrix, its normal modes and checks;
+    judged: the Hessian that tells whether mol is a saddle."""
     hess = np.asarray(hess, float)
     omega, modes, masses, _ = normal_modes(None, mol, hess=hess)
     return {'hess': hess, 'omega': omega, 'modes': modes, 'masses': masses,
             'coords_bohr': np.asarray(mol.atom_coords(), float),
             'translation': translation_residual(hess), 'info': info,
-            'saddle': saddle_test(hess, mol.atom_coords()), 'numerical_flags': flags,
+            'saddle': saddle_test(judged, mol.atom_coords()), 'numerical_flags': flags,
             'imaginary': int(imaginary_modes(omega).size)}
 
 
@@ -674,11 +731,10 @@ def excited_hessian(run, stage):
     t0 = time.time()
     mol = run.molecule(run.read(walk)['walk']['coords_bohr'])
     log(f'{stage}: {6 * mol.natm} displaced {kind} forces at the {walk.upper()} minimum')
-    info, got = {}, []
-    with collecting(got):
-        hess = surface_hessian(run.surface(kind, mol), mol, verbose=run.store.root_rank,
-                               info=info, cache_dir=run.store.workdir(f'{stage}_forces'))
-    record = _hessian_record(mol, hess, info, {f['flag']: f['message'] for f in got})
+    hess, info, solvent, flags = _differentiated(run, stage, kind, mol)
+    fields = _response(run, stage, solvent, flags)
+    judged = hess if solvent is None else solvent[EQUILIBRIUM][0]
+    record = dict(_hessian_record(mol, hess, info, flags, judged), **fields)
     run.write(stage, record)
     log(f'{stage}: {record["imaginary"]} imaginary, lowest '
         f'{(np.sort(record["omega"]) * HARTREE_TO_CM)[:3].round(1).tolist()} cm^-1', t0)
@@ -955,6 +1011,7 @@ def rates(run):
     hessians = run.hessians
     if run.excited_hessians:
         held = {'S0': records['hess'], 'S1': records['hess_s1'], 'T1': records['hess_t1']}
+        require_one_response(held)
         hessians = duschinsky_rates.ComputedHessians(
             {k: r['hess'] for k, r in held.items()},
             {'S0': records['s0']['coords_bohr'], 'S1': held['S1']['coords_bohr'],

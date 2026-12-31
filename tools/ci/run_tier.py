@@ -12,7 +12,9 @@ Files written as scripts print their own verdict and exit non-zero
 `python tests/<file>`; a script that prints `FAILURES DETECTED` fails even if
 it exits 0 (test_constants_registry does). Every file runs in its own process.
 The run goes on past a failure and exits non-zero at the end if any file
-failed or timed out.
+failed or timed out. The files of the shard are listed before the first one
+starts, and every file is announced with its number: when the machine goes away
+in the middle, the log still names the files that never ran.
 
 Several tiers run one after the other. --generated keeps only the files that
 read the generated ADC runtime or run the pdaggerq generators
@@ -75,13 +77,19 @@ def main():
                 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS'):
         env.setdefault(var, '2')
 
+    print(f"{len(entries)} files (tier {' '.join(args.tier)}, shard {args.shard}), "
+          'in this order:')
+    for k, (_, test) in enumerate(entries, 1):
+        print(f'  {k} {test}')
+    sys.stdout.flush()
+
     failed = []
-    for mode, test in entries:
+    for k, (mode, test) in enumerate(entries, 1):
         path = os.path.join('tests', test)
         cmd = ([sys.executable, '-m', 'pytest', path, '-q', '-p', 'no:cacheprovider']
                if mode == 'pytest' else [sys.executable, path])
         t0 = time.time()
-        print(f'::group::{test} ({mode})', flush=True)
+        print(f'::group::{k}/{len(entries)} {test} ({mode})', flush=True)
         try:
             if mode == 'pytest':
                 rc = subprocess.run(cmd, cwd=REPO, env=env,

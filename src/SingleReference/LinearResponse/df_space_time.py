@@ -24,6 +24,8 @@ import numpy as np
 
 from src.SingleReference.LinearResponse.imaginary_frequency import \
     frequency_factor
+from src.SingleReference.LinearResponse.space_time import \
+    dielectric_log_determinant
 
 
 def particle_hole_factor(B, nocc):
@@ -73,17 +75,15 @@ def df_rpa_correlation_energy(B, eps, nocc, grid, want_tape=False,
     """E_c^dRPA = (1/2pi) sum_w W_w [log det(1 - chi0_w) + tr chi0_w] on the
     time grid's chi0 (`space_time.rpa_correlation_energy_space_time`'s
     quadrature), or with `direct` on chi0 summed at the grid's frequencies
-    (`df_chi0_direct`); with want_tape the chi0 it was taken on."""
+    (`df_chi0_direct`); with want_tape the chi0 it was taken on. A
+    determinant that is not positive is warned about and flagged
+    (`dielectric_log_determinant`), as on the separable factors."""
     chi0 = (df_chi0_direct(B, eps, nocc, grid.omega_points) if direct
             else df_chi0_frequency(B, eps, nocc, grid))
     e_c = 0.0
     eye = np.eye(chi0.shape[-1])
     for k in range(chi0.shape[0]):
-        sign, logdet = np.linalg.slogdet(eye - chi0[k])
-        if sign <= 0:
-            raise ValueError('1 - chi0(i.w) is not positive definite: the '
-                             'polarizability is not that of a closed-shell '
-                             'ground state')
+        logdet = dielectric_log_determinant(eye - chi0[k], k)
         e_c += grid.omega_weights[k] / (2.0 * np.pi) * (logdet
                                                         + np.trace(chi0[k]))
     return (e_c, chi0) if want_tape else e_c

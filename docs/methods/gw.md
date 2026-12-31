@@ -48,11 +48,12 @@ reads raises `TypeError` naming both.
 **The quasiparticle equation** is solved by one root finder on every route
 (`src/Solvers/qp_equation.py`): it scans windows that widen outward from the
 mean-field level, brackets each root, refines it by safeguarded Newton, and
-keeps the root of largest pole strength Z. Along a geometry walk it follows
-the root the last accepted geometry kept instead. A root whose Z lies outside
-(0, 1] is kept, warned about and flagged (`'z_outside'`), and a state without
-any root is a NaN flagged `'no_root'`; neither is refused ([Warnings, flags
-and refusals](../warnings.md)).
+keeps the root of largest pole strength Z. A level without a quasiparticle
+(no Z above 1/2 in any window) keeps the largest Z of all the windows. Along a
+geometry walk it follows the root the last accepted geometry kept instead. A
+root whose Z lies outside (0, 1] is kept, warned about and flagged
+(`'z_outside'`), and a state without any root is a NaN flagged `'no_root'`;
+neither is refused ([Warnings, flags and refusals](../warnings.md)).
 
 A dense route (`GW.quasi_boson`, `BSE.quasi_boson_bse`) builds the
 same dRPA/BSE amplitudes as an explicit auxiliary-boson diagonalization rather
@@ -69,7 +70,9 @@ on the iterate instead, each cycle adds its own correction a second time and
 the gap runs away without ever converging. `evgw_eigenvalues` returns the whole
 converged spectrum and a record of how it got there; a loop that runs out of
 cycles returns its last iterate with `info['converged']` False and warns
-(`EvGWNotConverged`). See `examples/12_evgw.py`.
+(`EvGWNotConverged`). A level whose equation has no root in a cycle keeps its
+energy, so that the others can go on, and is named in `info['held']` and a
+warning (`EvGWLevelHeld`). See `examples/12_evgw.py`.
 `self_consistency='evGW0'` reinjects them into G alone: the mean field's P₀ and
 W stay and only the poles of Σ_c move, on the Casida route.
 
@@ -185,6 +188,82 @@ print(calc_qp_energy(mf, selfenergy='GWGammaInf', polarizability='BSE',
 print(out['space_time_subspace']['dlin'])   # nodes, error, cancellation
 ```
 
+**Vertex-corrected self-consistent GW** — `solve_qp_energy_scgw` iterates GW
+to self-consistency on the imaginary axis; with `vertex=ScGWVertex(...)` the
+self-energy it converges is GWGammaInf's, built from the dressed G at the
+fixed point (closed shell). The Bethe–Salpeter equation is solved on the
+bosonic Matsubara points of G itself, with no orbital energies and no
+occupied–virtual split. `kernel` is `'static'` (the static W0) or `'bare'`
+(v in its place); `screening` takes W0 from the RPA (`'rpa'`) or from the
+response of the BSE itself, iterated to its fixed point (`'bse'`);
+`dynamic=True` adds the frequency dependence of the screened interaction in
+the kernel and in the closing of Σ to first order. `mirror=True` gives the
+diagrams that are not their own mirror images full weight, which completes
+the third order of the bare kernel; with a screened W0 part of what it adds
+is already in the screening. This weight exists for the static part only, so
+`mirror=True` and `dynamic=True` together are refused. The vertex correction
+is held fixed while the scGW cycle converges, rebuilt from the converged G,
+and so on until neither the energy nor the correction changes.
+`Numerics(scgw_vertex=...)` holds the solver, the tolerances and the
+truncations for larger molecules (`window`, `pair_tol`, `rows`, `line_rank`).
+`checkpoint` names a file a stopped run resumes from (refused when the
+molecule, basis, Hamiltonian, electron count, `method`, auxiliary basis or
+grid level is another one), and `beta` the inverse temperature (its default
+follows the gap; a larger one is closer to zero temperature):
+
+```python
+from pyscf import gto, scf
+from src.SingleReference.GW.scgw import solve_qp_energy_scgw
+from src.SingleReference.GW.scgw_vertex import ScGWVertex
+
+mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='cc-pvdz')
+mf = scf.RHF(mol).run()
+out = {}
+peaks, A, w, energy, mu = solve_qp_energy_scgw(
+    mf, mol, 1, method='RI', auxbasis='cc-pvdz-ri',
+    vertex=ScGWVertex(dynamic=True), out=out)
+print(out['e_scgw'], energy, out['converged'])   # scGW, with the vertex, Ha
+```
+
+**Another self-energy in the scGW cycle** — any functional of G on the
+imaginary axis can take the place of the vertex. Write
+Δ[G] = Σ[G] − Σ^GW[G] as the `delta` method of a `SelfEnergyCorrection` and
+pass an instance as `vertex=`; the Dyson equation, the chemical potential,
+DIIS, the total energy, the peaks and the checkpoint are those of scGW.
+Second-order exchange, complete:
+
+```python
+import numpy as np
+from pyscf import gto, scf
+from src.SingleReference.GW.scgw import solve_qp_energy_scgw
+from src.SingleReference.GW.scgw_correction import SelfEnergyCorrection
+
+class SecondOrderExchange(SelfEnergyCorrection):
+    def delta(self, G_tau, inputs):                 # G(τ), (ntau, n, n), per spin
+        B = inputs.three_index                      # (pq|rs) = Σ_P B[P,p,q] B[P,r,s]
+        eri = np.einsum('Ppq,Prs->pqrs', B, B)
+        back = -inputs.ir.reflect(G_tau)            # G(−τ) = −G(β−τ)
+        sigma = [np.einsum('pmak,mn,kl,ab,nblq->pq', eri, g, g, b, eri, optimize=True)
+                 for g, b in zip(G_tau, back)]
+        return inputs.ir.to_matsubara(np.array(sigma), 'fermion')
+
+mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='cc-pvdz')
+mf = scf.RHF(mol).run()
+peaks, A, w, energy, mu = solve_qp_energy_scgw(
+    mf, mol, 1, method='RI', auxbasis='cc-pvdz-ri', vertex=SecondOrderExchange())
+```
+
+`needs = 'W0'` or `'W'` in the class asks for the screened interaction in
+`inputs`; it comes from the build that gives Σ^GW, so it costs no second one.
+Δ is rebuilt in every scGW iteration; `rebuild = 'converged'` holds it while
+scGW converges, which saves builds of a small, expensive correction (the
+vertex above does so). A large one does not converge that way: the chemical
+potential swings between the band edges. Δ has to decay at large iω: a
+static part is refused. A `checkpoint` is written when plain scGW has
+converged, and then at the end, or after every build with
+`rebuild = 'converged'`. One written by another correction starts a run and
+does not change its result.
+
 **GW density matrix** — `compute_gw_density_matrix` takes the same three routes
 (`mode='casida'`, `'imagfrequency'`, `'space-time'`) and relaxes the orbitals
 by the Z-vector or the linearized Dyson equation; see
@@ -194,13 +273,15 @@ by the Z-vector or the linearized Dyson equation; see
 
 Every route solves the diagonal quasiparticle equation of orbital p,
 
-    w = e_p + <p| Sigma_x - v_xc |p> + Re Sigma_c(w),
+```math
+\omega = \varepsilon_p + \langle p | \Sigma_x - v_{xc} | p \rangle + \mathrm{Re}\, \Sigma_c(\omega) ,
+```
 
-with e_p the mean-field orbital energy, Sigma_x the exact exchange and v_xc
+with $\varepsilon_p$ the mean-field orbital energy, $\Sigma_x$ the exact exchange and $v_{xc}$
 the mean field's exchange-correlation potential (nothing is subtracted for a
 Hartree-Fock start). The quasiparticle weight at the root is
-Z = 1 / (1 - dSigma_c/dw). The self-energy is a sum over the excitations of a
-Casida problem, Sigma_c(w) = sum_k |amp_k|^2 / (w - e_k - ...), and the
+$Z = 1 / (1 - \mathrm{d}\Sigma_c/\mathrm{d}\omega)$. The self-energy is a sum over the excitations of a
+Casida problem, $\Sigma_c(\omega) = \sum_k |a_k|^2 / (\omega - \varepsilon_k - \ldots)$, and the
 `selfenergy=` argument of `calc_qp_energy` chooses the amplitudes:
 
 | `selfenergy=` | what it is | screening (`polarizability=`) | routes |
@@ -269,7 +350,7 @@ unknown field names.
 ## Quasiparticle windows, A_sw and mode B
 
 The surfaces and the staged runs ([Analytic nuclear
-gradients](gradients.md#the-quasiparticle-scheme)) solve a window of orbitals
+gradients](gradients.md), [Quasiparticle schemes](quasiparticle-schemes.md)) solve a window of orbitals
 explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
 
 - `window='admitted'` (default), `'all'`, or orbital indices: the explicitly
@@ -292,7 +373,9 @@ explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
   `'outside'`: orbitals outside the window take a frozen shift, by
   tier or by a curve through the explicitly solved ones; a member the pole
   model stops admitting either stays in on the explicit residues or leaves
-  for the curve. The production runs use `'curve'` and `'outside'`.
+  for the curve. The production runs use `'curve'` and `'outside'`. On the
+  continued self-energy (`continued_points`) this holds for an admitted set
+  only; a set declared as `'valence'` or `'all'` is solved whole.
 - `QP_SCHEME_D` (`src.Base.numerics.numerics`) is the older diagonal scheme: every orbital
   its own root, nothing coupled.
 
@@ -302,9 +385,10 @@ explicitly and shift the rest. `Numerics(qp=...)` holds the choices:
 intermediate-representation (IR) grids until Sigma and F = h + 2J - K of
 the density agree. One cycle is
 
-    G(i w) -> G(tau) -> chi(tau) -> chi(i w) -> W(i w) -> W(tau)
-           -> Sigma(tau) = G(tau) W(tau) -> Sigma(i w)
-    G(i w) = [(i w + mu) - F - Sigma(i w)]^-1,
+```math
+\begin{gathered}G(i\omega) \to G(\tau) \to \chi(\tau) \to \chi(i\omega) \to W(i\omega) \to W(\tau) \to \Sigma(\tau) = G(\tau) W(\tau) \to \Sigma(i\omega) \\
+G(i\omega) = \left[ (i\omega + \mu) - F - \Sigma(i\omega) \right]^{-1} ,\end{gathered}
+```
 
 with mu adjusted so that the density integrates to the electron count. A
 fermionic grid holds G and Sigma and a bosonic one chi and W, both at the

@@ -146,6 +146,14 @@ class SmoothWindow:
         return 1.0 - w, np.where(inside, -dw / self.buffer, 0.0)
 
 
+def window_identity(window):
+    """The record of a window: core, buffer, tau (Ha) of a SmoothWindow, the
+    orbitals of an index window."""
+    if isinstance(window, SmoothWindow):
+        return dict(core=window.core, buffer=window.buffer, tau=window.tau)
+    return [int(p) for p in window]
+
+
 def window_weights(window, eps, nocc):
     """(w, dw/dx, tau) of a `SmoothWindow`, or of an index window P: weight 1 on
     P, 0 elsewhere, no slope, mu at the extreme window energies (tau None)."""

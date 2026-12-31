@@ -78,6 +78,20 @@ def test_a_centrosymmetric_group_is_held(atoms, group):
     assert hold.asymmetry(hold.symmetrize(x + 1e-6 * field)) < 1e-12
 
 
+@pytest.mark.parametrize('n, group, subgroup', [(3, 'S6', 'C3'), (4, 'S8', 'C4')])
+def test_a_group_without_a_held_subgroup_is_refused_by_name(n, group, subgroup):
+    """pyscf labels S6 in C3 and S8 in C4, whose operations it does not have."""
+    from pyscf import gto
+    atoms = []
+    for symbol, radius, height, degrees in (('He', 3.0, 1.5, 0.0), ('Ne', 5.0, 2.5, 20.0)):
+        for k in range(2 * n):
+            t = np.radians(degrees) + k * np.pi / n
+            atoms.append((symbol, (radius * np.cos(t), radius * np.sin(t), height * (-1) ** k)))
+    mol = gto.M(atom=atoms, unit='Bohr', basis='sto-3g', verbose=0)
+    with pytest.raises(PointGroupNotHeld, match=f'{group}, which pyscf labels in its subgroup {subgroup}'):
+        held_point_group(mol)
+
+
 def test_the_hold_is_scoped_to_its_walk():
     hold = held_point_group(molecule(PLANAR))
     assert held() is None

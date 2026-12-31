@@ -3,8 +3,9 @@
   * the evGW mode list: `evGW` accepts every mode of the dispatcher's
     `qp_energy.EVGW_MODES`, 'imag-frequency' included;
   * the vertex modes: `self_energy.KNOWN_VERTEX_MODES` is METHOD_REGISTRY's;
-  * the quasiparticle-weight test (0, 1]: `qp_selection.ac_unjudgeable` and
-    `qp_states.is_quasiparticle_root` use the solver's;
+  * the quasiparticle-weight test (0, 1]: `qp_states.is_quasiparticle_root`
+    uses the solver's, and `qp_selection.ac_unjudgeable` it with the bound a
+    satellite is told by, QP_WINDOW_Z_MIN;
   * the pole-condition reach: `sum_over_poles.compressible` and
     `qp_states.admitted_by_pole_condition` share one computation;
   * w0 = 0.5 e_min: `imaginary_axis` uses `grids.gap_scaled_w0` at finite
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 import numpy as np
 import pytest
 
+from src.Base.numerics.constants import QP_WINDOW_Z_MIN
 from src.SingleReference.GW.self_energy import METHOD_REGISTRY
 from src.Base.utils.grids.grids import gap_scaled_w0
 import src.SingleReference.GW.evGW as evgw
@@ -51,7 +53,8 @@ def test_vertex_modes_are_the_registry_s():
 def test_one_weight_test(z):
     assert qst.is_quasiparticle_root(z) == quasiparticle_weight(z, 0.0)
     judged = qsel.ac_unjudgeable({2: 0.0}, {2: z}, 10.0)
-    assert (2 in judged) == (not quasiparticle_weight(z, 0.0))
+    assert (2 in judged) == (not (quasiparticle_weight(z, 0.0)
+                                  and z >= QP_WINDOW_Z_MIN))
 
 
 @pytest.mark.parametrize('p', range(len(EPS)))

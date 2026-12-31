@@ -30,8 +30,11 @@ of wc moves the poles about 5e6 times as much (linearly; more, though
 sublinearly, where a relocation pass has a complex pair), with no change in
 the pole count. Those last bits therefore reach the block at the fit's
 conditioning, not at the row fit's: measured serial against ranked, the S1
-force differs by 6.7e-7 Ha/Bohr in the gas phase and the energies by 3.2e-7
-Ha in PCM(toluene). The gate is split there:
+force differs by up to 6.7e-7 Ha/Bohr in the gas phase and 3.01e-6 Ha/Bohr
+in PCM(toluene). The size depends on the machine and its BLAS (2.30e-6 and
+3.01e-6 in PCM(toluene) on two kinds of node) and repeats to every printed
+digit on one of them.
+The gate is split there:
 
   (i)  the fit's input: every fit on the ranks has a serial partner whose wc
        it equals to FIT_REALIZATION_OBSERVABLE_REL_TOL of |wc|max, the bar of
@@ -94,9 +97,10 @@ H2O = WATER_ROUNDED
 MAX_MEMORY = 4000
 S0, S1, T0, T1 = ('singlet', 0), ('singlet', 1), ('triplet', 0), ('triplet', 1)
 #: serial against ranked downstream of the SOP pole fit: its condition number
-#: (~5e6) times the last bits of wc; measured 6.7e-7 (gas, the S1 force) and
-#: 3.2e-7 (toluene, the energies), module docstring THE POLE FIT
-SOP_RANK_TOL = 2e-6
+#: (~5e6) times the last bits of wc. Measured 2.30e-6 and 3.01e-6 on two kinds
+#: of node (toluene, the S1 force); the bar is 1.7 times the larger. Module
+#: docstring THE POLE FIT
+SOP_RANK_TOL = 5e-6
 #: the planted defect of the negative control, relative
 DEFECT = 1e-6
 #: the explicit set in PCM(toluene): the admitted set without the steep
@@ -265,8 +269,8 @@ def test_a_wrong_rank_fails_the_gate(pyscf_one_thread, monkeypatch):
     """Rank 1's half of the frequency pass off by DEFECT, relative: the
     ranks still agree with each other (the sum they reduce is the same),
     and part (i) fails. Part (ii) is not asked: the defect moves the force
-    by 2.6e-6, within a factor 4 of what rounding moves it by through the
-    pole fit (module docstring THE POLE FIT), so it decides nothing."""
+    by 2.6e-6, about what rounding moves it by through the pole fit (module
+    docstring THE POLE FIT), so it decides nothing."""
     real = qp_space_time.cd_pair_contraction_multi
 
     def wrong(*args, **kwargs):

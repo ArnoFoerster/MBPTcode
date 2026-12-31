@@ -43,11 +43,13 @@ from src.Base.curve_layout import fit_is_held
 from src.Base.numerics.numerics import (Numerics, require_same_numerics,
                                         required_numerics)
 from src.Base.declaration import ChargedExcitation, SurfacePhysics
+from src.Base.utils.parallel.mpi_grid import lockstep
 from src.environments.environment import dresses_interaction, environment_label
 from src.gradients.gwbse.dense_surfaces import flags_in_diagnostics
 from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.excited_state import (ExcitedStateChain, HandedOverPoint,
                                                replayed_first_point)
+from src.gradients.isdf_second_derivative import ranks_share_mean_field_columns
 from src.gradients.rpa.chain_hessian import direction_columns
 from src.gradients.rpa.df_correlation import SummedTarget
 from src.gradients.rpa.df_factorization import DFFactorization
@@ -114,7 +116,13 @@ class _FollowsOrbital:
     geometry's Pipek-Mezey localized orbitals and followed through the
     cross-geometry overlap (`state_identity.track_orbital`). An index
     is the wrong label near a crossing: the canonical orbitals reorder and a
-    surface following the index steps onto the other state. Each followed
+    surface following the index steps onto the other state. A surface built by
+    `potential_energy_surface` tracks; at the reference geometry, and wherever
+    the order is kept, both rules name the same orbital. A chain that
+    couples orbitals follows the level itself, by its overlap with the one
+    of the last accepted geometry (`ExcitedStateChain.level_carrier`), and
+    is asked for the declared orbital's slot; a fingerprint beside it would
+    follow the character twice. Each followed
     orbital is logged in `follow_log`, a match two candidates nearly tie for
     with its 'ambiguous' entry (`track_orbital(out=)`); the declaration stays
     the reference's.
@@ -123,23 +131,33 @@ class _FollowsOrbital:
     def offset_at(self, mol, mf):
         """The quasiparticle's orbital at (mol, mf), as an offset from the HOMO."""
         reference = self.nocc - 1 + self.state
-        if not self.track:
+        if not self.track or mol is self.mol0:
+            return self.state
+        carried = self.excited.level_carrier(reference, mol, mf)
+        if carried is not None:
+            index, orbital, weight = carried
+            self.follow_log.append({'orbital': orbital, 'reference': reference,
+                                    'similarity': weight})
+            return index - (self.nocc - 1)
+        if np.array_equal(mol.atom_coords(), self.mol0.atom_coords()):
+            # the reference geometry in another molecule object, as a walk
+            # hands it: a degenerate orbital would match its partner as well
             return self.state
         if self._fingerprint is None:
             _, mf0 = self.mean_field()
             self._fingerprint = orbital_fingerprint(mf0, reference)
-        if mol is self.mol0:
-            return self.state
         # an ambiguous match is warned about by track_orbital and flagged in
         # the entry (the policy: refuse inputs, warn numerics)
         seen = {}
         orbital, score = track_orbital(self._fingerprint, mf, out=seen)
-        entry = {'orbital': int(orbital), 'reference': reference,
+        # each rank localized the orbitals itself: the choice is rank 0's
+        orbital = int(lockstep(np.array([orbital]))[0])
+        entry = {'orbital': orbital, 'reference': reference,
                  'similarity': float(score[orbital])}
         if 'ambiguous' in seen:
             entry['ambiguous'] = seen['ambiguous']
         self.follow_log.append(entry)
-        return int(orbital) - (self.nocc - 1)
+        return orbital - (self.nocc - 1)
 
     def _level(self, mol, mf, offset):
         """eps^QP, plus Delta eps^eq when the solvent is in equilibrium."""
@@ -261,7 +279,39 @@ def require_one_numerics(ground, excited):
         require_same_numerics(*held, 'the halves of a composed surface')
 
 
-class ComposedSurface:
+class _WalksItsChain:
+    """What a walk asks about the state it follows, answered by the half that
+    owns the spectrum (`surface.driven_chain`): one body for every surface that
+    adds a chain's level or excitation to a ground-state energy."""
+
+    # What a walk asks of a surface (`surface.WALK_MEMBERS`) about the state
+    # it follows is the driven half's: the quasiparticle branches it switched
+    # or lost at a trial (`properties.optimize`, QPRootSwitched and
+    # QPBranchLost), the flags at its converged geometry and at a non-finite
+    # one. Without these a surface answers the base class's [] and a walk on
+    # it keeps a trial past a switched root or on a demoted group;
+    # `commit` reaches the half through `surface.commit`.
+    def pin_qp_switches(self, mol):
+        return protocol_member(driven_chain(self), 'pin_qp_switches')(mol)
+
+    def lose_qp_branches(self, mol):
+        return protocol_member(driven_chain(self), 'lose_qp_branches')(mol)
+
+    # The switches the driven half made at `mol`, read only: where a walk
+    # lets a switch stand at the geometry the surface was rebuilt at
+    # (`optimize.walk_evaluate`, stood). Without it such a switch ends the
+    # walk.
+    def qp_switches_at(self, mol):
+        return protocol_member(driven_chain(self), 'qp_switches_at')(mol)
+
+    def confirm(self, mol):
+        return protocol_member(driven_chain(self), 'confirm')(mol)
+
+    def flags_at(self, mol):
+        return protocol_member(driven_chain(self), 'flags_at')(mol)
+
+
+class ComposedSurface(_WalksItsChain):
     """The refreeze and the record of a surface composed of a dRPA
     ground-state half and an excited half on one factorization: ONE body for
     every composed surface, which says only what it carries besides its
@@ -273,32 +323,6 @@ class ComposedSurface:
     GROUND_HALF = 'ground'
     #: The outer root index (`select_root` sets it beside its half's).
     ROOT_ATTR = 'state'
-
-    # What a walk asks of a surface (`surface.WALK_MEMBERS`) about the state
-    # it follows is the driven half's: the quasiparticle branches it switched
-    # or lost at a trial (`properties.optimize`, QPRootSwitched and
-    # QPBranchLost), the flags at its converged geometry and at a non-finite
-    # one. Without these the surface answered the base class's [] and a walk
-    # on E_0^dRPA kept a trial on a demoted quasiparticle group;
-    # `commit` reaches the half through `surface.commit`.
-    def pin_qp_switches(self, mol):
-        return protocol_member(driven_chain(self), 'pin_qp_switches')(mol)
-
-    def lose_qp_branches(self, mol):
-        return protocol_member(driven_chain(self), 'lose_qp_branches')(mol)
-
-    # The switches the driven half made at `mol`, read only: where a walk
-    # lets a switch stand at the geometry the surface was rebuilt at
-    # (`optimize.walk_evaluate`, stood). Without it the composed surface
-    # answered the base class's [] and such a switch ended the walk.
-    def qp_switches_at(self, mol):
-        return protocol_member(driven_chain(self), 'qp_switches_at')(mol)
-
-    def confirm(self, mol):
-        return protocol_member(driven_chain(self), 'confirm')(mol)
-
-    def flags_at(self, mol):
-        return protocol_member(driven_chain(self), 'flags_at')(mol)
 
     def to_record(self):
         """Both halves' records and what the surface carries besides them,
@@ -529,7 +553,8 @@ class RPAQPSurface(ComposedSurface, _FollowsOrbital, PotentialEnergySurface):
         return f'{kind} G0W0 state {self.state} on E_HF + E_c^dRPA{solvent}'
 
 
-class MeanFieldQPSurface(_FollowsOrbital, PotentialEnergySurface):
+class MeanFieldQPSurface(_WalksItsChain, _FollowsOrbital,
+                         PotentialEnergySurface):
     """E^{N-/+1} = E_KS -/+ eps_p^QP: the charged state on the mean field's energy.
 
     The ground state is the mean field's own, as on `ExcitedStateChain`, so in
@@ -842,17 +867,20 @@ class RPABSESurface(ComposedSurface, PotentialEnergySurface):
         if vectors is not None:
             vectors = direction_columns(vectors, mol)
         ground.flag_scf_quality(mf, what)
-        tangents = ground.hessian_tangents(mol, mf, what)
-        omega, record = excited.hessian_target(mol, mf, what)
-        part = ground.lagrangian_part(
-            mol, mf, what, tangents,
-            SummedTarget(ground.hessian_target(mol, mf), omega),
-            exx_double_counting_Y(mf, ground.nocc)
-            + excited.static_shift_response(mf, omega),
-            shift_weights=omega.partials()[2], double_counting=True,
-            vectors=vectors)
+        with ranks_share_mean_field_columns(mf):
+            tangents = ground.hessian_tangents(mol, mf, what)
+            omega, record = excited.hessian_target(mol, mf, what)
+            part = ground.lagrangian_part(
+                mol, mf, what, tangents,
+                SummedTarget(ground.hessian_target(mol, mf), omega),
+                exx_double_counting_Y(mf, ground.nocc)
+                + excited.static_shift_response(mf, omega),
+                shift_weights=omega.partials()[2], double_counting=True,
+                vectors=vectors)
+            hess = ground.with_mean_field(mf, tangents, part, vectors)
+        hess, record = lockstep((hess, record))
         e0 = ground.ground_state(mol, mf)
-        return (ground.with_mean_field(mf, tangents, part, vectors),
+        return (hess,
                 e0.total + record['omega'],
                 dict(record, e0=e0.total, e0_terms=e0.terms))
 

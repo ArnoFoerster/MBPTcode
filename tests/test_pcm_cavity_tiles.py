@@ -32,7 +32,13 @@ where the gate needs several tiles):
   * the solvation loop's medium (`reaction_field.ContinuumField`) over 2 and
     3 ranks in a distributed region: its potential and operator evaluate
     only the rank's tiles (together the cavity once a call), return the
-    serial bits, and leave no communicator on the continuum.
+    serial bits, and leave neither a communicator nor a tile on the
+    continuum;
+  * so do its forces (`force`, `transition_force`, `charge_force`), whose
+    derivative blocks the ranks share too: together they evaluate what the
+    serial calls do, not that once per rank, and where the ranks' densities
+    and charges differ in their last digits, rank 0 returns the serial
+    potential, operator and force of its own.
 """
 import threading
 import tracemalloc
@@ -53,11 +59,12 @@ from src.Base.numerics.constants import (BYTES_PER_GB, PCM_CAVITY_BLOCK_GB, PCM_
 from src.Base.utils.parallel import mpi_grid
 from src.Base.utils.parallel.mpi_grid import distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
-from src.environments import pcm_factorization
+from src.environments import pcm_derivatives, pcm_factorization
 from src.environments.pcm_derivatives import LIBCINT_BLOCK_LIMIT, owned_blocks
 from src.environments.pcm_factorization import _cavity_share, cavity_tiles, factorize_once
 from src.environments.reaction_field import ContinuumField
 from tests.molecules import WATER_DISTORTED
+from tests.threads_helper import one_blas_thread
 
 WATER = WATER_DISTORTED
 
@@ -216,20 +223,94 @@ def test_the_loops_medium_splits_its_tiles(size, monkeypatch):
             v = field.electronic_potential(dm)
             h, e = field.operator(q)
             return (threading.current_thread().name, v, h, e,
-                    cavity_comm(field._pcm['static']))
+                    cavity_comm(field._pcm['static']), kept_by(field))
 
     out = run_simulated(one_rank, size)
-    for rank, (name, v, h, e, attached) in enumerate(out):
+    for rank, (name, v, h, e, attached, kept) in enumerate(out):
         mine = sum(tiles[k][1] - tiles[k][0]
                    for k in owned_blocks(len(tiles), _Ranks(rank, size)))
-        # the potential evaluates the rank's tiles and keeps them; the
-        # operator reads them
-        assert sum(census.points[name]) == mine
-        assert attached is None
+        # each of the two calls evaluates the rank's tiles and drops them
+        assert sum(census.points[name]) == 2 * mine
+        assert attached is None and not kept
         np.testing.assert_array_equal(v, v_serial)
         np.testing.assert_array_equal(h, h_serial)
         assert e == e_serial
-    assert census.total() == serial.nsites
+    assert census.total() == 2 * serial.nsites
+
+
+def kept_by(field):
+    """The continua of a loop's medium that still hold tiles."""
+    return [r for r, p in field._pcm.items()
+            if vars(p).get(pcm_factorization._TILES)]
+
+
+def small_blocks(monkeypatch, nao):
+    """`small_tiles`, and the derivative integrals in blocks of as few points."""
+    small_tiles(monkeypatch, nao)
+    monkeypatch.setattr(pcm_derivatives, 'cavity_blocks',
+                        lambda nao, ngrids, comp=3, budget_gb=None: [
+                            (k, min(k + PER_TILE, ngrids))
+                            for k in range(0, ngrids, PER_TILE)])
+
+
+@pytest.mark.parametrize('size', [2, 3])
+def test_the_loops_medium_splits_its_forces(size, monkeypatch):
+    mol = water()
+    dm = density(mol)[0]
+    small_blocks(monkeypatch, mol.nao)
+
+    def forces():
+        field = ContinuumField(water(), 2.38, 2.0)
+        q = np.random.default_rng(3).standard_normal(field.nsites)
+        out = [field.force(dm), field.force(dm, 'fast'),
+               field.transition_force(dm), field.charge_force(dm, q)]
+        return out, kept_by(field), [cavity_comm(p) for p in field._pcm.values()]
+
+    census = Census(monkeypatch)
+    with one_blas_thread():
+        with distributed(None):
+            serial, kept, _ = forces()
+        assert not kept
+        once = census.total()
+        census.points.clear()
+
+        def one_rank(comm):
+            with distributed(comm):
+                return forces()
+        ranks = run_simulated(one_rank, size)
+    for got, kept, attached in ranks:
+        assert not kept and attached == [None, None]
+        for a, b in zip(got, serial):
+            np.testing.assert_array_equal(a, b)
+    # one share a rank, the serial calls' integrals together
+    assert len(census.points) == size
+    assert census.total() == once
+
+
+def test_the_loops_medium_takes_one_ranks_inputs(monkeypatch):
+    mol = water()
+    dm = density(mol)[0]
+    small_blocks(monkeypatch, mol.nao)
+
+    def forces(off):
+        field = ContinuumField(water(), 2.38, 2.0)
+        q = np.random.default_rng(3).standard_normal(field.nsites)
+        d = dm * (1.0 + off)
+        return [field.electronic_potential(d), field.operator(q * (1.0 + off))[0],
+                field.force(d), field.transition_force(d),
+                field.charge_force(d, q * (1.0 + off))]
+
+    with one_blas_thread():
+        with distributed(None):
+            serial = forces(0.0)
+
+        def one_rank(comm):
+            with distributed(comm):
+                # far above the last digit, so that a mixture shows
+                return forces(1e-9 * comm.Get_rank())
+        ranks = run_simulated(one_rank, 2)
+    for a, b in zip(ranks[0], serial):
+        np.testing.assert_array_equal(a, b)
 
 
 def solvated_mean_field(mol):

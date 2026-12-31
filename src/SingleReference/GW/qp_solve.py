@@ -489,7 +489,8 @@ def solve_qp_from_imaginary_axis(eps, p_state, xc_correction, z_fit, sigma_iw,
         sigma_c_w = fit(np.array([w], dtype=complex))[0]
         return w - eps[p_state] - xc_correction - sigma_c_w.real
 
-    root = solve_qp_equation_pole_strength(residual, eps[p_state])
+    root = solve_qp_equation_pole_strength(residual, eps[p_state],
+                                           bare=eps[p_state] + xc_correction)
     if not with_z:
         return root
     return root, float(pole_strength(residual, root))

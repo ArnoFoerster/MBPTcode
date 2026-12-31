@@ -27,6 +27,8 @@ Checks:
      kappa is NOT the same as its
      angular mean, which is what makes an isotropic sqrt(q) form "the right
      scaling law with the wrong coefficient".
+  4c. The quadrature over that cell: its weights add up to the area, and it gives
+     the closed form of the average of 2pi/(q + kappa) to 1e-12.
   5. The constant approximation kernel: it moves ONLY the head, keeps the
      kernel non-negative, carries the damping tag through so the
      damping-support check still reaches it, and reduces the AUTO-damped v(0) by a factor that is
@@ -34,13 +36,6 @@ Checks:
      mesh-independent under the AUTO scheme. That invariance is the point: the
      constant approximation is a fixed redefinition of the Gamma head, not a
      correction that vanishes in the thermodynamic limit.
-  6. Admissibility on a real slab, which is the result the module exists to
-     record: with the reaction field present, the head channel admits a value
-     only up to a geometric ceiling. The bare mini-BZ head and the constant
-     approximation both exceed it and drive the whitened metric indefinite;
-     the METAL-SCREENED head does not. The ceiling is unchanged by the z-mesh,
-     so it is not the "number of G_z points" the screening module's docstring
-     blamed.
 """
 import os
 import sys
@@ -51,26 +46,19 @@ import numpy as np
 
 #: `np.trapezoid` on numpy >= 2.0 (`np.trapz` is removed there), `np.trapz` below.
 trapezoid = getattr(np, 'trapezoid', None) or np.trapz
-from pyscf.pbc import gto as pgto, scf as pscf
-from pyscf.pbc.df import ft_ao
+from pyscf.pbc import gto as pgto
 
-from src.SingleReference.Periodic.pbc_rpa import make_auxcell
-from src.SingleReference.Periodic.pbc_integrals import bz_index
 from src.SingleReference.Periodic.pbc_rpa_damping import (
     nyquist_params, make_coulG_damped, assert_damping_fits)
-from src.SingleReference.Periodic.pbc_solvent_screening import (
-    SlabDielectricEnvironment, build_dfintegrals_screened, solvent_cohsex_kpts,
-    reaction_field_form, _planar_grid)
-from src.SingleReference.Periodic.pbc_damped_integrals import build_dfintegrals_coulG
 from src.SingleReference.Periodic.pbc_smallq import (
     KAPPA_2DEG_FREE_ELECTRON, WING_EXPONENTS_2D_METAL, inplane_cell_area,
     minibz_disc_radius, head_average_2d, sphere_average_3d,
     thomas_fermi_kappa_2d, polarizability_2deg, density_2deg,
     dielectric_head_2d, w_head_2d, plasmon_frequency_2d, slab_head_value,
     make_coulG_constant_head, smallest_transfer, minibz_polygon,
-    polygon_area, head_average_polygon)
+    polygon_area, head_average_polygon, minibz_quadrature,
+    polygon_quadrature, triangulate)
 
-from src.Base.numerics.constants import HARTREE_TO_EV
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 from tests.pins import RECORDING_BLAS, matches
 
@@ -86,22 +74,6 @@ def check(ok, label, detail=''):
     print(f"[{'OK  ' if ok else 'FAIL'}] {label}{(' -- ' + detail) if detail else ''}")
     assert ok, f"{label}{(' -- ' + detail) if detail else ''}"
     return ok
-
-
-def make_slab(kmesh, mesh):
-    """A layer of H2 units with vacuum along z."""
-    cell = pgto.Cell()
-    cell.atom = 'H 0 0 -0.37; H 0 0 0.37'
-    cell.a = np.diag([4.0, 4.0, 24.0])
-    cell.basis = 'gth-szv'
-    cell.pseudo = 'gth-pade'
-    cell.dimension = 2
-    cell.mesh = mesh
-    cell.verbose = 0
-    cell.build()
-    mf = pscf.KRHF(cell, cell.make_kpts(kmesh), exxdiv=None).density_fit()
-    mf.kernel()
-    return cell, mf
 
 
 # ---------------------------------------------------------------- 1. Stern
@@ -456,131 +428,39 @@ def check_constant_head_kernel():
     return ok
 
 
-# ------------------------------------------------- 6. admissibility on a slab
+def check_quadrature():
+    cell, _ = _bare_cell()
+    poly = minibz_polygon(cell, [2, 2, 1])
 
-class _GammaHead:
-    """J(Gamma) and dJ(Gamma) split at head_value = 0 and 1.
+    ok = check(len(triangulate(poly)) == len(poly),
+               'the centroid fan gives one triangle per edge')
+    pts, wts = polygon_quadrature(poly, order=8)
+    ok &= check(abs(wts.sum() - polygon_area(poly)) < 1e-14 * polygon_area(poly),
+                'the quadrature weights sum to the polygon area',
+                f'{wts.sum():.12f}')
+    for order in (4, 8, 12):
+        _, w = minibz_quadrature(cell, [2, 2, 1], order=order)
+        ok &= check(abs(w.sum() - 1.0) < 1e-14,
+                    f'order {order}: mini-BZ weights are normalised')
 
-    dJ is AFFINE in head_value (the head enters rank2_matrix linearly and
-    nothing else depends on it), so two builds give the whole sweep and the
-    ceiling can be bisected without rebuilding integrals.
-    """
+    # Cross-validation: the numerical 2D average of 2pi/(q+kappa) over the
+    # mini-BZ against the closed form for the same polygon. The two
+    # share no code -- one integrates the radial part analytically per edge,
+    # the other is a Duffy-mapped tensor Gauss rule on triangles.
+    off, w = minibz_quadrature(cell, [2, 2, 1], order=16)
+    q = np.linalg.norm(off, axis=1)
+    for kappa in (0.5, 2.0, 10.0):
+        num = float(np.dot(w, 2.0 * np.pi / (q + kappa)))
+        ana = head_average_polygon(poly, kappa)
+        ok &= check(abs(num / ana - 1.0) < 1e-12,
+                    f'quadrature == closed form for kappa = {kappa}',
+                    f'{num:.10f} vs {ana:.10f}')
 
-    def __init__(self, cell, mf, env, coulG):
-        aux = make_auxcell(cell, 'weigend')
-        naux = aux.nao_nr()
-        kpts = np.asarray(mf.kpts)
-        kscaled = cell.get_scaled_kpts(kpts)
-        kscaled -= kscaled[0]
-        b = cell.reciprocal_vectors()
-        Gv, _, kws = cell.get_Gv_weights(cell.mesh)
-        kws = np.asarray(kws)
-        gpar, gz, wz, _ = _planar_grid(cell, cell.mesh)
-        area = cell.vol / np.linalg.norm(cell.a[2])
-
-        J = np.zeros((naux, naux), dtype=np.complex128)
-        d0 = np.zeros((naux, naux), dtype=np.complex128)
-        d1 = np.zeros((naux, naux), dtype=np.complex128)
-        for ki in range(len(kpts)):
-            kj, G0 = bz_index(kscaled, kscaled[ki])
-            qtrue = (kscaled[kj] + G0 - kscaled[ki]).dot(b)
-            auxG = ft_ao.ft_ao(aux, Gv, kpt=qtrue)
-            vG = coulG(cell, qtrue, Gv) * kws
-            J += np.einsum('gP,gQ->PQ', auxG.conj() * vG[:, None], auxG)
-            d0 += reaction_field_form(env, auxG, auxG, qtrue, gpar, gz, wz, area, 0.0)
-            d1 += reaction_field_form(env, auxG, auxG, qtrue, gpar, gz, wz, area, 1.0)
-        nk = len(kpts)
-        self.J, self.const, self.slope = J / nk, d0 / nk, (d1 - d0) / nk
-        self.nGz = len(gz)
-
-    def rel_min_eig(self, head):
-        M = self.J + self.const + head * self.slope
-        e = np.linalg.eigvalsh(0.5 * (M + M.conj().T))
-        return e.min() / e.max()
-
-    def ceiling(self):
-        lo, hi = 0.0, 1.0
-        while self.rel_min_eig(hi) > 0 and hi < 1e6:
-            lo, hi = hi, 2 * hi
-        for _ in range(60):
-            mid = 0.5 * (lo + hi)
-            if self.rel_min_eig(mid) > 0:
-                lo = mid
-            else:
-                hi = mid
-        return lo
-
-
-def check_head_admissibility():
-    kmesh = [2, 2, 1]
-    cell, mf = make_slab(kmesh, [13, 13, 72])
-    r0, beta, _ = nyquist_params(cell, kmesh)
-    coulG = make_coulG_damped(r0, beta)
-    env = SlabDielectricEnvironment(cell, solvent='water', eps_bot=np.inf,
-                                    z_center=0.0, z_half_width=4.0)
-    gh = _GammaHead(cell, mf, env, coulG)
-    ceiling = gh.ceiling()
-    ok = check(ceiling > 0, 'the head channel has a positive admissible ceiling',
-               f'{ceiling:.4f}')
-
-    bare = slab_head_value(cell, kmesh)
-    scr = slab_head_value(cell, kmesh, KAPPA_2DEG_FREE_ELECTRON)
-    ca_head = 2.0 * np.pi / smallest_transfer(cell, kmesh)
-    print(f"       ceiling {ceiling:8.4f} | bare {bare:8.4f} | "
-          f"constant-approx {ca_head:8.4f} | metal-screened {scr:8.4f}")
-
-    ok &= check(bare > ceiling, 'the BARE mini-BZ head exceeds the ceiling',
-                f'{bare / ceiling:.2f}x')
-    ok &= check(ca_head > ceiling,
-                'the constant-approximation head also exceeds it',
-                f'{ca_head / ceiling:.2f}x')
-    ok &= check(scr < ceiling,
-                'the METAL-SCREENED head fits -- the head becomes admissible '
-                'exactly when screening is included', f'{scr / ceiling:.2f}x')
-    ok &= check(gh.rel_min_eig(scr) > 0 and gh.rel_min_eig(bare) < 0,
-                'and the metric agrees: screened positive definite, bare not',
-                f'{gh.rel_min_eig(scr):.2e} vs {gh.rel_min_eig(bare):.2e}')
-
-    # The ceiling is geometric, not a z-mesh artifact: refine mesh[2] and both
-    # the ceiling and the head channel's whole contribution stay put. The
-    # screening module's docstring blamed "roughly the number of G_z points".
-    cell2, mf2 = make_slab(kmesh, [13, 13, 144])
-    env2 = SlabDielectricEnvironment(cell2, solvent='water', eps_bot=np.inf,
-                                     z_center=0.0, z_half_width=4.0)
-    gh2 = _GammaHead(cell2, mf2, env2, coulG)
-    c2 = gh2.ceiling()
-    s1, s2 = np.linalg.norm(gh.slope), np.linalg.norm(gh2.slope)
-    ok &= check(gh2.nGz == 2 * gh.nGz, 'the z-mesh really doubled',
-                f'{gh.nGz} -> {gh2.nGz}')
-    ok &= check(abs(c2 - ceiling) / ceiling < 2e-3,
-                'the ceiling is unchanged by doubling the z-mesh',
-                f'{ceiling:.4f} -> {c2:.4f}')
-    ok &= check(abs(s2 - s1) / s1 < 1e-4,
-                'so is the head channel itself: |d(dJ)/d(head)| is converged',
-                f'{s1:.5f} -> {s2:.5f}')
-
-    # End to end: an admissible head is not a no-op -- it moves Sigma^solv.
-    bare_ints = build_dfintegrals_coulG(mf, coulG_fn=coulG)
-    dropped = build_dfintegrals_screened(mf, env, coulG_fn=coulG, head_value=0.0)
-    screened = build_dfintegrals_screened(mf, env, coulG_fn=coulG, head_value=scr)
-    s_drop = solvent_cohsex_kpts(bare_ints, dropped)
-    s_head = solvent_cohsex_kpts(bare_ints, screened)
-    nocc = bare_ints.nocc[0]
-    occ_drop = np.array([np.diag(s_drop[k]).real[:nocc] for k in range(bare_ints.nkpts)]).mean()
-    occ_head = np.array([np.diag(s_head[k]).real[:nocc] for k in range(bare_ints.nkpts)]).mean()
-    ok &= check(occ_head > occ_drop > 0,
-                'a screened head screens MORE than dropping the channel',
-                f'occupied shift {occ_drop * HARTREE_TO_EV:+.4f} -> '
-                f'{occ_head * HARTREE_TO_EV:+.4f} eV')
-
-    try:
-        build_dfintegrals_screened(mf, env, coulG_fn=coulG, head_value=bare)
-    except ValueError as err:
-        ok &= check('not positive definite' in str(err),
-                    'the builder refuses the bare head rather than returning '
-                    'a silently over-screened L')
-    else:
-        ok &= check(False, 'the builder refuses the bare head')
+    # A constant is exact, and a linear function integrates to its centre value.
+    ok &= check(abs(float(np.dot(w, np.ones(len(w)))) - 1.0) < 1e-14,
+                'a constant integrand is exact')
+    ok &= check(abs(float(np.dot(w, off[:, 0]))) < 1e-14,
+                'the cell average of a linear function is its centre value')
     return ok
 
 
@@ -594,10 +474,10 @@ def run():
     all_ok &= check_plasmon_dispersion()
     print('\n-- 4b. the exact mini-BZ cell and the anisotropy hook')
     all_ok &= check_minibz_polygon()
+    print('\n-- 4c. the quadrature over the mini-BZ cell')
+    all_ok &= check_quadrature()
     print('\n-- 5. the constant-approximation kernel')
     all_ok &= check_constant_head_kernel()
-    print('\n-- 6. head admissibility on a slab')
-    all_ok &= check_head_admissibility()
     print('\nALL PASSED' if all_ok else '\nFAILURES DETECTED')
     return all_ok
 

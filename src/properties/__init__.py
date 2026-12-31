@@ -63,6 +63,9 @@ being excluded.
                 <Psi_I|d/dR Psi_J> from overlaps of those same vectors at
                 displaced geometries -- the other coupling the rates need, and
                 the only one here that costs a gradient rather than a property
+    vcd         atomic polar and axial tensors, infrared intensities and
+                vibrational circular dichroism, on the magnetic response of a
+                mean field, a BSE or the direct-RPA energy
     excitations the vertical, emission and adiabatic energies of a state, with
                 BOTH surfaces of every difference built from one `SurfaceSpec`
                 -- so the functional under the excited state and the functional

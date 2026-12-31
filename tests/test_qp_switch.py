@@ -107,13 +107,16 @@ def test_a_unit_pair_switch_is_the_derivative_of_its_energies():
 
 def test_far_apart_the_surface_is_the_groups_alone():
     """A record resumed in mode A: past the region the switched pairs add
-    nothing to its groups."""
+    nothing to its groups. Equal to rounding: two solves of one surface at
+    several threads need not share their bits."""
     grouped = chain(switched=None, at=QP_MODE_A_RESUMED)
     far = chain(switched=FAR, at=QP_MODE_A_RESUMED)
     assert coupling(far).switch is None
-    assert far.excitation(far.mol0) == grouped.excitation(grouped.mol0)
-    assert np.array_equal(far.excitation_gradient()[0],
-                          grouped.excitation_gradient()[0])
+    assert far.excitation(far.mol0) == pytest.approx(
+        grouped.excitation(grouped.mol0), abs=1e-10)
+    np.testing.assert_allclose(far.excitation_gradient()[0],
+                               grouped.excitation_gradient()[0], atol=1e-10,
+                               rtol=0.0)
 
 
 def test_far_apart_mode_b_is_the_diagonal_scheme():

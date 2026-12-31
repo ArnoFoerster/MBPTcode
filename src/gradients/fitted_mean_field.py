@@ -132,9 +132,8 @@ class FittedKohnShamPieces(KohnShamPieces):
 class InterpolatedKohnShamPieces(FittedKohnShamPieces):
     """`FittedKohnShamPieces` of an ISDF-K mean field: the Coulomb terms on
     its density fit, the exchange terms on its interpolation
-    (`isdf_second_derivative.InterpolatedExchange`), whose second derivative
-    comes direction by direction with `columns`. A long-range channel stands
-    on the same interpolation."""
+    (`isdf_second_derivative.InterpolatedExchange`). A long-range channel
+    stands on the same interpolation."""
 
     def __init__(self, mf, tangents):
         super().__init__(mf, tangents)
@@ -153,7 +152,18 @@ class InterpolatedKohnShamPieces(FittedKohnShamPieces):
                 self.exchange.matrix(v, X))
 
     def second_jk(self, A_j, A_k, B):
-        return super().second_jk(A_j, self.zero, B)
+        return (super().second_jk(A_j, self.zero, B)
+                + self.exchange.fixed_second(A_k, B))
+
+    def expect(self, directions):
+        self.exchange.expect(directions)
+
+    def rest(self):
+        out = self.exchange.rest()
+        if self.long_range is not None:
+            weight, exchange = self.long_range
+            out = out + weight * exchange.rest()
+        return out
 
     def columns(self, v, held, terms):
         A_j, A_k, B = held

@@ -88,7 +88,11 @@ import numpy as np
 
 from src.Base.numerics.constants import (AGREEMENT_DIGEST_BLOCK, AGREEMENT_DIGEST_SEED,
                                          MPI_COUNT_MAX, MPI_STAGE_DOUBLES,
-                                         NODE_IDLE_POLL_S)
+                                         NODE_IDLE_POLL_S, RANK_FAILURE_REPORT_S,
+                                         RANK_FAILURE_WAIT_S,
+                                         RANK_FAILURE_WAIT_SHARE,
+                                         SIMULATED_FAILURE_WAIT_S)
+from src.Base.step_failed import StepFailed, event_content
 from src.Base.utils.parallel.simulated_comm import SimulatedComm
 
 MPI = None
@@ -97,12 +101,16 @@ _TRIED = False
 
 
 class _Frame:
-    """One `distributed` block: its communicator and whether it audits."""
+    """One `distributed` block: its communicator, whether it audits, and the
+    copy of the communicator its ranks compare outcomes on (`_outcomes`), with
+    the number of `agreed` steps it is inside of and the time of the last
+    comparison."""
 
-    __slots__ = ('comm', 'audit')
+    __slots__ = ('comm', 'audit', 'apart', 'depth', 'compared')
 
     def __init__(self, comm, audit):
-        self.comm, self.audit = comm, audit
+        self.comm, self.audit, self.apart = comm, audit, None
+        self.depth, self.compared = 0, 0.0
 
 
 class _ContextState(threading.local):
@@ -817,12 +825,12 @@ class NodeShared:
 
     def __init__(self, shape, comm):
         shape = tuple(int(x) for x in shape)
-        self.node = None
+        self.node = self._windows = None
         if not genuine_mpi(comm):
             self.array, self.fills = np.empty(shape), True
             return
         node = _node_of(comm)
-        self.node = node.comm
+        self.node, self._windows = node.comm, node
         self.fills = self.node.Get_rank() == 0
         nbytes = 8 * int(np.prod(shape, dtype=np.int64)) if self.fills else 0
         self.array = node.allocate(nbytes, shape)
@@ -831,6 +839,14 @@ class NodeShared:
         """Barrier on the node: the filling rank has written the array."""
         if self.node is not None:
             self.node.Barrier()
+
+    def release(self):
+        """Drop the array and free its window now, where no rank of the node
+        holds a view of it any more, instead of at the next NodeShared on the
+        same communicator. A collective on the node."""
+        self.array = None
+        if self._windows is not None:
+            self._windows.sweep()
 
 
 _NODE_KEY = []
@@ -1338,10 +1354,13 @@ def distributed(comm, audit=None):
     depth = len(stack)
     if audit is None:
         audit = stack[-1].audit if stack else False
-    stack.append(_Frame(comm, bool(audit)))
+    frame = _Frame(comm, bool(audit))
+    stack.append(frame)
     try:
         with abort_on_exception(comm):
             yield comm
+            if frame.apart is not None:        # collective, as its Dup was
+                frame.apart.Free()
     finally:
         del stack[depth:]
 
@@ -1369,6 +1388,26 @@ def _end_process(code):
     """End this process at once with `code`, whatever else is running in it
     (`abort_on_exception`)."""
     os._exit(code)
+
+
+def _print_error(comm, why, exc_type, exc, tb):
+    """`why` and the traceback on stderr, with the rank."""
+    sys.stderr.write(f'rank {comm.Get_rank()} of {comm.Get_size()}: {why}\n')
+    traceback.print_exception(exc_type, exc, tb, file=sys.stderr)
+    sys.stderr.flush()
+    sys.stdout.flush()
+
+
+def _abort_job(comm, why, exc_type, exc, tb):
+    """Print `why` and the traceback with the rank, and end every rank
+    (`abort_on_exception`)."""
+    try:
+        _print_error(comm, f'{why}; aborting every rank', exc_type, exc, tb)
+    finally:
+        try:
+            comm.Abort(1)
+        finally:
+            _end_process(1)
 
 
 @contextlib.contextmanager
@@ -1400,18 +1439,8 @@ def abort_on_exception(comm):
         return
 
     def abort(exc_type, exc, tb):
-        try:
-            sys.stderr.write(
-                f'rank {comm.Get_rank()} of {comm.Get_size()}: an exception '
-                'left a distributed region; aborting every rank\n')
-            traceback.print_exception(exc_type, exc, tb, file=sys.stderr)
-            sys.stderr.flush()
-            sys.stdout.flush()
-        finally:
-            try:
-                comm.Abort(1)
-            finally:
-                _end_process(1)
+        _abort_job(comm, 'an exception left a distributed region',
+                   exc_type, exc, tb)
 
     previous_sys, previous_thread = sys.excepthook, threading.excepthook
 
@@ -1435,6 +1464,166 @@ def abort_on_exception(comm):
     finally:
         _context.guarded = False
         sys.excepthook, threading.excepthook = previous_sys, previous_thread
+
+
+class RanksDisagree(ArithmeticError):
+    """A step raised on some ranks and not on the others, or raised different
+    errors on them (`agreed`): on every rank, in place of its own outcome. What
+    the ranks hold may differ from here on, so it is an event that ends a walk,
+    never one that a shorter step answers. `outcomes`: per rank, the error as
+    'Class: message', None where there was none."""
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        super().__init__(
+            'the ranks did not end the step alike: ' + '; '.join(
+                f'rank {r}: {"no error" if o is None else o}'
+                for r, o in enumerate(self.outcomes)))
+
+
+class _Unwind(BaseException):
+    """Takes a rank out of a deeper `agreed` than the one another rank ended
+    (`agreed`, DEPTH). No handler between the two may answer it, so it is no
+    `Exception`; it never leaves the `agreed` it is addressed to."""
+
+    def __init__(self, depth, error):
+        self.depth, self.error = depth, error
+        super().__init__(str(error))
+
+
+def agreed(fn, *args, events, **kwargs):
+    """fn(*args, **kwargs), run by every rank, with one outcome on all of them.
+
+    WHY. A caller that answers an error (a walk that keeps its last minimum
+    when an evaluation raises) must do so on every rank. An error that only one
+    rank raised (a singular solve on one node's last bits) sends that rank on
+    while the others wait in a reduction it never enters: the job stands still
+    until its wall clock.
+
+    Each rank ends `fn` and tells the others whether it raised one of `events`,
+    its class, and what a caller decides by (`step_failed.event_content`: the
+    orbitals a convention event names):
+      no rank did                              the result;
+      every rank, alike in class and content   each rank's own error;
+      every rank a `StepFailed`, none of them  one `StepFailed` on every rank:
+      with a content                           the step was too long for all;
+      anything else                            `RanksDisagree` on every rank.
+
+    A rank that raised waits for the others RANK_FAILURE_WAIT_S, or
+    RANK_FAILURE_WAIT_SHARE of the time since the ranks last compared (in `fn`
+    or at its start) if that is longer; it prints its error meanwhile.
+    Those still missing then wait in a collective of `fn` that this rank left,
+    which no message can end: the job is aborted with the error's traceback, as
+    for an error nobody answers (`abort_on_exception`), and a relaunch goes on
+    from its checkpoint. An error outside `events` propagates at once, to that
+    same guard. A `RanksDisagree` out of an `agreed` inside `fn` is known to
+    every rank already and passes through.
+
+    DEPTH. `agreed` nests (an evaluation inside a refreeze pass), and a rank
+    that raises between two levels ends the outer one while the others are at
+    the inner. Each outcome carries its level. Where the levels differ, all
+    ranks end the shallowest of them, with `RanksDisagree` there.
+
+    Collective on `current_comm()`, on a communicator of its own, so it never
+    pairs with a collective of `fn`; that one is made before `fn` runs, while
+    the ranks are still together. Without a communicator, or on one rank, it is
+    `fn`.
+    """
+    comm = current_comm()
+    if comm is None or comm.Get_size() == 1:
+        return fn(*args, **kwargs)
+    frame = _context.stack[-1]
+    if frame.apart is None and genuine_mpi(comm):
+        frame.apart = comm.Dup()
+    frame.depth += 1
+    depth, start = frame.depth, time.monotonic()
+    try:
+        out = error = None
+        try:
+            out = fn(*args, **kwargs)
+        except RanksDisagree:
+            raise
+        except events as exc:
+            error = exc
+        mine = (None if error is None else
+                (type(error).__name__, str(error), event_content(error),
+                 isinstance(error, StepFailed)))
+        said = _outcomes((depth, mine), comm, frame, error,
+                         time.monotonic() - max(start, frame.compared))
+        frame.compared = time.monotonic()
+        if said is None:
+            return out
+        shallowest = min(d for d, _ in said)
+        failed = [m for _, m in said if m is not None]
+        if all(d == depth for d, _ in said):
+            if not failed:
+                return out
+            if len(failed) == len(said):
+                if len({(m[0], m[2]) for m in failed}) == 1:
+                    raise error
+                if all(m[3] and m[2] is None for m in failed):
+                    raise StepFailed(_told(said)) from error
+        apart = RanksDisagree(_words(said))
+        apart.__cause__ = error
+        if depth > shallowest:
+            raise _Unwind(shallowest, apart)
+        raise apart
+    except _Unwind as up:
+        if up.depth != depth:
+            raise
+        raise up.error
+    finally:
+        frame.depth -= 1
+
+
+def _words(said):
+    """Per rank, the error of its outcome as 'Class: message', or None."""
+    return [None if m is None else f'{m[0]}: {m[1]}' for _, m in said]
+
+
+def _told(said):
+    return 'the ranks rejected the step for different reasons: ' + '; '.join(
+        f'rank {r}: {w}' for r, w in enumerate(_words(said)))
+
+
+def _outcomes(mine, comm, frame, error, ran):
+    """[(level, error or None) of rank 0, of rank 1, ...] (`agreed`); None
+    where no rank raised and all ended one level; or the end of the job. `ran`:
+    seconds this rank worked since the ranks last compared."""
+    raised = mine[1] is not None
+    simulated = isinstance(comm, SimulatedComm)
+    limit = max(SIMULATED_FAILURE_WAIT_S if simulated else RANK_FAILURE_WAIT_S,
+                RANK_FAILURE_WAIT_SHARE * ran) if raised else None
+    why = (f'this rank raised, and after {limit:.0f} s the others have not '
+           'ended the same step') if raised else None
+    if simulated:
+        said = comm.outcomes(mine, limit)
+        if said is None:
+            raise RuntimeError(why) from error
+        return said
+    if not genuine_mpi(comm):                  # a test's stand-in
+        return comm.allgather(mine)
+    here = np.array([raised, mine[0], -mine[0]], dtype=np.int32)
+    most = np.zeros(3, dtype=np.int32)
+    request = frame.apart.Iallreduce(here, most, op=sys.modules['mpi4py.MPI'].MAX)
+    start, pause = time.monotonic(), 1e-5
+    told = not raised
+    while not request.Test():
+        waited = time.monotonic() - start
+        if not told and waited > RANK_FAILURE_REPORT_S:
+            told = True
+            # a closed (ValueError) or full stderr must not end the wait
+            with contextlib.suppress(OSError, ValueError):
+                _print_error(comm, 'this rank raised and waits for the others, '
+                             f'at most {limit:.0f} s',
+                             type(error), error, error.__traceback__)
+        if raised and waited > limit:
+            _abort_job(comm, why, type(error), error, error.__traceback__)
+        time.sleep(pause)
+        pause = min(2.0 * pause, NODE_IDLE_POLL_S)
+    if not most[0] and most[1] == -most[2]:
+        return None
+    return frame.apart.allgather(mine)
 
 
 def lockstep(x, comm=None, check=False):

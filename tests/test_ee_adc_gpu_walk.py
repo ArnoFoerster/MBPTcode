@@ -4,8 +4,7 @@ and a walk's progress across devices. Water 6-31G, frozen core, cc-pvdz-ri,
 one occupied orbital per tile and 20 auxiliary functions per chunk.
 
   1. --device reaches layout.device (adc2_numerics; 'cpu' where not given);
-     'gpu' without CuPy or a GPU is refused before any work, and --device
-     with --method gwbse is refused.
+     'gpu' without CuPy or a GPU is refused before any work.
   2. The force on 'gpu' builds every operator of its own on the device, the
      afresh re-solve of the tiled and of the dense route included, and gives
      the CPU force within the cross-BLAS bars (gradient, root); the same
@@ -117,10 +116,6 @@ def test_device_option_reaches_the_numerics(tmp_path, monkeypatch):
     assert num.layout.device == 'gpu'
     # the walk's own numerics, derived from the run's, keep the device
     assert num.derive('a walk caps its cycles', scf={'max_cycle': 3}).layout.device == 'gpu'
-
-    gw = solvated._parse_args(base + ['--method', 'gwbse', '--device', 'gpu'])
-    with pytest.raises(SystemExit, match='--device'):
-        solvated._check_args(gw, None)
 
 
 # ------------------------------------------------------- 2. the force's solves

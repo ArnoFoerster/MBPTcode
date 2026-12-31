@@ -15,7 +15,11 @@ The gates:
   * on formaldehyde/cc-pVDZ (HF, G1 ISDF, admitted window), in the gas phase
     and in water, the AC frontier shifts sit within the 0.1 eV calibration
     gate of the chain's explicit ones, and every AC pole strength is a
-    quasiparticle's.
+    quasiparticle's;
+  * a surface whose set is solved by the continuation (residues 'pade') runs
+    on the density-fitted factor as on the separable ones, with chi0 on the
+    time grid or summed in frequency: S1 of water lies within CONTINUED_BAR
+    of the pole model's, with either scissor outside the set.
 """
 import warnings
 
@@ -25,7 +29,7 @@ from pyscf import gto, scf
 
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import HARTREE_TO_EV
-from src.Base.declaration import QPStates
+from src.Base.declaration import Excitation, GroundState, QPStates
 from src.Base.factorization.separable_ri import resolve_isdf_grid
 from src.environments.solvent_screening import SolventScreening
 from src.SingleReference.GW.qp_selection import ac_quasiparticle_shifts
@@ -33,12 +37,17 @@ from src.SingleReference.GW.qp_solve import static_exchange_diagonal
 from src.SingleReference.GW.qp_states import resolve_qp_states
 from src.SingleReference.GW.space_time import solve_qp_energy_space_time
 from src.gradients.gwbse.excited_state import ExcitedStateChain
+from src.gradients.gwbse.surface_factory import potential_energy_surface
 from tests.isdf_test_grid import g1, g1_numerics
+from tests.molecules import WATER_ROUNDED
 from tests.pins import assert_same
 
 ATOM = ('C 0 0 0; O 0 0 1.205; H 0 0.9429 -0.5876; H 0 -0.9429 -0.5876')
 #: The frontier calibration gate the selection falls back to the window at.
 GATE_EV = 0.1
+#: Hartree (0.1 meV): the continued set's S1 energy against the pole
+#: model's; measured 0.013 meV with the tiers and 0.023 with the curve
+CONTINUED_BAR = 4e-6
 
 
 def factory(mol):
@@ -104,3 +113,23 @@ def test_ac_frontier_shifts_sit_within_the_gate(formaldehyde, medium):
         err = abs(a[p] - explicit[p]) * HARTREE_TO_EV
         assert err < GATE_EV, (medium, p, err)
     assert all(0.0 < z[p] <= 1.0 for p in (nocc - 1, nocc))
+
+
+@pytest.mark.parametrize('scissor', ['tiers', 'curve'])
+@pytest.mark.parametrize('chi0', ['space-time', 'imagfrequency'])
+def test_the_continued_set_on_the_density_fitted_factor(chi0, scissor):
+    warnings.simplefilter('ignore')
+    mol = gto.M(atom=WATER_ROUNDED, basis='cc-pvdz', verbose=0)
+    mf = factory(mol)
+
+    def energy(route):
+        s = potential_energy_surface(
+            mol, factory, mf=mf, ground_state=GroundState('dft', 'hf'),
+            excitation=Excitation('singlet'), chi0=chi0, factorization='df',
+            residues=route, numerics=Numerics(qp={
+                'residue_route': route, 'hamiltonian': False, 'switch': None,
+                'outside_scissor': scissor}))
+        e = s.total_energy(mol)
+        assert set(s.qp_diagnostics['routes'].values()) == {route}
+        return e
+    assert abs(energy('pade') - energy('sop')) < CONTINUED_BAR

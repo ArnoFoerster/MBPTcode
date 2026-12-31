@@ -1,6 +1,7 @@
 """The GW-BSE states of the self-consistent state-specific solvation loop
-(scheme B), as the photophysics drivers build them: one surface per state,
-and the vertical energies of one state at one geometry.
+(scheme B), as the photophysics stages build them, one surface per state, and
+the vertical energies of one state at one geometry, which the stages and the
+ADC(2) driver `solvated` take on their own states.
 
     make_state = gwbse_states(make_scf, numerics, bse_tda)  # or with
                                         # roots=, build_chain=
@@ -15,7 +16,8 @@ and the vertical energies of one state at one geometry.
 field)`, the state model of `src.gradients.gwbse.state_model` at `mol` in the
 medium `field` (`src.environments.reaction_field`): the reference for 'S0'
 (on E_ref it freezes nothing; on the dRPA ground state, `ground` 'rpa', its
-first model's ground chain is the surface and moves with it), else the root `roots[kind]` of the spin (zero-based,
+first model's ground chain is the surface and moves with it), and with the
+kind 'reference' always on E_ref, else the root `roots[kind]` of the spin (zero-based,
 the lowest by default), on the chain `build_chain` builds where it is given
 (`GWBSEState`). Each call of
 `make_state` is one surface (for 'S0' too: every model's ISDF-K fit on the
@@ -42,9 +44,6 @@ state's equilibrium (T2 and T3 at the T1 minimum, `src.photophysics.stages`).
 `walk_vs_vertical` compares G_eq of a state at a walk's minimum, on the
 walk's surface, with the vertical's there, and flags a difference above its
 bar.
-
-`python -m src.photophysics solvated` (`solvated`) is the driver of these
-states.
 """
 from src.Base.numerical_flags import flag
 from src.Base.step_failed import StepFailed
@@ -60,7 +59,8 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
                  lr=True, absorbed=None, ground='dft', transitions=None):
     """make_state(kind) of GW-BSE (module docstring): each call is one
     surface, its first model built at the first geometry and moved to every
-    later one. make_scf(mol): the reference's configured, unconverged mean
+    later one.
+    make_scf(mol): the reference's configured, unconverged mean
     field; numerics: the one `Numerics` every model holds; bse_tda: the
     Tamm-Dancoff kernel; roots: {'singlet': k, 'triplet': k}, the zero-based
     root of each spin (None: the lowest); build_chain: the chain's builder
@@ -71,8 +71,9 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
     rebuilt its surface with at the same geometry; ground: E_0 under every
     state (`state_model.GROUND_STATES`), on a dRPA ground state 'rpa' also
     the reference's surface its first model's ground chain, moved to every
-    later geometry. transitions: {kind: a named-transition spec}
-    (`state_model.parse_transition`), the root of that kind chosen by its
+    later geometry. transitions: {kind: ((k, l, w), ...)}, a named transition
+    as `state_model.parse_transition` reads it from the command line and the
+    declaration holds it, the root of that kind chosen by its
     character at the first evaluation instead of by `roots`
     (`GWBSEState`'s transition)."""
     roots = dict({'singlet': 0, 'triplet': 0}, **(roots or {}))
@@ -81,21 +82,22 @@ def gwbse_states(make_scf, numerics, bse_tda, roots=None, build_chain=None,
 
     def make_state(kind):
         first = []
+        own = 'dft' if kind == 'reference' else ground
         # the reference's surface: its mean field's conventions (an ISDF-K
         # fit's frames) those of its first geometry
         frames = SurfaceFrames()
 
         def build(m, field):
-            if kind == 'S0':
-                if ground == 'rpa' and first:
+            if kind in ('S0', 'reference'):
+                if own == 'rpa' and first:
                     return first[0].at(m, make_scf)
                 model = GWBSEState(m, make_scf, numerics=numerics,
-                                   scf_frames=frames, ground=ground,
+                                   scf_frames=frames, ground=own,
                                    # the builder of its ground chain; an E_ref
                                    # reference builds none
-                                   build_chain=(build_chain if ground == 'rpa'
+                                   build_chain=(build_chain if own == 'rpa'
                                                 else None))
-                if ground == 'rpa':
+                if own == 'rpa':
                     first.append(model)
                 return model
             env = (field.transition_environment() if kind == 'singlet' and lr

@@ -3,6 +3,8 @@ E_x^exact - E_xc of the reference density, differentiated: its skeleton with
 the coefficients held fixed (`exx_double_counting_skeleton`) and its
 orbital-rotation gradient (`exx_double_counting_Y`, which joins the
 Lagrangian before the multiplier solve). Both vanish on Hartree-Fock.
+`double_counting_force` is the skeleton for a force that stands on another
+mean field's than its own: the exchange and the xc grid alone.
 
 Added to the mean field's own force, the skeleton's Kohn-Sham member cancels
 it, and the sum is the Hartree-Fock skeleton on the Kohn-Sham orbitals
@@ -15,8 +17,11 @@ from src.Base.factorization.distributed_df import share_distributed
 from src.Base.factorization.isdf_jk import interpolated_exchange
 from src.Base.pyscf.dispersion import refuse_dispersion_under_rpa
 from src.SingleReference.common.mean_field_operators import mean_field_static_operator
-from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
-from src.gradients.isdf_mean_field import mean_field_skeleton_force
+from src.Base.pyscf.pyscf_interface import exchange_channels, xc_hybrid_coeff
+from src.gradients.isdf_derivatives import isdf_exchange_skeleton
+from src.gradients.isdf_mean_field import (base_functional,
+                                           mean_field_skeleton_force)
+from src.gradients.skeleton_tiles import xc_energy_grid_skeleton
 from src.Base.utils.parallel.mpi_grid import lockstep
 
 
@@ -44,6 +49,26 @@ def exx_double_counting_skeleton(mf, mol=None):
     hf, ks = hartree_fock_partner(mf, mol)
     return (np.asarray(mean_field_skeleton_force(hf))
             - np.asarray(mean_field_skeleton_force(ks)))
+
+
+def double_counting_force(mf):
+    """`exx_double_counting_skeleton`'s quantity, d/dR (E_x^exact - E_xc) at
+    fixed coefficients, without the terms its two members share: on an
+    interpolated exchange one exchange skeleton of the full-range operator
+    less the reference's own channels, on the SCF's own fit, minus the grid
+    skeleton of the xc energy. The exchange is left to an open
+    `isdf_derivatives.one_fit_adjoint` window of the force on `mf`. On every
+    other mean field, and with a VV10 kernel, that difference itself."""
+    if not xc_hybrid_coeff(mf)[0]:
+        return np.zeros((mf.mol.natm, 3))
+    if not interpolated_exchange(mf) or mf.do_nlc():
+        return exx_double_counting_skeleton(mf)
+    channels = [(0.0, 1.0)] + [(o, -w) for o, w in exchange_channels(mf)]
+    return isdf_exchange_skeleton(mf, channels=channels) - (
+        xc_energy_grid_skeleton(mf.mol, mf.grids, mf._numint,
+                                base_functional(mf.xc),
+                                np.asarray(mf.make_rdm1()),
+                                max_memory=mf.max_memory))
 
 
 def hartree_fock_partner(mf, mol=None):

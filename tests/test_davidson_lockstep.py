@@ -92,9 +92,9 @@ PROBE_TOL = 1e-12
 #: Relative to the largest eigenvalue: the probe against dense eigh on model
 #: spectra, its residual tol^2 / gap far below this.
 DENSE_REL = 1e-13
-#: The action application the solve-level perturbation is planted in: the
-#: second iteration's X block, past the guess.
-PLANT_AT = 3
+#: The iteration the solve-level perturbation is planted in, in its X block:
+#: the second, past the guess.
+PLANT_AT = 2
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -280,12 +280,16 @@ def test_one_ulp_planted_in_one_iteration_moves_no_bit(water, ranks,
         comm = kwargs.get('comm')
         calls = [0]
 
-        def action(z):
+        def pair(x, y):
             calls[0] += 1
             if (comm is not None and comm.Get_rank() == target
                     and calls[0] == PLANT_AT):
-                fired.append(one_ulp_up(z))        # the driver's own buffer
+                fired.append(one_ulp_up(x))        # the driver's own buffer
+            return act.pair(x, y)
+
+        def action(z):
             return act(z)
+        action.pair = pair
         # the default preconditioner is the screened diagonal, which
         # the wrapped action forms
         action.screened_diagonal = act.screened_diagonal
@@ -429,9 +433,10 @@ def test_the_df_action_repairs_one_ulp_on_rank_one(water, monkeypatch, size):
         calls = [0]
 
         def action(z):
+            # the DF action takes the X and the Y block of an iteration apart
             calls[0] += 1
             if (comm is not None and comm.Get_rank() == 1
-                    and calls[0] == PLANT_AT):
+                    and calls[0] == 2 * PLANT_AT - 1):
                 fired.append(one_ulp_up(z))        # the driver's own buffer
             return act(z)
         # the default preconditioner is the screened diagonal, which

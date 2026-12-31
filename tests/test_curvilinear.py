@@ -72,7 +72,7 @@ def rotated(mol, angle_deg):
 def test_wilson_b_is_the_derivative_of_the_primitives():
     mol = rotated(ethane(), 17.0)
     prims = primitives(mol)
-    assert [len(p) for p in prims] == [7, 12, 9]
+    assert [len(p) for p in prims] == [7, 12, 9, 0]
     x = np.asarray(mol.atom_coords())
     b = wilson_b(x, prims)
     h = 1e-5

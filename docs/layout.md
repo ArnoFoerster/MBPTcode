@@ -29,7 +29,9 @@ src/Base/                      the foundation
     pyscf/                     pyscf_interface.py (integrals, the mean field's
                                pieces), cc_run.py (running a pyscf coupled-cluster
                                object and flagging an unconverged run),
-                               spin_orbit_mean_field.py (the
+                               kpoint_mean_field.py (the orbitals of a
+                               k-point mean field, without pyscf's
+                               placeholder levels), spin_orbit_mean_field.py (the
                                two-electron spin-orbit mean-field operator),
                                scf_convergence.py, scaled_diis.py (the SCF
                                DIIS on its scaled DIIS matrix), dispersion.py
@@ -83,8 +85,10 @@ src/Base/                      the foundation
                                displaced evaluations it is taken from
     utils/linear_algebra/      matrix functions, orthogonalization, Krylov
                                solvers, the distributed ELPA eigensolve
-    utils/parallel/            the MPI region (mpi_grid.py), thread pools,
-                               the memory a job holds (memory.py)
+    utils/parallel/            the MPI region (mpi_grid.py), independent
+                               columns divided over the ranks
+                               (shared_columns.py), thread pools, the memory
+                               a job holds (memory.py)
     utils/record_compat.py     every rule for reading a record an earlier
                                form of the code wrote
     utils/record_io.py         JSON records and checkpoints, the code id a
@@ -112,7 +116,9 @@ src/environments/              medium.py (a medium by name or by eps and
                                solvent_screening.py (PCM reaction field and
                                its adjoint), pcm_factorization.py and
                                pcm_derivatives.py (the cavity's cached solve
-                               and nuclear derivatives), environment.py
+                               and nuclear derivatives),
+                               pcm_second_derivatives.py (its curvature),
+                               environment.py
                                (point charges, the solvation schemes),
                                split_equilibrium.py, reaction_field.py and
                                solvation_loop.py (state-specific solvation),
@@ -162,20 +168,27 @@ src/SingleReference/
                                qsGW loops, the window problem (f_ov and the
                                static update), the grid-subspace route's
                                self-energy in row form and its linearized
-                               density (space_time_vertex.py), contour
-                               deformation and
+                               density (space_time_vertex.py), self-consistent
+                               GW (scgw*.py) and its static and dynamical
+                               vertex (scgw_vertex*.py), contour deformation and
                                sum-over-poles, the reaction field's shift,
                                the dense quasi-boson route
     LinearResponse/            Casida, RPA, the Casida Davidson, RPA
                                correlation energies, the Casida problem in
                                a grid subspace of space-time vectors
-                               (space_time_subspace.py), the BSE(2) kernel
+                               (space_time_subspace.py), the BSE(2) kernel,
+                               pair_response.py (the response of the pairs
+                               to electric, magnetic and nuclear
+                               perturbations)
     BSE/                       solve.py: the BSE drivers (solve_bse,
                                solve_bse_isdf, solve_bse_df); the dense
                                quasi-boson BSE; the upfolded BSE; BSE(2) and
                                its quasiparticle sequences
     Periodic/                  k-point RPA, BSE and GW (see
-                               methods/periodic.md)
+                               methods/periodic.md); pbc_bse_operator.py is
+                               the BSE at q = 0 that the fragment partition
+                               and the spectral fold take, dense or, with
+                               pbc_bse_action.py, without a matrix
     common/                    pieces several methods share: MP1 amplitudes,
                                ERI blocks, DF amplitudes
 src/EffectiveHamiltonian/
@@ -195,22 +208,35 @@ src/EffectiveHamiltonian/
 src/fragments/                 fragment-localized orbitals and the fragment
                                partition of any Hermitian singles operator
                                (GW-BSE, ADC(2): diabats, A_eff(Omega_0)),
+                               spectral_fold.py (the same fold as a function
+                               of energy, for pairs that form a continuum),
                                transfer.py (site-site couplings, triplet
                                transfer) and tta_coupling.py (the
                                charge-transfer-mediated triplet-pair
-                               coupling of triplet-triplet annihilation)
+                               coupling of triplet-triplet annihilation);
+                               kpoint_localization.py splits the orbitals of a
+                               molecule on a surface at every k-point,
+                               kpoint_pairs.py makes its electron-hole pairs
+                               at q = 0 a real vector space;
+                               metal_diabats.py makes the diabats of a
+                               molecule on a metal, over the pairs of all bands
 src/gradients/                 the method-neutral core: surface.py (the
                                PotentialEnergySurface base class and the
                                ingredients a property may ask of a surface),
                                the mean-field response and Z-vector,
                                derivative integrals (one-electron, DF, ISDF),
                                state and surface identity, state models and
-                               the solvated surface, the force of a
+                               the solvated surface with its analytic Hessian
+                               (solvated_hessian.py), the force of a
                                density-fitted correlated energy, the
                                mean-field orbital couplings and the
                                fragment-diabatic gradient Lagrangian
-    rpa/                       the dRPA ground state and the RPA screening
-                               chain GW-BSE is built on
+    rpa/                       the dRPA ground state, the RPA screening
+                               chain GW-BSE is built on, the metric of a
+                               solvated singlet's exchange and its derivatives
+                               (dressed_exchange.py), and the magnetic
+                               curvature of its action (magnetic_curvature.py
+                               on the chains, berry_curvature.py dense)
     gwbse/                     GW-BSE forces: the excited-state chain, the
                                quasiparticle set, the adjoints of each
                                continuation, the state manifold, derivative
@@ -218,7 +244,10 @@ src/gradients/                 the method-neutral core: surface.py (the
                                amplitude response of an element between
                                two roots), the fragment BSE, and
                                surface_factory.py, the one entry point
-                               (potential_energy_surface)
+                               (potential_energy_surface); and
+                               one_shot_solvation.py, a state-specific
+                               solvent energy without a loop, with its
+                               force in one_shot_force.py
     adc/                       ADC(2) forces, the ADC(2) state model, the
                                ADC(2) spectrum of one geometry and the
                                derivative couplings between its roots
@@ -237,7 +266,9 @@ src/properties/                optimize.py (walks, refreeze), vibronic.py,
                                duschinsky.py (bands with Duschinsky
                                rotation and frequency change from two
                                supplied Hessians), herzberg_teller.py
-                               (dmu/dq intensity), franck_condon.py,
+                               (dmu/dq intensity), vcd.py (infrared
+                               intensities and vibrational circular
+                               dichroism), franck_condon.py,
                                transition_moments.py, excitations.py (vertical
                                and adiabatic energies from one SurfaceSpec),
                                state_moments.py (dipoles between two

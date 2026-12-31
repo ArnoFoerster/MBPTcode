@@ -38,6 +38,7 @@ the validation reference). The grid-subspace bosons of the restricted route
 """
 import numpy as np
 
+from src.Base.numerics.numerics import refuse_surface_self_energy
 from src.SingleReference.GW.auxiliary_bosons import AB_RCOND, ab_basis, drpa_bosons
 from src.SingleReference.GW.steom_singles import (SinglesKernel, SinglesRoots,
                                                   nonsymmetric_roots)
@@ -204,6 +205,9 @@ def steom_unrestricted(mf, mol, window, spin='conserving', numerics=None,
     from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
                                                 noccs_of)
     from src.SingleReference.GW.qp_solve import static_exchange_mean_field_matrix
+    refuse_surface_self_energy(
+        numerics, 'steom_unrestricted',
+        "the quasiparticles come from the poles that `bosons` names.")
     eps = [np.asarray(e, float) for e in mf.mo_energy]
     nocc = noccs_of(mf)
     if coeff_df is None:

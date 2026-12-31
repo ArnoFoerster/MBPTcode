@@ -350,8 +350,9 @@ def blas_threads():
 
 def openmp_threads():
     """Threads the process's OpenMP pools are set to, the largest of them --
-    the count OMP_NUM_THREADS gave the run, which no wrap here moves -- or 1
-    where none can be read.
+    the count OMP_NUM_THREADS gave the run, which no wrap here moves. Where
+    no OpenMP library is loaded (pyscf's macOS wheels are built without one)
+    the thread `budget`, which is that count too; 1 without threadpoolctl.
 
     Read once per process, by the main thread, and kept, since nothing moves
     it; another thread gets the main thread's count, or 1 before the main
@@ -362,7 +363,7 @@ def openmp_threads():
     counts = _library_threads('openmp')
     if counts is None:
         return 1
-    _OPENMP_THREADS[pid] = max(counts) if counts else 1
+    _OPENMP_THREADS[pid] = max(counts) if counts else budget()
     return _OPENMP_THREADS[pid]
 
 

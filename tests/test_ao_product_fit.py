@@ -262,7 +262,7 @@ def test_the_ranks_agree_on_a_pivot_only_one_of_them_holds(water):
         if comm.Get_rank() == 0:
             stale = apf.pivot_key(mol, parent, 150, None, comm)
             with apf._MADE_LOCK:
-                apf._MADE[stale] = np.arange(150)
+                apf._MADE[stale] = np.arange(150), np.ones(150)
         return apf.pivoted_points(mol, radii, origins, frames, 150)[1]
     out = []
     group = threading.Thread(target=lambda: out.append(run_simulated(run, 2)),
@@ -312,7 +312,9 @@ def old_identity(numerics):
     for name in ('test_set', 'pivot_points', 'pivot_points_per_atom'):  # at their default
         values['scf'].pop(name)
     for name in ('offdiagonal', 'offdiagonal_eta', 'switch', 'beyond_reach',
-                 'curve_core', 'sop_refit_z_min', 'f_ov', 'static_update',
+                 'curve_core', 'sop_refit_z_min', 'continued_points',
+                 'exact_poles',
+                 'f_ov', 'static_update',
                  'matrix_levels', 'matrix_valence', 'offdiagonal_at',
                  'ks_block'):
         values['qp'].pop(name)                     # left out at their default

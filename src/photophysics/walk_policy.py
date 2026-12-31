@@ -64,19 +64,24 @@ def walk_verdict(flag_sets):
 
 def refreeze_status(drift):
     """The status of a refreeze loop that did not converge: its drift at the
-    minimum (meV), or the text of the pass that raised."""
+    minimum (meV), or the text of the pass that failed."""
     if isinstance(drift, (int, float)):
         return (f'the refreeze loop did not converge, its drift at the '
                 f'minimum {drift:+.3f} meV in size above REFREEZE_TOL_MEV')
     return f'the refreeze loop did not converge: {drift}'
 
 
-def kept_stems(stage, verdict):
+def kept_stems(stage, verdict, escaping=False):
     """The record stems of `stage` that stay where the walk resumes: its
-    progress, its trajectory and the optimizer's files."""
+    progress, its trajectory and the optimizer's files; where the walk that
+    ran out of steps is the saddle check's escape walk (`escaping`), that
+    walk's too, with the first walk's record and the Hessian it left from."""
     if verdict != RESUME:
         return ()
-    return (f'{stage}_progress', f'{stage}_trajectory', f'geometric_{stage}')
+    walks = (stage, f'{stage}_escape') if escaping else (stage,)
+    return (*(kept for walk in walks for kept in (
+        f'{walk}_progress', f'{walk}_trajectory', f'geometric_{walk}')),
+        *((f'{stage}_walked', f'hess_{stage}') if escaping else ()))
 
 
 def set_aside_under(stage, why='unconverged'):

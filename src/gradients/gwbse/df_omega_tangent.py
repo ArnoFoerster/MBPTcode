@@ -75,18 +75,31 @@ class HessianRootTangentNotConverged(RuntimeWarning):
 
 class CasidaKernel:
     """The Casida blocks as an action on (nocc, nvir) amplitudes, for H
-    (norb, norb) the one-body quasiparticle matrix, B and W Duals or arrays."""
+    (norb, norb) the one-body quasiparticle matrix, B and W Duals or arrays.
+    E (naux, naux): the exchange's metric on B (`dressed_exchange`), None for
+    the bare interaction's 1."""
 
-    def __init__(self, h, B, W, nocc, kappa, tda):
+    def __init__(self, h, B, W, nocc, kappa, tda, E=None):
         o, v = slice(0, nocc), slice(nocc, None)
         h, B, W = lift(h), lift(B), lift(W)
-        self.kappa, self.tda = kappa, tda
+        self.kappa, self.tda, self.E = kappa, tda, E
         self.h_oo, self.h_vv = h[o, o], h[v, v]
         self.ov, self.vv = B[:, o, v], B[:, v, v]
         self.oo = B[:, o, o]
         self.W = W
         self.w_oo = einsum('PQ,Qij->Pij', W, self.oo)
         self.w_ov = None if tda else einsum('PQ,Qia->Pia', W, self.ov)
+
+    def _exchange_potential(self, u):
+        """(naux,) E B_jb u_jb."""
+        q = einsum('Pjb,jb->P', self.ov, u)
+        return q if self.E is None else einsum('PQ,Q->P', self.E, q)
+
+    def exchange_adjoint(self, x, y):
+        """E_bar of Omega on Duals: kappa q q^T, q = B_jb u_jb."""
+        x, y = lift(x), lift(y)
+        q = einsum('Pjb,jb->P', self.ov, x if self.tda else x + y)
+        return self.kappa * einsum('P,Q->PQ', q, q)
 
     def half(self, x, y):
         """A x + B y, the x amplitudes' equation."""
@@ -95,7 +108,7 @@ class CasidaKernel:
                                                          self.h_oo, x)
         if self.kappa:
             out = out + self.kappa * einsum(
-                'Pia,P->ia', self.ov, einsum('Pjb,jb->P', self.ov, u))
+                'Pia,P->ia', self.ov, self._exchange_potential(u))
         out = out - einsum('Pij,Pja->ia', self.w_oo,
                            einsum('Pab,jb->Pja', self.vv, x))
         if not self.tda:
@@ -131,7 +144,7 @@ class CasidaKernel:
             h_bar = h_bar - block(o, o, einsum('ia,ja->ij', s, t))
         if self.kappa:
             u = x if self.tda else x + y
-            q = einsum('Pjb,jb->P', self.ov, u)
+            q = self._exchange_potential(u)
             B_bar = B_bar + block(o, v, 2.0 * self.kappa
                                   * einsum('P,ia->Pia', q, u))
         for s, t in parts:
@@ -238,10 +251,13 @@ class DFOmegaTarget:
 
     chain, shared, solution, root: the chain and the `SharedForward`,
     `CasidaSolution` and root index `follower.tracked` gave; what: the
-    caller, for the refusals."""
+    caller, for the refusals; exchange: the `DressedExchange` of a chain in a
+    solvation loop, None otherwise. exchange_bar: the last run's adjoint on
+    its E, a `Dual`."""
 
-    def __init__(self, chain, shared, solution, root, what, B):
+    def __init__(self, chain, shared, solution, root, what, B, exchange=None):
         self.chain, self.what, self.root = chain, what, int(root)
+        self.exchange, self.exchange_bar = exchange, None
         self.nocc, self.resolved = chain.nocc, shared.resolved
         self.eps, self.B = np.asarray(shared.eps, float), B
         direct = getattr(chain, 'direct_chi0', False)
@@ -272,6 +288,9 @@ class DFOmegaTarget:
         if chain.residue_route != 'sop':
             no(f'the residue route {chain.residue_route!r}; the second '
                "derivative is the sum-over-poles model's (residues='sop')")
+        source = getattr(chain, 'sigma_source', None)
+        if source is not None:
+            no(source.name)
         qp_h = shared.qp_h
         if qp_h is not None and qp_h.groups:
             no('a group of quasiparticles solved to self-consistency')
@@ -521,7 +540,9 @@ class DFOmegaTarget:
         om = self.omega
         if self._held_kernel is None:       # one for every direction
             self._held_kernel = CasidaKernel(h, self.B, self.W, self.nocc,
-                                             self.kappa, self.tda)
+                                             self.kappa, self.tda,
+                                             None if self.exchange is None
+                                             else lift(self.exchange.E))
         k, lam = self._held_kernel, np.diag(h)
         no = self.nocc
         d = lam[None, no:] - lam[:no, None]
@@ -594,8 +615,13 @@ class DFOmegaTarget:
         else:
             S, W, wc = [lift(s) for s in self.S], lift(self.W), self.wc
         h, jets, sums, slots, dw, dz = self._one_body(eps, O, wc)
-        kernel = CasidaKernel(h, B, W, self.nocc, self.kappa, self.tda)
+        E = None
+        if self.exchange is not None:
+            E = self.exchange.moved if moving else lift(self.exchange.E)
+        kernel = CasidaKernel(h, B, W, self.nocc, self.kappa, self.tda, E)
         x, y = self._vector(kernel, h.v)
+        if E is not None:
+            self.exchange_bar = kernel.exchange_adjoint(x, y)
         h_bar, B_bar, W_bar = kernel.adjoint(x, y)
 
         # the one-body matrix's adjoint onto its intermediates

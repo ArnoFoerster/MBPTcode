@@ -50,7 +50,7 @@ from src.SingleReference.GW.qp_states import valence_qp_states
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
 from src.Base.pyscf.dispersion import refuse_dispersion_under_rpa
-from src.Base.pyscf.pyscf_interface import xc_hybrid_coeff
+from src.Base.pyscf.pyscf_interface import require_closed_shell, xc_hybrid_coeff
 from src.gradients.grad_engine import correlation_gradients
 from src.gradients.surface import PotentialEnergySurface
 from src.gradients.evaluation import GeometryCache
@@ -407,8 +407,11 @@ def span_held_factory(factory, mf0):
 
 def mean_field_at(surface, mol, mf):
     """The mean field a dense surface evaluates on at `mol`: its factory's
-    (`span_held_factory`), or `mf` handed in, held to the surface's span."""
-    return surface._scf(mol) if mf is None else surface._hold(mf)
+    (`span_held_factory`), or `mf` handed in, held to the surface's span; an
+    open shell is refused (`require_closed_shell`)."""
+    mf = surface._scf(mol) if mf is None else surface._hold(mf)
+    require_closed_shell(mf, type(surface).__name__, mol)
+    return mf
 
 
 class DenseRPASurface(PotentialEnergySurface):

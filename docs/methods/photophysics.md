@@ -22,6 +22,8 @@ another grid, another commit of the settings) is refused.
 | `t1` | the T1 walk from the S1 minimum (`--t1-start s1`, the default), from R0 (`r0`) or from a far start (`far`) |
 | `vib` | the promoting-mode derivatives of the spin-orbit element (the `uisc` rate model only) |
 | `rate` | the rate table from the records |
+| `hess_s1`, `hess_t1` | the analytic Hessians of S1 and T1 at their minima ([Vibrations](vibrations.md)); they run only when named |
+| `point` | the energies of the states named by `--point-states` at one geometry (R0, or the input with `--r0 input`) in a `scheme-b` solvent, each in equilibrium with it; runs only when named |
 
 `--stages s0,hess,vert` runs a subset. `--dry-run` builds the run and makes
 every early refusal (the memory a rank needs, options that exclude one
@@ -44,7 +46,8 @@ complete command is in
 
 An excited-state walk relaxes the geometry on the surface of one state. The
 surface is the BSE@GW (or ADC(2)) energy of the state, with an analytic force
-([Analytic nuclear gradients](gradients.md)). The optimizer is geomeTRIC in
+([Analytic nuclear gradients](gradients.md)); [Geometry
+optimization](geometry-optimization.md) explains the walk for Python callers. The optimizer is geomeTRIC in
 internal coordinates when it is installed, and a trust-region walk in
 Cartesian coordinates otherwise; `--engine auto|geometric|cartesian` names
 one. The record says which optimizer produced the geometry.
@@ -70,7 +73,10 @@ Four settings shape a walk.
 - **Saddle check** (`--saddle-check 1`). After a walk converges, the Hessian
   of the state at the minimum is taken by finite differences of the analytic
   force. A negative eigenvalue starts an escape walk along it, so that a
-  minimum is a minimum and not a saddle.
+  minimum is a minimum and not a saddle. `--s0-saddle-check` does the same for
+  the ground state at the end of the `s0` stage, before any other stage uses
+  R0. Without it, only the `hess` stage tells you that R0 is a saddle (flag
+  `hess_imaginary_at_r0`), and the run stays on it.
 
 The walk's limits are in `Numerics(walk=...)`: `max_cycle` (50 steps),
 `trust` (0.1 Bohr to start), `trust_max` (0.5 Bohr) and `trust_min`
@@ -80,7 +86,7 @@ checkpoint with a fresh budget. A walk that did not converge is walked again
 on a relaunch, and the records built on it are set aside.
 
 Which quasiparticle roots the walk follows is the walk recipe described under
-[the quasiparticle scheme](gradients.md#the-quasiparticle-scheme): the pole
+[Quasiparticle schemes](quasiparticle-schemes.md): the pole
 model for the residues, the admitted set of orbitals, the quasiparticle
 Hamiltonian with its switched pairs, and refreeze on. Any stage beyond the
 single points (`s0`, `vert`) takes the recipe unless the run names
@@ -96,6 +102,7 @@ single points (`s0`, `vert`) takes the recipe unless the run names
 | `scheme-a` | the linear-response (solvated BSE) screening of Duchemin et al.; the solvent answers the transition density |
 | `scheme-b-eq` | every state, S0 included, self-consistent with its own orbital-relaxed density in the continuum; each excited minimum carries the solvent relaxed around it |
 | `scheme-b-noneq` | the same states, with the slow part of the solvent left as the ground state had it |
+| `one-shot-ss` | S0 as in `scheme-b-eq`; an excited state is solved once in the surface charges of S0, and the solvent's answer to its change of density is added through the screened interaction. With `--ground rpa` the charges are those of the Kohn-Sham or Hartree-Fock density. Stages `s0`, `s1` and `t1` only |
 
 Each scheme-B name also exists with a `-bare` suffix, which leaves out the
 singlets' linear response. In a continuum the option is required.
@@ -107,20 +114,90 @@ stationary where the charges answer the relaxed density, so a nuclear force
 adds only the derivative of the medium's own terms. The fast (optical) and
 slow (orbital and nuclear) parts of the response follow the Marcus partition:
 
-    absorption   G_neq(X | S0) - G_eq(S0)      at the S0 minimum
-    emission     G_eq(X) - G_neq(S0 | X)       at the X minimum
+```math
+\begin{aligned}
+\text{absorption:}\quad & G_{\mathrm{neq}}(X | S_0) - G_{\mathrm{eq}}(S_0) && \text{at the } S_0 \text{ minimum} \\
+\text{emission:}\quad & G_{\mathrm{eq}}(X) - G_{\mathrm{neq}}(S_0 | X) && \text{at the } X \text{ minimum}\end{aligned}
+```
 
 (Cammi and Mennucci, J. Chem. Phys. 110, 9877 (1999)). Adiabatic energies
-are differences of G_eq, each at its own minimum. The loop and its state
-models are described in [Environments](environments.md). Loop settings
+are differences of $G_{\mathrm{eq}}$, each at its own minimum.
+
+The loop can have two solutions for one state, for example when a charge-transfer
+state lies close to a local one: each is lowest in its own charges, and the
+start decides which one the loop finds. With `--loop-starts multi`, the
+default, the triplet's loop at R0 runs from S0's charges and from S1's, and
+the lower free energy is kept. If that is a different solution from the one
+S0's charges lead to, the T1 walk starts from the kept charges, stays on that
+solution when it refreezes, and its record is flagged
+`walk_start_non_default`. A T1 walk that ran before the vertical started from
+S0's charges; its stored record is used as it is and flagged
+`walk_start_upper_solution` if the vertical then finds a lower solution. The
+loop, its state models and the one-shot scheme are described in [Excited states in a
+solvent](solvated-excited-states.md). Loop settings
 (`--loop-tol-q`, `--loop-tol-energy`, `--loop-density`, `--loop-qp-branch`,
 `--loop-starts`) default to the production values.
 
 `--relaxed-solvation equilibrium` or `nonequilibrium` says where the relaxed
 states and their walks stand in a continuum. The vertical stage is
 non-equilibrium either way. Under scheme B the value has to agree with the
-scheme (`scheme-b-eq` is `equilibrium`, `scheme-b-noneq` is
+scheme (`scheme-b-eq` and `one-shot-ss` are `equilibrium`, `scheme-b-noneq` is
 `nonequilibrium`), and a run that disagrees is refused.
+
+## Adiabatic energies without a rate table
+
+When the `t1` stage ends, its record (`t1.json`) takes the field `adiabatic`:
+the adiabatic S1 and T1 energies against the ground state at R0, and their
+difference dE_ST, in eV and without zero-point energies. They are the numbers
+the rate table reports, so a run with `--properties energies`, which has no
+rate table, has them too. `adiabatic.flags` lists, for each number, the
+numerical flags of the stages it was computed from. Under `--r0 input` the
+ground state is taken at the input geometry (`adiabatic.r0` is `input`), so the
+S1 and T1 energies are not measured from a minimum. A number is `null` when a
+stage it needs is missing from the store: `vert` for the S1 and T1 energies,
+`s1` for the S1 energy and dE_ST.
+
+```bash
+python -m src.photophysics --system formaldehyde \
+    --atom 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; H 0 -0.9429 -1.1123' \
+    --basis cc-pvdz --environment gas --grid-accuracy G1 --scf-grid GH \
+    --temperature 300 --lambda-env 0.05 \
+    --nudge 0.02 --no-far-start --refreeze 1 --saddle-check 1 --df-check 0 \
+    --hessian analytic --relaxed-solvation equilibrium --span full \
+    --manifold-gaps stacked --properties energies --s0-saddle-check \
+    --stages s0,vert,s1,t1 --out adiabatic_only
+```
+
+## Energies in a solvent
+
+The same four stages give the absorption, emission and adiabatic energies of
+S1 and T1 in a solvent, every state self-consistent with its own charges:
+
+```bash
+python -m src.photophysics --system formaldehyde \
+    --atom 'C 0 0 -0.5296; O 0 0 0.6742; H 0 0.9429 -1.1123; H 0 -0.9429 -1.1123' \
+    --basis cc-pvdz --environment toluene --solvent-scheme scheme-b-eq \
+    --temperature 300 --lambda-env 0.05 --nudge 0.02 --no-far-start \
+    --refreeze 1 --saddle-check 1 --df-check 0 --hessian numerical --hessian-grid G1 \
+    --relaxed-solvation equilibrium --span full --manifold-gaps stacked \
+    --tda --scf df --grid-accuracy G1 --scf-grad-tol 1e-9 \
+    --properties energies --s0-saddle-check --stages s0,vert,s1,t1 \
+    --out toluene_energies
+```
+
+`vert.json` holds `absorption_eV`, `s1.json` and `t1.json` hold
+`emission_eV`, and `t1.json` holds `adiabatic`. One run takes one environment,
+so a comparison with the gas phase is two runs, the second with
+`--environment gas` and no `--solvent-scheme`.
+
+`python -m src.photophysics solvated` computes these energies with ADC(2)
+states, gas phase and solvent in one JSON record ([Potential-energy surfaces
+and properties](properties.md)). Its defaults are its own. It stands on
+density-fitted Hartree-Fock and takes the lowest root of each spin at every
+geometry. The stages stand on the functional `--reference` names
+(lrc-wPBEh), solve the full BSE unless `--tda` is given, converge the mean
+field with ISDF exchange unless `--scf df` is given, and follow a state by its
+overlap with the step before; `--track index` takes the lowest root here too.
 
 ## The rate table
 
@@ -167,15 +244,26 @@ largest Huang-Rhys weight by displacements of `--uisc-dq`.
 
 | route | what it is | restrictions |
 |---|---|---|
-| `analytic` | the analytic Hessian of the declared ground state, on the surface R0 was relaxed on (`--ground rpa` or `dft`) | gas phase only; reference an LDA, GGA, hybrid or Hartree-Fock functional (no meta-GGA or VV10) |
+| `analytic` | the analytic Hessian of the declared ground state, on the surface R0 was relaxed on (`--ground rpa` or `dft`) | gas phase or a `scheme-b` solvent; reference an LDA, GGA, hybrid or Hartree-Fock functional (no meta-GGA or VV10) |
 | `analytic-df` | pyscf's analytic Hessian of a density-fitted twin of the mean field | `--ground dft` only |
-| `numerical` | central differences of the declared ground state's force; `--hessian-grid` (required) names the grid level of the displaced forces | any ground state and medium |
+| `numerical` | central differences of the declared ground state's force; `--hessian-grid` (required) names the grid level of the displaced forces (with `--ground rpa` in a `scheme-b` solvent they stay on the run's grid, and another one is answered with a warning) | any ground state and medium |
 | `external` | an ORCA `.hess` file (`--hessian-file`) | see below |
 
 The default ground state is `rpa`, so `--hessian analytic-df` needs
 `--ground dft` beside it; with the default ground state take `analytic`
-(gas phase) or `numerical` (any medium). A combination the ground state or
+(gas phase or `scheme-b`) or `numerical` (any medium). A combination the ground state or
 medium cannot take is refused when the run is declared, before any SCF.
+
+In a `scheme-b` solvent the `analytic` and `numerical` routes give two
+Hessians. The rates take the vibrations in the solvent's fast response: a
+molecule vibrates faster than the solvent molecules turn, so the slow part of
+the solvent's charges stays fixed at its values at the minimum, and each
+charge moves with the atom whose sphere it sits on. This is the record's
+`hess`. The second one lets every charge follow the atoms
+(`hess_equilibrium`); it tells whether the point is a minimum. The solvent's
+slow reorganization enters the rates apart, as the classical broadening.
+A Hessian from a file or from another route in a solvent is flagged
+`hess_solvent_follows`.
 
 ## Choosing the surface
 
@@ -184,10 +272,10 @@ medium cannot take is refused when the run is declared, before any SCF.
 | `--ground` | `dft` (the mean field's energy), `rpa` (E_HF + E_c^dRPA) | `rpa` |
 | `--scf` | `isdf` (ISDF-J/K mean field), `df` | `isdf` |
 | `--realization` | `isdf`, `df`, `df_tau` | `isdf` |
-| `--residues` | `sop`, `explicit`, `pade` | `sop` |
+| `--residues` | `sop`, `explicit`, `pade`, `linearized`, `static` ([Quasiparticle schemes](quasiparticle-schemes.md)) | `sop` |
 | `--tda` | Tamm-Dancoff BSE | full BSE |
 | `--qp-states` | `admitted`, `valence`, `all`, `adaptive` | `adaptive` |
-| `--track` | how the state is followed: `overlap`, `anchor` | `overlap` |
+| `--track` | how the state is followed: `overlap`, `anchor`, `index` | `overlap` |
 | `--grid-accuracy` | the ISDF grid level, for example `G1`, `G2`, `G3` | none: required |
 
 The default reference functional is LRC-wPBEh (`--reference`), with the
@@ -220,7 +308,6 @@ python -m src.photophysics --system formaldehyde \
 `vertical_only/formaldehyde/gas/` holds the singlet and triplet energies, the
 oscillator strengths and the spin-orbit table.
 
-For ADC(2) in place of BSE@GW, and for gas and solvent absorption, emission
-and adiabatic energies of one molecule as one JSON record, use
-`python -m src.photophysics solvated` ([Potential-energy surfaces and
-properties](properties.md)).
+For absorption, emission and adiabatic energies with ADC(2) in place of
+BSE@GW, use `python -m src.photophysics solvated`
+([Energies in a solvent](#energies-in-a-solvent)).

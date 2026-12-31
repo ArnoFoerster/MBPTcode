@@ -41,7 +41,8 @@ from src.Base.factorization.test_sets import is_ao_products, replicated_fit, row
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.numerics.constants import (FIT_CHOLESKY_BLOCK, ISDF_DEFAULT_TEST_SET,
                                          ISDF_DUCHEMIN_BLASE, ISDF_TILE_GB)
-from src.Base.numerics.numerics import numerics_or_default, requested
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy, requested)
 from src.Base.environment_seam import environment_of
 from pyscf import scf as pyscf_scf
 
@@ -80,7 +81,7 @@ from src.SingleReference.GW.reaction_field import (
     shift_after_solve)
 from src.SingleReference.LinearResponse.space_time import (
     chi0_frequency_rows, chi0_imaginary_frequency, dyson_screening,
-    grid_factor_tiles, minimax_points_for_bse, spin_summed,
+    grid_factor_tiles, spin_summed,
     static_screening_grid,
     static_screening_matrix, static_screening_matrix_unrestricted)
 from src.Base.factorization.factor_storage import is_sliced, audit_view
@@ -507,14 +508,16 @@ def _dyson_owned(chi0, transform=None):
                                                      size))}
 
 
-def _static_screening(X_mo, D, eps, nocc, extras, comm=None,
+def _static_screening(X_mo, D, eps, nocc, extras, quadrature, comm=None,
                       tile_memory_gb=ISDF_TILE_GB, tiles=None):
     """W(omega = 0), dressed, on the route's factors: `static_screening_matrix`
-    on `static_screening_grid`, the one build the BSE kernel and the chain's
+    on the `static_screening_grid` of `quadrature` (`QuadratureNumerics`: its
+    `ntau_w` and `tau_target`), the one build the BSE kernel and the chain's
     reaction field read; recorded in `extras` with its point count. A route
     that has cut the factors into grid tiles hands them (`tiles`) and its
     tile budget."""
-    grid = static_screening_grid(eps, nocc)
+    grid = static_screening_grid(eps, nocc, ntau=quadrature.ntau_w,
+                                 tau_target=quadrature.tau_target)
     w_static = static_screening_matrix(X_mo, D, eps, nocc, grid, comm=comm,
                                        tile_memory_gb=tile_memory_gb,
                                        tiles=tiles)
@@ -568,7 +571,8 @@ def _qp_grid_rows(X_mo, D, X_ao, coords, mf, mol, eps, nocc, mu, grid,
     _t = _time.time()
     W_minus_I = _dyson_owned(chi0, transform)
     del chi0
-    w_static = (_static_screening(X_mo, D, eps, nocc, extras, comm,
+    w_static = (_static_screening(X_mo, D, eps, nocc, extras,
+                                  numerics.quadrature, comm,
                                   tile_memory_gb=tile_gb, tiles=tiles)
                 if want_static else None)
     del tiles
@@ -668,7 +672,7 @@ def _root_quasiparticles(out, comm, extras=None):
 
 
 
-def _space_time_grids(spectra, noccs, anchors, sizes, w0, timings):
+def space_time_grids(spectra, noccs, anchors, sizes, w0, timings):
     """The time and frequency axes of one space-time solve, on the spin
     channels `spectra`/`noccs` (one channel: restricted, two: unrestricted):
     {'ntau', 'grid', 'freq_points', 'freq_weights', 'pade_freq',
@@ -769,7 +773,12 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                  working-set budget of the chi0 sweep's grid-row tiles and of
                  the self-energy's block pairs, GB (ISDF_TILE_GB where None;
                  memory and the summation order only); the fit's choices of
-                 the factors built here.
+                 the factors built here. `qp.continued_points` and
+                 `qp.exact_poles` are not acted on: this driver always
+                 continues its own Sigma by Pade, also on a surface that runs
+                 with one of them and takes from here the choice of the
+                 explicit orbitals and, with `qp.exact_poles`, the knots of
+                 the outside curve.
     counts, grid_accuracy, radii: the interpolation grid of the factors
                  built here when `factors` is not given; one is required.
     factors:     pre-built (X_mo, D), to reuse the factorization across calls,
@@ -840,8 +849,9 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                  K plus the xc potential on the DFT grid, and neither the
                  window size nor the rank count divides that.
     spin_channel: 'alpha' or 'beta' on an unrestricted reference, nocc then
-                 (nalpha, nbeta); see `_space_time_unrestricted`. Ignored on a
-                 restricted one.
+                 (nalpha, nbeta); see `_space_time_unrestricted`. 'both': the
+                 energies of `p_state` in the two channels, one row each, off
+                 one screened interaction. Ignored on a restricted one.
     xc_diagonal: <p|Sigma_x - v_xc (+ Sigma^env)|p> on `p_state` from the
                  caller; it replaces the static build and the Eq. (18) term,
                  so the roots differ from the caller's by the correlation part
@@ -875,7 +885,9 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
             raise ValueError("xc_diagonal and with_z take a restricted "
                              "reference")
         return _space_time_unrestricted(
-            mf, mol, nocc, p_state, spin_index(spin_channel), ntau, nfreq,
+            mf, mol, nocc, p_state,
+            None if spin_channel == 'both' else spin_index(spin_channel),
+            ntau, nfreq,
             pade_freq, w0, auxbasis, radii, factors, greedy,
             dm_correction, timings, (mpi_comm, rank, nranks), freq_block,
             scratch_dir, tau_target, extras, screen_r_cut, sigma_x,
@@ -883,7 +895,7 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
             numerics)
     eps = get_orbital_energies(mf, representation='spatial')
     mu = particle_hole_window(eps, nocc)[2]
-    axes = _space_time_grids(
+    axes = space_time_grids(
         [eps], [nocc], [eps if eps_anchor is None
                         else np.asarray(eps_anchor, float)],
         dict(ntau=ntau, nfreq=nfreq, pade_freq=pade_freq, tau_target=tau_target), w0,
@@ -935,7 +947,7 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
                         dm_correction, greedy, timings, X_ao, coords,
                         screen_r_cut, sigma_x, eps_anchor, auxbasis,
                         transform, sigma_x_matrix, tile_gb, xc_diagonal,
-                        with_z, failures=failures),
+                        with_z, failures=failures, numerics=numerics),
             mpi_comm if nranks > 1 else None, extras)
     if nranks > 1:
         return _root_quasiparticles(
@@ -961,7 +973,7 @@ def solve_qp_energy_space_time(mf, mol, nocc, p_state, numerics=None,
     rows = range(chi0.shape[0])
     _dyson_in_place(chi0, rows, transform)
     W_omega = chi0
-    w_static = (_static_screening(X_mo, D, eps, nocc, extras)
+    w_static = (_static_screening(X_mo, D, eps, nocc, extras, q)
                 if want_static else None)
 
     reaction_field, D = _continuum_shift([X_mo], D, w_static, transform,
@@ -1041,7 +1053,7 @@ def self_energy_matrix_space_time(mf, mol, nocc, query_freqs, numerics,
 
     The space-time QP route's Sigma (`solve_qp_energy_space_time`, serial,
     restricted, gas phase) with both indices kept: the same time and
-    frequency axes (`_space_time_grids` on `numerics.quadrature`), the same
+    frequency axes (`space_time_grids` on `numerics.quadrature`), the same
     factors (`separable_factors`, whose grid is `numerics.isdf`'s alone), chi0
     and the Dyson inversion in the bare gauge, then
     `self_energy_matrix_imaginary_time` with `query_freqs` as its output axis
@@ -1054,7 +1066,7 @@ def self_energy_matrix_space_time(mf, mol, nocc, query_freqs, numerics,
                else numerics.layout.tile_gb)
     eps = get_orbital_energies(mf, representation='spatial')
     mu = particle_hole_window(eps, nocc)[2]
-    axes = _space_time_grids(
+    axes = space_time_grids(
         [eps], [nocc], [eps],
         dict(ntau=q.ntau_st, nfreq=q.nfreq_st, pade_freq=pade_nodes(q),
              tau_target=q.tau_target), q.w0_gl, None)
@@ -1080,7 +1092,9 @@ def _space_time_unrestricted(mf, mol, nocc, p_state, spin, ntau, nfreq, pade_fre
                              scratch_dir, tau_target, extras, screen_r_cut,
                              sigma_x, eps_anchor, sigma_x_matrix, tile_gb,
                              counts=None, grid_accuracy=None, numerics=None):
-    """`solve_qp_energy_space_time` on an unrestricted reference, channel `spin`.
+    """`solve_qp_energy_space_time` on an unrestricted reference, channel
+    `spin`; None for both, (alpha, beta) rows, whose self-energies then stand
+    on the one W held through the two sweeps.
 
     One W from chi0_alpha + chi0_beta (`spin_summed`), each spin in its own
     collocation X_mo,s = X_ao C_s off the one factorization, and then the
@@ -1120,14 +1134,14 @@ def _space_time_unrestricted(mf, mol, nocc, p_state, spin, ntau, nfreq, pade_fre
             'does not; build the factors unsliced')
     noccs = tuple(int(n) for n in nocc)
     spectra = tuple(np.asarray(e, float) for e in mf.mo_energy)
-    eps, n_ch = spectra[spin], noccs[spin]
-    mu = particle_hole_window(eps, n_ch)[2]
+    channels = (0, 1) if spin is None else (spin,)
     if eps_anchor is None:
         anchors = spectra
     else:
-        channel_anchor(eps_anchor, eps.size, spin)          # refused if malformed
+        # refused if malformed
+        channel_anchor(eps_anchor, spectra[0].size, channels[0])
         anchors = np.asarray(eps_anchor, float)
-    axes = _space_time_grids(
+    axes = space_time_grids(
         spectra, noccs, anchors,
         dict(ntau=ntau, nfreq=nfreq, pade_freq=pade_freq, tau_target=tau_target), w0,
         timings)
@@ -1179,48 +1193,63 @@ def _space_time_unrestricted(mf, mol, nocc, p_state, spin, ntau, nfreq, pade_fre
         W_omega, n_dyson = chi0, chi0.shape[0]
     w_static = None
     if want_static:
+        q = numerics.quadrature
+        static_grid = static_screening_grid(spectra, noccs, ntau=q.ntau_w,
+                                            tau_target=q.tau_target)
         w_static = static_screening_matrix_unrestricted(X_mos, D, spectra,
-                                                        noccs)
+                                                        noccs, static_grid)
         if extras is not None:
             extras['w_static'] = w_static
-            extras['w_static_ntau'] = max(
-                minimax_points_for_bse(e, n)[0] for e, n in zip(spectra, noccs))
+            extras['w_static_ntau'] = static_grid.ntau
     reaction_field, D = _continuum_shift(X_mos, D, w_static, transform, noccs)
     if timings is not None:
         timings['t_dyson'] = _time.time() - _t
         timings['dyson_frequencies'] = n_dyson
     _t = _time.time()
-    if nranks > 1:
-        # the channel's one self-energy build per tau, on the grid tiles of
-        # its own collocation, as the restricted route over ranks
-        tiled, far = sigma_factor_tiles(X_ao, D, mf.mo_coeff[spin], eps, n_ch,
-                                        mu, mpi_comm, None, coords,
-                                        screen_r_cut, numerics=numerics)
-        sigma = self_energy_diagonal_mo(tiled, W_omega, eps, n_ch,
-                                        np.atleast_1d(p_state), tau_points,
-                                        pade_freq, mu=mu, ranges=ranges,
-                                        far=far)
-        del tiled
-        if np.ndim(p_state) == 0:
-            sigma = sigma[0]
-    else:
-        sigma = _sigma_mo_diagonal(X_mos[spin], D, W_omega, mf, eps, n_ch,
-                                   tau_points, freq_points, pade_freq, mu,
-                                   p_state, X_ao=X_ao, coords=coords,
-                                   screen_r_cut=screen_r_cut,
-                                   block_memory_gb=tile_gb,
-                                   mo_coeff=mf.mo_coeff[spin], ranges=ranges)
+    sigmas = []
+    for s in channels:
+        eps, n_ch = spectra[s], noccs[s]
+        mu = particle_hole_window(eps, n_ch)[2]
+        if nranks > 1:
+            # the channel's one self-energy build per tau, on the grid tiles
+            # of its own collocation, as the restricted route over ranks
+            tiled, far = sigma_factor_tiles(X_ao, D, mf.mo_coeff[s], eps, n_ch,
+                                            mu, mpi_comm, None, coords,
+                                            screen_r_cut, numerics=numerics)
+            sigma = self_energy_diagonal_mo(tiled, W_omega, eps, n_ch,
+                                            np.atleast_1d(p_state), tau_points,
+                                            pade_freq, mu=mu, ranges=ranges,
+                                            far=far)
+            del tiled
+            if np.ndim(p_state) == 0:
+                sigma = sigma[0]
+        else:
+            sigma = _sigma_mo_diagonal(X_mos[s], D, W_omega, mf, eps, n_ch,
+                                       tau_points, freq_points, pade_freq, mu,
+                                       p_state, X_ao=X_ao, coords=coords,
+                                       screen_r_cut=screen_r_cut,
+                                       block_memory_gb=tile_gb,
+                                       mo_coeff=mf.mo_coeff[s], ranges=ranges)
+        sigmas.append(sigma)
     del W_omega
     if timings is not None:
         timings['t_sigma'] = _time.time() - _t
-    return _root_quasiparticles(
-        finish_qp(sigma, anchors[spin], n_ch, p_state, mu, pade_freq, mf, mol,
-                   dm_correction, greedy, timings, sigma_x,
-                   reaction_field=reaction_field,
-                   comm=mpi_comm if nranks > 1 else None,
-                   sigma_x_matrix=sigma_x_matrix, spin=spin,
-                   after_solve=shift_after_solve(eps_anchor)),
-        mpi_comm if nranks > 1 else None, extras)
+    qp, seconds = [], {}
+    for s, sigma in zip(channels, sigmas):
+        qp.append(finish_qp(
+            sigma, anchors[s], noccs[s], p_state,
+            particle_hole_window(spectra[s], noccs[s])[2], pade_freq, mf, mol,
+            dm_correction, greedy, timings, sigma_x,
+            reaction_field=reaction_field,
+            comm=mpi_comm if nranks > 1 else None,
+            sigma_x_matrix=sigma_x_matrix, spin=s,
+            after_solve=shift_after_solve(eps_anchor)))
+        for key in (() if timings is None
+                    else ('t_qp_static', 't_qp_states', 't_qp')):
+            seconds[key] = seconds.get(key, 0.0) + timings[key]
+            timings[key] = seconds[key]
+    return _root_quasiparticles(np.array(qp) if spin is None else qp[0],
+                                mpi_comm if nranks > 1 else None, extras)
 
 
 def _qp_blocked(X_mo, D, mf, mol, eps, nocc, mu, grid, tau_points, freq_points,
@@ -1229,7 +1258,7 @@ def _qp_blocked(X_mo, D, mf, mol, eps, nocc, mu, grid, tau_points, freq_points,
                 timings, X_ao, coords, screen_r_cut, sigma_x='mf',
                 eps_anchor=None, auxbasis=None, transform=None,
                 sigma_x_matrix=None, tile_gb=ISDF_TILE_GB, xc_diagonal=None,
-                with_z=False, failures=None):
+                with_z=False, failures=None, numerics=None):
     """Low-memory branch: chi0 is never formed.
 
     Frequencies are built, inverted and folded into Wt(i.tau) a block at a time,
@@ -1263,6 +1292,7 @@ def _qp_blocked(X_mo, D, mf, mol, eps, nocc, mu, grid, tau_points, freq_points,
         tau_indices=tau_mine, tau_out_indices=tau_mine_out,
         comm=mpi_comm if nranks > 1 else None, tile_memory_gb=tile_gb)
     w_static = (_static_screening(X_mo, D, eps, nocc, extras,
+                                  numerics.quadrature,
                                   mpi_comm if nranks > 1 else None)
                 if want_static else None)
     if timings is not None:
@@ -1308,8 +1338,15 @@ def solve_qp_diagonal_space_time(mf, mol, nocc, states=None, **kwargs):
     The per-tau work Zt = D Wt D^T is shared by every state, so n states cost
     one extra (M, M) x (M, n) product.
 
-    states: which orbitals, default all. Returns (qp_energies, states), Hartree.
+    states: which orbitals, default all. Returns (qp_energies, states), Hartree;
+    the energies are (2, n) for spin_channel='both' of an unrestricted
+    reference.
+    kwargs: those of `solve_qp_energy_space_time`; a `numerics` with
+    `qp.continued_points` or `qp.exact_poles` is refused.
     """
+    refuse_surface_self_energy(
+        kwargs.get('numerics'), 'solve_qp_diagonal_space_time',
+        'this route continues its own self-energy by Pade.')
     require_closed_shell_or_unrestricted(mf, 'solve_qp_diagonal_space_time',
                                          mol=mol)
     eps = get_orbital_energies(mf, representation='spatial')

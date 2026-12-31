@@ -104,8 +104,11 @@ from src.gradients import df_correlation_force as dcf
 from src.gradients import df_correlation_force_tiled as tcf
 from src.gradients.df_factors import mp2_factors
 from src.gradients.isdf_mean_field import mean_field_skeleton_force
+from src.gradients.orbital_tangents import MOTangents
+from src.gradients.solvated_hessian import HeldOperatorResponse
 from src.SingleReference.common.df_amplitudes import spin_scaling_factors
-from src.gradients.scf_loop_response import loop_density_response
+from src.gradients.scf_loop_response import (loop_density_response,
+                                             scf_in_continuum)
 
 
 FORCE_ROUTES = ('auto', 'dense', 'tiled')
@@ -291,6 +294,20 @@ class HFState:
         return lockstep(loop_density_response(self.mf, self._h0,
                                               field.scf_continuum(), h,
                                               numerics))
+
+    def in_continuum(self, mf, field):
+        """`mf`, this model's mean field at `field`'s equilibrium or a copy
+        of it a chain brought to its own orbital count, as the self-consistent
+        field of the continuum itself, the same orbitals
+        (`scf_loop_response.scf_in_continuum`): what a quantity that reads the
+        equilibrium's orbitals is differentiated on."""
+        return scf_in_continuum(mf, self._h0, field.scf_continuum())
+
+    def held_operator_response(self, numerics, what):
+        """`solvated_hessian.HeldOperatorResponse` of the mean field of the
+        last call."""
+        return HeldOperatorResponse(self.mf, MOTangents(
+            self.mf, None, numerics, held_operator=True))
 
     def checkpoint(self):
         """The SCF warm start (module docstring) with the orbitals it is

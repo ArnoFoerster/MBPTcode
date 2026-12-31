@@ -81,7 +81,7 @@ from src.gradients.skeleton_tiles import (fitted_energy_skeleton,
                                           xc_energy_grid_skeleton)
 from src.gradients.isdf_derivatives import (
     exchange_fit, isdf_exchange_skeleton, isdf_scf_handle,
-    mean_field_exchange_wanted, require_fitted_coulomb)
+    mean_field_exchange_wanted, pending_fit_adjoint, require_fitted_coulomb)
 from src.gradients.one_electron import one_electron_gradient
 
 
@@ -230,7 +230,9 @@ def fixed_density_force(mf, auxmol, channels, numerics=None):
     density but the interpolated exchange, each in fixed tiles over the
     ranks of the current region: the nuclei, Tr[D dh] - Tr[W dS] by atoms,
     the fitted Coulomb energy and the fitted exchange `channels` (empty: none)
-    by auxiliary tiles, the xc energy on the moving grid by grid tiles (a
+    by auxiliary tiles (the Coulomb energy alone is read from the force's
+    window where the relaxed density's pass left it,
+    `PendingFitAdjoint.take_coulomb`), the xc energy on the moving grid by grid tiles (a
     VV10 kernel whole), the dispersion correction, and a PCM's reaction field
     by cavity blocks."""
     mol = mf.mol
@@ -246,11 +248,15 @@ def fixed_density_force(mf, auxmol, channels, numerics=None):
         mo_occ = np.asarray(mf.mo_occ)
         occ = (np.asarray(mf.mo_coeff)[:, mo_occ > 0]
                * np.sqrt(mo_occ[mo_occ > 0]))
-    grad = grad + fitted_energy_skeleton(mol, auxmol, dm, occ=occ,
-                                         channels=channels, numerics=numerics)
+    pending = pending_fit_adjoint(mf) if occ is None else None
+    coulomb = None if pending is None else pending.take_coulomb(auxmol, dm)
+    grad = grad + (fitted_energy_skeleton(mol, auxmol, dm, occ=occ,
+                                          channels=channels, numerics=numerics)
+                   if coulomb is None else coulomb)
     if hasattr(mf, 'xc'):
         grad = grad + xc_energy_grid_skeleton(
-            mol, mf.grids, mf._numint, base_functional(mf.xc), dm)
+            mol, mf.grids, mf._numint, base_functional(mf.xc), dm,
+            max_memory=mf.max_memory)
         if mf.do_nlc():
             grad = grad + _nlc_gradient(mf, dm)
     grad = grad + dispersion_gradient(mf)

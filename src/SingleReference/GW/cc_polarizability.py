@@ -83,4 +83,5 @@ class GWCCSelfEnergy:
         Returns Hartree. static_shift carries any state-independent-of-w term
         the caller adds, e.g. a solvent reaction field."""
         func = lambda w: w - self.eps[p] - static_shift - self.sigma_c(w, p, eta=eta).real
-        return solve_qp_equation_pole_strength(func, self.eps[p])
+        return solve_qp_equation_pole_strength(
+            func, self.eps[p], bare=self.eps[p] + static_shift)

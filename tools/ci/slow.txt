@@ -2,6 +2,8 @@ pytest test_adaptive_qp_set.py
 script test_adc3.py
 pytest test_adjoint_grid_tiles.py
 pytest test_qp_set_by_rows.py
+pytest test_quasiparticle_level_following.py
+pytest test_level_identity.py
 pytest test_ao_product_isdf_k.py
 pytest test_autograd_oracle.py   # torch oracle, skips without torch
 pytest test_band_shape.py
@@ -34,6 +36,7 @@ pytest test_distributed_scf_grid.py
 pytest test_distributed_trial_space.py
 pytest test_drpa_single_lagrangian.py
 pytest test_docs_property_examples.py
+pytest test_docs_feature_examples.py  # the examples 27 to 37 and the python blocks of the pages that explain them, against the quoted output
 pytest test_duschinsky.py
 pytest test_fitted_mean_field_force.py
 pytest test_fragment_diabatic_qp_hamiltonian.py  # about 14 minutes on a workstation
@@ -89,10 +92,10 @@ pytest test_cc2_properties.py
 pytest test_cc3_triples_densities.py
 pytest test_cc3_multilevel.py
 pytest test_cc3_lagrangian.py
-pytest test_cc3_gradient.py  # formaldehyde CC3 forces against differences: long
+pytest test_cc3_gradient.py
 pytest test_mlcc3_lagrangian.py
-pytest test_mlcc3_gradient.py  # formaldehyde multilevel CC3 forces against differences: long
-pytest test_mlcc3_space_response.py  # formaldehyde re-selected multilevel CC3 forces against differences: long
+pytest test_mlcc3_gradient.py
+pytest test_mlcc3_space_response.py
 pytest test_isdf_fock_partial.py
 pytest test_kernel_lockstep.py
 pytest test_mean_field_force_tiles.py
@@ -113,11 +116,32 @@ pytest test_pbc_isdf_kpts.py
 pytest test_pbc_isdf_rpa.py
 pytest test_pbc_isdf_symm.py
 pytest test_pbc_low_dim_support_wiring.py
+pytest test_pbc_bse_action.py
+pytest test_pbc_fractional_bse.py
+pytest test_pbc_g0w0_conventions.py
+pytest test_pbc_quasiparticle_mu.py
+pytest test_pbc_placeholder_levels.py
+pytest test_pbc_qp_hamiltonian.py
 pytest test_pbc_occupations.py
 pytest test_pbc_rpa.py
+pytest test_pbc_scgw.py
+pytest test_pbc_scgw_outside.py
+pytest test_pbc_scgw_vertex_tau.py
+pytest test_pbc_dlin.py
+pytest test_pbc_dlin_symmetry.py
+pytest test_pbc_exchange_grid.py
+pytest test_pbc_head.py
+pytest test_pbc_head_one_shot.py
+pytest test_pbc_slab_head.py
+pytest test_pbc_slab_metal.py
+pytest test_pbc_slab_metal_levels.py
+pytest test_pbc_riccati.py
 script test_pbc_self_energy.py
 pytest test_pbc_solvent_screening.py
-pytest test_pbc_wav.py
+pytest test_metal_diabats.py
+pytest test_kpoint_partition.py
+pytest test_kpoint_partition_ranks.py
+pytest test_pbc_lattice_head.py
 pytest test_pcm_bilinear_gradient.py
 pytest test_photophysics_scheme_b_forces.py  # water on the DF mean field; ISDF-K and formaldehyde in their own files
 pytest test_photophysics_scheme_b_forces_isdf.py
@@ -174,6 +198,7 @@ pytest test_vertical_properties.py
 pytest test_xc_grid_response.py
 script test_davidson_isdf_bse.py
 pytest test_davidson_tda.py
+pytest test_tda_lowest_roots.py
 pytest test_davidson_trial_space.py
 pytest test_relaxed_equilibrium_solvation.py
 pytest test_solvated_row_fit.py
@@ -188,8 +213,10 @@ pytest test_qp_hamiltonian.py
 pytest test_qp_root_hidden_formaldehyde_toluene.py
 pytest test_walk_checkpoint.py
 pytest test_walk_restart_from.py
+pytest test_hessian_resume.py  # analytic and numerical S0 Hessian stopped and resumed, bit for bit
 pytest test_point_stage.py
 pytest test_vert_loops_resume.py
+pytest test_singlet_transition_vertical.py  # a real scheme-B vertical of water
 pytest test_force_loop_checkpoint.py
 # test_classical_state_specific: 59 s on a cluster node (on the line), 72 s on a workstation, so slow
 pytest test_classical_state_specific.py
@@ -197,6 +224,15 @@ pytest test_classical_state_specific.py
 script test_ee_adc_scs.py
 pytest test_solvation_loop.py
 pytest test_solvation_loop_ranks.py
+# the one-shot solvent energy and its force: water and formaldehyde in a continuum, several chains a file: 15 s to 5.5 minutes on a cluster node
+pytest test_one_shot_solvation.py
+pytest test_one_shot_weak_continuum.py
+pytest test_one_shot_realizations.py
+pytest test_one_shot_force.py
+pytest test_one_shot_force_ranks.py
+pytest test_one_shot_drpa_ground.py
+pytest test_one_shot_cross_term.py
+pytest test_one_shot_walks.py
 pytest test_diagram_adc_form.py
 pytest test_diagram_emitted.py
 pytest test_diagram_skeleton_enum.py
@@ -213,7 +249,9 @@ pytest test_sigma_restricted_full.py
 pytest test_sigma_u4_laplace.py
 # GW-BSE state model in the solvation loop: 11 min on 2 threads, slow by the 60 s rule
 pytest test_gwbse_solvation_loop.py
+pytest test_walk_memory_release.py  # what a resumed and a refrozen walk still hold, two simulated ranks and toluene
 pytest test_scheme_b_drpa_ground.py
+pytest test_scheme_b_resume_drpa_ground.py  # S0 and S1 on the dRPA ground state restored from a record, ISDF-K and density-fitted mean fields
 # any medium on a non-default cavity: the GW-BSE gas limit and FD forces of both families (slow by the 60 s rule)
 pytest test_host_medium_loops.py
 # SCS-ADC(2) in the solvation loop: finite field, stationarity, FD forces, gas limit (about 70 s on the workstation, slow by the 60 s rule)
@@ -253,6 +291,9 @@ pytest test_b_vertical_at_input.py
 pytest test_qp_switch.py
 pytest test_qp_switched_pair_tie.py
 pytest test_qp_tied_pair_mode_b.py
+pytest test_qp_joined_pair_switch.py
+pytest test_qp_tied_pair_third_orbital.py
+pytest test_qp_tied_pairs_share_orbital.py
 pytest test_df_factorization.py
 pytest test_df_space_time.py
 pytest test_df_quasiparticle.py
@@ -270,14 +311,24 @@ pytest test_drpa_hessian.py  # finite-difference gate of the dense dRPA Hessian,
 pytest test_df_drpa_hessian.py  # the density-fitted dRPA Hessian: fitted skeleton pieces against four-index ones, the target tangent, the Hessian against differences of the force and against the dense route (minutes)
 pytest test_df_bse_hessian.py  # the density-fitted BSE@G0W0 Hessian: adjoints against the force's, target tangent, Hessian against differences of the force over the diagonal, switched-pair and off-diagonal-window schemes, matrix-free solve, dRPA ground state (minutes)
 pytest test_isdf_hessian.py  # the analytic Hessian on ISDF factors: dRPA, BSE@G0W0 and their sum against differences of the force, density-fitted and ISDF-K mean fields, both test sets and both fits (minutes)
+pytest test_solvated_hessian.py  # the analytic Hessian of a solvated mean field, dRPA ground state and GW-BSE state against differences of the loop's force (minutes)
+pytest test_hessian_over_ranks.py  # the analytic Hessians over simulated ranks against the serial ones (minutes)
 pytest test_bse_hessian.py  # the dense BSE@G0W0 Hessian: tangent vs MO-space difference, Hessian vs finite differences of the force, identities, refusals; Hartree-Fock, fitted and Kohn-Sham references; diagonal, A_sw and full quasiparticle modes with the Kohn-Sham pair rule and its pole gate (~4 min)
 pytest test_xc_grid_derivatives.py  # moving-grid XC derivatives against finite differences (minutes)
 pytest test_stage_walls_loop.py   # water S1 loop in toluene, twice (clocked and not): minutes
 pytest test_refreeze_curve_resume.py  # formaldehyde production walk through three refreeze passes, twice (minutes)
 pytest test_refreeze_partner_left.py  # formaldehyde chain rebuilt twice with a lost partner (about 20 s)
+pytest test_solvated_rebuild_repeats.py  # water in toluene, four surfaces built twice
 pytest test_qb_offdiagonal_formaldehyde.py
 pytest test_qb_ks_block_chain.py
 pytest test_qp_ks_block_near_pole.py  # C3H2 aug-cc-pVDZ chain, about 40 s at 2 threads
 pytest test_space_time_hessian.py
 pytest test_analytic_hessian_route.py  # --hessian analytic and the stages hess_s1, hess_t1 on formaldehyde against differences of each surface's force (minutes)
 pytest test_low_modes.py  # soft modes and hybrid Hessian from Hessian products, spring models, ethylene's symmetry species and formaldehyde's dRPA ground state
+pytest test_qp_zero_frequency.py
+pytest test_qp_continued.py  # the schemes on a continued self-energy: adjoints, ranks, one self-energy build, total forces
+pytest test_qp_exact_poles.py  # the schemes on the exact RPA poles: elements and adjoints, total forces, the dense surface with every orbital
+pytest test_zero_frequency_solvent.py  # the same scheme in a continuum: forces, ranks and a scheme-B walk of water
+pytest test_scgw_vertex_self_energy.py
+pytest test_held_s1_t1_walks.py  # formaldehyde S1 and T2 walks held in C2v (minutes)
+pytest test_s0_saddle_check.py  # planar ammonia leaves its inversion saddle; the check resumes where it stopped

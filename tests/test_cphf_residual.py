@@ -85,6 +85,153 @@ def check_rhf_residual():
     return ok
 
 
+def test_many_right_hand_sides_share_one_search_space():
+    """solve_many against one solve each: the same solutions, every true
+    residual at the tolerance, a zero right-hand side left at zero, and fewer
+    response batches than one solve takes applications."""
+    mf = tight_rhf(gto.M(atom=WATER_C2V, basis='6-31g', verbose=0))
+    fvind, e_ai, _ = rhf_equation(mf)
+    rhs = np.random.default_rng(6).standard_normal((9,) + e_ai.shape) * 0.05
+    rhs[4] = 0.0
+    numerics, calls = Numerics(), {'one': 0, 'many': 0}
+
+    def counted(key):
+        def f(x):
+            calls[key] += 1
+            return fvind(x)
+        return f
+
+    many = cphf.solve_many(counted('many'), e_ai, rhs, numerics)
+    calls['one'] = 0
+    one = cphf.solve(counted('one'), e_ai, rhs[0], numerics)
+    single = [one] + [cphf.solve(fvind, e_ai, b, numerics) for b in rhs[1:]]
+    miss = np.abs(rhs - e_ai * many - fvind(many)).max()
+    print(f'\nblock solve: residual {miss:.1e}, from single solves '
+          f'{np.abs(many - np.array(single)).max():.1e}, batches '
+          f"{calls['many']} against {calls['one']} applications for one")
+    assert miss < 2e-11
+    assert np.abs(many - np.array(single)).max() < 1e-10
+    assert not many[4].any()
+    assert calls['many'] < calls['one']
+
+
+def model_operator(n=300, k=3):
+    """(diagonal, coupling matrix, k right-hand sides): 300 unknowns, so that
+    60 batches of 3 directions do not span the space."""
+    rng = np.random.default_rng(11)
+    M = rng.standard_normal((n, n))
+    M = M + M.T
+    rhs = rng.standard_normal((k, n))
+    return (np.linspace(0.5, 20.0, n), 0.2 * M / np.linalg.norm(M, 2),
+            rhs / np.linalg.norm(rhs, axis=1)[:, None])
+
+
+def test_a_block_solve_ends_at_its_round_off_floor():
+    """A response rounded to 1e-10 stands for the round-off of a large
+    density-fitted build: no solution reaches multiplier_tol (1e-11), and the
+    solve stops where the true residual no longer falls."""
+    d, M, rhs = model_operator()
+    calls = [0]
+
+    def coupling(x):
+        calls[0] += 1
+        assert calls[0] <= 60, 'the solve does not stop at its floor'
+        return np.round((x @ M) / 1e-10) * 1e-10
+    x = cphf.solve_many(coupling, d, rhs, Numerics())
+    res = np.linalg.norm(rhs - d * x - x @ M, axis=1)
+    print(f'\nfloor: residual {res.max():.1e} after {calls[0]} batches')
+    assert res.max() < 1e-8
+
+
+@pytest.mark.parametrize('seed, sizes', [
+    (102, (7, 23, 31)), (111, (11, 19, 29, 41))])
+def test_a_block_solve_whose_space_is_spanned(seed, sizes):
+    """Uncoupled blocks, as the symmetries of a small molecule, under 8
+    right-hand sides, with the round-off of a response: the space holds one
+    block whole while the others are solved. A direction made of round-off
+    taken for a new one would keep the solve going until it diverges."""
+    rng = np.random.default_rng(seed)
+    n, k = sum(sizes), 8
+    d, M = 1.0 + 5.0 * rng.random(n) ** 2, np.zeros((n, n))
+    rhs, start = np.zeros((k, n)), 0
+    for i, m in enumerate(sizes):
+        block, mine = slice(start, start + m), slice(i, None, len(sizes))
+        a = rng.standard_normal((m, m))
+        M[block, block] = 6.0 * (a + a.T) / np.linalg.norm(a + a.T, 2)
+        rhs[mine, block] = rng.standard_normal((len(rhs[mine]), m))
+        start += m
+    calls = [0]
+
+    def coupling(x):
+        calls[0] += 1
+        assert calls[0] <= 80, 'the solve goes on in round-off'
+        y = x @ M
+        return y + 1e-13 * np.abs(y).max() * rng.standard_normal(y.shape)
+    x = cphf.solve_many(coupling, d, rhs, Numerics())
+    assert np.linalg.norm(rhs - d * x - x @ M, axis=1).max() < 1e-9
+
+
+def test_a_block_solve_restarts_from_its_true_residual():
+    """The first five responses are off by a matrix of norm 1e-6, so the
+    recursion ends on a solution whose true residual is far above it."""
+    d, M, rhs = model_operator()
+    rng = np.random.default_rng(12)
+    off = rng.standard_normal(M.shape)
+    off = 1e-6 * (off + off.T) / np.linalg.norm(off + off.T, 2)
+    calls = [0]
+
+    def coupling(x):
+        calls[0] += 1
+        return x @ (M + off if calls[0] <= 5 else M)
+    x = cphf.solve_many(coupling, d, rhs, Numerics())
+    res = np.linalg.norm(rhs - d * x - x @ M, axis=1)
+    print(f'\nrestart: residual {res.max():.1e} after {calls[0]} batches')
+    assert calls[0] > 5
+    assert res.max() < 2e-11
+
+
+def test_no_application_is_repeated(monkeypatch):
+    """The operator is not called on the zero vector the solve starts from,
+    nor again on the solution for its true residual; the answer is the one
+    with every call made, to the bit."""
+    rng = np.random.default_rng(7)
+    n = 60
+    a = rng.normal(size=(n, n))
+    d = 1.0 + 3.0 * rng.random(n)
+    a = np.diag(d) + 0.05 * (a + a.T)
+    rhs = rng.normal(size=n)
+
+    def solved():
+        seen = []
+
+        def apply(v):
+            seen.append(np.array(v))
+            return a @ v
+        return seen, cphf.solve_operator(apply, rhs, d, Numerics())
+
+    seen, (x, res, info) = solved()
+    assert info == 0 and res < 1e-10
+    assert all(v.any() for v in seen)
+    assert not any(np.array_equal(v, w) for v, w in zip(seen, seen[1:]))
+    monkeypatch.setattr(cphf, 'without_repeats', lambda apply: apply)
+    every, (x_every, res_every, _) = solved()
+    assert np.array_equal(x, x_every) and res == res_every
+    assert sum(not v.any() for v in every) >= 1
+    assert np.array_equal(every[-1], every[-2])
+    assert len(seen) == len(every) - 1 - sum(not v.any() for v in every)
+
+
+def test_an_unreachable_block_solve_is_flagged():
+    d = np.array([1.0, 2.0])
+    rhs = np.ones((3, 2))
+    numerics = Numerics(scf={'multiplier_max_iter': 1})
+    flags = []
+    with pytest.warns(cphf.CphfNotConverged):
+        cphf.solve_many(lambda x: 5.0 * x[:, ::-1], d, rhs, numerics,
+                        flags=flags)
+    assert flags
+
+
 def check_mp2_dipole():
     """Check 2."""
     ok = True

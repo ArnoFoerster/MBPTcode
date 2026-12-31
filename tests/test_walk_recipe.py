@@ -22,7 +22,8 @@ quasiparticle set the pole condition no longer admits goes
     condition does not admit (water's oxygen 1s and the top virtuals) takes
     them out of the set as a window, flags 'qp_carried_beyond_reach' with
     route 'outside', and the run's set is re-keyed without them; under
-    'explicit' the set is handed on whole, as before;
+    'explicit' the set is handed on whole, as before, and on the continued
+    self-energy, which solves such a member, unflagged;
   * END TO END (ethylene/cc-pVDZ, the admitted-set SOP S1 of
     `test_qp_root_demotion`): a surface handed a set holding carbon 1s
     (orbital 0, outside the pole condition) solves nothing on the explicit
@@ -224,16 +225,17 @@ def test_a_library_walk_takes_the_recipe():
 
 
 # ------------------------------------------- the carried set of scheme B
-def _declared(beyond_reach):
+def _declared(beyond_reach, **qp):
     return Numerics(qp={'residue_route': 'sop', 'outside_scissor': 'curve',
-                        'beyond_reach': beyond_reach})
+                        'beyond_reach': beyond_reach, **qp})
 
 
-def _builder(beyond_reach):
+def _builder(beyond_reach, **qp):
     from types import SimpleNamespace
     builder = object.__new__(DeclaredChain)
     builder.declaration = SimpleNamespace(qp_states=QPStates('admitted'),
-                                          numerics=_declared(beyond_reach))
+                                          numerics=_declared(beyond_reach,
+                                                             **qp))
     builder.carried = CarriedQPSet()
     return builder
 
@@ -285,6 +287,18 @@ def test_under_explicit_the_carried_set_is_handed_on_whole():
         kept = builder._beyond_reach(mol, mf, handed, 'singlet', 0)
     assert kept == handed and builder.carried.mo is None
     assert builder.carried.beyond_reach[0]['route'] == 'explicit'
+
+
+def test_the_continued_self_energy_solves_a_carried_member_beyond_reach():
+    """It has no residue route to fall back to, so nothing is flagged."""
+    warnings.simplefilter('ignore')
+    mol, mf = mean_field()
+    handed = (0,) + tuple(admitted(mf))
+    builder = _builder('explicit', continued_points=16)
+    flags = []
+    with collecting(flags):
+        kept = builder._beyond_reach(mol, mf, handed, 'singlet', 0)
+    assert kept == handed and not flags and builder.carried.beyond_reach == []
 
 
 # ------------------------------------------------------------ end to end

@@ -42,8 +42,10 @@ Checks:
      BCC Li shows it where a pointwise unit test does not, so it gets a check
      of its own.
 """
+import functools
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -60,10 +62,11 @@ from src.SingleReference.Periodic import pbc_casida as pc
 from src.SingleReference.Periodic import pbc_self_energy as pse
 from src.SingleReference.Periodic.pbc_rpa import ri_rpa_ecorr_from_dfints
 from src.SingleReference.Periodic.pbc_amplitudes import get_chi_a, project_XpY
-from src.SingleReference.Periodic.pbc_isdf_rpa import chemical_potential
+from src.SingleReference.Periodic.pbc_isdf_rpa import (chemical_potential,
+                                                       chemical_potential_from_mf)
 from src.Base.numerics.constants import PBC_OCCUPATION_THRESHOLD
 from src.SingleReference.Periodic.pbc_occupations import (
-    fermi_level, fermi_level_from_mf,
+    fermi_level, fermi_level_from_mf, fermi_width, frontier_states,
     is_integer_occupation,
     check_occupation_monotonic, transition_pairs, transition_layout)
 from src.SingleReference.Periodic.pbc_casida import (
@@ -173,6 +176,35 @@ def test_fermi_level_reproduces_pyscfs_own_occupations(mf):
     assert np.abs(fd - f).max() < 1e-12, np.abs(fd - f).max()
 
 
+@pytest.mark.parametrize('kmesh, charge, mu0, held', [
+    ([3, 1, 1], 0, None, 10),       # 9 electrons on the mesh, pyscf fills 10
+    ([3, 1, 1], 1, None, 8),        # the charge counts once per mesh
+    ([2, 1, 1], 0, 0.05, None),     # mu fixed, the count follows
+], ids=['odd total', 'charged cell', 'fixed mu'])
+def test_fermi_level_takes_the_electron_count_of_the_occupations(kmesh, charge, mu0, held):
+    """pyscf's own occupations of given orbital energies, no SCF, where they do
+    not hold `cell.nelectron` electrons per cell."""
+    cell = pgto.Cell()
+    cell.atom, cell.a = 'Al 0 0 0', 2.025 * (np.ones((3, 3)) - np.eye(3))
+    cell.basis, cell.pseudo, cell.charge, cell.verbose = 'gth-szv', 'gth-pade', charge, 0
+    cell.build()
+    kpts = cell.make_kpts(kmesh)
+    mf = pbc_addons.smearing_(pscf.KRHF(cell, kpts), sigma=0.02, method='fermi', mu0=mu0)
+    e = np.sort(np.random.default_rng(4).uniform(-0.3, 0.3, size=(len(kpts), 6)), axis=1)
+    mf.mo_energy = e
+    mf.mo_occ = np.asarray(mf.get_occ(e))
+    assert ((mf.mo_occ > 0.1) & (mf.mo_occ < 1.9)).any()
+    assert abs(mf.mo_occ.sum() / len(kpts) - cell.nelectron) > 1e-2
+    if held is not None:
+        assert abs(mf.mo_occ.sum() - held) < 1e-8
+
+    mu = fermi_level_from_mf(mf)
+    fd = 2.0 / (1.0 + np.exp((e - mu) / mf.sigma))
+    assert np.abs(fd - mf.mo_occ).max() < 1e-10, np.abs(fd - mf.mo_occ).max()
+    if mu0 is not None:
+        assert abs(mu - mu0) < 1e-10
+
+
 def test_get_fermi_is_not_the_smearing_chemical_potential(mf):
     """`mf.get_fermi()` is NOT this quantity, and reaching for it is the
     natural mistake -- measured 0.1 to 1.5 eV away on this system. Pinned so
@@ -212,6 +244,36 @@ def test_the_heuristic_degrades_where_it_matters():
     assert ((f_met > 0.5) & (f_met < 1.5)).any()
     heur_err = abs(chemical_potential(e_met, f_met) - mu_true)
     assert heur_err > 10 * abs(mu_root - mu_true), heur_err
+
+
+@pytest.mark.parametrize('low', [-0.231, -0.024])
+def test_fermi_level_of_a_wide_gap_is_the_midgap(low):
+    """Levels low, 0 | 0.155 at sigma = 0.001: the count is flat across the gap, and
+    the first step of the root search lands 0.043 from one edge or the other.
+    From midgap the occupations 0 and 2 are the Fermi function at beta = 200 too."""
+    mf = SimpleNamespace(sigma=0.001, smearing_method='fermi',
+                         mo_energy=np.array([[low, 0.0, 0.155]]),
+                         mo_occ=np.array([[2.0, 2.0, 0.0]]))
+    assert abs(fermi_level_from_mf(mf) - 0.0775) < 1e-12
+    assert abs(chemical_potential_from_mf(mf, beta=200.0) - 0.0775) < 1e-12
+
+
+def test_fermi_level_of_a_narrow_gap_follows_the_count():
+    """One level below and three above a gap of 20 sigma: mu lies sigma ln(3) / 2 below
+    midgap, and the root is kept."""
+    e, sigma = np.array([[0.0, 0.2, 0.2, 0.2]]), 0.01
+    mu = fermi_level(e, sigma, 2.0, nkpts=1)
+    assert abs(mu - (0.1 - 0.5 * sigma * np.log(3.0))) < 1e-6, mu
+
+
+def test_frontier_states_split_at_half_filling():
+    """A tail of the smearing does not make a level occupied; a metal is split at
+    mu; without a level on one side there is one state, never the index -1."""
+    assert frontier_states([2.0, 2.0, 0.0, 0.0]) == [1, 2]
+    assert frontier_states([2.0, 2.0 - 7e-7, 7e-7, 1e-12]) == [1, 2]
+    assert frontier_states([2.0, 1.6, 0.4, 1e-5]) == [1, 2]
+    assert frontier_states([0.3, 0.0]) == [0]
+    assert frontier_states([2.0, 1.7]) == [1]
 
 
 def test_fermi_level_refuses_a_gaussian_width():
@@ -319,7 +381,10 @@ def test_the_gapped_case(dfints_gapped):
             worst_chi = max(worst_chi,
                             np.abs(a - b).max() / max(np.abs(a).max(), 1e-30))
         # the occupied-virtual Casida blocks: D + (2/nk) M^H M and (2/nk) M^H M
-        M, offsets, N, nocc, nvirt = pc.stacked_Lov(dfints_gapped, kc)
+        nocc = dfints_gapped.nocc
+        M = np.concatenate([dfints_gapped.Lblock(k, kc[k])[:, :nocc[k], nocc[kc[k]]:]
+                            .reshape(len(dfints_gapped.Lblock(k, kc[k])), -1) for k in range(nk)],
+                           axis=1)
         D = np.concatenate([(e[kc[k], nocc[kc[k]]:][None, :]
                              - e[k, :nocc[k]][:, None]).ravel() for k in range(nk)])
         B0 = (2.0 / nk) * M.conj().T @ M
@@ -347,10 +412,10 @@ def test_the_gapped_case(dfints_gapped):
 
     def amp2(q, X, Y):
         rho = project_XpY(dfints_gapped, dfints_gapped.kconserv_pair[q], X, Y)
-        return np.abs(get_chi_a(dfints_gapped, q, rho, 0)[:, nocc - 1, :]) ** 2
+        num = np.abs(get_chi_a(dfints_gapped, q, rho, 0)[:, nocc - 1, :]) ** 2
+        return num, num
 
-    old = pse.spectral_sigma(dfints_gapped, eig, 0, freqs, amp2,
-                             pse.integer_hole_weight(dfints_gapped))
+    old = pse.spectral_sigma(dfints_gapped, eig, 0, freqs, amp2)
     new = sigma_c_diag(dfints_gapped, eig, 0, nocc - 1, freqs)
     ok &= check(np.abs(old - new).max() < 1e-13,
                 'and the diagonal self-energy is the occupied-virtual sum',
@@ -400,7 +465,7 @@ def test_integer_collapse_costs(dfints_metal):
     f = np.asarray(dfints_metal.mo_occ, dtype=float)
     nocc = (f > 1e-8).sum(axis=1)
     kc = dfints_metal.kconserv_pair[0]
-    n_int = pc.ov_layout(dfints_metal, kc)[1]
+    n_int = int(np.sum(nocc * (dfints_metal.nmo - nocc[kc])))
     _, _, n_occ = transition_layout(dfints_metal, kc)
 
     dead = int((nocc >= dfints_metal.nmo).sum())
@@ -434,8 +499,14 @@ def test_spectral_w_matches_inversion(dfints_metal):
     ok = True
     for omega in (0.0, 0.5, 2.0):
         Wsp = build_W_aux_spectral(dfints_metal, Omega, rho, omega=omega)
-        Pi = build_chi0_aux(dfints_metal, kc, omega)
-        Wdir = np.linalg.inv(np.eye(Pi.shape[0]) - Pi)
+        if omega == 0.0:                # the pairs of equally filled levels, which are no RPA states
+            e, f = dfints_metal.mo_energy, dfints_metal.mo_occ
+            Wsp = pc.with_fermi_surface(dfints_metal, kc, Wsp, e, f, fermi_width(e, f, dfints_metal.mf),
+                                        functools.partial(transition_pairs, e, f))
+            Wdir = pc.build_static_W_all_Q(dfints_metal)[0]
+        else:
+            Pi = build_chi0_aux(dfints_metal, kc, omega)
+            Wdir = np.linalg.inv(np.eye(Pi.shape[0]) - Pi)
         rel = np.abs(Wsp - Wdir).max() / np.abs(Wdir).max()
         ok &= check(rel < 1e-12,
                     f'omega={omega}: spectral W == (1 - Pi0)^-1, which is what '

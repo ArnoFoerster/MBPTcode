@@ -18,7 +18,7 @@ frozen 1, cc-pvdz-ri / cc-pvdz-jkfit; ADC(2) and SCS-ADC(2).
      LR environment and one of 'ss+lr' does, a triplet none in either; the arm
      is a setting of the record and its resume key (a record of the other arm
      is refused; one made before the option existed resumes as 'ss+lr' only;
-     a gas-phase record has no arm), and --method gwbse refuses the option;
+     a gas-phase record has no arm);
      the run's one Numerics reaches every state model (a non-default
      multiplier tolerance, the Z-vector's, and ADC solve tolerance) and the
      record carries it.
@@ -173,11 +173,6 @@ def test_driver(tmp_path, monkeypatch):
     solvated._resolve_basis(gas)
     solvated._check_args(gas, mol)
     assert solvated._start_record(gas)['solvent_arm'] is None
-    gw = solvated._parse_args(argv + ['--method', 'gwbse', '--grid-accuracy', 'G1',
-                                      '--solvent-arm', 'ss'])
-    solvated._resolve_basis(gw)
-    with pytest.raises(SystemExit, match='takes no --solvent-arm'):
-        solvated._check_args(gw, mol)
     # the run's one Numerics reaches the state models and the record
     plain = solvated.adc2_numerics
     given = dict(scf={'multiplier_tol': 3e-9}, adc={'conv_tol': 2e-9})

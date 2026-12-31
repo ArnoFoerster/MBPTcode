@@ -102,7 +102,8 @@ def action_working_bytes(apply_AB, batch, n_pair, stacked):
     while it applies a `batch` of trial pairs: what it keeps (`held_bytes`),
     one vector's scratch (`scratch_bytes`) and, per pair, one application's
     own buffers (`vector_bytes`, A z and B z alone for an action that does
-    not say), the other half's A z and B z held meanwhile, and the (k, 2N)
+    not say), the other half's A z and B z held meanwhile (room enough for an
+    action that applies the pair at once, `pair`), and the (k, 2N)
     batch with the copy it is stacked or gathered into; `stacked` adds the
     serial `vind`'s stacked products U1 and U2 and their halves."""
     per_pair = (getattr(apply_AB, 'vector_bytes', 16 * n_pair)

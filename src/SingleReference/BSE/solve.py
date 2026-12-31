@@ -40,7 +40,8 @@ import numpy as np
 from src.Base.stability_record import record_min_eig_amb
 from src.Base.numerics.constants import (
     BSE_SOLVERS, HARTREE_TO_EV, KAPPA, SEPARABLE_AUX_GAUGE)
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.Base.pyscf.pyscf_interface import (get_density_fitting_coefficients,
                                             get_orbital_energies,
                                             get_two_electron_integrals_chemist,
@@ -66,7 +67,6 @@ from src.SingleReference.LinearResponse.davidson_shared import check_preconditio
 from src.SingleReference.LinearResponse.exciton_descriptors import exciton_descriptors
 from src.SingleReference.LinearResponse.linear_response import (
     LinearResponseSolver, check_normalization)
-from src.SingleReference.LinearResponse.probe import lowest_amb_eigenvalue
 from src.SingleReference.LinearResponse.space_time import (
     static_screening_grid, static_screening_matrix)
 from src.Base.factorization.factor_storage import is_sliced, whole_shape
@@ -125,6 +125,9 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
                 is the roots wanted, None the whole spectrum and dense-only;
                 the Davidson routes read its residual, cycle cap, guess
                 count and preconditioner (`davidson.bse_settings`).
+                `qp.continued_points` and `qp.exact_poles`, settings of the
+                GW-BSE surfaces, are refused where quasiparticles are solved
+                here, on every route.
     probe:      off (False) by default on every route. True or 'sign'
                 measures min eig(A - B) and refuses the solve while it is
                 negative, the mean-field instability regime where the Casida
@@ -281,6 +284,7 @@ def _bse_setup(mf, mol, nocc, integrals, qp, self_consistency, screen_at,
     # every GW stage reads the one object: the space-time route its grids,
     # the evGW loop its settings
     refuse_second_numerics(gw_kwargs)
+    refuse_unread_self_energy(qp, self_consistency, numerics, 'solve_bse')
     if integrals == 'isdf' and factors is None:
         factors = separable_factors(mf, mol, numerics=numerics, **fit_kwargs)
 
@@ -423,6 +427,15 @@ def refuse_second_numerics(gw_kwargs):
         raise TypeError('gw_kwargs holds a numerics of its own; pass the one '
                         "Numerics as the entry point's `numerics`, which its "
                         'GW stage reads too')
+
+
+def refuse_unread_self_energy(qp, self_consistency, numerics, who):
+    """`refuse_surface_self_energy` of a BSE entry that solves its own
+    quasiparticles (qp='G0W0' or the evGW loop); an energy array or the mean
+    field on the diagonal solves none, and any setting passes."""
+    if isinstance(qp, str) or str(self_consistency).lower() in ('evgw', 'ev'):
+        refuse_surface_self_energy(
+            numerics, who, 'energies solved on it are taken as the array qp.')
 
 
 def isdf_df_coefficients(X_mo, D):
@@ -719,7 +732,9 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     tda: the Tamm-Dancoff BSE, A X = omega X with B = 0 and Y returned zero,
     on the A half of the same block action (`solve_casida_davidson`);
     `probe` is skipped, as on the dense route, since that problem makes no
-    omega^2 reduction.
+    omega^2 reduction. Roots solved without a `guess`, here and in the
+    full problem, are checked to be the lowest ones (`run_davidson`'s
+    complete_lowest).
 
     refuse_unconverged: False (the default) returns a root left above
     conv_tol as solved, warned about and named in info['davidson_flags']
@@ -742,6 +757,7 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     (`_QPStageTimings`, summed over evGW's `qp_cycles`).
     """
     require_closed_shell_or_unrestricted(mf, 'solve_bse_isdf', mol=mol)
+    refuse_unread_self_energy(qp, self_consistency, numerics, 'solve_bse_isdf')
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
         numerics, 'nroots', 'conv_tol', 'max_cycle', 'guess_factor',
         'preconditioner')
@@ -894,7 +910,8 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
                                     max_memory=_job_max_memory(mf),
                                     preconditioner=preconditioner,
                                     guess=guess, tda=tda, tracked=tracked,
-                                    refuse_unconverged=refuse_unconverged)
+                                    refuse_unconverged=refuse_unconverged,
+                                    complete_lowest=guess is None)
     except CasidaBreakdown as exc:
         # The projected (A-B) broke down and the measurement it ran says the
         # reference, not the subspace, is what failed; named with or without
@@ -967,15 +984,19 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     the screened diagonal comes from the factor's own C_oo[:, i, i] and
     C_vv[:, a, a].
 
-    probe: off by default. True or 'sign' measures min eig(A-B) matrix-free
-    BEFORE the Davidson and refuses an unstable reference up front; on large
-    DF runs it can cost more than the solve. Without it an unstable reference
-    is still refused when the Davidson's projected (A-B) breaks down.
-    min_eig_amb is None when the probe did not run.
+    probe: off by default. True or 'sign' measures min eig(A-B) and min
+    eig(A+B) after the Davidson on its own block action (`probe_after_solve`,
+    the ISDF twin's) and refuses an unstable reference or an imaginary root;
+    on large DF runs it can cost more than the solve. Without it an unstable
+    reference is still refused when the Davidson's projected (A-B) breaks
+    down. min_eig_amb is None when the probe did not run. Its time is in
+    timings['davidson'], its matvecs in stats.
 
     tda: the Tamm-Dancoff BSE, A X = omega X with B = 0 and Y returned zero
     (`solve_casida_davidson`); `probe` is skipped, as on the dense route,
-    since that problem makes no omega^2 reduction.
+    since that problem makes no omega^2 reduction. The roots, here
+    and in the full problem, are checked to be the lowest ones
+    (`run_davidson`'s complete_lowest).
 
     refuse_unconverged: as for the ISDF twin.
 
@@ -986,6 +1007,7 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     pairs.
     """
     require_closed_shell_or_unrestricted(mf, 'solve_bse_df', mol=mol)
+    refuse_unread_self_energy(qp, self_consistency, numerics, 'solve_bse_df')
     nroots, conv_tol, max_cycle, guess_factor, preconditioner = bse_settings(
         numerics, 'nroots', 'conv_tol', 'max_cycle', 'guess_factor',
         'preconditioner')
@@ -1029,25 +1051,14 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     _end('W', t0)
 
     lr = LinearResponseSolver(eps, coeff_df=coeff, spin_mode='restricted')
-    amb = None
-    # Opt-in: before the solve, refusing an unstable reference up front.
-    if probe and not tda:
-        t0 = _begin('probe')
-        amb = float(lowest_amb_eigenvalue(
-            lr, nocc, polarizability='BSE', W_aux=W_aux,
-            sign_only=(isinstance(probe, str) and probe.lower() == 'sign'),
-            stats=stats)[0])
-        _end('probe', t0)
-        if amb <= 0:
-            raise unstable_reference(amb, 'before the solve')
-
     t0 = _begin('davidson')
     try:
         omega, X, Y = solve_casida_davidson(
             lr, nocc, numerics=numerics, polarizability='BSE', W_aux=W_aux,
             stats=stats, spin=spin, timings=t,
             max_memory=_job_max_memory(mf),
-            tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged)
+            tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged,
+            probe=probe, complete_lowest=True)
     except CasidaBreakdown as exc:
         # As on the ISDF twin: the breakdown's own measurement names an
         # unstable reference whether or not `probe` was asked for.
@@ -1057,7 +1068,8 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     _end('davidson', t0)
     f_osc, trans_dip = oscillator_strengths(mf, mol, nocc, omega, X, Y)
     info = dict(eps=eps, eps_mf=eps_mf, coeff_df=coeff, W_aux=W_aux,
-                min_eig_amb=amb, oscillator_strength=f_osc,
+                min_eig_amb=stats.get('min_eig_amb') if probe else None,
+                oscillator_strength=f_osc,
                 transition_dipole=trans_dip,
                 exciton_descriptors=exciton_descriptors(mf, mol, nocc, X, Y),
                 timings=t, stats=stats, evgw=evgw_info, tracked=tracked,

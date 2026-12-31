@@ -308,10 +308,11 @@ class Store:
     def set_aside(self, names, under):
         """Move the files and directories `names` of the run's directory
         into its subdirectory `under` (made by rank 0, every rank waits),
-        where the store no longer finds them: nothing is deleted. Returns
-        the names moved."""
+        where the store no longer finds them: nothing is deleted. A name
+        given twice (a saddle check's 'hess_s1' belongs to the walk's stage
+        and to the Hessian's) is moved once. Returns the names moved."""
         def act():
-            moved = [n for n in names if (self.dir / n).exists()]
+            moved = [n for n in dict.fromkeys(names) if (self.dir / n).exists()]
             if moved:
                 target = self.dir / under
                 target.mkdir(parents=True, exist_ok=True)

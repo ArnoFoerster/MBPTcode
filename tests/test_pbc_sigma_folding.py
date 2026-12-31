@@ -9,7 +9,7 @@ barely constrains nk-scaling. That matters because Sigma_c is observed to grow
 strongly with k-density (3D LiH 0.44 -> 1.87 from 2x2x2 to 3x3x3), and the
 q=Gamma sampling explanation for that growth was refuted -- which is part of
 why the long-wavelength limit is treated in the KERNEL (pbc_rpa_damping,
-pbc_wav) rather than by a special q-grid.
+pbc_slab_limit) rather than by a special q-grid.
 
 Supercell folding is the standard periodic-code oracle (test_pbc_bse.py applies
 it to the BSE): an N-point k-mesh on

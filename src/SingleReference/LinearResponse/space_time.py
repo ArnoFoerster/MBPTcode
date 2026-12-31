@@ -54,11 +54,18 @@ Grid tiles: the factors themselves are whole on no rank when the sweep runs
 on fixed grid tiles (`grid_factor_tiles`, `polarizability_tile_rows`): each
 (tau point, p tile) item holds its p rows while every q tile streams past
 from its owner, so a rank holds its tiles and one pass's working set, which
-falls with the rank count. The tiles are set by the grid and the budget, not
-by the rank count, so each item is the same calls at every rank count; the
-static screening adds the items in tile order along a chain of the ranks
-holding them and is the one-rank W bit for bit, while the GW chi0
+falls with the rank count. Pi(i.tau) is symmetric, so of every two tile pairs
+(p, q) and (q, p) one is computed (`holds_pair`) and proj(tau) takes its
+transpose at the end. The tiles are set by the grid and the budget, not
+by the rank count, so each item is the same calls at every rank count. The
+quasiparticle solve adds the items in tile order along a chain of the ranks
+holding them, the one-rank sum bit for bit, while the GW chi0
 reduce-scatters the ranks' partials as above.
+
+Static screening: chi0(0) = -2 D^T (sum_k c_k Pi(i.tau_k)) D is one matrix, so
+the sum over the time points is taken on the grid block and projected on the
+auxiliary basis once (`static_chi0`): O(M^2 norb) a time point and O(M^2 naux)
+once, where a projection of every time point costs O(M^2 (norb + naux)) each.
 
 `three_index_slice`, `b_block` and `three_index_ov` sit here for the same
 reason: one bra state's pair density, an arbitrary index block and the
@@ -89,13 +96,15 @@ from typing import NamedTuple
 
 import numpy as np
 
-from src.Base.numerics.constants import (DEFAULT_TAU_TARGET,
-                                         ISDF_SQUARE_TILE_ROWS, ISDF_TILE_GB)
+from src.Base.numerics.constants import (BYTES_PER_GB, DEFAULT_TAU_TARGET,
+                                         ISDF_SQUARE_TILE_ROWS, ISDF_TILE_GB,
+                                         STATIC_CHI0_ROWS)
 from src.Base.numerical_flags import flag
 from src.Base.factorization.sliced_factors import column_tiles
 from src.Base.numerics.numerics import Numerics, numerics_or_default
 from src.Base.utils.parallel.memory import fits
-from src.Base.utils.parallel.mpi_grid import (agreement, allgather_rows,
+from src.Base.utils.parallel.mpi_grid import (agreement, allgather_ranges,
+                                              allgather_rows, broadcast_rows,
                                               contiguous_block, current_comm,
                                               exchange_rows, ordered_chain_sum,
                                               ordered_sum, partition,
@@ -796,16 +805,24 @@ class TiledFactors(NamedTuple):
     `tiles`, [X_mo | D] in fixed grid tiles (`GridTileRows`), the occupied
     columns first; `nocc` and `nmo` split the columns, X_o = [:, :nocc],
     X_v = [:, nocc:nmo], D = [:, nmo:]; e_o and e_v the energies shifted by
-    the chemical potential, as `split_branches` hands them out."""
+    the chemical potential, as `split_branches` hands them out. Tiles of
+    several Coulomb factors on one grid, [X_mo | D_1 | D_2 ...], carry the
+    column range of each within the D columns in `cuts`; empty is one D."""
     tiles: object
     nocc: int
     nmo: int
     e_o: np.ndarray
     e_v: np.ndarray
+    cuts: tuple = ()
 
     @property
     def naux(self):
         return self.tiles.rows.shape[1] - self.nmo
+
+    @property
+    def factors(self):
+        """[(d0, d1)] columns of each Coulomb factor within the D columns."""
+        return self.cuts or ((0, self.naux),)
 
 
 def grid_factor_tiles(X, D, eps, nocc, mu=None, comm=None, numerics=None,
@@ -822,7 +839,9 @@ def grid_factor_tiles(X, D, eps, nocc, mu=None, comm=None, numerics=None,
     `numerics.layout.tile_gb` (`grid_tile_rows`), never by the rank count,
     and a sweep's pass works within the same budget; `block`, if given,
     sets the tile rows instead (an adjoint's `GridTileRows` layout). D may
-    also be sliced factors of another gauge on X's rows. comm: None is
+    also be sliced factors of another gauge on X's rows, or a list of
+    factors, each any of these, whose columns then stand side by side
+    (`TiledFactors.cuts`) in the tile rows of the widest alone. comm: None is
     `current_comm()`."""
     comm = current_comm() if comm is None else comm
     size = 1 if comm is None else comm.Get_size()
@@ -830,12 +849,16 @@ def grid_factor_tiles(X, D, eps, nocc, mu=None, comm=None, numerics=None,
     occ, virt = get_occ_virt_indices(eps, nocc)
     if mu is None:
         mu = particle_hole_window(eps, nocc)[2]
+    several = list(D) if isinstance(D, (list, tuple)) else [D]
     if is_sliced(X):
         X.require(comm)
-        parts, npts, whole = [X.X_mo, X.coulomb_rows(D)], X.npts, False
+        parts = [X.X_mo] + [X.coulomb_rows(d) for d in several]
+        npts, whole = X.npts, False
     else:
-        parts, npts, whole = [X, D], X.shape[0], True
-    ncol = parts[0].shape[1] + parts[1].shape[1]
+        parts, npts, whole = [X] + several, X.shape[0], True
+    widths = [part.shape[1] for part in parts[1:]]
+    ncol = parts[0].shape[1] + max(widths)
+    ends = [int(end) for end in np.cumsum([0] + widths)]
     gb = layout_tile_gb(numerics)
     tiles = column_tiles(parts, npts,
                          (grid_tile_rows(npts, ncol, numerics) if block is None
@@ -843,34 +866,89 @@ def grid_factor_tiles(X, D, eps, nocc, mu=None, comm=None, numerics=None,
                          comm if size > 1 else None, whole=whole)
     tiles.pass_gb = gb
     return TiledFactors(tiles, len(occ), len(occ) + len(virt),
-                        eps[occ] - mu, eps[virt] - mu)
+                        eps[occ] - mu, eps[virt] - mu,
+                        tuple(zip(ends[:-1], ends[1:])))
+
+
+def factors_share_a_sweep(X, Ds, comm=None, numerics=None):
+    """Whether a static sweep takes the Coulomb factors `Ds` together: the
+    columns of all of them but the widest on a rank's equal share of the grid
+    rows, which it keeps through the sweep beyond what a sweep of one factor
+    keeps, fit into the working-set budget (`layout_tile_gb`). A rank holds
+    whole tiles, so up to one more than its share. Two things are not in that
+    count: while the tiles are built from sliced factors about four copies
+    of a rank's rows, of all the factors, stand at once
+    (`GridTileRows.from_rows`), and a pass of the sweep has the budget to
+    itself (`static_chi0`). Read off shapes, the budget and the rank count
+    alone, so every rank answers the same."""
+    size = 1 if comm is None else comm.Get_size()
+    npts = X.npts if is_sliced(X) else X.shape[0]
+    widths = [(X if D is None else D).naux if D is None or is_sliced(D)
+              else D.shape[1] for D in Ds]
+    extra = -(-npts // size) * (sum(widths) - max(widths)) * 8
+    return extra <= layout_tile_gb(numerics) * BYTES_PER_GB
+
+
+def holds_pair(p, q, ntiles):
+    """Whether tile p computes the block (p, q) of a symmetric (npts, npts)
+    matrix cut into `ntiles` tiles: of every two blocks (p, q) and (q, p)
+    exactly one is held, and every diagonal block.
+
+    Tile p holds the tiles that follow it, cyclically, up to half way round,
+    so every tile holds as many blocks as any other, one apart where
+    `ntiles` is even (of two tiles exactly half way apart the first holds
+    the pair): sweeps that deal whole tiles over ranks stay balanced."""
+    ahead = (q - p) % ntiles
+    return 2 * ahead < ntiles or (2 * ahead == ntiles and p < q)
+
+
+def add_transpose(a):
+    """a + a^T written into the square `a`, block by block, so no second
+    matrix stands beside it. The result is symmetric to the last bit."""
+    n, b = a.shape[0], ISDF_SQUARE_TILE_ROWS
+    for i in range(0, n, b):
+        for j in range(i, n, b):
+            block = a[i:i + b, j:j + b] + a[j:j + b, i:i + b].T
+            a[i:i + b, j:j + b] = block
+            a[j:j + b, i:i + b] = block.T
+    return a
 
 
 def _proj_items(tiled, tau_points, items, on_done):
-    """Every item (k, p) of `items` through the tile sweep: the grid rows of
-    tile p of proj(tau_k) before its D_p^T projection,
+    """Every item (k, p) of `items` through the tile sweep: tile p's share of
+    proj(tau_k) before its D_p^T projection,
 
-        Y_p = sum_q (G^o(tau_k) * G^v(tau_k))[p, q] D[q],   q ascending,
+        Y_p = 1/2 Pi[p, p] D[p] + sum_q Pi[p, q] D[q],   q ascending,
+        Pi = G^o(tau_k) * G^v(tau_k),
 
-    and on_done(k, p, D_p, Y_p) in the items' order. Each (p, q) block is
-    the same three GEMMs at every rank count, on the same tile rows."""
+    q over the tiles whose pair with p is p's (`holds_pair`), and
+    on_done(k, p, D_p, Y_p) in the items' order. Pi is symmetric, each
+    Green's function being X w X^T of one real X, and D stands on both sides,
+    so the blocks left out are the transposes of those summed:
+    D^T Pi D = S + S^T, S = sum_p D_p^T Y_p (`add_transpose`). Each (p, q)
+    block is the same three GEMMs at every rank count, on the same tile
+    rows."""
     F, no, nmo = tiled.tiles, tiled.nocc, tiled.nmo
-    naux = tiled.naux
+    naux, ntiles = tiled.naux, len(F.bounds)
 
     def start(k, p, rows):
         tau = tau_points[k]
-        return (rows[:, :no] * np.exp(tiled.e_o * tau),
+        return (p, rows[:, :no] * np.exp(tiled.e_o * tau),
                 rows[:, no:nmo] * np.exp(-tiled.e_v * tau),
                 np.zeros((rows.shape[0], naux)))
 
     def step(state, q, rows):
-        xo, xv, Y = state
+        p, xo, xv, Y = state
+        if not holds_pair(p, q, ntiles):
+            return
         G = xo @ rows[:, :no].T
         G *= xv @ rows[:, no:nmo].T
+        if p == q:
+            G *= 0.5
         Y += G @ rows[:, nmo:]
 
     def finish(k, p, rows, state):
-        on_done(k, p, rows[:, nmo:], state[2])
+        on_done(k, p, rows[:, nmo:], state[3])
 
     F.sweep(items, start, step, finish,
             lambda p: (F.bounds[p][1] - F.bounds[p][0]) * 8
@@ -887,7 +965,8 @@ def polarizability_tile_rows(tiled, tau_points, comm=None, ordered=False):
     The (tau point, p tile) items go over the ranks in `sweep_waves` windows
     (`wave_items`), a rank's items a contiguous run of the window's
     tau-major list. Each item is the same calls at every rank count
-    (`_proj_items`), and proj(tau) = -2 sum_p D_p^T Y_p over the p tiles:
+    (`_proj_items`), and proj(tau) = -2 (S + S^T), S = sum_p D_p^T Y_p over
+    the p tiles, of every two tile pairs (p, q) and (q, p) one computed:
 
       ordered=False: each rank adds its own items' terms, p ascending, onto
         zeros, and each point's partials are reduce-scattered to rows (a rank
@@ -933,6 +1012,11 @@ def polarizability_tile_rows(tiled, tau_points, comm=None, ordered=False):
                         zero = np.zeros((naux, naux))
                     send = zero
                 else:
+                    # the transpose taken of each rank's own sum: the sum
+                    # over the ranks is then symmetric to rounding, since
+                    # elements (a, b) and (b, a) can lie in the segments of
+                    # different ranks, which MPI may add in another order
+                    add_transpose(send)
                     send *= -2.0
                 reduce_scatter_rows(send, comm, out=rows)
                 del send
@@ -958,7 +1042,8 @@ def _ordered_window(tiled, tau_points, everyone, rank, comm, bounds):
     any other point's (D_p, Y_p) are held. Round h hands each running sum
     from member h - 1 to member h, which adds its held terms onto it in p
     order: the additions of a one-rank sweep, in its order. A finished sum
-    is scaled by -2 and its rows go to their owners after the round. The
+    takes its transpose (`add_transpose`) and the factor -2, and its rows go
+    to their owners after the round. The
     held Y_p are this rank's share of one point's (npts, naux) at most."""
     naux = tiled.naux
     size = len(everyone)
@@ -995,7 +1080,7 @@ def _ordered_window(tiled, tau_points, everyone, rank, comm, bounds):
         done = {}
         for k in mine:
             if chains[k][-1] == rank:
-                done[k] = totals.pop(k)
+                done[k] = add_transpose(totals.pop(k))
                 done[k] *= -2.0
         finished = [k for k, c in sorted(chains.items()) if len(c) == h + 1]
         out.update(_rows_to_owners(done, finished, chains, rank, comm,
@@ -1439,6 +1524,145 @@ def static_screening_grid(eps, nocc, ntau=None, tau_target=DEFAULT_TAU_TARGET):
                                            with_sine=False, with_inverse=False)
 
 
+def item_windows(runs, size, tile_bytes, item_bytes, budget):
+    """[(j0, j1)] windows of the item list `runs`, [(tile, ...)] with the
+    items of a tile side by side, dealt over `size` ranks as
+    `contiguous_block` shares. The windows are the longest whose every share
+    fits `budget` in one pass of a tile sweep: the streamed tile, each tile
+    the share reads whole, `tile_bytes` each, and `item_bytes` an item. A
+    rank takes one item a window where even that is more."""
+    def fits_pass(j0, j1):
+        ntiles = runs[j1 - 1][0] - runs[j0][0] + 1
+        return ((1 + ntiles) * tile_bytes + (j1 - j0) * item_bytes) <= budget
+
+    for held in range(-(-len(runs) // size), 1, -1):
+        windows = sweep_waves(len(runs), size * held)
+        if all(fits_pass(j0 + i0, j0 + i1) for j0, j1 in windows
+               for i0, i1 in (contiguous_block(j1 - j0, r, size)
+                              for r in range(size)) if i1 > i0):
+            return windows
+    return sweep_waves(len(runs), size)
+
+
+def static_chi0(tiled, grid, comm=None):
+    """[chi0(i.omega = 0)], one (naux, naux) matrix for each Coulomb factor of
+    the tiles (`TiledFactors.factors`), whole on every rank, from the grid
+    tiles (`grid_factor_tiles`) and the one-frequency `grid`:
+
+        chi0 = sum_k c_k proj(tau_k) = -2 D^T Pi0 D,
+        Pi0  = sum_k c_k G^o(tau_k) * G^v(tau_k),   c_k = cosft_wt[0, k].
+
+    The projection is linear and the same at every time point, so the sum
+    over k is taken on each grid block and D multiplies it once: per block
+    O(norb) a time point and O(naux) once. Every c_k, of either sign, enters
+    as a plain factor. Pi0 reads the orbitals alone, so factors D of
+    several gauges on one grid (a continuum's dressed and bare one) take
+    their products with the one Pi0; no element mixes two of them.
+
+    An item is a run of at most STATIC_CHI0_ROWS rows s of one tile p:
+
+        Y_s = 1/2 Pi0[s, p] D[p] + sum_q Pi0[s, q] D[q],
+
+    q over the tiles whose pair with p is p's (`holds_pair`). Pi0 is
+    symmetric, being a sum of symmetric matrices, so chi0 = -2 (S + S^T) with
+    S = sum_s D_s^T Y_s (`add_transpose`). The items go over the ranks as
+    `contiguous_block` runs. Then each item's [D_s | Y_s] is sent once to every
+    rank, in item order, and each rank adds D_s[:, a]^T Y_s for its own fixed
+    blocks a of auxiliary rows, which are gathered at the end. Items, blocks
+    and order do not depend on the rank count, so chi0 is the one-rank matrix
+    bit for bit, on ranks without an item or a block too, and no sum is
+    handed from rank to rank.
+
+    A rank holds its tiles and one window of the item list at a time
+    (`item_windows`): the streamed tile, the whole tiles its share of the
+    items reads, their [D_s | Y_s], (rows, 2 naux) each, and the arrays of the
+    one block (s, q) in work, together within the tiles' budget
+    (`GridTileRows.pass_gb`) wherever one item fits. A window streams the grid
+    once. comm: None is serial.
+    """
+    size = 1 if comm is None else comm.Get_size()
+    rank = 0 if comm is None else comm.Get_rank()
+    F, no, nmo, naux = tiled.tiles, tiled.nocc, tiled.nmo, tiled.naux
+    ntiles = len(F.bounds)
+    c = np.asarray(grid.cosft_wt)[0]
+    tau = np.asarray(grid.tau_points, float)
+    w = np.exp(np.multiply.outer(tau, tiled.e_o))
+    u = np.exp(-np.multiply.outer(tau, tiled.e_v))
+    runs = [(p, s0, min(s0 + STATIC_CHI0_ROWS, p1 - p0))
+            for p, (p0, p1) in enumerate(F.bounds)
+            for s0 in range(0, p1 - p0, STATIC_CHI0_ROWS)]
+    longest = min(STATIC_CHI0_ROWS, F.block)
+    # each factor's matrix and its blocks of auxiliary rows by rank
+    chi0s = [np.zeros((d1 - d0, d1 - d0)) for d0, d1 in tiled.factors]
+    owned = [[[aux[a] for a in partition(len(aux), r, size)]
+              for r in range(size)]
+             for aux in ([(a0, min(a0 + STATIC_CHI0_ROWS, len(chi0)))
+                          for a0 in range(0, len(chi0), STATIC_CHI0_ROWS)]
+                         for chi0 in chi0s)]
+    finished = {}
+
+    def add(pair):
+        for (d0, d1), chi0, own in zip(tiled.factors, chi0s, owned):
+            Dg, Y = pair[:, d0:d1], pair[:, naux + d0:naux + d1]
+            for a0, a1 in own[rank]:
+                chi0[a0:a1] += Dg[:, a0:a1].T @ Y
+
+    def start(j, p, rows):
+        mine = rows[slice(*runs[j][1:])]
+        pair = np.hstack([mine[:, nmo:], np.zeros((len(mine), naux))])
+        return p, mine[:, :no], mine[:, no:nmo], pair
+
+    def step(state, q, rows):
+        p, xo, xv, pair = state
+        if not holds_pair(p, q, ntiles):
+            return
+        Y = pair[:, naux:]
+        Pi0 = np.zeros((len(xo), len(rows)))
+        for k in range(len(tau)):
+            G = (xo * w[k]) @ rows[:, :no].T
+            G *= (xv * u[k]) @ rows[:, no:nmo].T
+            G *= c[k]
+            Pi0 += G
+        if p == q:
+            Pi0 *= 0.5
+        for d0, d1 in tiled.factors:
+            Y[:, d0:d1] += Pi0 @ rows[:, nmo + d0:nmo + d1]
+
+    def finish(j, p, rows, state):
+        if size == 1:
+            add(state[3])
+        else:
+            finished[j] = state[3]
+
+    # beside the pass, for one block at a time: Pi0, the two Green's
+    # functions, the product with D and the item's weighted rows of X_mo,
+    # which the count of an item's own rows of X_mo (views of its tile) covers
+    in_work = 8 * longest * (3 * F.block + naux)
+    windows = item_windows(runs, size, 8 * F.block * F.rows.shape[1],
+                           8 * longest * (nmo + 2 * naux),
+                           F.pass_gb * BYTES_PER_GB - in_work)
+    for j0, j1 in windows:
+        share = [contiguous_block(j1 - j0, r, size) for r in range(size)]
+        # one pass: the window is already what fits
+        F.sweep([(j, runs[j][0]) for j in range(j0 + share[rank][0],
+                                                j0 + share[rank][1])],
+                start, step, finish, lambda p: 0)
+        if size == 1:
+            continue
+        for r, (i0, i1) in enumerate(share):
+            for j in range(j0 + i0, j0 + i1):
+                pair = (finished.pop(j) if r == rank else
+                        np.empty((runs[j][2] - runs[j][1], 2 * naux)))
+                broadcast_rows(pair, r, comm)
+                add(pair)
+                del pair
+    for chi0, own in zip(chi0s, owned):
+        allgather_ranges(chi0, own, comm)
+        add_transpose(chi0)
+        chi0 *= -2.0
+    return chi0s
+
+
 def static_screening_matrix(X, D, eps, nocc, grid=None, mu=None, comm=None,
                             tile_memory_gb=ISDF_TILE_GB, tiles=None):
     """W = [1 - chi0(i.omega = 0)]^-1 in the auxiliary basis, from the
@@ -1458,11 +1682,9 @@ def static_screening_matrix(X, D, eps, nocc, grid=None, mu=None, comm=None,
     `mpi_grid.replicate` at the entry point, which `isdf_bse_factors` does
     before it sizes the grid. The sweep runs on the fixed grid tiles
     (`grid_factor_tiles`, or `tiles` already built from these factors), so a
-    rank holds its tiles of X and D and never either whole, and every
-    proj(tau) is summed over the tiles in tile order whatever the rank count
-    (`polarizability_tile_rows(ordered=True)`); chi0 is folded on auxiliary
-    rows with the elementwise update in tau order, so it is the one-rank
-    bits at every rank count. The rows are gathered and the inversion
+    rank holds its tiles of X and D and never either whole, and chi0(0) is
+    summed over the time points on the grid and projected once
+    (`static_chi0`), the one-rank bits at every rank count. The inversion
     afterwards is replicated.
 
     X may be `SlicedFactors` over `comm`, D then None or the same factors, or
@@ -1472,36 +1694,39 @@ def static_screening_matrix(X, D, eps, nocc, grid=None, mu=None, comm=None,
     """
     comm = current_comm() if comm is None else comm
     grid = static_screening_grid(eps, nocc) if grid is None else grid
-    rank, nranks = ((comm.Get_rank(), comm.Get_size()) if comm is not None
-                    else (0, 1))
     if tiles is None:
         tiles = grid_factor_tiles(X, D, eps, nocc, mu, comm,
                                   layout_numerics(tile_memory_gb))
-    naux = tiles.naux
-    r0, r1 = contiguous_block(naux, rank, nranks)
-    chi0 = np.zeros((grid.nfreq, r1 - r0, naux))
-    for k, rows in polarizability_tile_rows(tiles, grid.tau_points, comm,
-                                            ordered=True):
-        chi0 += grid.cosft_wt[:, k, None, None] * rows
-    whole = np.empty((naux, naux))
-    whole[r0:r1] = chi0[0]
-    del chi0
-    if nranks > 1:
-        allgather_rows(whole, comm)
-    return dyson_screening(whole)
+    return dyson_screening(static_chi0(tiles, grid, comm)[0])
 
 
-def static_screening_matrix_unrestricted(X_mos, D, spectra, noccs,
-                                         tau_target=DEFAULT_TAU_TARGET):
+def static_screening_matrices(X, Ds, eps, nocc, grid=None, mu=None, comm=None,
+                              numerics=None):
+    """[`static_screening_matrix`(X, D, ...) for D in Ds]: W(0) in the gauge of
+    each Coulomb factor on the one grid of X, a continuum's dressed and bare
+    one, from one sweep (`static_chi0`). Where the tiles of all the factors
+    do not fit the budget (`factors_share_a_sweep`) each has a sweep of its
+    own, the same matrix to rounding: the one-rank bits hold at every rank
+    count on the same side of that choice."""
+    comm = current_comm() if comm is None else comm
+    grid = static_screening_grid(eps, nocc) if grid is None else grid
+    if not factors_share_a_sweep(X, Ds, comm, numerics):
+        return [static_screening_matrix(X, D, eps, nocc, grid, mu, comm,
+                                        layout_tile_gb(numerics)) for D in Ds]
+    tiles = grid_factor_tiles(X, list(Ds), eps, nocc, mu, comm, numerics)
+    chi0s = static_chi0(tiles, grid, comm)
+    del tiles
+    # each chi0 dropped once inverted, so one W or chi0 a factor is held
+    return [dyson_screening(chi0s.pop(0)) for _ in Ds]
+
+
+def static_screening_matrix_unrestricted(X_mos, D, spectra, noccs, grid=None):
     """`static_screening_matrix` of an unrestricted reference: one W from
     chi0_alpha + chi0_beta (`spin_summed`), each spin in its own collocation
-    X_mos[s] = X_ao C_s, on a grid spanning the transitions of both spins and
-    as many time points as the harder of the two needs."""
-    e_min, e_max = transition_range(spectra, noccs)
-    ntau = max(minimax_points_for_bse(e, n, tau_target=tau_target)[0]
-               for e, n in zip(spectra, noccs))
-    grid = TimeFrequencyGrid.minimax_split(ntau, e_min, e_max, [0.0], [1.0],
-                                           with_sine=False, with_inverse=False)
+    X_mos[s] = X_ao C_s, on `grid` (None: the `static_screening_grid` of both
+    spectra, which covers the transitions of either spin)."""
+    if grid is None:
+        grid = static_screening_grid(spectra, noccs)
     chi0 = spin_summed(chi0_imaginary_frequency, X_mos, D, spectra, noccs,
                        grid)[0]
     return dyson_screening(chi0)

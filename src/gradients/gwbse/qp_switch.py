@@ -18,23 +18,32 @@ H0 the element `WindowCoupling` takes, and
 e the unit's quasiparticle energies (a lone orbital's root, a group's
 eigenvalues with the reaction field: what the BSE reads), s a quintic
 smoothstep, 1 below Delta1 and 0 above Delta2. For two lone orbitals s_UV is
-s of their gap; with a group it is invariant to how the group's orbitals
-rotate into each other. Each orbital keeps its root (or its group's H) on
-the diagonal, so far apart (every gap above Delta2) nothing changes, and the
-cost is the close pairs' elements alone.
+s of their gap. Each orbital keeps its root (or its group's H) on the
+diagonal, so far apart (every gap above Delta2) nothing changes, and the cost
+is the close pairs' elements alone.
 
-Lone orbitals that are near-degenerate in the mean field (the Kohn-Sham pair
-rule's range, `qp_ks_block`) show the switch a weighted mean of their roots
-in place of their own (`KSEnergyBlend`): where two of them rotate into each
-other their roots trade characters, and read one by one they would move the
-s of every link to a partner while the pair itself does not change
+Orbitals that are near-degenerate in the mean field (the Kohn-Sham pair
+rule's range, `qp_ks_block`) show the switch a weighted mean of their
+energies in place of their own (`KSEnergyBlend`): where two of them rotate
+into each other their roots trade characters, and read one by one they would
+move the s of every link to a partner while the pair itself does not change
 (acetylene, aug-cc-pVDZ, bent S1: the pi pair's roots swing by 0.15 eV over
 1e-2 bohr, gmax 0.29 Eh/bohr where the surface has 6e-3).
+
+With the pair rule every orbital of a coupled group is a unit of its own for
+the switch, its energy the diagonal element of the group's H, blended like a
+lone one's; between two orbitals of one group there is no link, as H holds
+that element. Two orbitals joined into a group so keep the s they had alone,
+as far as H's diagonal stays at their roots. The product above would count a
+partner once for every orbital of the group and move the energy at nuclei
+where nothing else changes; it is left to the retired mode A, which has no
+pair rule.
 
 The force: the elements' adjoint is the BSE's scaled by s, and s moves with
 the energies, dE/de_k = sum_UV c_UV ds_UV/de_k with c_UV = 2 sum_ab
 h_bar_ab (H0_ab [+ env_ab]); on a lone orbital that is a seed on its
-quasiparticle energy, on a group sum_k g_k u_k u_k^T on its H.
+quasiparticle energy, on an orbital of a group one on its diagonal element,
+on a group taken whole sum_k g_k u_k u_k^T on its H.
 
 Units with s_UV > 0 chained together are one unit of the frozen conventions'
 matching (`FrozenConventions.hold_switched`): an orbital may rotate into a
@@ -117,11 +126,12 @@ def unit_links(units, nocc, d1, d2):
 class KSEnergyBlend:
     """The energies a Kohn-Sham near-degenerate set shows the switch.
 
-    Each orbital p of a lone unit reads, in place of its own root w_p,
+    Each orbital p reads, in place of its own energy w_p (its root, or in a
+    coupled group its diagonal element of the group's H),
 
         w~_p = (w_p + sum_q b_pq w_q) / (1 + sum_q b_pq),
 
-    over the other lone orbitals q on its side of the gap, b_pq the Kohn-Sham
+    over the other such orbitals q on its side of the gap, b_pq the Kohn-Sham
     pair rule's weight on |eps_q - eps_p| (`qp_ks_block.ks_gap_weight`,
     QP_KS_BLOCK_SWITCH). Two orbitals of a degenerate pair (b = 1) rotate
     into each other with their roots trading characters; read alone, each
@@ -161,7 +171,7 @@ class KSEnergyBlend:
 
 
 def ks_energy_blend(orbitals, eps, nocc, rule):
-    """The `KSEnergyBlend` of the lone orbitals `orbitals` under the pair
+    """The `KSEnergyBlend` of the orbitals `orbitals` under the pair
     rule's (Delta1, Delta2), or None where no two of them on one side of the
     gap lie closer than Delta2 in the mean field (or there is no rule)."""
     if rule is None:
@@ -268,12 +278,13 @@ class SwitchedCoupling:
     def seeds(self, h_bar):
         """(h_bar scaled by s on the switched elements, M) of the BSE's
         adjoint h_bar (symmetric, both orders counted) on H's off-diagonal
-        elements: the adjoint on the unscaled elements, and M (norb, norb),
-        symmetric, the adjoint on the units' quasiparticle energies through
-        s (a lone orbital's on its diagonal, a group's on its block)."""
+        elements: the adjoint on the unscaled elements, zero where the switch
+        is off, and M (norb, norb), symmetric, the adjoint on the units'
+        quasiparticle energies through s (a lone orbital's on its diagonal, a
+        group's on its block)."""
         scaled = np.array(h_bar, float)
         m = np.zeros_like(scaled)
-        g = [np.zeros(len(u[1])) for u in self.units]
+        g = [np.zeros(len(e)) for _, e in self.units]
         for i, j, s, gi, gj in self.links:
             c = 0.0
             for a in self.units[i][0]:
@@ -284,6 +295,9 @@ class SwitchedCoupling:
                     scaled[b, a] *= s
             g[i] += c * gi
             g[j] += c * gj
+        # an element of a group read with its others, its own s zero
+        for a, b in set(self.full) - set(self.scale()):
+            scaled[a, b] = scaled[b, a] = 0.0
         for (orbitals, _), u, gk in zip(self.units, self.vectors, g):
             idx = list(orbitals)
             m[np.ix_(idx, idx)] += (u * gk) @ u.T

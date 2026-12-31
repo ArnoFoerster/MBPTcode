@@ -59,40 +59,17 @@ ground state), and `environment` an optional solvent or point charges.
 ### The quasiparticle scheme
 
 Unless you name another, every excited-state calculation uses the same
-quasiparticle scheme, A_sw. This holds for the command line, in the gas phase
-and in every solvent, and for a direct call like the one above. A_sw takes
-the self-energy's residues from the pole model (`residues='sop'`) and solves
-orbitals that lie close together as one small quasiparticle Hamiltonian. It
-also couples two such units when their energies come close along a walk, with
-a coupling that is switched on smoothly as they approach (`QP_SWITCH`).
+quasiparticle scheme, A_sw. It reads the self-energy from a model with a few poles
+and couples orbitals that lie close together in energy, with a coupling that is
+switched on smoothly as they approach. This holds for the command line, for a call
+like the one above, in the gas phase and in every solvent.
 
-The older diagonal scheme D gives every orbital its own root, with nothing
-coupled. It runs only where you ask for it by name: `QP_SCHEME_D` in Python,
-`--no-qp-hamiltonian` on the command line. Continuing the example above:
+The other schemes (diagonal, full, linearized at zero frequency), the other routes to
+the self-energy (analytic continuation, exact poles), the choice of the explicitly
+solved orbitals and the command-line options for all of them are on the page
+[Quasiparticle schemes for excited states](quasiparticle-schemes.md).
 
-```python
-from src.Base.numerics.numerics import QP_SCHEME_D
-
-s1_d = potential_energy_surface(mol, pbe0, ground_state=GroundState('dft', 'pbe0'),
-                                excitation=Excitation('singlet'),
-                                numerics=Numerics(isdf={'level': 'G1'},
-                                                  qp=QP_SCHEME_D))
-grad_d, energy_d, info_d = s1_d.total_gradient(mol)
-```
-
-Some residue routes cannot carry part of A_sw: the switched coupling needs
-the pole model, and the quasiparticle Hamiltonian cannot run with the analytic
-continuation. Such a choice is refused until that part is switched off by
-name. Use `qp={'switch': None}` (`--no-qp-switch`) to keep the groups alone,
-or `QP_SCHEME_D` (`--no-qp-hamiltonian`) for neither.
-
-A photophysics run that walks an excited state (`src.photophysics`, any stage
-beyond the vertical energies) takes the walk recipe unless it names another,
-and the recipe fixes A_sw on the pole model. Such a run that names D or the
-explicit residues is refused (a declaration raises `RecipeRefused`, the
-command line stops with a message naming the option) until it also names the
-opt-out: `recipe='none'` on the declaration, `--recipe none` on the command
-line.
+### Two routes to the same gradient
 
 On the dRPA ground state (`GroundState('rpa', 'hf')`) and the states built on
 it, two routes compute the same gradient:
@@ -111,8 +88,10 @@ one solve serves every energy a calculation reports. Each way of evaluating
 the GW self-energy that has an adjoint ([GW](gw.md): contour deformation,
 sum over poles, Laplace and explicit residues) and each environment
 ([Environments](environments.md)) has its own derivative, so the force
-always belongs to the energy that was actually computed. The Pade
-continuation has no adjoint and gives no force.
+always belongs to the energy that was actually computed. The plain Padé
+continuation `residues='pade'` has no adjoint and gives no force; the
+continuation with a force is `continued_points`
+([Quasiparticle schemes](quasiparticle-schemes.md)).
 
 On the cubic route the Coulomb interaction is represented by an ISDF fit, and
 the gradient differentiates that same fit, the one the SCF, GW and BSE steps
@@ -129,7 +108,7 @@ on its own.
 The same reverse pass gives the orbital-relaxed density of an excited state,
 the derivative of its excitation energy with respect to the one-electron
 Hamiltonian, which state-specific solvation reads
-([Environments](environments.md)). It stops at the orbital response and does
+([Excited states in a solvent](solvated-excited-states.md)). It stops at the orbital response and does
 not assemble the force it does not need.
 
 ### A cut basis (`--span`)
@@ -142,9 +121,11 @@ ordinary force is exact. The ground-state surface instead cuts again at each
 geometry, so its span turns with the overlap matrix S. The force then adds
 that turning (`span_response_force` in `src/gradients/mean_field_surface.py`):
 
-    2 sum_spin sum_{d,k} (U_d^T F P U_k)_dk (U_d^T dS/dR U_k)_dk / (s_k - s_d)
+```math
+2 \sum_{\mathrm{spin}} \sum_{d,k} \frac{\left(U_d^T F P\, U_k\right)_{dk} \left(U_d^T \frac{\mathrm{d}S}{\mathrm{d}R}\, U_k\right)_{dk}}{s_k - s_d}
+```
 
-Here U_d and U_k are the dropped and kept eigenvectors of S, s_d and s_k their
+Here $U_d$ and $U_k$ are the dropped and kept eigenvectors of S, $s_d$ and $s_k$ their
 eigenvalues, F the Fock matrix and P the density of each spin. The term is
 absent without a cut. It is refused (`SpanGapTooSmall`) where the gap at the
 cut is below 5% of the smallest kept eigenvalue
@@ -190,7 +171,7 @@ The ADC(2) force runs on the folded, density-fitted route
 (`src/gradients/adc/`): the MP2 ground state plus the ADC(2) excitation
 energy, with one orbital-response solve, on whole tensors or on tiles split
 over MPI ranks. It is used through the state models of state-specific
-solvation ([Environments](environments.md)), in the gas phase and in a
+solvation ([Excited states in a solvent](solvated-excited-states.md)), in the gas phase and in a
 continuum, and drives the geometry optimizations of `python -m
 src.photophysics solvated`.
 
@@ -199,6 +180,8 @@ src.photophysics solvated`.
 `examples/16_numerical_hessian_from_gradient.py` builds a vibrational analysis
 from the gradient by central differences, and
 `examples/15_excited_state_geometry_optimization.py` relaxes an excited state.
+[Geometry optimization](geometry-optimization.md) explains the optimizer and how to
+restart it, and [Vibrations](vibrations.md) the second derivatives.
 
 ## What has an analytic force
 
@@ -222,9 +205,10 @@ Three facts decide what a BSE@GW force needs.
   `qp='g0w0'` is the default and is the declared kind.
 - Every continuation has its own adjoint: contour deformation, the pole model
   (`'sop'`), the Laplace residues and the explicit residues, with a quasiparticle
-  Hamiltonian of grouped orbitals where the scheme A_sw asks for one. The Pade
-  continuation has no adjoint, and the staged runs take it for vertical
-  energies only. The
+  Hamiltonian of grouped orbitals where the scheme A_sw asks for one. The
+  route `residues='pade'` has no adjoint, and the staged runs take it for
+  vertical energies only; the continuation with a force is
+  `continued_points`. The
   [quasiparticle scheme](#the-quasiparticle-scheme) section says what the
   default carries.
 - A surface that cannot provide an ingredient a property asks for is refused
@@ -237,8 +221,11 @@ CC2 forces use the Lagrangian of Haettig (J. Chem. Phys. 118, 7751 (2003))
 for the ground state and of Koehn and Haettig (J. Chem. Phys. 119, 5021
 (2003)) for an excited state,
 
-    ground    L_0 = E_c(t) + tbar . Omega(t)
-    excited   L_X = E_c(t) + <L| A(t) |R> + tbar_X . Omega(t)
+```math
+\begin{aligned}
+\text{ground:}\quad & L_0 = E_c(t) + \bar t \cdot \Omega(t) \\
+\text{excited:}\quad & L_X = E_c(t) + \langle L | A(t) | R \rangle + \bar t_X \cdot \Omega(t)\end{aligned}
+```
 
 stationary in the amplitudes t, the multipliers, and the left and right
 eigenvectors L and R of the CC2 Jacobian A, with the doubles of RI-CC2
@@ -270,71 +257,5 @@ has to be converged tightly, as for every other force on this page.
 
 ## The STEOM force
 
-STEOM-type G0W0 is a Tamm-Dancoff singles method that keeps its boson basis
-small: the quasi-boson G0W0 problem (orbitals coupled to orbital-plus-boson
-satellites) is decoupled line by line, holes against hole satellites and
-particles against particle satellites, by a Bloch (Riccati) equation on a
-window of orbitals around the frontier. The window has a smooth weight
-(`steom_window.SmoothWindow`, twice continuously differentiable in the
-orbital energies, so the surface is smooth); an index window gives a step
-instead and serves as a check. The decoupling gives a static line Hamiltonian
-and kernel amplitudes, and the singles matrix on them is
-
-    A_ia,jb = delta_ij Fbar_ab - delta_ab Fbar_ij + kappa (ia|jb) - (ij|ab)
-              + (screened terms through the bosons),
-
-with kappa = 2 for singlets and 0 for triplets. A is not symmetric. Its
-lowest roots come from a non-symmetric Davidson solver, each trial vector
-at N⁴ cost. Unrestricted (UHF/UKS) references, spin-conserving and
-spin-flip, are in `src.SingleReference.GW.steom_unrestricted`.
-
-Two surfaces give the root and its nuclear force; both are in
-`src.gradients.gwbse`, and both take a spin (`'singlet'` or `'triplet'`),
-a root by index (lowest first) and a window:
-
-| surface | bosons and integrals | module |
-|---|---|---|
-| `STEOMSurface` | every RPA mode, full four-index integrals | `steom_adjoint` |
-| `STEOMProjectedSurface` | grid-subspace bosons from the ISDF numerics, factored couplings, never an (n, n, n_S) array | `steom_projected_adjoint` |
-
-`STEOMSurface` is the validation reference. `STEOMProjectedSurface` is the
-route that scales; `numerics` is required. Its total energy is the mean
-field's own E_0 plus the STEOM root, with the mean field's force added to
-the root's, so it reads as a surface of a ground state `'dft'` (the mean
-field is an ISDF-K one, held on the reference's frames so that E_KS is one
-smooth function of the nuclei). `steom_numerics(**sections)` builds the
-`Numerics` with the pivoted-Cholesky cut of the grid subspace that the force
-needs; the sections you pass (`isdf=`, `bse=`, ...) are kept.
-
-The grid subspace's discrete choices are decided once at the reference
-geometry and held (frozen selection). `points_file` names an `.npz` that
-keeps them: it is read where it exists and written otherwise, so a resumed
-walk runs on the same surface. `refreeze` decides them again at a new
-reference.
-
-```python
-from pyscf import gto, scf
-
-from src.gradients.gwbse.steom_projected_adjoint import (STEOMProjectedSurface,
-                                                         steom_numerics)
-
-mol = gto.M(atom='O 0 0 0.117; H 0 0.757 -0.469; H 0 -0.757 -0.469',
-            basis='cc-pvdz', verbose=0)
-
-
-def tight(m):
-    mf = scf.RHF(m)
-    mf.conv_tol, mf.conv_tol_grad = 1e-12, 1e-9
-    return mf.run()
-
-
-numerics = steom_numerics(isdf={'level': 'G2'}, bse={'nroots': 4})
-surface = STEOMProjectedSurface(mol, 'singlet', 0, scf=tight, numerics=numerics,
-                                points_file='steom_points.npz')
-gradient, omega, diagnostics = surface.excitation_gradient()
-print(omega, abs(gradient).max())
-```
-
-Not offered: an analytic Hessian of a STEOM root (`hessian` raises
-`NotImplementedError`). The surface is a Python-level surface; the staged
-photophysics command line does not declare it.
+The roots of STEOM-GW-BSE have an analytic force of their own, see
+[STEOM-GW-BSE](steom.md).

@@ -231,6 +231,12 @@ class DFFactorization:
         if self._held is not None and self._held[0] is not mf0:
             self._held = None
 
+    def release_rows(self, mf):
+        """Drop the factors held of the mean field `mf`
+        (`FrozenFactorization.release_rows` is the separable one's)."""
+        if self._held is not None and self._held[0] is mf:
+            self._held = None
+
     @classmethod
     def of(cls, mol, numerics, chi0='frequency'):
         isdf = numerics.isdf

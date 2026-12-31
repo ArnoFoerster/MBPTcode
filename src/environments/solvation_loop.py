@@ -85,6 +85,27 @@ of its relaxed density, the lambda difference of its loop's force,
 = eps_inf there are no slow charges and it is the force of G_eq at eps_inf;
 for X = S0 lambda vanishes and it is the force of G_eq(S0).
 
+Held slow charges (`held_slow`, `force_held_slow`). A molecule vibrates faster
+than the solvent reorients: with q_s = M V fixed at the values of the state's
+own equilibrium at R0,
+
+    G_fast(R; q_s) = E(q_s + q_f) - (1/2) q_f^T Q_f^-1 q_f - (1/2) q_s^T M(R)^-1 q_s,
+
+stationary in q_f and in the state's parameters. What is held is the CHARGE of
+each site, which rides with the atom that owns the site: a convention. A held
+charge per area has the same gradient at R0 and another curvature (up to
+7 cm^-1 on formaldehyde in water); it changes the solvent's total charge as
+the cavity's areas change, the held charge does not. The last term moves with
+the cavity. With u = M^-1 q_s,
+
+    dG_fast/dR = F_state(q) + d/dR [(1/2) V^T Q_f V]|_D + q_s . dV/dR|_D
+                 + (1/2) u^T dM/dR u + the LR terms at eps_inf.
+
+At R0 u = V, dG/dq_s = V - u = 0, and this is the force of G_eq: a minimum of
+G_eq is one of G_fast. Its curvature is never the smaller
+(`gradients.solvated_hessian`), so a saddle of G_eq can pass for a minimum of
+G_fast.
+
 The loop. q from the state's gas-phase density, or the start charges q0
 handed in; then the state in the field of
 q, its relaxed density, the medium's answer; DIIS on q; stop when the largest
@@ -228,7 +249,8 @@ from src.Base.numerical_flags import flag
 from src.Base.factorization.separable_ri import UnrepresentedOrbitals
 from src.Base.stability_record import measured_min_eig_amb
 from src.Base.step_failed import StepFailed, convention_events_handled
-from src.Base.numerics.constants import (LOOP_RESPONSE_FIELD_STEP,
+from src.Base.numerics.constants import (HELD_SLOW_LOST_Q,
+                                         LOOP_RESPONSE_FIELD_STEP,
                                          LOOP_SETTLED_Q_FACTOR,
                                          LOOP_SETTLED_SCF_FACTOR,
                                          SOLVATION_LOOP_DAMPING,
@@ -240,7 +262,8 @@ from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.record_io import read_record, write_record
 from src.Base.utils import timing
 from src.Base.utils.timing import stage as timed_stage
-from src.Base.utils.parallel.mpi_grid import broadcast, current_comm, is_root, lockstep
+from src.Base.utils.parallel.mpi_grid import (agreed, broadcast, current_comm,
+                                              is_root, lockstep)
 
 #: The version of the checkpoint a loop writes (module docstring).
 CHECKPOINT_FORMAT = 1
@@ -262,6 +285,10 @@ class SolvationResumedNearby(RuntimeWarning):
     launch's by no more than the loop's own tol_q (`_resume`): the charges of
     a finished loop solved once more, which two solves do not return to the
     bit."""
+
+
+class SolvationSitesLost(RuntimeWarning):
+    """A cavity at displaced nuclei lost sites that held slow charges."""
 
 
 class SolvationStartsDisagree(RuntimeWarning):
@@ -340,6 +367,43 @@ def slow_charges(field, dm_eff):
     q_s = field.charges(V, 'static') - field.charges(V, 'fast')
     q_s, V = lockstep((q_s, V), check=True)
     return q_s, 0.5 * float(q_s @ V)
+
+
+def held_slow(field, q_s, self_energy=True):
+    """(q_s, c_s) for `equilibrate(slow=)`: slow charges held at q_s on
+    `field`'s sites, wherever the nuclei stand, and the constant
+    (1/2) q_s^T M^-1 q_s they carry there (module docstring); self_energy
+    False leaves the constant out (`force_held_slow`)."""
+    q_s = np.asarray(q_s, float)
+    if not self_energy:
+        return q_s, 0.0
+    return q_s, 0.5 * float(q_s @ _slow_potential(field, q_s))
+
+
+def _slow_potential(field, q_s):
+    """u = M^-1 q_s, the potential the slow charges q_s answer; zero where
+    there are none."""
+    if not np.any(q_s):
+        return np.zeros_like(q_s)
+    return lockstep(np.linalg.solve(field.response_matrix('static')
+                                    - field.response_matrix('fast'), q_s))
+
+
+def carried_slow(q_s, keys, field, flags=None):
+    """Held slow charges found on the sites `keys`, on `field`'s sites
+    (`carried`): a site the cavity gained holds none, and what stood on a site
+    it lost is dropped; flagged 'solvation_held_charge_lost' where that is more
+    than HELD_SLOW_LOST_Q."""
+    out = carried(q_s, keys, field)
+    if out is None:
+        raise ValueError('the held slow charges share no site with this cavity')
+    lost = np.abs(np.asarray(q_s)[~np.isin(keys, field.site_keys())]).sum()
+    if lost > HELD_SLOW_LOST_Q:
+        flag('solvation_held_charge_lost',
+             f'{lost:.1e} e of the held slow charges stood on sites this '
+             f'cavity has lost (bar {HELD_SLOW_LOST_Q:.0e}): the energy and '
+             'the force jump by them', SolvationSitesLost, into=flags)
+    return out
 
 
 def residual_force(field, dm_eff, q, q_new):
@@ -769,6 +833,12 @@ def loop_stalled(history, since=0, loop=None, n=SOLVATION_LOOP_STALL_CYCLES):
             f'{shown}')
 
 
+#: The failures of a state model's evaluation the loop answers, or its caller
+#: does: one outcome on every rank (`mpi_grid.agreed`).
+STATE_FAILURES = (StepFailed, UnrepresentedOrbitals, ArithmeticError,
+                  np.linalg.LinAlgError)
+
+
 def _refreezing(state, operator, cycle, events, own):
     """The state's answer in `operator`, its surface rebuilt here first when
     it raises `StepFailed` and the model knows the event (module docstring,
@@ -777,10 +847,11 @@ def _refreezing(state, operator, cycle, events, own):
     `own` either way."""
     try:
         with convention_events_handled():
-            return state(*operator)
+            return agreed(state, *operator, events=STATE_FAILURES)
     except StepFailed as exc:
         rebuild = getattr(state, 'refreeze_here', None)
-        event = None if rebuild is None else rebuild(exc)
+        event = None if rebuild is None else agreed(
+            rebuild, exc, events=STATE_FAILURES)
         if event is None:
             raise
         lost = f'{type(exc).__name__}: {exc}'
@@ -789,7 +860,7 @@ def _refreezing(state, operator, cycle, events, own):
         return None
     try:
         with convention_events_handled():
-            r = state(*operator)
+            r = agreed(state, *operator, events=STATE_FAILURES)
     except (StepFailed, UnrepresentedOrbitals) as again:
         events[-1].update(refrozen=False,
                           failed=f'{type(again).__name__}: {again}')
@@ -894,6 +965,20 @@ def equilibrate_starts(make_state, field, starts=None, slow=None, q0=None,
                  into=flags)
             r.flags = flags
     return r
+
+
+def on_other_solution(loop, spread, than='default'):
+    """Whether the loop kept from several starts (`equilibrate_starts`)
+    converged to another solution than the start `than` leads to: another
+    start was kept, and the loop from `than` did not converge or lies more
+    than `spread` (Ha, the Numerics' loop_start_spread) above it. Of two
+    loops that reach one solution the jitter of their G picks the kept one,
+    so its name alone says nothing. False for a loop of one start."""
+    if getattr(loop, 'start', None) in (None, than) or not loop.converged:
+        return False
+    other, = (s for s in loop.starts if s['start'] == than)
+    return bool(not other['converged']
+                or other['G'] - loop.energy > spread)
 
 
 def _kept(path):
@@ -1138,6 +1223,40 @@ def force(state, field, result, flags=None):
     if flags is not None:
         flags.extend(info.get('flags', []))
     F = F + field.force(info['dm_eff'])
+    for w, rho_t in info.get('lr', ()):
+        F = F + w * field.transition_force(rho_t)
+    return lockstep(np.array(F), check=True)
+
+
+def force_held_slow(state, field, result, q_s, flags=None, self_energy=True):
+    """dG_fast/dR (natm, 3) on a loop `result` of the state in the slow
+    charges q_s held at fixed values (module docstring, Held slow charges);
+    flags and an unconverged or stopped loop as for `force`.
+
+    self_energy: False leaves out the charges' own term, which reads the
+    cavity and q_s alone. A site's share of it goes as q^2 over its switching
+    function, so where a held site nears the edge of its atom's sphere it
+    varies on the scale of the distance to that edge and no finite difference
+    resolves it; its second derivative is
+    `pcm_second_derivatives.HeldSlowCurvature.slow_self`."""
+    if not np.isfinite(result.energy):
+        return np.full((state.mol.natm, 3), np.nan)
+    if not result.converged:
+        flag('solvation_force_on_unconverged_loop',
+             'the force in held slow charges is taken on a solvation loop '
+             'that did not converge (its last cycle)', SolvationNotConverged,
+             into=flags)
+    require_field_lr(state, field)
+    q_s = np.asarray(q_s, float)
+    F, info = state.force(*field.operator(result.q))
+    if flags is not None:
+        flags.extend(info.get('flags', []))
+    F = (F + field.force(info['dm_eff'], 'fast')
+         + field.charge_force(info['dm_eff'], q_s))
+    if self_energy and np.any(q_s):
+        u = _slow_potential(field, q_s)
+        F = F + 0.5 * (field.response_force(u, u, 'static')
+                       - field.response_force(u, u, 'fast'))
     for w, rho_t in info.get('lr', ()):
         F = F + w * field.transition_force(rho_t)
     return lockstep(np.array(F), check=True)

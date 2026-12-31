@@ -14,7 +14,7 @@ Checks:
   2. The check is a no-op for a kernel that carries no damping envelope.
   3. Refining the k-mesh at FIXED vacuum eventually trips it -- the failure
      mode the docstring warns about.
-  4. Every builder that takes a coulG_fn actually runs it: each raises on a
+  4. Every builder that takes a damped coulG_fn actually runs it: each raises on a
      slab whose vacuum is too small for its mesh, and each still builds with
      check_support=False.
   5. A PERIODIC direction carrying a single k-point is not flagged. Only a
@@ -22,6 +22,8 @@ Checks:
      dimension=2: bulk sampled coarsely along a3 is coarse, not a slab, and
      its overlapping images are the physics. Wiring the check in is what made
      this distinction load-bearing -- the gate existed but never applied.
+  6. A thick slab has to keep its image out of reach as well: the room is the
+     vacuum beside it where that is less than half the cell.
 """
 import os
 import sys
@@ -32,12 +34,10 @@ import numpy as np
 from pyscf.pbc import gto, scf
 
 from src.SingleReference.Periodic.pbc_rpa_damping import (
-    nyquist_params, make_coulG_damped, damping_support, kmesh_from_kpts,
-    assert_damping_fits)
+    nyquist_params, make_coulG_damped, check_low_dim_support, damping_support,
+    empty_height, kmesh_from_kpts, assert_damping_fits)
 from src.SingleReference.Periodic.pbc_damped_integrals import build_dfintegrals_coulG
 from src.SingleReference.Periodic.pbc_rpa import ri_rpa_ecorr
-from src.SingleReference.Periodic.pbc_solvent_screening import (
-    SlabDielectricEnvironment, build_dfintegrals_screened)
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
 
 
@@ -133,6 +133,39 @@ def check_periodic_axis_is_not_flagged():
                       'the same cell as a slab IS flagged (a3 is now vacuum)')
 
 
+def check_a_thick_slab_needs_its_vacuum():
+    """Hydrogen atoms over 20 A of a 30 A cell leave 30 - 20 - 2 * 1.2 A. A kernel that
+    reaches 14 A stays below half the cell and still couples the slab to its image."""
+    def cell_of(heights):
+        return gto.M(atom=[('H', (0.0, 0.0, z)) for z in heights], a=np.diag([4.0, 4.0, 30.0]),
+                     basis='gth-szv', pseudo='gth-pade', dimension=2, mesh=[5, 5, 5], verbose=0)
+
+    beta = 2.0
+
+    def fits(cell, reach):
+        r0 = reach / BOHR_TO_ANGSTROM - damping_support(0.0, beta)
+        try:
+            check_low_dim_support(cell, [2, 2, 1], r0, beta)
+        except ValueError as err:
+            check(f'{empty_height(cell, 2) * BOHR_TO_ANGSTROM:.1f} A' in str(err)
+                  and f'needs an empty height of {reach:.1f} A' in str(err),
+                  'the refusal names the empty height it found and the one it needs')
+            return False
+        return True
+
+    thick = np.linspace(0.0, 20.0, 12)
+    ok = True
+    for name, heights in (('in the cell', thick), ('across the cell border', (thick + 17.0) % 30.0)):
+        cell = cell_of(heights)
+        room = empty_height(cell, 2) * BOHR_TO_ANGSTROM
+        ok &= check(abs(room - 7.6) < 1e-3, f'a 20 A slab {name} leaves 7.6 A', f'{room:.3f}')
+        ok &= check(not fits(cell, 14.0), f'a slab {name}: a kernel of 14 A is refused')
+        ok &= check(fits(cell, 7.0), f'a slab {name}: a kernel of 7 A is not')
+    thin = cell_of([0.0, 0.74])
+    return ok & check(fits(thin, 14.0) and not fits(thin, 15.5),
+                      'a thin slab keeps half the cell as its limit')
+
+
 def check_every_builder_runs_it():
     """The check must live in the builders, not only in a helper nobody calls."""
     cell = make_cell(8.0, [13, 13, 25])
@@ -141,15 +174,12 @@ def check_every_builder_runs_it():
     mf.kernel()
     r0, beta, _ = nyquist_params(cell, kmesh)
     coulG = make_coulG_damped(r0, beta)
-    env = SlabDielectricEnvironment(cell, solvent='water', z_center=0.0, z_half_width=2.5)
 
     builders = {
         'build_dfintegrals_coulG':
             lambda **kw: build_dfintegrals_coulG(mf, coulG_fn=coulG, **kw),
         'ri_rpa_ecorr':
             lambda **kw: ri_rpa_ecorr(mf, coulG_fn=coulG, nw=8, **kw),
-        'build_dfintegrals_screened':
-            lambda **kw: build_dfintegrals_screened(mf, env, coulG_fn=coulG, **kw),
     }
     ok = True
     for name, build in builders.items():
@@ -177,6 +207,8 @@ def run():
     all_ok &= check_refining_the_mesh_trips_it()
     print('\n-- 5. periodic vs non-periodic single-k axis')
     all_ok &= check_periodic_axis_is_not_flagged()
+    print('\n-- 6. a thick slab needs its vacuum')
+    all_ok &= check_a_thick_slab_needs_its_vacuum()
     print('\n-- 4. every coulG_fn builder runs the check')
     all_ok &= check_every_builder_runs_it()
     print('\nALL PASSED' if all_ok else '\nFAILURES DETECTED')

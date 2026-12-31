@@ -45,7 +45,9 @@ A rank keeps the tiles it evaluates, up to PCM_CAVITY_CACHE_GB, for as long as
 the cavity and the basis are the ones they were evaluated at: every SCF cycle
 and every response solve asks for the same integrals, the potential and the
 reaction-field matrix once each per call. A kept tile is the array libcint
-wrote, so the bits do not depend on what is kept.
+wrote, so the bits do not depend on what is kept. The solvation loop's medium,
+which is asked twice a cycle, drops them after each of its calls
+(`release_tiles`).
 """
 import numpy as np
 import scipy.linalg
@@ -54,7 +56,7 @@ from src.Base.environment_seam import cavity_comm
 from src.Base.numerics.constants import (BYTES_PER_GB, PCM_CAVITY_BLOCK_GB, PCM_CAVITY_CACHE_GB,
                                          PCM_CAVITY_MIN_TILES)
 from src.Base.utils.parallel.memory import fits
-from src.Base.utils.parallel.mpi_grid import ordered_sliced_fold, reduce_sum
+from src.Base.utils.parallel.mpi_grid import lockstep, ordered_sliced_fold, reduce_sum
 from src.environments.pcm_derivatives import (cavity_blocks, cavity_cintopt, cavity_integrals,
                                               owned_blocks)
 
@@ -158,6 +160,12 @@ def _kept_tiles(self):
     return kept
 
 
+def release_tiles(pcm):
+    """Drop the tiles `pcm` keeps (`_kept_tiles`). The next call evaluates
+    them again, to the same bits."""
+    vars(pcm).pop(_TILES, None)
+
+
 def _cavity_integrals(self, tiles):
     """(index, (p0, p1), (nao, nao, p1 - p0) potential integrals) for each
     tile: pyscf's `_get_v` block, one tile at a time, kept for the next call
@@ -182,11 +190,15 @@ def _cavity_integrals(self, tiles):
 def _get_v(self, dms):
     """pyscf's `PCM._get_v` (the electronic potential on the surface points,
     (nset, n_surf)) on this rank's tiles; the other ranks' points are zero
-    here until the sum, so it is exact."""
+    here until the sum, so it is exact. Over ranks the density is rank 0's:
+    the tiles are pieces of one potential."""
     nao = dms.shape[-1]
     ngrids = self.surface['grid_coords'].shape[0]
     v_grids_e = np.zeros((dms.shape[0], ngrids))
     tiles, comm = _cavity_share(self, nao)
+    if comm is not None:
+        # a copy: a caller's array may be read-only
+        dms = lockstep(np.array(dms), comm, check=True)
     for _, (p0, p1), v_nj in _cavity_integrals(self, tiles):
         for i in range(dms.shape[0]):
             v_grids_e[i, p0:p1] = np.einsum('ijL,ij->L', v_nj, dms[i])
@@ -201,11 +213,14 @@ def _get_vmat(self, q):
     The terms are folded into the sum as they are made, a window of tiles at
     a time (`ordered_sliced_fold`; serially a running sum), never held
     together: a term is (nset, nao, nao) whatever the tile's width, and a
-    large basis cuts the cavity into thousands of tiles (`cavity_tiles`)."""
+    large basis cuts the cavity into thousands of tiles (`cavity_tiles`).
+    Over ranks the charges are rank 0's."""
     nao = self.mol.nao
     ngrids = self.surface['grid_coords'].shape[0]
     q = q.reshape(-1, ngrids)
     tiles, comm = _cavity_share(self, nao)
+    if comm is not None:
+        q = lockstep(np.array(q), comm, check=True)
     shape = (q.shape[0], nao, nao)
 
     def term(p0, p1, v_nj):

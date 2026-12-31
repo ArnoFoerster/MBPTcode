@@ -11,7 +11,9 @@ which has no decoupling noise. Checks:
      difference of the element itself, Richardson over 2e-3, 1e-3 Bohr, to
      FD_BAR; the two-path sum plus D misses it by more than TRUNCATED;
   2. the element the eigenvector adjoint differentiates is the transition
-     density's, and every solve converged;
+     density's, the adjoint b of each root reproduces it (V = X . b: the
+     response's right-hand side has no component along the root), and every
+     solve converged;
   3. occupied tiles of two rows give the default tiles' numbers to 1e-10;
   4. two simulated ranks return the same bits, the serial numbers to 1e-9;
   5. a root of the same spin inside COUPLING_GAP_MIN is refused, or NaN under
@@ -21,7 +23,10 @@ which has no decoupling noise. Checks:
      solve: on a model operator the gap estimate finds it at 1e-6 Ha and not
      at 1e-2 Ha, a spurious Ritz value nearer zero does not hide it, on the
      molecule the estimate is the held T1-T2 gap in Hartree (t1 applied), and
-     such an estimate refuses, or gives NaN.
+     such an estimate refuses, or gives NaN;
+  7. every simulated rank hands the operator the same blocks during the
+     response, even where its right-hand side differs by a few ulp (the solve
+     runs on rank 0, ee_ri_fold.drive). Real ranks: test_adc2_soc_complete_mpi.
 
 Run: python -m pytest tests/test_adc2_soc_complete.py
 """
@@ -31,6 +36,8 @@ from pyscf import gto
 
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.Base.numerics.constants import COUPLING_GAP_MIN
+from src.SingleReference.ADC.eeADC.ee_ri_fold import RIFoldADC2
+from src.SingleReference.ADC.eeADC.ee_vector_adjoint import vector_adjoint
 from src.gradients.adc import ee_element_response as eer
 from src.gradients.adc.ee_element_response import element_response, solve_response
 from src.properties import spin_orbit as so
@@ -108,6 +115,13 @@ def test_value_and_tiles(case):
     v = element(spec, T1)
     assert np.abs(info['value'] - v).max() < 1e-12 * np.abs(v).max()
     assert all(all(r['converged']) for r in info['response'].values())
+    # V = X . b: y . rhs = (X . b - V) / sqrt(t1), b from the adjoint's own formulas
+    roots = {k: spec.root(k) for k in (S1, T1)}
+    adj = vector_adjoint(roots, (S1, T1), weights(spec), numerics=spec.numerics)
+    for (key, _), side in adj.items():
+        y = np.asarray(roots[key][1], float).ravel()
+        y = y / np.linalg.norm(y)
+        assert abs(y @ side.rhs) < 1e-10 * (abs(side.value) + np.linalg.norm(side.rhs))
     numerics = spec.numerics
     spec.numerics = SMALL_TILES
     try:
@@ -210,3 +224,38 @@ def test_a_near_root_not_held_is_refused(case, monkeypatch):
     with pytest.warns(RuntimeWarning, match='not defined'):
         out, info = element_response(spec, S1, T1, weights(spec), below_gap='undefined')
     assert info['undefined'] and np.isnan(out).all()
+
+
+def test_every_rank_applies_the_same_blocks(case, monkeypatch):
+    mol, _ = case
+    blocks = {0: [], 1: []}
+    apply, adjoint = RIFoldADC2.apply, eer.vector_adjoint
+
+    def recorded(self, U, omegas=None):
+        if self.comm is not None:
+            blocks[self.comm.Get_rank()].append(np.array(U, copy=True))
+        return apply(self, U, omegas)
+
+    def drifted(roots, pair, w, *, numerics):
+        out = adjoint(roots, pair, w, numerics=numerics)
+        comm = next(iter(roots.values()))[0].comm
+        if comm.Get_rank() == 0:
+            return out
+        rng = np.random.default_rng(0)
+        return {k: v._replace(rhs=v.rhs * (1.0 + 4.0 * np.finfo(float).eps
+                                           * rng.choice([-1.0, 1.0], v.rhs.size)))
+                for k, v in out.items()}
+
+    monkeypatch.setattr(RIFoldADC2, 'apply', recorded)
+    monkeypatch.setattr(eer, 'vector_adjoint', drifted)
+
+    def rank(comm):
+        sp = tight_spectrum(mol)
+        w = weights(sp)
+        blocks[comm.Get_rank()].clear()        # the root solve's own products
+        return eer.element_response(sp, S1, T1, w)[0]
+
+    run_simulated(rank, 2)
+    a, b = blocks[0], blocks[1]
+    assert a and len(a) == len(b)
+    assert all(np.array_equal(x, y) for x, y in zip(a, b))

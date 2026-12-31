@@ -62,15 +62,16 @@ FORMALDEHYDE_ARMS = [('scheme-b-eq', 'tda', 'S0'), ('scheme-b-eq', 'tda', 'singl
 
 
 
-def force_gate(tmp_path, system, route, scheme, kernel, kind):
+def force_gate(tmp_path, system, route, scheme, kernel, kind, extra=(),
+               bar=FORCE_BAR):
     """The force of `kind` on `system`'s scheme-B surface (`route`: 'df' or
-    'isdf', the arm `scheme`, `kernel`) against the differences of its energy:
-    asserts they agree within FORCE_BAR."""
+    'isdf', the arm `scheme`, `kernel`; `extra` further command-line options)
+    against the differences of its energy: asserts they agree within `bar`."""
     options = [o for o in SCHEME_B_RUN if kernel == 'tda' or o != '--tda']
     molecule, points = SYSTEMS[system]
     run = run_in(tmp_path, declaration(*options, *molecule, *TIGHT,
                                        *scf_route(route, points),
-                                       *arm(scheme, kernel, tmp_path)))
+                                       *arm(scheme, kernel, tmp_path), *extra))
     mol = run.mol_in
     surface = run.loop_surface(kind, mol, 'force gate')
     gradient = surface.total_gradient(mol)[0]
@@ -84,4 +85,4 @@ def force_gate(tmp_path, system, route, scheme, kernel, kind):
     analytic = float((gradient * direction).sum())
     print(f'{system} {route} {scheme} {kernel} {kind}: dG/dx.u {analytic:.12f}, differences '
           f'{fd:.12f}, |diff| {abs(analytic - fd):.2e} Ha/Bohr')
-    assert abs(analytic - fd) < FORCE_BAR
+    assert abs(analytic - fd) < bar

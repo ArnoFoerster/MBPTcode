@@ -73,7 +73,8 @@ def bare_gauge_transform(auxmol, environment, V=None):
 
 
 def bare_screening(w_dressed, transform):
-    """[1 - chi~_bare]^-1 from its dressed partner, by congruence.
+    """[1 - chi~_bare]^-1 from its dressed partner, by congruence; the same
+    step leads from the bare screening to a dressed one with the inverse map.
 
     chi0 is a property of the solute, so the two screenings differ only in the
     gauge their auxiliary index sits in; screening a second time from scratch
@@ -161,6 +162,49 @@ def offdiagonal_reaction_field(screening, pair_dens, pairs, nocc):
             out[k] += sign * 0.5 * float((a[:, p] + a[:, q]) @ w @ pd[:, k])
     occupied = np.array([p < nocc for p, _ in pairs])
     out[occupied] *= -1.0
+    return out
+
+
+def reaction_field_potentials(x_mo, d, a, w):
+    """(V, U, X) of one gauge: V = W a, (naux, nmo), the screened potential of
+    every orbital density; U = D V, the same on this rank's grid rows; and
+    X_mo on those rows."""
+    v = w @ a
+    sliced = is_sliced(x_mo)
+    if sliced and (not is_sliced(d) or d.rows != x_mo.rows):
+        raise ValueError('the reaction field of every pair on sliced factors '
+                         'needs D as rows of the same layout as X_mo')
+    return (v, d.D @ v, x_mo.X_mo) if sliced else (v, d @ v, x_mo)
+
+
+def offdiagonal_reaction_field_matrix(screening, x_mo, factors, nocc):
+    """`offdiagonal_reaction_field` of every pair on one side of the gap, a
+    symmetric (nmo, nmo) matrix with a zero diagonal and no element between
+    the sides.
+
+    (pp|W|pq) is the grid sum of U_p X_p X_q with U_p the screened potential
+    of |p>^2 (`reaction_field_potentials`), so all pairs cost two products
+    of the factors' shape and no pair density is stored. screening: ((A, W)
+    dressed, (A, W) bare); factors: (D dressed, D bare). Sliced factors are
+    summed in the fixed tiles of `sliced_density`, the same bits at every
+    rank count."""
+    nmo = screening[0][0].shape[1]
+    out = np.zeros((nmo, nmo))
+    for (a, w), d, sign in zip(screening, factors, (1.0, -1.0)):
+        _, u, x = reaction_field_potentials(x_mo, d, a, w)
+        if is_sliced(x_mo):
+            comm = x_mo.require(current_comm()).comm
+            pair = rows_transpose_product(
+                x, x_mo.rows[0],
+                GridTileRows.from_blocks(u * x, x_mo.npts, FIT_CHOLESKY_BLOCK,
+                                         comm), comm=comm)
+        else:
+            pair = x.T @ (u * x)
+        out += (0.5 * sign) * (pair + pair.T)
+    out[:nocc, :nocc] *= -1.0
+    out[:nocc, nocc:] = 0.0
+    out[nocc:, :nocc] = 0.0
+    np.fill_diagonal(out, 0.0)
     return out
 
 

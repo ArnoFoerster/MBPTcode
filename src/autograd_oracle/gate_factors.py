@@ -42,7 +42,7 @@ from pyscf import gto, scf
 
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.geometry.geometry import molecule_at
-from src.Base.numerics.numerics import Numerics
+from src.Base.numerics.numerics import QP_SCHEME_D, Numerics
 from src.Base.numerics.constants import HARTREE_TO_EV
 from src.Base.factorization.separable_ri import resolve_isdf_grid
 from src.environments.solvent_screening import SolventScreening
@@ -115,6 +115,7 @@ def main(argv=None):
         environment=env,
         numerics=Numerics(quadrature={'nfreq_cd': args.nfreq_cd or None},
                           bse={'solver': 'dense'},
+                          qp={'residue_route': 'explicit', **QP_SCHEME_D},
                           isdf={'basis': BASIS, 'auxbasis': AUX,
                                 'counts': resolve_isdf_grid(args.grid_accuracy, BASIS)[0]}))
     mol, mf = chain.mean_field()

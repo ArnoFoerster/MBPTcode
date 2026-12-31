@@ -69,7 +69,10 @@ RECORD_BLAS = recorded_blas(BASELINE)
 #: gradients are re-recorded on the workstation after the exchange half of the
 #: fitted Fock skeleton moved to Cholesky solves of the JK metric (3.7e-13 to
 #: 4.7e-12 Ha/Bohr; the energies unchanged), and again after the mean field's
-#: own force moved to fixed tiles (up to 2e-14, its sums in tile order).
+#: own force moved to fixed tiles (up to 2e-14, its sums in tile order), and
+#: again after the polarizability, the static response and the Fock skeleton
+#: took their sums in another order (9.0e-14 to 1.24e-12; the energies
+#: unchanged).
 PINS = json.loads(
     (GATES / 'one_fit_pins.json').read_text())['outside_scissor']
 PINS_BLAS = recorded_blas(GATES / 'one_fit_pins.json')

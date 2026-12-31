@@ -16,7 +16,11 @@ force is rank 0's to a few ulp, and the force lies within CONVERGED_SCF_FORCE_TO
 of the serial record's: the distributed SCF converges to a mean field its
 convergence tolerance away from the serial one, and the rest of the record
 re-associates its reductions over the ranks, which moves a force by far
-less (RANK_SPLIT_FORCE_TOL).
+less (RANK_SPLIT_FORCE_TOL). The ranks hold the pole model the serial chain
+froze (`frozen_poles`): the vector fit that places the poles is not
+continuous in the mean field, and poles fitted to each SCF moved the
+LRC-wPBEh root by 1e-5 eV and its force by 1e-6 Ha/Bohr, at another thread
+count of the serial run alone as well.
 """
 import os
 import sys
@@ -40,6 +44,7 @@ from src.Base.utils.parallel.mpi_grid import current_comm, distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.properties import excitations
 from src.properties.excitations import SurfaceSpec, calc_vertical_excitation
+from tests.frozen_poles import frozen_poles, hold_poles
 from tests.pins import assert_same
 from tests.molecules import WATER_DISTORTED
 
@@ -93,8 +98,19 @@ def record(xc, forces):
 
 @pytest.fixture
 def forces(monkeypatch):
-    """{thread: the force `evaluate` returned on it}."""
-    seen, evaluate = {}, excitations.evaluate
+    """{thread: the force `evaluate` returned on it}; a chain built inside a
+    region holds the poles the serial one froze."""
+    seen, evaluate, surface_of = {}, excitations.evaluate, excitations.surface_of
+    serial = []
+
+    def on_serial_poles(spec, excitation, *args, **kwargs):
+        chain = surface_of(spec, excitation, *args, **kwargs)
+        if excitation is None:
+            return chain
+        if current_comm() is None:
+            serial.append(chain)
+            return chain
+        return hold_poles(chain, frozen_poles(serial[0]))
 
     def kept(*args, **kwargs):
         out = evaluate(*args, **kwargs)
@@ -103,6 +119,7 @@ def forces(monkeypatch):
         return out
 
     monkeypatch.setattr(excitations, 'evaluate', kept)
+    monkeypatch.setattr(excitations, 'surface_of', on_serial_poles)
     return seen
 
 

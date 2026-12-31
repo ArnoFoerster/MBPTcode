@@ -17,13 +17,19 @@ from pyscf import df, dft, gto
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.Base.environment_seam import attach_environment
+from src.Base.factorization.sliced_factors import SlicedFactors
+from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
+from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.environments.solvent_screening import SolventScreening, detach_solvent_screening
-from src.SingleReference.GW.reaction_field import (bare_gauge_transform,
-                                                   separable_quasiparticle_shift)
+from src.SingleReference.GW.reaction_field import (
+    bare_gauge_transform, offdiagonal_reaction_field,
+    offdiagonal_reaction_field_matrix, pair_densities,
+    separable_quasiparticle_shift)
 from src.SingleReference.GW.space_time import separable_factors
 from src.gradients.gwbse.reaction_field_adjoint import (
     offdiagonal_reaction_field_backward, offdiagonal_reaction_field_seeds,
-    reaction_field_backward, reaction_field_shift)
+    reaction_field_backward, reaction_field_matrix_seeds,
+    reaction_field_shift, static_screening)
 from src.SingleReference.LinearResponse.space_time import static_screening_grid
 from tests.isdf_test_grid import g1
 from tests.molecules import WATER
@@ -188,3 +194,86 @@ def test_offdiagonal_seeds_ride_the_same_sweeps(setup):
         rel = np.abs(a - (b + c)).max() / np.abs(b + c).max()
         assert np.abs(c).max() > 0.0, name
         assert rel < 1e-12, f'{name}: merged vs apart {rel:.2e}'
+
+
+def _every_pair(nmo, nocc):
+    return [(p, q) for p in range(nmo) for q in range(p + 1, nmo)
+            if (p < nocc) == (q < nocc)]
+
+
+def _screenings(s):
+    return tuple(static_screening(s['x_mo'], s[d], s['eps'], s['nocc'],
+                                  s['grid']) for d in ('d_dressed', 'd_bare'))
+
+
+def test_the_matrix_of_every_pair_is_the_pairs_elements(setup):
+    """`offdiagonal_reaction_field_matrix` against
+    `offdiagonal_reaction_field` on every pair of one side; nothing on the
+    diagonal and nothing between the sides."""
+    s = setup
+    nmo, nocc = len(s['eps']), s['nocc']
+    factors = (s['d_dressed'], s['d_bare'])
+    screening = _screenings(s)
+    m = offdiagonal_reaction_field_matrix(screening, s['x_mo'], factors, nocc)
+    pairs = _every_pair(nmo, nocc)
+    want = offdiagonal_reaction_field(
+        screening, [pair_densities(s['x_mo'], d, pairs) for d in factors],
+        pairs, nocc)
+    p, q = np.array(pairs).T
+    assert np.abs(want).max() > 1e-6
+    assert np.abs(m[p, q] - want).max() < 1e-12
+    assert np.array_equal(m, m.T)
+    assert not np.diag(m).any() and not m[:nocc, nocc:].any()
+
+
+def test_the_seeds_of_the_matrix_are_the_seeds_of_its_pairs(setup):
+    """`reaction_field_matrix_seeds` of a symmetric adjoint h against
+    `offdiagonal_reaction_field_seeds` of every pair at 2 h_pq; the diagonal
+    of h and its elements between the sides are not read."""
+    s = setup
+    nmo, nocc = len(s['eps']), s['nocc']
+    h = np.random.default_rng(5).normal(size=(nmo, nmo))
+    h = h + h.T
+    args = (s['x_mo'], s['d_dressed'], s['d_bare'], s['eps'], nocc)
+    screening = _screenings(s)
+    pairs = _every_pair(nmo, nocc)
+    want, want_chi = offdiagonal_reaction_field_seeds(
+        [2.0 * h[p, q] for p, q in pairs], pairs, *args, grid=s['grid'],
+        screening=screening)
+    got, got_chi = reaction_field_matrix_seeds(h, *args, screening)
+    assert not got[0].any() and not want[0].any()
+    for name, a, b in zip(('x_mo', 'd_dressed', 'd_bare', 'chi0 dressed',
+                           'chi0 bare'), got[1:] + got_chi,
+                          want[1:] + want_chi):
+        rel = np.abs(a - b).max() / np.abs(b).max()
+        assert rel < 1e-11, f'{name}: {rel:.2e}'
+
+
+@pytest.mark.parametrize('ranks', [2, 3])
+def test_the_matrix_and_its_seeds_on_sliced_factors(setup, ranks):
+    """Both on every rank's rows of the factors are the ones of the whole
+    factors, on every rank."""
+    s = setup
+    nmo, nocc = len(s['eps']), s['nocc']
+    h = np.random.default_rng(6).normal(size=(nmo, nmo))
+    h = h + h.T
+    screening = _screenings(s)
+    whole = (s['x_mo'], s['d_dressed'], s['d_bare'])
+    m = offdiagonal_reaction_field_matrix(screening, whole[0], whole[1:], nocc)
+    bars, chi = reaction_field_matrix_seeds(h, *whole, s['eps'], nocc,
+                                            screening)
+    npts = len(s['x_mo'])
+
+    def rank(comm):
+        x_mo, dressed, bare = (SlicedFactors.from_whole(
+            (s['x_mo'], d, s['x_mo'], np.zeros((npts, 3))), comm)
+            for d in (s['d_dressed'], s['d_dressed'], s['d_bare']))
+        got = offdiagonal_reaction_field_matrix(screening, x_mo,
+                                                (dressed, bare), nocc)
+        b, c = reaction_field_matrix_seeds(h, x_mo, dressed, bare, s['eps'],
+                                           nocc, screening,
+                                           block=FIT_CHOLESKY_BLOCK)
+        return (got,) + tuple(a.gather() for a in b[1:]) + c
+    for out in run_simulated(rank, ranks):
+        for a, b in zip(out, (m,) + tuple(bars[1:]) + chi):
+            assert np.abs(a - b).max() < 1e-11 * np.abs(b).max()

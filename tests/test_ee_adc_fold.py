@@ -1129,7 +1129,10 @@ def check_hidden_branch():
     """The count's independent check, on the Davidson branch: a state last on M's
     diagonal folded lowest at n 800, where the roots found and M's diagonal seeds
     are exact eigenvectors of A_eff, so the count's own Davidson converges at once
-    without it; the same with the folded state inside a coupled block of 50."""
+    without it; the same with the folded state inside a coupled block of 50. The
+    Davidson's own certificate finds the state before the check is asked, so each
+    case runs again with the certificate off in the count: there the check has to
+    find it."""
     from src.SingleReference.ADC.eeADC import ee_fold
     ok = True
     n = 800
@@ -1148,16 +1151,23 @@ def check_hidden_branch():
     Cb[0, na:] = rng.standard_normal(nb)
     Cb *= 2.2 / np.linalg.norm(Cb)
     # the checks off the found span: each call may run more than one Davidson
-    calls, beside = [], ee_fold._lowest_beside
+    calls, beside, solve = [], ee_fold._lowest_beside, ee_fold.solve_symmetric
 
     def counted(*a, **k):
         calls.append(' check')
         return beside(*a, **k)
+
+    def uncertified(*a, **k):
+        if k.get('label', '').endswith(' count'):
+            k['complete_lowest'] = False
+        return solve(*a, **k)
     ee_fold._lowest_beside = counted
     try:
-        for tag, mm, CC, DD in (('diagonal', m, C, D),
-                                ('coupled block', Mf, Cb, [2.2])):
+        for tag, mm, CC, DD, certified in (
+                ('diagonal', m, C, D, True), ('coupled block', Mf, Cb, [2.2], True),
+                ('diagonal', m, C, D, False), ('coupled block', Mf, Cb, [2.2], False)):
             w, _ = _synthetic_exact(mm, CC, np.asarray(DD))
+            ee_fold.solve_symmetric = solve if certified else uncertified
             for nroots in (1, 3):
                 calls.clear()
                 with warnings.catch_warnings(record=True) as caught:
@@ -1168,14 +1178,15 @@ def check_hidden_branch():
                 d = np.abs(res.omega[:nroots] - w[:nroots]).max() \
                     if res.omega.size >= nroots else np.inf
                 n_check = sum(c.endswith(' check') for c in calls)
-                ok &= check(d < 1e-8 and not caught and n_check <= 2,
+                how = ('the certificate, one check confirms' if certified else
+                       'one check, a second confirms')
+                ok &= check(d < 1e-8 and not caught and n_check == (1 if certified else 2),
                             f'Davidson, n {n}, {tag}: a state last on M folded '
-                            f'lowest is found at nroots {nroots}, by one check that '
-                            'finds it and one that confirms',
+                            f'lowest is found at nroots {nroots}, by {how}',
                             f'max |dw| {d:.1e} Ha, loop {res.loop}, '
                             f'{len(caught)} warning(s), {n_check} check call(s)')
     finally:
-        ee_fold._lowest_beside = beside
+        ee_fold._lowest_beside, ee_fold.solve_symmetric = beside, solve
     return ok
 
 

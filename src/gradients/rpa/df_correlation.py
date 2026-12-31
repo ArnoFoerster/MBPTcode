@@ -30,6 +30,7 @@ removed space.
 """
 import numpy as np
 
+from src.gradients.hessian_engine import WholeColumns
 from src.gradients.rpa.df_factorization import symmetric_part
 
 
@@ -81,6 +82,20 @@ class SummedTarget:
         held = [w for w in weights if w is not None]
         return sum(eps_bar), sum(B_bar), (sum(held) if held else None)
 
+    def _dressed(self):
+        """The one part that carries a `dressed_exchange.DressedExchange`, or
+        None."""
+        return next((t for t in self.targets
+                     if getattr(t, 'exchange', None) is not None), None)
+
+    @property
+    def exchange(self):
+        return getattr(self._dressed(), 'exchange', None)
+
+    @property
+    def exchange_bar(self):
+        return getattr(self._dressed(), 'exchange_bar', None)
+
     def partials(self):
         return self._sum([t.partials() for t in self.targets])
 
@@ -88,7 +103,7 @@ class SummedTarget:
         return self._sum([t.tangent(deps, dB, dO) for t in self.targets])
 
 
-class FactorCorrelation:
+class FactorCorrelation(WholeColumns):
     """The target's two-electron half (module docstring).
 
     fit: the `FittedIntegrals` of the factor's own auxiliary basis; factors:

@@ -92,7 +92,8 @@ def surface_classes():
 
 def held_ingredients(cls):
     """The ingredients a class holds by its source: methods, class attributes
-    and `self.<name> =` stores of every src class in its MRO."""
+    and `self.<name> =` stores of every src class in its MRO. A method that
+    only refuses (its body one `raise`) holds nothing."""
     import ast
     import inspect
     import textwrap
@@ -108,7 +109,14 @@ def held_ingredients(cls):
         found |= {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)
                   and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name)
                   and n.value.id == 'self'}
-    return found & set(INGREDIENT_DOCS)
+    def refuses(name):
+        method = getattr(cls, name, None)
+        if not inspect.isfunction(method):
+            return False
+        body = ast.parse(textwrap.dedent(inspect.getsource(method))).body[0].body
+        return isinstance(body[-1], ast.Raise) and len(body) <= 2 and (
+            len(body) == 1 or ast.get_docstring(ast.Module(body[:1], [])) is not None)
+    return {n for n in found & set(INGREDIENT_DOCS) if not refuses(n)}
 
 
 def test_every_surface_declares_exactly_the_ingredients_it_holds():

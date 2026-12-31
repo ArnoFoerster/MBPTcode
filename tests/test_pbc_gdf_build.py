@@ -28,16 +28,23 @@ builds agree to 3e-12:
   one-rank factors, as above; nodes that each own some build subsets,
   compared on the pair Coulomb blocks.
 * The slice files are removed.
+
+On an H2 slab with pyscf's truncated 2D kernel, whose metric at q = 0 has a
+negative eigenvalue, both readers of the cderi file refuse the negative part.
+
+After a KRKS without exact exchange the file holds the pairs (k, k) alone; both
+readers build the others.
 """
 import itertools
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import numpy as np
 import pytest
-from pyscf.pbc import gto, scf
+from pyscf.pbc import df, dft, gto, scf
 
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.SingleReference.Periodic.pbc_gdf_build import (DistributedGDF, FileGDF,
@@ -94,6 +101,39 @@ def test_one_open_file_is_sr_loop(si):
         ref = np.vstack([r + 1j * i for r, i, _ in
                          mydf.sr_loop([kpts[ki], kpts[kj]], compact=False)])
         assert np.array_equal(B, ref.reshape(B.shape))
+
+
+def test_negative_metric_blocks_are_refused():
+    """The factors of the negative part count with a minus sign in (pq|rs), which neither reader
+    returns: without the refusal the slab's integrals would come back wrong and unmarked."""
+    slab = gto.M(a=np.diag([4.0, 4.0, 14.0]), atom='H 0 0 -0.37; H 0 0 0.37', basis='gth-szv',
+                 pseudo='gth-pade', dimension=2, verbose=0)
+    kpts = slab.make_kpts([2, 1, 1])
+    mydf = df.GDF(slab, kpts)
+    assert -1 in [sign for _, _, sign in mydf.sr_loop([kpts[0], kpts[0]], compact=False)]
+    nk, nao = len(kpts), slab.nao_nr()
+    mf = SimpleNamespace(with_df=mydf, kpts=kpts, mo_coeff=np.array([np.eye(nao)] * nk),
+                         mo_energy=np.zeros((nk, nao)), mo_occ=np.zeros((nk, nao)))
+    with pytest.raises(NotImplementedError, match='negative-metric'):
+        list(gdf_pair_factors(mydf, kpts, [(0, 0)]))
+    with pytest.raises(NotImplementedError, match='negative-metric'):
+        PBCDFIntegrals.from_scf(slab, mf)
+
+
+@pytest.mark.parametrize('reader', ['sr_loop', 'FileGDF'])
+def test_a_file_of_a_pure_functional_is_completed(reader):
+    cell = gto.M(a=SI_LATTICE, atom='Si 0 0 0; Si 1.3575 1.3575 1.3575', basis='gth-szv', pseudo='gth-pade', verbose=0)
+    mf = dft.KRKS(cell, cell.make_kpts([2, 1, 1]), xc='pbe').density_fit()
+    mf.kernel()
+    assert mf.with_df._j_only
+    got = PBCDFIntegrals.from_scf(cell, mf, factors=None if reader == 'sr_loop' else FileGDF(mf.with_df))
+    whole = df.GDF(cell, mf.kpts)
+    whole.auxbasis, mf.with_df = mf.with_df.auxbasis, whole
+    ref = PBCDFIntegrals.from_scf(cell, mf)
+    for q in range(2):
+        k, m = 0, got.kconserv_pair[q, 0]
+        one, other = (np.einsum('Pij,Pkl->ijkl', d.L[q][k], d.L[q][k].conj()) for d in (got, ref))
+        assert m == q and np.abs(one - other).max() < 1e-8
 
 
 def test_row_slices_cover_the_rows_once(si):

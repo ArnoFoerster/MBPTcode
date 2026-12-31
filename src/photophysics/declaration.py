@@ -42,11 +42,13 @@ from src.Base.numerics.constants import (CONTINUATION_ROUTE,
                                          ISDF_SCF_PIVOTS_PER_ATOM_PAST_NEON,
                                          ISDF_HEAVY_PIVOT_WEIGHT,
                                          RESIDUE_ROUTES_ALL,
-                                         STATE_MODEL_SCF_GRAD_TOL)
+                                         STATE_MODEL_SCF_GRAD_TOL,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.basis.basis_map import atom_elements, basis_keys
 from src.Base.declaration import KERNELS, QPStates
-from src.Base.numerics.numerics import Numerics
-from src.environments.solvent_vocabulary import (GAS, SCHEME_B, SCHEME_B_BARE,
+from src.Base.numerics.numerics import Numerics, solvated_window_refusal
+from src.environments.solvent_vocabulary import (GAS, ONE_SHOT,
+                                                 SCHEME_B, SCHEME_B_BARE,
                                                  SOLVENT_SCHEMES)
 from src.Base.utils.record_io import record_hash
 from src.environments.medium import parse as parse_medium
@@ -88,12 +90,14 @@ GROUNDS = ('dft', 'rpa')
 #: E_0 a command line that names none stands on (`cli`, `solvated`); both
 #: stay selectable, the other by name.
 GROUND_DEFAULT = 'rpa'
-#: How the self-energy reaches the real axis on the chain: the three of the
+#: How the self-energy reaches the real axis on the chain: the choices of the
 #: one vocabulary (`RESIDUE_ROUTES_ALL`) a production run declares, the pole
-#: model first (the default), then the explicit residues and the analytic
+#: model first (the default), then the explicit residues, the analytic
 #: continuation (CONTINUATION_ROUTE), which has no adjoint and so serves the
-#: energy stages alone (`CONTINUATION_STAGES`).
-RESIDUES = ('sop', 'explicit', CONTINUATION_ROUTE)
+#: energy stages alone (`CONTINUATION_STAGES`), and the two schemes that take
+#: the self-energy at zero imaginary frequency and never reach the real axis
+#: (ZERO_FREQUENCY_ROUTES), with their adjoint.
+RESIDUES = ('sop', 'explicit', CONTINUATION_ROUTE) + ZERO_FREQUENCY_ROUTES
 if not set(RESIDUES) <= set(RESIDUE_ROUTES_ALL):
     raise ImportError(f'declaration residues {RESIDUES} leave the one '
                       f'vocabulary {RESIDUE_ROUTES_ALL}')
@@ -101,6 +105,10 @@ if not set(RESIDUES) <= set(RESIDUE_ROUTES_ALL):
 #: Hessian and the vertical energies. Every other walks an excited state or
 #: reads a derivative the continuation has no adjoint for.
 CONTINUATION_STAGES = ('s0', 'hess', 'vert', 'point')
+#: The stages of a run in the one-shot state-specific scheme: the walks and
+#: the energies at their minima. The vertical and point stages take the loops
+#: of the excited states, and the rates read the vertical's record.
+ONE_SHOT_STAGES = ('s0', 's1', 't1')
 #: The states the point stage evaluates (`stages.point_energies`): the
 #: ground state, and the declared singlet and triplet.
 POINT_STATES = ('S0', 'S1', 'T1')
@@ -222,6 +230,10 @@ class Policies:
         again while the drift exceeds REFREEZE_TOL_MEV (`refreeze_pass`).
     saddle_check: difference the state's force into its Hessian at each
         excited minimum and leave a saddle along its negative mode.
+    s0_saddle_check: the same at the ground-state minimum the s0 stage walks
+        to, before any stage is built on it; refused where that stage walks
+        nothing (r0 'input'). Off by default: the hess stage flags a saddle
+        there but stays on it.
     df_check: after vert, s1 and t1, the ISDF-vs-DF acceptance check at the
         stage's geometry (`df_check.check_stage`); the rate refuses a failed
         one.
@@ -299,6 +311,7 @@ class Policies:
     restart_from: Optional[RestartRecord] = None
     point_states: Optional[tuple] = None
     span_kept: Optional[int] = None
+    s0_saddle_check: bool = False
 
 
 @dataclass(frozen=True)
@@ -411,7 +424,9 @@ class Declaration:
         refuse_choices(self)
         refuse_restart(self)
         refuse_point_states(self)
-        if self.singlet_transition is not None and not self.scheme_b:
+        if self.singlet_transition is not None and (self.one_shot
+                                                    or not self.scheme_b):
+            # the vertical stage picks it, which the one-shot scheme has not
             raise DeclarationRefused(
                 'singlet_transition chooses the scheme-B singlet by its character; '
                 f'solvent scheme {self.solvent_scheme!r} takes it by index')
@@ -436,8 +451,15 @@ class Declaration:
 
     @property
     def scheme_b(self):
-        """Whether every state stands in the state-specific loop."""
+        """Whether every state stands in surface charges a loop outside the
+        chain holds: the state's own, or in the one-shot scheme S0's."""
         return self.solvent_scheme in SCHEME_B
+
+    @property
+    def one_shot(self):
+        """Whether an excited state is solved once in S0's charges, with no
+        loop of its own (`solvent_vocabulary.ONE_SHOT`)."""
+        return self.solvent_scheme == ONE_SHOT
 
     @property
     def scheme_b_noneq(self):
@@ -523,6 +545,9 @@ class Declaration:
         # and the span counted at the input geometry
         if out['policies'].get('span_kept') is None:
             out['policies'].pop('span_kept', None)
+        # and a ground-state minimum no saddle check looks at
+        if not out['policies'].get('s0_saddle_check'):
+            out['policies'].pop('s0_saddle_check', None)
         out['numerics'] = self.numerics.identity()
         out['hessian_numerics'] = (None if self.hessian_numerics is None
                                    else self.hessian_numerics.identity())
@@ -722,6 +747,12 @@ def refuse_choices(d):
                 "the quasiparticle Hamiltonian's groups are solved on the pole "
                 "model's poles, which the continuation does not build "
                 '(--no-qp-hamiltonian)')
+    unsolvated = solvated_window_refusal(d.numerics.qp)
+    # the bare arms' charges act through the mean field alone
+    bare = d.scheme_b and not d.scheme_b_lr
+    if unsolvated is not None and not d.gas and not bare:
+        raise DeclarationRefused(
+            f'environment {d.environment!r}: {unsolvated}')
     cut = d.numerics.span.cut
     if cut is not None and not 0 < cut < 1:
         raise DeclarationRefused(
@@ -741,6 +772,11 @@ def refuse_choices(d):
             'policies.hold_point_group with the saddle check: a held walk '
             'cannot leave its point group along the negative mode the check '
             'escapes on; run the check without the hold')
+    if p.s0_saddle_check and p.r0 == 'input':
+        raise DeclarationRefused(
+            "policies.s0_saddle_check with r0 'input': the check tests the "
+            'minimum the s0 stage walks to, and the input geometry is taken '
+            'as it is')
 
 
 def refuse_states(d):
@@ -780,6 +816,10 @@ def refuse_realization(d):
                                  f'{REALIZATIONS}')
     if d.realization in CLOSED_REALIZATIONS:
         raise DeclarationRefused(CLOSED_REALIZATIONS[d.realization])
+    if d.numerics.qp.exact_poles and d.realization == 'isdf':
+        raise DeclarationRefused(
+            'numerics.qp.exact_poles is built on the density-fitted factor: '
+            "take realization 'df_tau'")
     if d.realization == 'isdf':
         return
     if d.environment != GAS:
@@ -848,15 +888,16 @@ def refuse_hessian_numerics(d):
 def refuse_ground_hessian(d):
     """Refuse an analytic Hessian the declared ground state does not have:
     the density-fitted twin's is E_KS's alone, and the ground state's own
-    ('analytic') covers the gas phase on an LDA, GGA or hybrid reference
+    ('analytic') covers the gas phase and the state-specific loop of the
+    scheme-B environments, on an LDA, GGA or hybrid reference
     (`orbital_tangents.refuse_unsupported_mean_field`, asked here before the
     first SCF)."""
     if d.policies.hessian == 'analytic':
-        if d.environment != GAS:
+        if d.environment != GAS and not d.scheme_b:
             raise DeclarationRefused(
-                f'policies.hessian analytic: the gas phase alone; in '
-                f'{d.environment} the reaction field answers every '
-                f'displacement and is not differentiated twice. Take the '
+                f'policies.hessian analytic: the gas phase or a state-specific '
+                f'loop (scheme B); the reaction field of {d.solvent_scheme} in '
+                f'{d.environment} is not differentiated twice. Take the '
                 f'numerical route or an external file')
         if (libxc.xc_type(d.reference) not in ('HF', 'LDA', 'GGA')
                 or libxc.is_nlc(d.reference)):
@@ -889,8 +930,9 @@ SCHEME_B_REFUSES = (
     (lambda d: d.policies.scf_finish != 'diis',
      'policies.scf_finish: the state model converges its SCF by DIIS'),
     (lambda d: d.policies.relaxed_solvation != SCHEME_B[d.solvent_scheme],
-     'policies.relaxed_solvation: scheme-b-eq(-bare) declares the relaxed '
-     'states in equilibrium, scheme-b-noneq(-bare) in non-equilibrium'),
+     'policies.relaxed_solvation: scheme-b-eq(-bare) and one-shot-ss declare '
+     'the relaxed states in equilibrium, scheme-b-noneq(-bare) in '
+     'non-equilibrium'),
     (lambda d: d.qp_states.kind == 'adaptive',
      'qp_states: the adaptive set is selected by its own chain, where each '
      'scheme-B surface (each vertical, each refreeze) builds one; the run '

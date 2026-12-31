@@ -3,6 +3,7 @@ one process and reduce, gather and broadcast through shared memory, so the
 distributed kernels of `mpi_grid` run and are tested without MPI."""
 import copy
 import threading
+import time
 
 import numpy as np
 
@@ -22,6 +23,15 @@ class _SimulatedWorld:
         self.parts = [None] * self.size
         self.total = None
         self.shared = None                     # the broadcast in flight
+        # the outcomes of a step (`SimulatedComm.outcomes`), apart from the
+        # collectives a rank may still be waiting in
+        self.outcome_barrier = threading.Barrier(self.size)
+        self.outcome_parts = [None] * self.size
+
+    def abort(self):
+        """Break every wait of the group: a rank has left it."""
+        self.barrier.abort()
+        self.outcome_barrier.abort()
 
 
 class SimulatedComm:
@@ -57,6 +67,24 @@ class SimulatedComm:
         if self._rank == 0:
             w.parts = [None] * w.size
         w.barrier.wait()                       # ...before it is cleared
+        return out
+
+    def outcomes(self, mine, limit=None):
+        """[rank 0's `mine`, rank 1's, ...] at the end of a step
+        (`mpi_grid.agreed`); None where the others did not come here within
+        `limit` seconds (None: no limit). A group another rank has left raises
+        BrokenBarrierError, as every collective does."""
+        w = self._world
+        w.outcome_parts[self._rank] = mine
+        start = time.monotonic()
+        try:
+            w.outcome_barrier.wait(limit)
+        except threading.BrokenBarrierError:
+            if limit is None or time.monotonic() - start < limit:
+                raise
+            return None
+        out = list(w.outcome_parts)
+        w.outcome_barrier.wait()               # everyone has copied the list
         return out
 
     def bcast(self, obj, root=0):
@@ -261,7 +289,7 @@ def run_simulated(fn, size, *args, **kwargs):
                 results[r] = fn(comms[r], *args, **kwargs)
         except BaseException as exc:            # noqa: BLE001 -- re-raised below
             errors[r] = exc
-            comms[r]._world.barrier.abort()
+            comms[r]._world.abort()
 
     threads = [threading.Thread(target=worker, args=(r,)) for r in range(size)]
     with _STACK_LOCK:

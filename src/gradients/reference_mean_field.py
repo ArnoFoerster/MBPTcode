@@ -10,6 +10,7 @@ import contextlib
 import contextvars
 import gc
 import time
+import weakref
 
 import numpy as np
 
@@ -19,6 +20,7 @@ from src.Base.numerics.constants import (EVALUATION_CACHE_SIZE, SCF_GRAD_TOL,
 from src.Base.factorization.distributed_df import distributed_fock, distributed_mean_field
 from src.Base.numerics.numerics import required_numerics
 from src.Base.factorization.isdf_exchange_guard import guard_exchange
+from src.Base.pyscf.pyscf_interface import require_closed_shell
 from src.Base.pyscf.scf_convergence import SCFHistory, report_scf_outcome
 from src.Base.factorization.distributed_isdf_jk import scf_pair_layout
 from src.Base.factorization.isdf_jk import (FrozenFrames, frozen_frames,
@@ -109,6 +111,7 @@ class ReferenceMeanField:
         # mf0 directly must be rank 0's, and a given `mf=` may have been
         # converged on each rank alone.
         lockstep_mean_field(self.mf0)
+        require_closed_shell(self.mf0, type(self).__name__, mol)
         # the reference's span, which every other geometry's SCF is solved in
         # (`frozen_span`); None for a mean field in the full basis. A
         # reference whose basis pyscf cut by itself is frozen the same way
@@ -133,10 +136,12 @@ class ReferenceMeanField:
         self.scf_residual = check_scf_quality(self.mf0, self.nocc)
         self.construction_seconds['scf_quality'] = time.perf_counter() - t0
         # ONE SCF PER GEOMETRY: the mean fields of the last geometries
-        # evaluated, the reference's among them, and each one's |F_ia|
+        # evaluated, the reference's among them, and each one's |F_ia|, by a
+        # weak reference: one call of a solvation loop makes a mean field of
+        # its own, and this list keeps none of them
         self._mean_fields = GeometryCache()
         self._mean_fields.put(mol, self.mf0)
-        self._scf_residuals = [(self.mf0, self.scf_residual)]
+        self._scf_residuals = [(weakref.ref(self.mf0), self.scf_residual)]
         # numerical flags of the mean fields read (`flag_scf_quality`): a
         # warned-about |F_ia| above `scf_force_tol` or an SCF that stopped
         # short, each {'where', 'residual', 'tol', 'coords'}
@@ -163,7 +168,9 @@ class ReferenceMeanField:
         (`require_scf_quality`).
         A given `mf` of other nuclei than `mol` is refused: the kernels read
         `mol` and the skeletons `mf.mol`, so the force would mix two
-        geometries.
+        geometries. So is an open shell or a fractional occupation, handed in
+        or converged here (`require_closed_shell`): every quantity of the
+        chain reads one set of orbitals split at nelectron // 2.
         """
         mol = self.mol0 if mol is None else mol
         if mf is not None and not np.array_equal(
@@ -208,6 +215,8 @@ class ReferenceMeanField:
         # converged together arrives locked and this rewrites the same bits;
         # one each rank converged alone does not.
         lockstep_mean_field(mf)
+        if getattr(mf, 'mo_coeff', None) is not None:
+            require_closed_shell(mf, type(self).__name__, mol)
         if fresh and not getattr(mf, 'converged', True):
             # an SCF this chain ran that stopped short -- not converged, and
             # its |F_ia| above what it was asked for -- is a numerical event:
@@ -269,8 +278,8 @@ class ReferenceMeanField:
         solved again."""
         self._mean_fields.clear()
         self._mean_fields.put(self.mol0, self.mf0)
-        self._scf_residuals = [(mf, r) for mf, r in self._scf_residuals
-                               if mf is self.mf0]
+        self._scf_residuals = [(held, r) for held, r in self._scf_residuals
+                               if held() is self.mf0]
         # an abandoned mean field is a reference cycle (`mean_field`)
         gc.collect()
 
@@ -278,10 +287,12 @@ class ReferenceMeanField:
         """max |F_ia| of `mf` (`check_scf_quality`), measured once per mean
         field."""
         for held, resid in self._scf_residuals:
-            if held is mf:
+            if held() is mf:
                 return resid
         resid = check_scf_quality(mf, self.nocc)
-        self._scf_residuals = ([(mf, resid)] + self._scf_residuals
+        # the last few by number, the collected ones counted: the measurement
+        # is made on every rank together, and collection is not
+        self._scf_residuals = ([(weakref.ref(mf), resid)] + self._scf_residuals
                                )[:EVALUATION_CACHE_SIZE + 1]
         return resid
 
@@ -300,6 +311,7 @@ class ReferenceMeanField:
         carries: one when its |F_ia| exceeds `scf_force_tol`, warned about,
         none otherwise (`scf_quality_flags`)."""
         require_run(mf, where)
+        require_closed_shell(mf, where)
         return scf_quality_flags(self.__dict__.setdefault('scf_flags', []), mf,
                                  self.residual_of(mf), where, stacklevel=4)
 

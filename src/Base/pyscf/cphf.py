@@ -10,23 +10,29 @@ diag the orbital-energy differences and coupling the response of the Fock
 matrix to the rotation (pyscf's fvind). A relaxed density and the force of
 the same state therefore solve the same equation the same way: `solve` takes
 that form, `solve_operator` the whole operator of a caller that applies it
-in one piece (`src.gradients.multipliers`, over the antisymmetric pairs).
+in one piece (`src.gradients.multipliers`, over the antisymmetric pairs),
+`solve_many` many right-hand sides of one operator in one search space (the
+orbital rotations along every nuclear coordinate).
 
 The solver is scipy's lgmres on the operator, preconditioned by the energy
 denominators (diag, or `precond` where given), to an absolute residual of
 `multiplier_tol` times max(1, |rhs|) with at most `multiplier_max_iter`
-iterations. Under ranks it is root-driven (`krylov.lgmres_root_driven`):
-rank 0 iterates, every rank applies the operator with it (a collective
-coupling stays one) and ends on rank 0's x. A solve whose true residual is
-already below the acceptance bar ends at the first outer cycle that lowers
-it by less than ORBITAL_MULTIPLIER_STALL_RATIO: there the operator's
-round-off floor lies above `multiplier_tol`, and lgmres would restart on it
-to its ceiling.
+applications of the operator, counted at every restart. Under ranks it is
+root-driven (`krylov.lgmres_root_driven`): rank 0 iterates, every rank applies
+the operator with it (a collective coupling stays one) and ends on rank 0's x.
+A solve whose true residual is already below the acceptance bar ends at the
+first outer cycle that shows the operator's round-off floor above
+`multiplier_tol`, on which lgmres would restart to its ceiling. Where the
+floor lies above the bar itself, the solve ends at the first restart on that
+floor that does not lower the residual by the factor
+ORBITAL_MULTIPLIER_FLOOR_GAIN, on the iterate of the lowest one
+(`krylov.Stall`). A solve of minutes reports every restart (`progress`, the
+stage 'orbital response').
 
 The true residual |rhs - A x| is recomputed from the solution, since lgmres
 reports success on stagnation too, and checked against
 `multiplier_residual_tol` times max(1, |rhs|). A solve that ends above it is
-a numerical event (refuse inputs, warn numerics): its last x is returned,
+a numerical event (refuse inputs, warn numerics): its best x is returned,
 CphfNotConverged is warned and the flag 'orbital_response_not_converged' is
 raised (`numerical_flags.flag`: inside `numerical_flags.collecting(flags)`
 it reaches that list, and `flags` where the caller hands one), which a state
@@ -46,18 +52,41 @@ import contextlib
 import numpy as np
 from pyscf import lib, scf
 
-from src.Base.numerics.constants import (ORBITAL_MULTIPLIER_STALL_RATIO,
+from src.Base import progress
+from src.Base.numerics.constants import (BLOCK_SOLVE_DEPENDENCE_TOL,
+                                         ORBITAL_MULTIPLIER_FLOOR_GAIN,
+                                         ORBITAL_MULTIPLIER_FLOOR_SHARE,
+                                         ORBITAL_MULTIPLIER_STALL_RATIO,
                                          SCF_KERNEL_AUX_BLOCK,
                                          SCF_KERNEL_DEVICE_GB)
 from src.Base.numerics.numerics import required_numerics
 from src.Base.utils.device import device_of
 from src.Base.numerical_flags import flag
-from src.Base.utils.linear_algebra.krylov import lgmres_root_driven
+from src.Base.utils.linear_algebra.krylov import (Stall,
+                                                  lgmres_root_driven)
 from src.Base.utils.parallel.mpi_grid import lockstep, ordered_sum
 
 class CphfNotConverged(RuntimeWarning):
     """An orbital-response solve that ended above its true-residual tolerance
-    (its last iterate returned)."""
+    (its best iterate returned)."""
+
+
+def without_repeats(apply):
+    """The linear `apply` on flat vectors, not called where its answer is
+    known: a zero vector, which lgmres starts from, and the vector of the
+    call before, since it ends on the residual of its solution, which is
+    formed here again. The answers are `apply`'s to the bit. Under ranks every
+    rank holds the same vectors, so all of them skip the same calls."""
+    last = []
+
+    def applied(v):
+        v = np.array(v, dtype=float)
+        if not v.any():
+            return np.zeros_like(v)
+        if not (last and np.array_equal(v, last[0])):
+            last[:] = v, np.array(apply(v), dtype=float)
+        return last[1].copy()
+    return applied
 
 
 def solve_operator(apply, rhs, denominators, numerics, flags=None):
@@ -68,16 +97,26 @@ def solve_operator(apply, rhs, denominators, numerics, flags=None):
     s = required_numerics(numerics, 'cphf.solve_operator').scf
     m = np.asarray(denominators, float)
     scale = max(1.0, np.linalg.norm(rhs))
-    x, info = lgmres_root_driven(
-        apply, rhs, lambda v: v / m, atol=s.multiplier_tol * scale,
-        maxiter=s.multiplier_max_iter,
-        stall=(s.multiplier_residual_tol * scale,
-               ORBITAL_MULTIPLIER_STALL_RATIO))
-    res = lockstep(np.linalg.norm(apply(x) - rhs))
-    if info != 0 or res > s.multiplier_residual_tol * scale:
-        not_converged(f'orbital-response solve not converged: info={info}, '
+    bar = s.multiplier_residual_tol * scale
+    apply = without_repeats(apply)
+    with progress.stage('orbital response') as stage:
+        x, info = lgmres_root_driven(
+            apply, rhs, lambda v: v / m, atol=s.multiplier_tol * scale,
+            maxiter=s.multiplier_max_iter,
+            stall=Stall(bar, ORBITAL_MULTIPLIER_STALL_RATIO,
+                        ORBITAL_MULTIPLIER_FLOOR_SHARE, denominators=m,
+                        gain=ORBITAL_MULTIPLIER_FLOOR_GAIN),
+            report=lambda restart, applied, residual: stage.report(
+                restart, f'{applied} applications, residual {residual:.1e}, '
+                         f'accepted below {bar:.1e}'))
+        res = lockstep(np.linalg.norm(apply(x) - rhs))
+    if info != 0 or res > bar:
+        ended = (f'info={info}' if info else
+                 "info=0, on the operator's round-off, where a restart no "
+                 'longer lowers the residual')
+        not_converged(f'orbital-response solve not converged: {ended}, '
                       f'true residual {res:.3e} (tol '
-                      f'{s.multiplier_residual_tol:.0e} relative); its last '
+                      f'{s.multiplier_residual_tol:.0e} relative); its best '
                       f'iterate is returned', flags)
     return x, res, info
 
@@ -96,6 +135,88 @@ def solve(coupling, diag, rhs, numerics, precond=None, flags=None):
         return d * x + np.asarray(coupling(x.reshape(shape)), float).ravel()
     x, _, _ = solve_operator(apply, rhs.ravel(), m, numerics, flags)
     return np.asarray(x).reshape(shape)
+
+
+def solve_many(coupling, diag, rhs, numerics, flags=None):
+    """x of diag * x_j + coupling(x)_j = rhs_j for every j, shaped like rhs
+    (k, *diag.shape): the solutions of k right-hand sides in one search space.
+
+    coupling maps (m, *diag.shape) to its responses, m <= k, so that a
+    response build is shared by the whole batch. Each step adds the
+    preconditioned residuals of the open right-hand sides to the space and
+    minimizes every residual over all of it (block GCR), so a direction is
+    also solved by its neighbours' vectors. The tolerances and the failure
+    policy are `solve_operator`'s, each right-hand side against its own
+    max(1, |rhs_j|), on true residuals recomputed from x. It stops on the
+    round-off floor by ORBITAL_MULTIPLIER_STALL_RATIO alone. A recomputed
+    residual has a part inside the space again, which no new direction
+    removes: it is minimized over the whole space first.
+    A direction is new by what is left of its image outside the space, against
+    the whole of it: once the space holds all the right-hand sides reach (a
+    small molecule, block by block of its symmetry), what is left is round-off.
+    Without a new direction the true residual is taken again, and where it no
+    longer falls the solve ends."""
+    s = required_numerics(numerics, 'cphf.solve_many').scf
+    rhs = np.asarray(rhs, float)
+    shape, k = rhs.shape, len(rhs)
+    b = rhs.reshape(k, -1)
+    d = np.asarray(diag, float).ravel()
+
+    def apply(x):
+        return d * x + np.asarray(
+            coupling(x.reshape((-1,) + shape[1:])), float).reshape(x.shape)
+
+    scale = np.maximum(1.0, np.linalg.norm(b, axis=1))
+    x, r = np.zeros_like(b), b.copy()
+    Z, W = np.zeros((0, b.shape[1])), np.zeros((0, b.shape[1]))
+    true, spanned, previous = True, False, np.full(k, np.inf)
+    for _ in range(s.multiplier_max_iter):
+        res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
+        open_ = res > s.multiplier_tol
+        if true:
+            open_ &= ~((res <= s.multiplier_residual_tol)
+                       & (res > ORBITAL_MULTIPLIER_STALL_RATIO * previous))
+            if not open_.any() or spanned and not np.any(
+                    open_ & (res <= ORBITAL_MULTIPLIER_STALL_RATIO * previous)):
+                break
+            previous, spanned = res, False
+            if len(W):
+                c = r @ W.T
+                x, r, true = x + c @ Z, r - c @ W, False
+                res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
+                open_ &= res > s.multiplier_tol
+                if not open_.any():
+                    continue
+        elif not open_.any():
+            r, true = b - apply(x), True
+            continue
+        z = r[open_] / np.linalg.norm(r[open_], axis=1)[:, None] / d
+        w = apply(z)
+        size = lockstep(float(np.linalg.norm(w, axis=1).max()))
+        for _ in range(2):
+            c = w @ W.T
+            w, z = w - c @ W, z - c @ Z
+        # one choice of directions on every rank
+        u, sv, vt = lockstep(tuple(np.linalg.svd(w, full_matrices=False)))
+        kept = sv > BLOCK_SOLVE_DEPENDENCE_TOL * max(size, sv[0])
+        if not kept.any():
+            r, true, spanned = b - apply(x), True, True
+            continue
+        w = vt[kept]
+        z = (u[:, kept] / sv[kept]).T @ z
+        Z, W = np.vstack([Z, z]), np.vstack([W, w])
+        c = r @ w.T
+        x, r, true = x + c @ z, r - c @ w, False
+    else:
+        r = b - apply(x)
+        res = np.asarray(lockstep(np.linalg.norm(r, axis=1))) / scale
+    if res.max() > s.multiplier_residual_tol:
+        not_converged(f'orbital-response block solve not converged: '
+                      f'{int((res > s.multiplier_residual_tol).sum())} of {k} '
+                      f'right-hand sides, largest true residual '
+                      f'{res.max():.3e} (tol {s.multiplier_residual_tol:.0e} '
+                      f'relative); their last iterates are returned', flags)
+    return x.reshape(shape)
 
 
 def not_converged(text, flags=None):

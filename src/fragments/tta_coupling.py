@@ -110,12 +110,16 @@ def triplet_pair_elements(mol, hcore, c_occ, c_vir, auxbasis, t_a, t_b,
     for b in local_factors(mol, c, auxbasis):
         boo, bov, bvv = b[:, o, o], b[:, o, v], b[:, v, v]
         j += np.einsum('Q,Qpq->pq', 2.0 * np.einsum('Qkk->Q', boo), b)
-        k += np.einsum('Qpk,Qkq->pq', b[:, :, o], b[:, o, :])
+        k += np.tensordot(b[:, :, o], b[:, o, :], axes=([0, 2], [0, 1]))
         for key, t in (('a', t_a), ('b', t_b)):
             kw[key] += np.einsum('Qjb,kb,Qki->ji', bov, t, boo, optimize=True)
             lu[key] += np.einsum('Qjc,jb,Qba->ca', bov, t, bvv, optimize=True)
         rho_s.append(np.einsum('Qia,mia->Qm', bov, singles))
-        ex_s += np.einsum('Qij,mjb,Qba->mia', boo, singles, bvv, optimize=True)
+        # one single at a time, pairwise: einsum's optimize=True allows no
+        # intermediate above its largest operand and would loop over all six
+        # indices at once
+        for x, ex in zip(singles, ex_s):
+            ex += np.tensordot(boo @ x, bvv, axes=([0, 2], [0, 1]))
     f = h + j - k
     f = 0.5 * (f + f.T)
     fov = f[o, v]
@@ -124,8 +128,10 @@ def triplet_pair_elements(mol, hcore, c_occ, c_vir, auxbasis, t_a, t_b,
         term += w @ fov.T @ u - kw[kw_w].T @ u + w @ lu[ku]
     tt = np.sqrt(1.5) * np.einsum('mia,ia->m', singles, term)
     rho_s = np.vstack(rho_s)
-    one = (np.einsum('mia,nib,ab->mn', singles, singles, f[v, v])
-           - np.einsum('mia,nja,ji->mn', singles, singles, f[o, o]))
+    one = (np.einsum('mia,nib,ab->mn', singles, singles, f[v, v],
+                     optimize=True)
+           - np.einsum('mia,nja,ji->mn', singles, singles, f[o, o],
+                       optimize=True))
     ss = one + 2.0 * rho_s.T @ rho_s - np.einsum('mia,nia->mn', singles, ex_s)
     return dict(tt=tt, ss=0.5 * (ss + ss.T), fock=f)
 

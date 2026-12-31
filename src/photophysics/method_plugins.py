@@ -142,6 +142,9 @@ class CC2Plugin(ADC2Plugin):
 
     def __init__(self, **options):
         super().__init__(**options)
+        if self.solvent_arm != 'ss':
+            raise ValueError(f"CC2 solvent_arm={self.solvent_arm!r}: CC2 has the ss arm only (no LR term of its "
+                             "transition densities in the loop yet)")
         # {n_states: the plug-in's numerics with that cc2_nroots}, each derived once
         self._root_numerics = {}
 

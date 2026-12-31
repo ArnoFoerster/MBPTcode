@@ -70,6 +70,7 @@ from src.Base.numerics.constants import (BYTES_PER_GB, CONTINUATION_ROUTE,
                                          QP_CHAIN_BATCH_GB, QP_FORWARD_TEAM,
                                          QP_PAIR_GRAM_MEMBERS,
                                          RESIDUE_ROUTES_ALL,
+                                         ZERO_FREQUENCY_ROUTES,
                                          LAPLACE_SCREENING_TOL, QP_ROOT_TOL,
                                          SOP_N_POLES)
 from src.Base import progress
@@ -113,8 +114,7 @@ from src.gradients.rpa.space_time_adjoint import (
     factor_tiles, polarizability_backward, polarizability_backward_rows,
     three_index_ov_backward, three_index_ov_backward_tiles,
     three_index_slice_backward, three_index_slice_backward_rows)
-from src.Base.factorization.factor_storage import (audit_view, is_sliced,
-                                                   whole_shape)
+from src.Base.factorization.factor_storage import is_sliced, whole_shape
 
 # The routes whose Sigma is analytic in omega: the pole model and the frozen
 # scissor integrate nothing on the contour-deformation quadrature.
@@ -125,7 +125,8 @@ FALLBACK_ROUTE = 'fallback'
 #: The residue routes the kernels take: a residue backend, the pole model,
 #: 'none' (refuse a residue) or 'auto' (a backend decided per geometry); the
 #: continuation takes no contour and is solved by the chain itself.
-KERNEL_RESIDUE_ROUTES = frozenset(RESIDUE_ROUTES_ALL) - {CONTINUATION_ROUTE}
+KERNEL_RESIDUE_ROUTES = (frozenset(RESIDUE_ROUTES_ALL) - {CONTINUATION_ROUTE}
+                         - frozenset(ZERO_FREQUENCY_ROUTES))
 
 
 
@@ -151,7 +152,7 @@ def frozen_start(w0, p, eps, nocc):
     return qp_start(eps, p, nocc) if root is None else root
 
 
-def rescans_beside(z0, p):
+def rescans_beside(z0, p, z_max=1.0):
     """Whether a followed root of p below QP_WINDOW_Z_MIN has its window
     rescanned for the largest weight beside it (the branch warning, and the
     quasiparticle kept where the followed root has lost it to that root,
@@ -162,7 +163,7 @@ def rescans_beside(z0, p):
     every geometry, and the rescan of its whole window was most of the cost of
     a displaced contour-deformation solve."""
     z = z0.get(int(p)) if isinstance(z0, Mapping) else None
-    return z is None or quasiparticle_weight(z)
+    return z is None or quasiparticle_weight(z, z_max=z_max)
 
 
 def followed_branch(follow, w0, p):
@@ -1702,7 +1703,7 @@ class QPSetPass:
             # `follow`: a displaced geometry follows each root's branch
             # (`followed_branch`). 'branches': per followed orbital, whether
             # its branch continued and the largest weight here
-            # (`Solvers.qp_equation._note_branch`).
+            # (`Solvers.qp_equation.note_branch`).
             route_out['weights'] = self.weights_of
             route_out['roots'] = roots
             route_out['labels'] = self.labels
@@ -1765,17 +1766,6 @@ def _lap(timer, key, t0):
     if timer is not None:
         timer[key] = timer.get(key, 0.0) + now - t0
     return now
-
-
-def _audited(factor):
-    """What an audited run digests of a factor: the array, or the grid
-    points of `SlicedFactors` (their rows are this rank's alone)."""
-    return audit_view(factor)
-
-
-def _grid_shape(factor, name):
-    """The whole shape of a factor, (M, ncol), without gathering it."""
-    return whole_shape(factor, name)
 
 
 def pair_contractions(tape, grid, pairs, tile_gb=None, comm=None):

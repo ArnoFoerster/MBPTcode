@@ -39,14 +39,8 @@
  "src/Base/factorization/separable_ri.py::cholesky_tiles": [
   "regularization"
  ],
- "src/Base/factorization/separable_ri.py::flat_from_radii": [
-  "radii"
- ],
  "src/Base/factorization/separable_ri.py::gram_tiles": [
   "regularization"
- ],
- "src/Base/factorization/separable_ri.py::radii_from_flat": [
-  "counts"
  ],
  "src/Base/factorization/separable_ri.py::_radii_settings": [
   "counts",
@@ -366,9 +360,6 @@
   "ntau",
   "tau_target"
  ],
- "src/SingleReference/LinearResponse/space_time.py::static_screening_matrix_unrestricted": [
-  "tau_target"
- ],
  "src/SingleReference/LinearResponse/space_time.py::sweep_waves": [
   "ntau"
  ],
@@ -618,7 +609,7 @@
  "src/Solvers/davidson.py::pick": [
   "nroots"
  ],
- "src/Solvers/qp_equation.py::_note_branch": [
+ "src/Solvers/qp_equation.py::note_branch": [
   "tol"
  ],
  "src/Solvers/qp_equation.py::_bracketed_newton": [
@@ -705,7 +696,7 @@
  "src/SingleReference/GW/space_time.py::_static_screening": [
   "tile_memory_gb"
  ],
- "src/SingleReference/GW/space_time.py::_space_time_grids": [
+ "src/SingleReference/GW/space_time.py::space_time_grids": [
   "w0"
  ],
  "src/SingleReference/GW/sum_over_poles.py::merge_poles": [
@@ -900,9 +891,6 @@
   "tol"
  ],
  "src/SingleReference/Periodic/pbc_rpa_damping.py::assert_damping_fits": [
-  "tol"
- ],
- "src/SingleReference/Periodic/pbc_smallq.py::clip_halfplane": [
   "tol"
  ],
  "src/fragments/localization.py::_newton_polish": [

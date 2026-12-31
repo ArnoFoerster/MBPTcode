@@ -28,10 +28,11 @@ import numpy as np
 from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import agreement, current_comm, lockstep
 from src.SingleReference.GW.reaction_field import (
-    density_projection, pair_densities, projected_quasiparticle_shift)
+    density_projection, pair_densities, projected_quasiparticle_shift,
+    reaction_field_potentials, sliced_density)
 from src.SingleReference.LinearResponse.space_time import (
-    static_screening_grid, static_screening_matrix)
-from src.gradients.rpa.space_time_adjoint import chi0_backward, chi0_backward_rows
+    add_transpose, static_screening_grid, static_screening_matrices)
+from src.gradients.rpa.space_time_adjoint import static_chi0_backward
 from src.Base.factorization.factor_storage import is_sliced, audit_view
 
 
@@ -40,16 +41,16 @@ def static_screening(x_mo, d, eps, nocc, grid=None, mu=None, comm=None,
     """(A, W): the orbital densities on the auxiliary index, A[Q,p] = sum_k
     D[k,Q] X[k,p]^2, and [1 - chi0(0)]^-1 in that factor's own gauge.
 
-    W is `LinearResponse.space_time.static_screening_matrix` -- the same
+    W is `LinearResponse.space_time.static_screening_matrices` -- the same
     routine, on the same axis, that gives the BSE kernel its static screening,
     so a solvated chain builds W once and hands the pair to both. Only A and
     the chemical potential `mu` are this side's: Eq. (18) contracts W twice
     against A. `densities=False` leaves A None, for a caller that screens a
     kernel and has no Eq. (18) to build.
 
-    comm: the ranks all call this in lockstep; the tau partition and the single
-    (naux, naux) all-reduce are `static_screening_matrix`'s, handed the comm
-    explicitly. None is `current_comm()`. A is a local contraction of the
+    comm: the ranks all call this in lockstep; the split of the sweep over
+    them is `static_screening_matrices`'s, handed the comm explicitly.
+    None is `current_comm()`. A is a local contraction of the
     factors and carries no partition at all. eps is a `lockstep` of rank 0's
     at entry, since the default grid's point count is read off it; the
     factors are identical by construction, and an audited run compares their
@@ -60,22 +61,39 @@ def static_screening(x_mo, d, eps, nocc, grid=None, mu=None, comm=None,
     W is the one-rank W of (X_mo, d) bit for bit. A is a sum over
     the grid of row products, formed from the rows (`density_projection`).
     """
+    return static_screenings(x_mo, [d], eps, nocc, grid, mu, comm,
+                             densities)[0]
+
+
+def static_screenings(x_mo, ds, eps, nocc, grid=None, mu=None, comm=None,
+                      densities=True):
+    """[`static_screening`(x_mo, d, ...) for d in ds]: (A, W) in the gauge of
+    each Coulomb factor on the one grid of x_mo, a continuum's dressed and
+    bare one, from one sweep of the grid polarizability, which reads the
+    orbitals alone (`static_screening_matrices`). Beside `SlicedFactors`
+    several factors are read by tiles as they are and none is gathered."""
     comm = current_comm() if comm is None else comm
     multi = comm is not None and comm.Get_size() > 1
     sliced = is_sliced(x_mo)
-    a = (density_projection(x_mo, d) if sliced and densities else None)
-    d = whole_factor(d, 'D')
+    a_s = [density_projection(x_mo, d) if sliced and densities else None
+           for d in ds]
+    if len(ds) == 1:
+        ds = [whole_factor(ds[0], 'D')]
     if multi:
         eps = lockstep(np.asarray(eps, float), comm)
-        agreement((audit_view(x_mo), d), comm, audit_only=True,
-                  label='static_screening inputs')
+        agreement((audit_view(x_mo), *(audit_view(d) for d in ds)), comm,
+                  audit_only=True, label='static_screening inputs')
     grid = static_screening_grid(eps, nocc) if grid is None else grid
     if densities and not sliced:
-        a = d.T @ (x_mo ** 2)
-    out = (a, static_screening_matrix(x_mo, d, eps, nocc, grid, mu=mu,
-                                      comm=comm))
+        rho = x_mo ** 2
+        a_s = [d.T @ rho for d in ds]
+        del rho
+    out = list(zip(a_s, static_screening_matrices(x_mo, ds, eps, nocc, grid,
+                                                  mu=mu, comm=comm)))
     if multi:
-        agreement(out, comm, audit_only=True, label='static_screening outputs')
+        for pair in out:
+            agreement(pair, comm, audit_only=True,
+                      label='static_screening outputs')
     return out
 
 
@@ -93,8 +111,8 @@ def reaction_field_shift(x_mo, d_dressed, d_bare, eps, nocc, grid=None,
     """
     grid = static_screening_grid(eps, nocc) if grid is None else grid
     if screening is None:
-        screening = (static_screening(x_mo, d_dressed, eps, nocc, grid, mu),
-                     static_screening(x_mo, d_bare, eps, nocc, grid, mu))
+        screening = static_screenings(x_mo, (d_dressed, d_bare), eps, nocc,
+                                      grid, mu)
     (a_d, w_d), (a_b, w_b) = screening
     return projected_quasiparticle_shift(a_d, w_d, a_b, w_b, nocc)
 
@@ -122,8 +140,8 @@ def reaction_field_backward(weights, x_mo, d_dressed, d_bare, eps, nocc,
     """
     grid = static_screening_grid(eps, nocc) if grid is None else grid
     if screening is None:
-        screening = (static_screening(x_mo, d_dressed, eps, nocc, grid, mu),
-                     static_screening(x_mo, d_bare, eps, nocc, grid, mu))
+        screening = static_screenings(x_mo, (d_dressed, d_bare), eps, nocc,
+                                      grid, mu)
     # the occupancy sign and the one half ride the weights
     u = 0.5 * np.asarray(weights, float).copy()
     u[:nocc] *= -1.0
@@ -136,23 +154,36 @@ def reaction_field_backward(weights, x_mo, d_dressed, d_bare, eps, nocc,
     eps_bar = np.zeros(np.asarray(eps, float).shape)
     x_bar = np.zeros(x_mo.shape)
     rho_bar = np.zeros(rho.shape)
-    d_bars = []
-    seeds = (dressed_chi0_bar, bare_chi0_bar)
-    for (a, w), d, sign, seed in zip(screening, (d_dressed, d_bare),
-                                     (1.0, -1.0), seeds):
-        au = a * u
-        a_bar = (2.0 * sign) * (w @ au)
-        # W = [1 - chi0]^-1, so dW = W dchi0 W and the adjoint is sandwiched
-        chi_bar = (sign * (w @ (au @ a.T) @ w))[None]
-        if seed is not None:
-            chi_bar[0] += seed
-        e_c, x_c, d_c = chi0_backward(chi_bar, x_mo, d, eps, nocc, grid, mu=mu)
-        eps_bar += e_c
-        x_bar += x_c
+    factors = (d_dressed, d_bare)
+    a_bars, chi_bars = _screening_adjoints(
+        u, screening, (dressed_chi0_bar, bare_chi0_bar))
+    e_c, x_c, d_bars = static_chi0_backward(chi_bars, x_mo, factors, eps, nocc,
+                                            grid, mu=mu)
+    eps_bar += e_c
+    x_bar += x_c
+    for d, a_bar, d_bar in zip(factors, a_bars, d_bars):
         rho_bar += d @ a_bar
-        d_bars.append(d_c + rho @ a_bar.T)
+        d_bar += rho @ a_bar.T
     x_bar += 2.0 * x_mo * rho_bar
     return eps_bar, x_bar, d_bars[0], d_bars[1]
+
+
+def _screening_adjoints(u, screening, seeds):
+    """([A_bar], [chi0_bar]), dressed and bare, of the weights `u` on Eq. (18):
+    the adjoint on each gauge's orbital densities and on its chi0(0), to which
+    the caller's own `seeds` (None: none) are added. Each chi0_bar is handed
+    over as its symmetric part, all that chi0 = chi0^T reads of it."""
+    a_bars, chi_bars = [], []
+    for (a, w), sign, seed in zip(screening, (1.0, -1.0), seeds):
+        au = a * u
+        a_bars.append((2.0 * sign) * (w @ au))
+        # W = [1 - chi0]^-1, so dW = W dchi0 W and the adjoint is sandwiched
+        chi_bars.append(sign * (w @ (au @ a.T) @ w))
+        if seed is not None:
+            chi_bars[-1] += seed
+        add_transpose(chi_bars[-1])
+        chi_bars[-1] *= 0.5
+    return a_bars, chi_bars
 
 
 def added_reaction_field_adjoint(eps_bar, x_bar, d_bar, d_bar_bare, terms):
@@ -173,29 +204,21 @@ def offdiagonal_reaction_field_backward(weights, pairs, x_mo, d_dressed,
     """(eps_bar, x_bar, d_dressed_bar, d_bare_bar) of sum_k w_k Sigma^env_pk qk
     (`offdiagonal_reaction_field`), the same four adjoints
     `reaction_field_backward` returns, whole or in grid tiles of `block`:
-    `offdiagonal_reaction_field_seeds` and the two chi0 sweeps of its seeds.
+    `offdiagonal_reaction_field_seeds` and the one chi0 sweep of its seeds.
     A reverse pass through Eq. (18) as well hands the seeds to
-    `reaction_field_backward` instead, whose two sweeps then carry both."""
+    `reaction_field_backward` instead, whose sweep then carries both."""
     grid = static_screening_grid(eps, nocc) if grid is None else grid
     (eps_bar, x_bar, d_dressed_bar, d_bare_bar), seeds = \
         offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed,
                                          d_bare, eps, nocc, grid, mu,
                                          screening, block)
-    sliced = is_sliced(x_mo)
-    d_bars = []
-    for chi_bar, d, d_rest in zip(seeds, (d_dressed, d_bare),
-                                  (d_dressed_bar, d_bare_bar)):
-        if sliced:
-            e_c, x_c, d_c = chi0_backward_rows(chi_bar[None], x_mo, d, eps,
-                                               nocc, grid, mu=mu, block=block)
-            d_c += d_rest
-        else:
-            e_c, x_c, d_c = chi0_backward(chi_bar[None], x_mo, d, eps, nocc,
-                                          grid, mu=mu)
-            d_c = d_c + d_rest
-        eps_bar += e_c
-        x_bar += x_c
-        d_bars.append(d_c)
+    e_c, x_c, d_bars = static_chi0_backward(
+        seeds, x_mo, (d_dressed, d_bare), eps, nocc, grid, mu=mu,
+        block=block if is_sliced(x_mo) else None)
+    eps_bar += e_c
+    x_bar += x_c
+    for d_bar, d_rest in zip(d_bars, (d_dressed_bar, d_bare_bar)):
+        d_bar += d_rest
     return eps_bar, x_bar, d_bars[0], d_bars[1]
 
 
@@ -204,8 +227,8 @@ def offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed, d_bare,
                                      screening=None, block=None):
     """((eps_bar, x_bar, d_dressed_bar, d_bare_bar), (chi0_bar dressed,
     chi0_bar bare)) of sum_k w_k Sigma^env_pk qk: the four adjoints
-    `offdiagonal_reaction_field_backward` returns but for the two chi0
-    sweeps, and the (naux, naux) seeds those sweeps take.
+    `offdiagonal_reaction_field_backward` returns but for the chi0
+    sweep, and the (naux, naux) seeds that sweep takes.
 
     Each element is bilinear, t (a_p + a_q)^T W a_pq, so the orbital
     densities take t W a_pq, the pair density t W (a_p + a_q), and chi0 the
@@ -213,8 +236,8 @@ def offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed, d_bare,
     """
     grid = static_screening_grid(eps, nocc) if grid is None else grid
     if screening is None:
-        screening = (static_screening(x_mo, d_dressed, eps, nocc, grid, mu),
-                     static_screening(x_mo, d_bare, eps, nocc, grid, mu))
+        screening = static_screenings(x_mo, (d_dressed, d_bare), eps, nocc,
+                                      grid, mu)
     p = np.array([int(a) for a, _ in pairs])
     q = np.array([int(b) for _, b in pairs])
     t = 0.5 * np.asarray(weights, float) * np.where(p < nocc, -1.0, 1.0)
@@ -264,6 +287,55 @@ def offdiagonal_reaction_field_seeds(weights, pairs, x_mo, d_dressed, d_bare,
     return (eps_bar, x_bar, d_bars[0], d_bars[1]), tuple(seeds)
 
 
+def reaction_field_matrix_seeds(h_bar, x_mo, d_dressed, d_bare, eps, nocc,
+                                screening, block=None):
+    """`offdiagonal_reaction_field_seeds` of every pair on one side of the
+    gap: the same four adjoints and two chi0 seeds, of
+    sum_pq h_bar_pq Sigma^env_pq over `offdiagonal_reaction_field_matrix`,
+    h_bar symmetric; its diagonal and its elements between the sides are not
+    read.
+
+    With K = h_bar at the occupancy's and the gauge's sign, the sum is
+    sum_gp U_gp X_gp (X K)_gp, U = D W A the screened potential of every
+    orbital density. So U takes P = X o (X K), A takes W D^T P, D takes
+    P (W A)^T and chi0 the symmetric part of W D^T P A^T W: products of the
+    factors' shape alone, whatever the number of pairs.
+    """
+    k_bar = 0.5 * (np.asarray(h_bar, float) + np.asarray(h_bar, float).T)
+    k_bar[:nocc, :nocc] *= -1.0
+    k_bar[:nocc, nocc:] = 0.0
+    k_bar[nocc:, :nocc] = 0.0
+    np.fill_diagonal(k_bar, 0.0)
+    sliced = is_sliced(x_mo)
+    if sliced and block is None:
+        raise ValueError('sliced factors return the adjoints in grid tiles; '
+                         'pass their tile edge (block)')
+    comm = x_mo.require(current_comm()).comm if sliced else None
+
+    def placed(rows):
+        return (GridTileRows.from_blocks(rows, x_mo.npts, block, comm)
+                if sliced else rows)
+    x = x_mo.X_mo if sliced else x_mo
+    y = x @ k_bar
+    p = x * y
+    x_bar = np.zeros(x.shape)
+    rho_bar = np.zeros(x.shape)
+    d_bars, seeds = [], []
+    for (a, w), d, sign in zip(screening, (d_dressed, d_bare), (1.0, -1.0)):
+        v, u, _ = reaction_field_potentials(x_mo, d, a, w)
+        b = (sliced_density(x_mo, d, p, 'pair densities') if sliced
+             else d.T @ p)
+        a_bar = sign * (w @ b)
+        half = a_bar @ v.T
+        seeds.append(0.5 * (half + half.T))
+        x_bar += sign * (u * y + (u * x) @ k_bar)
+        rho_bar += (d.D if sliced else d) @ a_bar
+        d_bars.append(placed(sign * (p @ v.T) + (x ** 2) @ a_bar.T))
+    x_bar += 2.0 * x * rho_bar
+    return ((np.zeros(np.asarray(eps, float).shape), placed(x_bar), *d_bars),
+            tuple(seeds))
+
+
 def _backward_rows(u, x_mo, factors, screening, eps, nocc, grid, mu, block,
                    seeds=(None, None)):
     """`reaction_field_backward` on `SlicedFactors`: (eps_bar, X_bar, D_bar
@@ -271,7 +343,7 @@ def _backward_rows(u, x_mo, factors, screening, eps, nocc, grid, mu, block,
     `block`. A = D^T rho is linear in both, so its adjoints are row-local --
     D_bar += rho a_bar^T, rho_bar = D a_bar, X_bar += 2 X rho_bar on this
     rank's rows -- and moved into the tiles verbatim; the screening's adjoint
-    is the chi0 sweep's own in the same tiles (`chi0_backward_rows`)."""
+    is the chi0 sweep's own in the same tiles (`static_chi0_backward`)."""
     if block is None:
         raise ValueError('sliced factors return the adjoints in grid tiles; '
                          'pass their tile edge (block)')
@@ -281,21 +353,14 @@ def _backward_rows(u, x_mo, factors, screening, eps, nocc, grid, mu, block,
     eps_bar = np.zeros(np.asarray(eps, float).shape)
     x_bar = GridTileRows.zeros(npts, rho.shape[1], block, comm)
     rho_bar = np.zeros(rho.shape)
-    d_bars = []
-    for (a, w), d, sign, seed in zip(screening, factors, (1.0, -1.0), seeds):
-        au = a * u
-        a_bar = (2.0 * sign) * (w @ au)
-        # W = [1 - chi0]^-1, so dW = W dchi0 W and the adjoint is sandwiched
-        chi_bar = (sign * (w @ (au @ a.T) @ w))[None]
-        if seed is not None:
-            chi_bar[0] += seed
-        e_c, x_c, d_c = chi0_backward_rows(chi_bar, x_mo, d, eps, nocc, grid,
-                                           mu=mu, block=block)
-        eps_bar += e_c
-        x_bar += x_c
+    a_bars, chi_bars = _screening_adjoints(u, screening, seeds)
+    e_c, x_c, d_bars = static_chi0_backward(chi_bars, x_mo, factors, eps, nocc,
+                                            grid, mu=mu, block=block)
+    eps_bar += e_c
+    x_bar += x_c
+    for d, a_bar, d_bar in zip(factors, a_bars, d_bars):
         rho_bar += d.D @ a_bar
-        d_c += GridTileRows.from_blocks(rho @ a_bar.T, npts, block, comm)
-        d_bars.append(d_c)
+        d_bar += GridTileRows.from_blocks(rho @ a_bar.T, npts, block, comm)
     x_bar += GridTileRows.from_blocks(2.0 * x_mo.X_mo * rho_bar, npts, block,
                                       comm)
     return eps_bar, x_bar, d_bars[0], d_bars[1]

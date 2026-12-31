@@ -8,8 +8,8 @@ residual, while the roots' energies need only its square.
      LOOP_SOLVER_TOL_FRACTION of loop_tol_q, derived with its reason, and
      only that section moves (a realization refuses a setting it does not
      read); a Numerics already that tight is returned as it is.
-  2. the drivers: the solvated driver's ADC(2) and GW-BSE Numerics carry the
-     rule at the photophysics loop tolerance; the stage command line carries
+  2. the drivers: the solvated driver's Numerics carry the rule at the
+     photophysics loop tolerance; the stage command line carries
      it under scheme B and refuses a --bse-conv-tol above the bar; the GW-BSE
      realization reads every setting the rule moves.
   3. the stall it removes: the ADC(2) singlet of water aug-cc-pVDZ in toluene
@@ -80,19 +80,12 @@ def test_the_drivers_carry_it(tmp_path):
     xyz = tmp_path / 'w.xyz'
     xyz.write_text('3\n\n' + '\n'.join(f'{a} {x} {y} {z}' for a, (x, y, z) in ATOMS) + '\n')
     bar = LOOP_SOLVER_TOL_FRACTION * PHOTOPHYSICS_LOOP_TOL_Q
-    for extra in ([], ['--method', 'gwbse', '--grid-accuracy', 'G1', '--refreeze', '1']):
-        args = solvated._parse_args(['--xyz', str(xyz), '--basis', 'cc-pvdz', '--environment',
-                                     'toluene', '--saddle-check', '1',
-                                     '--out', str(tmp_path / 'r.json'), *extra])
-        solvated._resolve_basis(args)
-        mol = molecule(ATOMS, basis='cc-pvdz')
-        solvated._check_args(args, mol)
-        num = (solvated.adc2_numerics(args) if args.method == 'adc2'
-               else solvated.gwbse_numerics(args, mol))
-        if args.method == 'adc2':
-            assert num.adc.residual_tol == bar
-        else:
-            assert num.bse.conv_tol == bar and _read_by_gwbse(num)
+    args = solvated._parse_args(['--xyz', str(xyz), '--basis', 'cc-pvdz', '--environment',
+                                 'toluene', '--saddle-check', '1',
+                                 '--out', str(tmp_path / 'r.json')])
+    solvated._resolve_basis(args)
+    solvated._check_args(args, molecule(ATOMS, basis='cc-pvdz'))
+    assert solvated.adc2_numerics(args).adc.residual_tol == bar
     parse = parser().parse_args
     loop = ['--environment', 'toluene', '--solvent-scheme', 'scheme-b-eq']
     num = cli.production_numerics(parse(argv(*loop)))

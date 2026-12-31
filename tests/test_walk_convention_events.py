@@ -17,7 +17,8 @@ the group) and 7 (outside it), at every step length, as at a sharp crossing:
     keeps its trust radius (Cartesian walker and geomeTRIC alike), and
     converges with no rejected step; a mix at the walk's start, before
     anything is accepted (a start nudged off the keys' geometry), is
-    refrozen at the keys' geometry the same way;
+    refrozen at the keys' geometry the same way, and a quasiparticle lost
+    there by the frozen self-energy model rebuilds the surface at the start;
   - on a GW-BSE chain (formaldehyde/cc-pVDZ, Hartree-Fock, the quasiparticle
     Hamiltonian on: group 12-13) absorbed orbitals join the explicit set on
     the refrozen chain with every orbital between them (11 and 18 bring
@@ -37,6 +38,7 @@ from pyscf import gto, scf
 import src.gradients.gwbse.conventions as conventions
 from src.Base.numerics.constants import CONVENTION_SPAN_MIN
 from src.Base.numerics.numerics import Numerics
+from src.Base.step_failed import QuasiparticleModelLost
 from src.gradients.gwbse.conventions import ConventionsLost
 from src.gradients.gwbse.state_model import GWBSEState
 from src.properties.optimize import optimize, optimize_geometric
@@ -253,6 +255,54 @@ def test_a_mix_at_the_start_refreezes_where_the_keys_are(water, walker,
     assert final.refrozen == 1 and final.mol0 is keys
     assert set(int(p) for p in final.conv.qp_set) >= {5, 6, 7}
     assert info['rejected'] == free['rejected']
+    at_minimum(mol, info, minimum)
+
+
+class LostAwayFromReference(CrossingSpring):
+    """The spring whose self-energy model loses a quasiparticle at every
+    geometry further than `reach` (Bohr) from the one it was built at."""
+
+    reach = 1e-6
+
+    def total_gradient(self, mol=None, mf=None):
+        mol = self.mol0 if mol is None else mol
+        moved = np.abs(mol.atom_coords() - self.mol0.atom_coords()).max()
+        if moved > self.reach:
+            self.refused += 1
+            raise QuasiparticleModelLost('planted', [
+                {'index': 7, 'orbital': 7, 'model_lost': True}])
+        return super().total_gradient(mol)
+
+    def refreeze(self, mol, mf=None):
+        out = LostAwayFromReference(mol, self.target, self.mixing, self.holder,
+                                    refrozen=self.refrozen + 1)
+        out.reach = np.inf
+        return out
+
+
+@pytest.mark.parametrize('walker', ['cartesian', 'geometric'])
+def test_a_quasiparticle_lost_at_the_start_refreezes_there(water, walker,
+                                                           tmp_path):
+    """The walk starts off the geometry its surface was built at and the
+    model loses a quasiparticle there: the surface is built afresh at the
+    start, before any step, and the walk converges on it."""
+    if walker == 'geometric':
+        pytest.importorskip('geometric')
+    start, minimum, holder = water
+    keys = start.copy()
+    keys.set_geom_(minimum, unit='Bohr')
+    keys.build(False, False)
+    s = LostAwayFromReference(keys, distances(minimum), 0.0, holder)
+    mol, info = run(walker, s, start, tmp_path)
+    assert info['converged'], info['status']
+    assert s.refused == 1
+    events = info['convention_refreezes']
+    assert len(events) == 1 and events[0]['refrozen']
+    assert events[0]['cycle'] == 0 and events[0]['e_before'] is None
+    assert events[0]['status'].startswith('QuasiparticleModelLost: ')
+    final = info['final_surface']
+    assert final.refrozen == 1
+    assert np.array_equal(final.mol0.atom_coords(), start.atom_coords())
     at_minimum(mol, info, minimum)
 
 

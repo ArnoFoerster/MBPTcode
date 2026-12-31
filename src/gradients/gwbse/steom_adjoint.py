@@ -64,6 +64,7 @@ import warnings
 
 import numpy as np
 
+from src.Base.environment_seam import environment_of
 from src.gradients.gwbse.dense_surfaces import DenseBSESurface, orbital_count
 from src.gradients.gwbse.quasi_boson_adjoint import BSEqbAdjoint, QPqbAdjoint
 from src.gradients.gwbse.subspace_rpa_adjoint import eigenvector_response
@@ -285,6 +286,19 @@ def steom_backward(line, l, r, spin='singlet'):
     return out
 
 
+def refuse_dressed_interaction(mf, surface):
+    """Refuse a mean field with an attached environment that screens: no STEOM
+    route dresses the interaction, so the environment would be left out without
+    a word. A mean field relaxed inside a continuum and fixed point charges
+    dress nothing and pass."""
+    environment = environment_of(mf)
+    if getattr(environment, 'screens', True):
+        raise ValueError(
+            f'{surface} reads the bare interaction, but {environment!r} is '
+            f'attached to the mean field and dresses it: the STEOM bosons, lines '
+            f'and singles kernel have no environment. Detach it.')
+
+
 class STEOMForce(BSEqbAdjoint):
     """One STEOM singles root on a mean field, with the interface
     `DenseBSESurface._omega_force` reads (.qp, .Omega, .X, .Y, .partials,
@@ -350,8 +364,17 @@ class STEOMSurface(DenseBSESurface):
     root: by index, lowest first; window: a `steom_window.SmoothWindow`
     (default: the method's) or an index window (a check of the reverse)."""
 
+    #: The BSE surface's, less its analytic Hessian.
+    INGREDIENTS = DenseBSESurface.INGREDIENTS - {'hessian'}
+    #: `root` selects the root; the inherited `state` selects nothing here.
+    ROOT_ATTR = 'root'
+
     def __init__(self, mol, spin='singlet', root=0, scf=None, numerics=None, window=None):
-        from src.Base.numerics.numerics import Numerics
+        from src.Base.numerics.numerics import (Numerics,
+                                                refuse_surface_self_energy)
+        refuse_surface_self_energy(
+            numerics, 'STEOMSurface',
+            'the STEOM lines come from every pole of the RPA.')
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             super().__init__(mol, 'BSEtda@GW', 0, qp_orbs=[mol.nelectron // 2 - 1], scf=scf,
@@ -361,11 +384,31 @@ class STEOMSurface(DenseBSESurface):
 
     def _solve(self, mol, mf):
         from src.SingleReference.GW.qp_solve import static_exchange_mean_field_matrix
+        refuse_dressed_interaction(mf, 'STEOMSurface')
         nocc = mol.nelectron // 2
         eri = self._eri(mol, mf)
         static = static_exchange_mean_field_matrix(mf, mol)
         b = STEOMForce(mf, eri, nocc, self.window, self.spin, static, self.root)
         return b, eri, nocc, orbital_count(mf), 0.0
+
+    def refreeze(self, mol, mf=None):
+        """The same root on the same window with its reference at `mol` (mf: not
+        read; the surface converges its own SCF at `mol`), the state it
+        follows handed over."""
+        rebuilt = STEOMSurface(mol, self.spin, self.root, scf=self._scf,
+                               numerics=self.response_numerics, window=self.window)
+        if self.following() is not None:
+            rebuilt.follower.hand_over(self.following())
+        return rebuilt
+
+    def identity(self):
+        """The BSE surface's, with the root and the window: two roots, or one
+        root on two windows, are two surfaces."""
+        return dict(super().identity(), root=int(self.root),
+                    window=sw.window_identity(self.window))
+
+    def label(self):
+        return f'STEOM[{self.spin[0].upper()}{self.root + 1}]'
 
     def hessian(self, mol=None, mf=None):
         """Refused: the inherited one is a BSE root's."""

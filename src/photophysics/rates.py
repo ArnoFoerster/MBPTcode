@@ -714,6 +714,18 @@ def state_levels(at, ref, e_ref, gaps):
     return level, [lab for lab in labels if lab not in level]
 
 
+def adiabatic_energies(e0, e_s1, e_t1):
+    """{'S1_adiabatic_eV', 'T1_adiabatic_eV', 'dE_ST_adiabatic_eV'} of the
+    total energies (Hartree) of S1 and T1, each at its own minimum, and of the
+    ground state at its own (e0): electronic energies, no zero-point part. An
+    energy given as None leaves out what needs it (None)."""
+    def gap(upper, lower):
+        return (None if upper is None or lower is None
+                else (upper - lower) * HARTREE_TO_EV)
+    return {'S1_adiabatic_eV': gap(e_s1, e0), 'T1_adiabatic_eV': gap(e_t1, e0),
+            'dE_ST_adiabatic_eV': gap(e_s1, e_t1)}
+
+
 def rate_table(s1, t1, e0, omega, s_isc, temperature, lambda_env, s_ic=None,
                d_ic=None, s_t=None, manifold_gaps=None, d_ic_reverse=None):
     """Every rate of an emitter from its two relaxed minima, in s^-1.
@@ -793,11 +805,9 @@ def rate_table(s1, t1, e0, omega, s_isc, temperature, lambda_env, s_ic=None,
     out = {'temperature_K': temperature,
            'lambda_env_eV': lambda_env * HARTREE_TO_EV,
            'emitter': s_name, 'reservoir': t_name,
-           'dE_ST_adiabatic_eV': de_st * HARTREE_TO_EV,
+           **adiabatic_energies(e0, e_s1, e_t1),
            'labels': {'S1_minimum': [s_name, s1.reservoir],
                       'T1_minimum': [t1.emitter, t_name]},
-           'S1_adiabatic_eV': (e_s1 - e0) * HARTREE_TO_EV,
-           'T1_adiabatic_eV': (e_t1 - e0) * HARTREE_TO_EV,
            'lambda_T_eV': lam_t * HARTREE_TO_EV,
            'lambda_S_eV': lam_s * HARTREE_TO_EV,
            'huang_rhys_S1T1_sum': s_sum,

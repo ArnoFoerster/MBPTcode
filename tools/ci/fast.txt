@@ -25,6 +25,7 @@ script test_analytical_continuation.py
 pytest test_ao_product_fit.py
 pytest test_ao_product_fit_adjoint.py
 pytest test_ao_product_fit_rows.py
+pytest test_ao_product_fit_live.py
 pytest test_isdf_test_sets.py
 pytest test_auxiliary_bosons.py
 pytest test_auxiliary_bosons_move.py
@@ -35,6 +36,8 @@ pytest test_steom_window.py
 pytest test_steom_singles.py
 pytest test_bse_steom_unrestricted.py
 pytest test_steom_gradient.py
+pytest test_force_reference_refusals.py
+pytest test_steom_root_following.py
 pytest test_subspace_rpa_adjoint.py
 script test_base.py
 pytest test_blas_single_threaded.py
@@ -84,6 +87,7 @@ pytest test_davidson_residual_floor.py
 pytest test_davidson_small_pair_space.py
 pytest test_davidson_one_source.py
 script test_davidson_symmetric.py
+pytest test_davidson_lowest_certificate.py  # a lower root of another symmetry block is found before a set is certified the lowest
 pytest test_davidson_triplet.py
 pytest test_declaration.py
 pytest test_distributed_diis.py
@@ -183,6 +187,7 @@ script test_mp3_finite_field.py
 script test_mp4_laplace_restricted.py
 pytest test_mpi_context.py
 pytest test_mpi_grid_primitives.py
+pytest test_rank_errors_agree.py
 pytest test_mpi_map.py
 script test_mpn_density_restricted.py
 script test_mpn_density_unrestricted.py
@@ -204,12 +209,17 @@ pytest test_pivot_points_per_atom.py
 pytest test_pivot_threshold.py
 pytest test_pivot_rule_identity.py
 pytest test_pbc_2d_head.py
+pytest test_pbc_head_limit.py
+pytest test_pbc_fermi_velocity.py
+pytest test_pbc_slab_limit.py
 script test_pbc_amplitudes.py
 script test_pbc_bse.py
 script test_pbc_casida.py
 script test_pbc_df_integrals.py
 pytest test_pbc_isdf_kindex.py
 pytest test_pbc_kpath.py
+pytest test_kpoint_localization.py
+pytest test_spectral_fold.py
 script test_pbc_rpa_damping.py
 script test_pbc_sigma_folding.py
 pytest test_pbc_smallq.py
@@ -289,6 +299,7 @@ pytest test_root_driven_solve.py
 pytest test_rotation_gradient_columns.py
 pytest test_df_jk_block_rows.py
 pytest test_xc_block_cap.py
+pytest test_grid_cut_by_cost.py
 pytest test_row_fit_frozen_layout.py
 script test_rpa_correlation_energy.py
 pytest test_rpa_energy_unrestricted.py
@@ -296,8 +307,10 @@ pytest test_rpa_qp_surface.py
 pytest test_rpa_reference_energy_ranks.py
 pytest test_run_tadf_resume.py
 pytest test_runtime_radii.py
+pytest test_scgw_correction.py
 pytest test_scgw_hf_dft.py
 pytest test_scgw_peak_analysis.py
+pytest test_scgw_vertex_cycle.py
 pytest test_scissor_tier.py
 script test_screened_adc2x.py
 pytest test_screening_frequency_grid.py
@@ -328,6 +341,7 @@ pytest test_spin_orbit_ranks.py
 pytest test_spin_orbit_ri.py
 pytest test_spin_vibronic_model.py
 pytest test_soc_complete_derivative.py
+pytest test_one_shot_force_pieces.py
 pytest test_stage_announcements.py
 pytest test_stage_walls.py
 pytest test_stage_walls_cover.py
@@ -411,6 +425,7 @@ pytest test_one_contour_state_solve.py
 pytest test_one_ir_truncation.py
 pytest test_one_pade_node_rule.py
 pytest test_one_qp_root_engine.py
+pytest test_qp_root_above_one.py
 pytest test_one_static_term.py
 pytest test_pins.py
 pytest test_qp_root_convergence.py
@@ -428,6 +443,7 @@ pytest test_unrestricted_spin_flip_open_shell.py
 pytest test_vertex_solvent.py
 pytest test_vibronic_surface_mean_field.py
 pytest test_layering.py
+pytest test_no_undefined_names.py
 pytest test_factor_storage_protocol.py
 pytest test_surface_ingredients.py
 pytest test_drpa_equilibrium_solvation.py
@@ -443,6 +459,7 @@ pytest test_chain_reads_numerics.py
 pytest test_scf_pivots_in_record.py
 pytest test_conventions_lost_report.py
 pytest test_curvilinear.py
+pytest test_curvilinear_planar_centre.py
 pytest test_ee_adc_state_specific.py
 pytest test_force_identity.py
 pytest test_frozen_conventions.py
@@ -461,6 +478,9 @@ pytest test_gca_views_own_keys.py
 pytest test_geometric_step_failed_retry.py
 pytest test_walk_convention_events.py
 pytest test_walk_convention_budget.py
+pytest test_walk_refused_steps.py
+pytest test_walk_resumed_steps.py
+pytest test_walk_drivers_resume.py
 pytest test_walk_round_carry.py
 pytest test_walk_qp_root_switch.py
 pytest test_walk_switch_at_refreeze.py
@@ -685,6 +705,8 @@ pytest test_unhooked_flags_recorded.py
 pytest test_isr_operator.py
 pytest test_nondyson_restricted.py
 pytest test_qp_scan_weight_sum.py
+pytest test_qp_core_windows.py  # the root of a core level is searched about its bare level too, and evGW goes on where a level has no root
+pytest test_qp_root_all_windows.py  # a level without a quasiparticle keeps its strongest root whichever scan window finds it
 pytest test_isdf_fit_ranks.py
 pytest test_solvated_ground_surface.py
 # Placed by the 60 s rule on workstation wall times (8 threads): test_eigh_device 0.4 s, test_bse2_static_kernel 33 s
@@ -772,3 +794,16 @@ pytest test_isdf_factor_tangents.py
 pytest test_refreeze_keeps_reference_cut.py
 pytest test_r0_spin_orbit_withheld.py
 pytest test_single_qp_level_coupled.py
+pytest test_subspace_sketch_invariance.py
+pytest test_half_tile_pairs.py
+pytest test_xc_grid_threads.py
+pytest test_static_sweeps.py
+pytest test_screened_kernel_shared.py  # one screened grid kernel for the singlet and the triplet solve
+pytest test_tau_target_reaches_every_grid.py  # one accuracy for every time grid of a surface, and which rows read it
+pytest test_open_shell_screening.py  # one screened interaction for both spins of an unrestricted reference
+pytest test_walk_start_charges.py  # a scheme-B walk starts from the solvent charges its vertical kept
+pytest test_adiabatic_energies_record.py  # adiabatic S1, T1 and dE_ST in the t1 record
+pytest test_vcd.py  # polar and axial tensors, vibrational circular dichroism
+pytest test_vcd_mean_fields.py  # the mean fields the vibrational tensors follow whole
+pytest test_rpa_berry_curvature.py  # the direct-RPA magnetic curvature on a site model
+pytest test_rpa_magnetic_curvature.py  # the same on the density-fitted and separable chains

@@ -8,9 +8,10 @@ a finite number for the energy of another functional, silently. Now one helper
 (`space_time.dielectric_log_determinant`, which the periodic route uses too) warns
 with `NonPositiveDielectric`, naming the frequency, and raises the named flag
 'nonpositive_det'; both molecular routes hand the frequencies to the caller's
-`flags` dict, as the periodic one does.
+`flags` dict, as the periodic one does. The density-fitted route on the time
+and the frequency axis goes through the same helper.
 
-Both checks plant chi0 in place of the screening build: negative definite on
+The checks plant chi0 in place of the screening build: negative definite on
 every frequency but one, which carries a single eigenvalue at 1.5, so the
 determinant there is negative. The gas-phase energies themselves are pinned
 bitwise in tests/test_refactor_baseline.py (e0_terms) and to the Casida route
@@ -23,7 +24,8 @@ import pytest
 
 from src.Base.numerical_flags import collecting
 from src.Base.numerics.numerics import Numerics
-from src.SingleReference.LinearResponse import rpa_energy, space_time
+from src.SingleReference.LinearResponse import (df_space_time, rpa_energy,
+                                                space_time)
 
 NAUX, NFREQ, BAD = 6, 8, 3
 
@@ -71,6 +73,27 @@ def test_space_time_route_warns_at_the_planted_frequency(monkeypatch):
             flags=flags)
     assert flags == {'nonpositive_det': [BAD]}
     assert [e['flag'] for e in raised] == ['nonpositive_det']
+
+
+@pytest.mark.parametrize('direct', [True, False], ids=['frequency', 'time'])
+def test_density_fitted_route_warns_at_the_planted_frequency(monkeypatch,
+                                                             direct):
+    """The density-fitted energy and its tape are returned, flagged as on the
+    separable factors, on either chi0 axis."""
+    chi0 = planted_chi0(NFREQ)
+    for name in ('df_chi0_direct', 'df_chi0_frequency'):
+        monkeypatch.setattr(df_space_time, name, lambda *a, **k: chi0)
+    grid = SimpleNamespace(omega_points=np.ones(NFREQ),
+                           omega_weights=np.ones(NFREQ))
+    raised = []
+    with collecting(raised), pytest.warns(space_time.NonPositiveDielectric,
+                                          match=f'not positive at {BAD} '):
+        e_c, tape = df_space_time.df_rpa_correlation_energy(
+            None, None, 1, grid, want_tape=True, direct=direct)
+    assert [e['flag'] for e in raised] == ['nonpositive_det']
+    want = sum(np.linalg.slogdet(np.eye(NAUX) - c)[1] + np.trace(c)
+               for c in chi0) / (2.0 * np.pi)
+    assert abs(e_c - want) < 1e-12 and tape is chi0
 
 
 def test_a_positive_determinant_is_the_plain_log_determinant():

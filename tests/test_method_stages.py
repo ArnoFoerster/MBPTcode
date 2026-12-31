@@ -248,6 +248,41 @@ def test_excited_hessians(done, tmp_path):
         assert 'tddft_t1_zero_point' not in block['numerical_flags']
 
 
+def test_the_hessians_in_a_medium_hold_its_slow_charges(tmp_path):
+    """S0 and T1 in a polar medium: each Hessian of the record against the
+    second difference of its own energy, the one with R0's slow charges held
+    and the equilibrium one."""
+    run = new_run(tmp_path / 'medium', environment='eps=20.0,n2=2.0',
+                  excited_hessians=True)
+    r0 = run.mol0.atom_coords()
+    run.write('s0', {'coords_bohr': r0})
+    run.write('t1', {'walk': {'coords_bohr': r0}})
+    records = {'S0': ms.ground_modes(run),
+               'triplet': ms.excited_hessian(run, 'hess_t1')}
+    u, h = np.zeros((4, 3)), 5e-3
+    u[1, 2] = 1.0
+    for kind, record in records.items():
+        assert record['response'] == 'fast'
+        surface = run.surface(kind, run.mol0)
+        held = surface.held_slow()
+        held.total_energy(run.mol0)
+        for field, energies in (('hess', held),
+                                ('hess_equilibrium', surface.untied())):
+            e = [energies.total_energy(run.molecule(r0 + s * h * u))
+                 for s in (1.0, -1.0, 0.0)]
+            second = (e[0] + e[1] - 2.0 * e[2]) / h ** 2
+            got = float(np.asarray(record[field])[1, 1, 2, 2])
+            print(f'{kind} {field}: {got:.6f} against {second:.6f}')
+            assert abs(got - second) < 2e-3 * abs(second)
+        assert (np.asarray(record['hess'])[1, 1, 2, 2]
+                > np.asarray(record['hess_equilibrium'])[1, 1, 2, 2])
+    assert run.stamp('hess')['solvent_response'] == 'fast'
+    assert 'solvent_response' not in new_run(tmp_path / 'gas').stamp('hess')
+    with pytest.raises(StageRefused, match='external S0 Hessian'):
+        new_run(tmp_path / 'mixed', environment='toluene', excited_hessians=True,
+                hessian='external', external_hessian='s0.hess')
+
+
 def _without_rate(d, dest):
     import shutil
     shutil.copytree(d, dest)

@@ -83,6 +83,14 @@ def test_the_default_identity_names_no_realization():
     assert str(stamps(d)('vert')) != str(stamps(tau)('vert'))
 
 
+def test_the_exact_poles_take_the_density_fitted_factor():
+    d = declared('--recipe', 'walk', '--realization', 'df_tau',
+                 '--qp-exact-poles')
+    assert d.numerics.qp.exact_poles
+    with pytest.raises(DeclarationRefused, match="realization 'df_tau'"):
+        declared('--recipe', 'walk', '--qp-exact-poles')
+
+
 def test_a_mix_is_refused():
     with pytest.raises(SystemExit, match='--scf isdf'):
         declared('--recipe', 'walk', '--realization', 'df_tau', '--scf',

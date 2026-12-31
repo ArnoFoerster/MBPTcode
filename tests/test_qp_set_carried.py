@@ -39,6 +39,7 @@ from pyscf import gto, scf
 
 from src.Base.declaration import QPStates
 from src.Base.numerical_flags import collecting
+from src.Base.numerics.numerics import Numerics
 from types import SimpleNamespace
 
 from src.photophysics import chain as chain_module
@@ -147,8 +148,7 @@ def test_the_record_reads_back_and_a_chain_rekeys_it():
 
 def _declared(kind):
     return SimpleNamespace(qp_states=QPStates(kind),
-                           numerics=SimpleNamespace(qp=SimpleNamespace(
-                               residue_route='sop')))
+                           numerics=Numerics(qp={'residue_route': 'sop'}))
 
 
 def test_a_carried_member_beyond_reach_is_flagged():
@@ -222,7 +222,6 @@ def test_a_declared_chain_carries_what_its_first_reference_left(monkeypatch):
     monkeypatch.setattr(chain_module, 'driven_chain', lambda s: s.chain)
     monkeypatch.setattr(chain_module, 'chain_spec', lambda d, env: None)
     monkeypatch.setattr(chain_module, 'replace', lambda spec, **kw: spec)
-    from src.Base.numerics.numerics import Numerics
     declaration = SimpleNamespace(kernel='bse-tda', numerics=Numerics(),
                                   qp_states=QPStates('valence'), ground='dft')
     builder = DeclaredChain(declaration)

@@ -12,7 +12,9 @@ geometry 0.01 Bohr off R0 the budget stays inside the tolerance and nothing
 warns; the continuation at R* moved on the hole the followed state
 weighs most, by three tolerances' worth of first-order error, makes the
 check warn and say so, and the frozen partition and
-the surface's energy at R* are untouched by either.
+the surface's energy at R* are untouched by either. A hole with no continued
+root at R*, or with a satellite's, is named and flagged, and the budget is
+that of the other holes.
 """
 import warnings
 
@@ -21,6 +23,7 @@ import pytest
 from pyscf import gto
 
 import src.gradients.gwbse.qp_set as qp_set_module
+from src.Base.numerical_flags import collecting
 from src.Base.numerics.numerics import Numerics
 from src.Base.numerics.constants import ADAPTIVE_QP_TOL_MEV, HARTREE_TO_MEV
 from src.Base.declaration import QPStates
@@ -36,6 +39,10 @@ ATOM = ('C 0 0 0; O 0 0 1.205; H 0 0.9429 -0.5876; H 0 -0.9429 -0.5876')
 #: the first-order error, in units of the tolerance, that an AC error put
 #: on the most heavily weighted hole at R* stands for
 HOLE_KICK_TOLS = 3.0
+
+
+#: Hartree: how far off the hole's own root a planted satellite lies
+SATELLITE_OFF = 0.07
 
 
 @pytest.fixture(scope='module')
@@ -105,5 +112,39 @@ def test_posteriori_check_warns(walked, monkeypatch):
     (row,) = check['targets']
     assert row['budget_meV'] > ADAPTIVE_QP_TOL_MEV
     assert row['largest_terms_meV'][0][0] == [hole]
+    assert chain.resolved.qp_partition is part
+    assert chain.energy(end)[0] == e_before
+
+
+@pytest.mark.parametrize('planted', ['failed', 'satellite'])
+def test_a_hole_that_cannot_be_judged_is_named(walked, monkeypatch, planted):
+    chain, end = walked
+    part = chain.resolved.qp_partition
+    whole = adaptive_check(chain, end)
+    (row,) = whole['targets']
+    assert whole['unjudged_holes'] == {} and whole['exceeds_tol'] is False
+    block, term = row['largest_terms_meV'][0]
+    hole = block[0]
+    real = qp_set_module.ac_quasiparticle_shifts
+
+    def spoilt(*args, **kwargs):
+        a, z = real(*args, **kwargs)
+        if planted == 'failed':
+            a[hole], z[hole] = np.nan, np.nan
+        else:
+            a[hole], z[hole] = a[hole] + SATELLITE_OFF, 0.2
+        return a, z
+    monkeypatch.setattr(qp_set_module, 'ac_quasiparticle_shifts', spoilt)
+    e_before = chain.energy(end)[0]
+    flags = []
+    with collecting(flags), pytest.warns(RuntimeWarning, match='cannot judge'):
+        check = adaptive_check(chain, end)
+    assert [f['flag'] for f in flags] == ['adaptive_hole_unjudged']
+    assert list(check['unjudged_holes']) == [hole]
+    assert check['exceeds_tol'] is None
+    (left,) = check['targets']
+    assert left['budget_meV'] == pytest.approx(row['budget_meV'] - term,
+                                               abs=1e-9)
+    assert hole not in [p for b, _ in left['largest_terms_meV'] for p in b]
     assert chain.resolved.qp_partition is part
     assert chain.energy(end)[0] == e_before

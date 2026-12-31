@@ -85,7 +85,8 @@ from src.Base.numerics.constants import (BYTES_PER_GB, CD_NFREQ, CD_NTAU, HARTRE
 from pyscf import scf as pyscf_scf
 
 from src.Base.environment_seam import environment_of
-from src.Base.numerics.numerics import numerics_or_default
+from src.Base.numerics.numerics import (numerics_or_default,
+                                        refuse_surface_self_energy)
 from src.Base.pyscf.pyscf_interface import (get_orbital_energies,
                                             require_closed_shell_or_unrestricted,
                                             spin_index)
@@ -110,8 +111,8 @@ from src.SingleReference.GW.sum_over_poles import (compressible,
 from src.SingleReference.LinearResponse.space_time import (
     ProjRows, frequency_blocks, laplace_representation_error, layout_tile_gb,
     owned_frequency_blocks, shared_with_helpers,
-    polarizability_projected_sweep, spin_summed, static_screening_matrix,
-    static_screening_matrix_unrestricted, three_index_ov, three_index_slice)
+    polarizability_projected_sweep, spin_summed, static_screening_grid,
+    static_screening_matrix, static_screening_matrix_unrestricted, three_index_ov, three_index_slice)
 from src.Solvers.qp_equation import qp_start, solve_qp_equation_scan
 
 
@@ -1105,6 +1106,9 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
                  the static exchange and the Eq. (18) shift are the
                  channel's own.
     """
+    refuse_surface_self_energy(
+        numerics, 'solve_qp_energy_contour',
+        "continuation='cd', 'laplace' or 'sop' names the self-energy.")
     numerics = numerics_or_default(numerics)
     q, qp = numerics.quadrature, numerics.qp
     ntau, e_min_below_gap = q.ntau_gw, q.e_min_below_gap
@@ -1174,14 +1178,18 @@ def solve_qp_energy_contour(mf, mol, nocc, states, continuation='cd',
     transform = separable_gauge_transform(mol, environment_of(mf),
                                           auxbasis=auxbasis)
     if transform is not None:
+        static_grid = static_screening_grid(
+            spectra if unrestricted else eps, noccs if unrestricted else nocc,
+            ntau=q.ntau_w, tau_target=q.tau_target)
         if unrestricted:
-            w_static = static_screening_matrix_unrestricted(X_mos, D, spectra,
-                                                            noccs)
+            w_static = static_screening_matrix_unrestricted(
+                X_mos, D, spectra, noccs, static_grid)
             reaction_field = np.array([
                 separable_quasiparticle_shift(X, D, w_static, transform, n)
                 for X, n in zip(X_mos, noccs)])
         else:
-            w_static = static_screening_matrix(X_mo, D, eps, nocc, mu=mu)
+            w_static = static_screening_matrix(X_mo, D, eps, nocc,
+                                               static_grid, mu=mu)
             reaction_field = separable_quasiparticle_shift(X_mo, D, w_static,
                                                            transform, nocc)
         D = D @ transform

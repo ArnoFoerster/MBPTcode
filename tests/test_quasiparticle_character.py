@@ -15,8 +15,11 @@
   5. A charged surface with `track=True` follows its orbital through a planted
      crossing: handed the displaced geometry's mean field with the LUMO and
      LUMO+1 columns swapped, it returns the energy the untracked surface gives
-     on the unswapped one, where the untracked surface steps onto the other
-     state.
+     on the unswapped one.
+
+  6. The surfaces `potential_energy_surface` builds for an ion follow their
+     orbital the same way: a walk on the declared index went over to another
+     ion where two orbitals swapped, without a flag.
 
 Run as a script (`python tests/test_quasiparticle_character.py`) or under
 pytest.
@@ -31,12 +34,15 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-from src.Base.declaration import ChargedExcitation
-from src.gradients.gwbse.conventions import ConventionsWriteRefused
+from src.Base.declaration import ChargedExcitation, GroundState
 from src.gradients.gwbse.rpa_bse_surface import MeanFieldQPSurface
+from src.gradients.gwbse.surface_factory import potential_energy_surface
+from src.properties.optimize import (HAVE_GEOMETRIC, derived_walk,
+                                     optimize_geometric)
 from src.properties.characters import (quasiparticle_character,
                                        quasiparticle_order, surface_order)
 from src.gradients.gwbse.diagnostics import gw_qp_energies
+from src.gradients.surface import followed_root
 from src.gradients.state_identity import orbital_fingerprint, track_orbital
 from src.Base.numerics.numerics import numerics_of
 from tests.blas_bar import assert_same
@@ -139,7 +145,7 @@ def test_unrestricted_and_refusals():
 
 def test_a_tracked_surface_follows_its_orbital():
     """Measured: tracked-on-swapped minus untracked-on-unswapped 0.0 Ha; the
-    untracked surface on the swapped columns lands 0.072 Ha away."""
+    other orbital's level lies 0.072 Ha away."""
     mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
 
     def factory(m):
@@ -168,10 +174,61 @@ def test_a_tracked_surface_follows_its_orbital():
     right = plain.total_energy(moved, mf)
     assert abs(tracked.total_energy(moved, swapped) - right) < 1e-10
     assert tracked.follow_log[-1]['orbital'] == nocc + 1
-    # following the index lands on another orbital, whose Newton branch was
-    # never frozen at the reference: refused rather than reported
-    with pytest.raises(ConventionsWriteRefused):
-        plain.total_energy(moved, swapped)
+
+
+@pytest.mark.parametrize('coupled', [False, True])
+@pytest.mark.parametrize('ground', ['dft', 'rpa'])
+def test_an_ion_from_the_factory_follows_its_orbital(ground, coupled):
+    """Water's HOMO (the out-of-plane lone pair) and HOMO-1 swapped at a
+    displaced geometry. Where every orbital is solved on its own, the surface
+    asks for the column the HOMO moved to. Where the chain couples orbitals it
+    follows the level: the surface asks for the HOMO's slot, which stays, and
+    logs the column that carries it. Nothing moves where nothing is swapped."""
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
+
+    def factory(m):
+        return scf.RHF(m).run(conv_tol=1e-12)
+
+    homo = mol.nelectron // 2 - 1
+    single = {} if coupled else {'qp_hamiltonian': False, 'qp_switch': None}
+    surface = potential_energy_surface(
+        mol, factory, ground_state=GroundState(ground, 'hf'),
+        excitation=ChargedExcitation(homo, -1),
+        numerics=numerics_of({'counts': g1(mol), **single}))
+    moved = mol.copy()
+    moved.set_geom_(mol.atom_coords() + np.array([[0, 0, 0.02], [0, 0.01, 0],
+                                                  [0, 0, 0]]), unit='Bohr')
+    moved.build(False, False)
+    mf = factory(moved)
+    swapped = mf.copy()
+    order = np.arange(mf.mo_energy.size)
+    order[[homo - 1, homo]] = order[[homo, homo - 1]]
+    swapped.mo_coeff, swapped.mo_energy = mf.mo_coeff[:, order], mf.mo_energy[order]
+    assert surface.offset_at(mol, surface.mean_field()[1]) == 0
+    assert surface.offset_at(moved, mf) == 0
+    assert surface.offset_at(moved, swapped) == (0 if coupled else -1)
+    assert [e['orbital'] for e in surface.follow_log] == [homo, homo - 1]
+    assert surface.carried()['track'] is True
+
+
+@pytest.mark.skipif(not HAVE_GEOMETRIC, reason='geomeTRIC is not installed')
+def test_a_walk_of_an_ion_from_the_factory_prints_the_orbital(tmp_path, capsys):
+    """A verbose walk reads the log a charged surface keeps, whose entries
+    name an orbital and no root."""
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
+    homo = mol.nelectron // 2 - 1
+    surface = potential_energy_surface(
+        mol, lambda m: scf.RHF(m).run(conv_tol=1e-12),
+        ground_state=GroundState('dft', 'hf'),
+        excitation=ChargedExcitation(homo, -1),
+        numerics=numerics_of({'counts': g1(mol)}))
+    _, info = optimize_geometric(
+        surface, mol, verbose=True, workdir=str(tmp_path),
+        numerics=derived_walk(surface, 'a capped test walk', max_cycle=2))
+    assert len(info['history']) >= 2
+    assert surface.follow_log[-1]['orbital'] == homo
+    assert f'tracked orbital {homo}' in capsys.readouterr().out
+    assert followed_root(surface, mol) == surface.state
 
 
 TESTS = [test_li_ec_character, test_track_follows_a_planted_crossing,

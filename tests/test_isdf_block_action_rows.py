@@ -31,6 +31,9 @@ What is gated:
     cannot fail to unless a rank is following a different iteration;
   * surplus ranks (more ranks than rows) own an empty block and still return
     the serial answer;
+  * the two sums of a Casida trial pair, A x + B y and B x + A y, made in one
+    pass (`trial_pair`) are the separate actions added, with half of their
+    Hadamard products and gathers, a one-body term (`with_one_body`) included;
   * `contiguous_block` covers every row exactly once;
   * the DF action, which is not divided, runs whole on every rank under a
     rank count, passed or read off the `distributed` region around it, and
@@ -46,8 +49,11 @@ import pytest
 
 from src.Base.utils.parallel.mpi_grid import contiguous_block
 from src.Base.utils.parallel.simulated_comm import run_simulated
+from src.SingleReference.LinearResponse import block_actions
 from src.SingleReference.LinearResponse.block_actions import (block_action,
-                                                              isdf_block_action)
+                                                              isdf_block_action,
+                                                              trial_pair)
+from src.SingleReference.LinearResponse.davidson import with_one_body
 from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
 from tests.pins import assert_same
 
@@ -119,6 +125,81 @@ def test_row_split_reproduces_the_serial_action(size, name, lBSE, screened,
         assert relative(A, A0) < REL
         assert relative(B, B0) < REL
         assert np.array_equal(A, out[0][0]) and np.array_equal(B, out[0][1])
+
+
+def counted(monkeypatch, name):
+    """One entry per call of `block_actions.<name>`, on any rank."""
+    made, own = [], getattr(block_actions, name)
+
+    def call(*args, **kwargs):
+        made.append(1)
+        return own(*args, **kwargs)
+    monkeypatch.setattr(block_actions, name, call)
+    return made
+
+
+@pytest.mark.parametrize('size', [1, 2, 3, 5, M + 3])
+@pytest.mark.parametrize('name,lBSE,screened,spin', KERNELS)
+def test_a_trial_pair_is_the_two_actions_added(monkeypatch, size, name, lBSE,
+                                               screened, spin):
+    """A x + B y and B x + A y of one pass against A and B on x and on y
+    apart, serially and over ranks (more ranks than grid rows among them),
+    the same bits on every rank: with half of the Hadamard products and of
+    the gathers."""
+    lr, X, D, W, x = system()
+    y = np.random.default_rng(11).normal(size=x.shape)
+    W_aux = W if screened else None
+    serial = action(lr, X, D, W_aux, lBSE, spin)
+    (Ax, Bx), (Ay, By) = serial(x), serial(y)
+    want = [(Ax + By).reshape(NVEC, -1), (Bx + Ay).reshape(NVEC, -1)]
+    # neither sum stands on one block or on one of the two vectors alone
+    assert min(relative(w, v.reshape(NVEC, -1)) for w in want
+               for v in (Ax, Ay)) > 1e-2
+    hadamards = counted(monkeypatch, '_hadamard_rows')
+    gathers = counted(monkeypatch, 'allgather_blocks')
+
+    def one_rank(comm, together):
+        act = action(lr, X, D, W_aux, lBSE, spin, comm=comm)
+        if not together:
+            del act.pair
+        return trial_pair(act, x.copy(), y.copy())
+
+    out = run_simulated(one_rank, size, True)
+    made = len(hadamards), len(gathers)
+    for sums in out:
+        for got, ref, first in zip(sums, want, out[0]):
+            assert relative(got, ref) < 10 * REL
+            assert np.array_equal(got, first)
+    run_simulated(one_rank, size, False)
+    apart = len(hadamards) - made[0], len(gathers) - made[1]
+    assert apart[0] == 2 * made[0] and (made[0] > 0) == lBSE
+    if lBSE:
+        assert apart[1] == 2 * made[1] == (0 if size == 1 else
+                                           2 * NVEC * size)
+
+
+@pytest.mark.parametrize('size', [1, 3])
+def test_a_trial_pair_carries_the_one_body_term(size):
+    """`with_one_body`'s blocks act through the pair as through A alone."""
+    lr, X, D, W, x = system()
+    rng = np.random.default_rng(13)
+    y = rng.normal(size=x.shape)
+    h_oo, h_vv = rng.normal(size=(2, 2)), rng.normal(size=(3, 3))
+    one_body = ((np.array([1, 3]), h_oo + h_oo.T),
+                (np.array([0, 2, 4]), h_vv + h_vv.T))
+
+    def one_rank(comm):
+        act = action(lr, X, D, W, True, 'singlet', comm=comm)
+        coupled = with_one_body(act, one_body, comm)
+        (Ax, Bx), (Ay, By) = coupled(x.copy()), coupled(y.copy())
+        return (trial_pair(coupled, x.copy(), y.copy()),
+                ((Ax + By).reshape(NVEC, -1), (Bx + Ay).reshape(NVEC, -1)),
+                trial_pair(act, x.copy(), y.copy()))
+
+    for got, want, without in run_simulated(one_rank, size):
+        for g, w, bare in zip(got, want, without):
+            assert relative(g, w) < 10 * REL
+            assert relative(bare, w) > 1e-3
 
 
 @pytest.mark.parametrize('size', [2, 3])

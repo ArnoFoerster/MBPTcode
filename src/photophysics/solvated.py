@@ -1,21 +1,20 @@
 """Solvated absorption, emission and adiabatic energies of the lowest ADC(2)
-or GW-BSE singlet and triplet of one molecule, in the gas phase and in a
-continuum, written as one JSON record.
+singlet and triplet of one molecule, in the gas phase and in a continuum,
+written as one JSON record.
 
     python -m src.photophysics solvated --xyz mol.xyz \
         --basis cc-pvdz --auxbasis cc-pvdz-ri --jk-auxbasis cc-pvdz-jkfit \
         --environment toluene --saddle-check 1 --out record.json
-    python -m src.photophysics solvated --method gwbse --refreeze 1 \
-        --saddle-check 1 --grid-accuracy G1 --xyz mol.xyz --basis cc-pvdz \
-        --environment toluene --out record.json
 
-from the repository root (or with it on PYTHONPATH); `main(argv)` is the
+GW-BSE states in a continuum are walked by the photophysics stages (`stages`,
+--solvent-scheme scheme-b-eq); --method gwbse is refused with that name.
+
+Run it from the repository root (or with it on PYTHONPATH); `main(argv)` is the
 same run from Python. The threads are the environment's (no --threads). The
 options this driver shares with the TADF run (`cli`: --basis, --basis-for,
---environment, --grid-accuracy, --isdf-test-set, --pivot-points, --xc-grid,
---refreeze, --saddle-check, --loop-tol-q, --loop-tol-energy,
---loop-tolerance) have one name, type and meaning on both, and a required
-one has no default here either.
+--environment, --saddle-check, --loop-tol-q, --loop-tol-energy,
+--loop-tolerance, --loop-starts) have one name, type and meaning on both, and
+a required one has no default here either.
 
 --environment names the continuum: a solvent of pyscf's SMD table, or any
 medium by its two constants, eps=EPS_S,n2=N2 (src.environments.medium), on
@@ -24,10 +23,9 @@ model, loop and SCF of the run reads that one medium.
 
 For each medium (gas, and the solvent if given):
 
-    S0 minimum      the ground state (MP2; for GW-BSE the mean-field
-                    reference, or with --ground rpa E_HF + E_c^dRPA on it)
-                    optimized (equilibrium-solvated: its
-                    reaction field self-consistent with its relaxed density)
+    S0 minimum      the ground state (MP2) optimized (equilibrium-solvated:
+                    its reaction field self-consistent with its relaxed
+                    density)
     absorption      at the S0 minimum, each state in the slow charges of S0
                     (src.environments.solvation_loop.vertical_energies)
     X minimum       S1 and T1 optimized on their equilibrium-solvated surface
@@ -75,9 +73,7 @@ before the option existed ran 'ss+lr'. The gas phase has no arm.
 --loop-starts multi (the default) starts each vertical's equilibrium loop of
 S1 or T1 in a solvent from S0's charges and from the other spin's
 equilibrium charges at that geometry (at the S0 minimum the other state's
-own vertical loop, at an X minimum that state's loop run there; GW-BSE
-takes only the other state's vertical loop at the S0 minimum, a partner
-chain there costing a whole GW-BSE build), and keeps
+own vertical loop, at an X minimum that state's loop run there), and keeps
 the lowest converged G (solvation_loop.equilibrate_starts): where two states
 of one spin but different polarity lie close, the loop from S0's charges can
 converge, unflagged, to the upper of two self-consistent solutions. The
@@ -88,9 +84,12 @@ and at an X minimum on its adiabatic energy too (the walk followed the
 other solution). --loop-starts single runs one start; a record made before
 the option existed ran single, so it resumes only with --loop-starts single.
 Walks run one start per geometry; where the vertical at the S0 minimum kept
-another start than S0's, the state's walk starts from that loop's charges
+another start than S0's and with it another solution
+(`solvation_loop.on_other_solution`: G lower by more than that spread), the
+state's walk starts from that loop's charges
 (absorption_eq_start, absorption_eq_q) and its minimum is flagged
-'walk_start_non_default' (start_charges_from names the start).
+'walk_start_non_default' (start_charges_from names the start); the charges
+the state ends in there (loop_charges) start the emission's loop as well.
 
 --walk-start STATE=PATH (S1 or T1, repeatable) starts that state's walk, in
 each medium, at the geometry of the xyz file PATH (Angstrom) instead of the
@@ -106,47 +105,20 @@ S0 minimum, the absorption and the emission are what they are without the
 option. In a solvent under --loop-starts multi the walk's first loop starts
 from S0's equilibrium charges and from the other spin's at that geometry, the
 lowest G kept (solvation_loop.equilibrate_starts); the minimum records every
-start (start_loop_starts) and the one kept (start_loop_kept), and a kept
-start other than S0's is flagged 'walk_start_non_default' as above. Each
+start (start_loop_starts) and the one kept (start_loop_kept), and a start
+kept with another solution is flagged 'walk_start_non_default' as above. Each
 minimum names its start in `walk_start`: the file's path and sha256, or 'S0
 minimum'. The files' sha256 are a setting of the record (walk_start, in its
 resume key), so a rerun with another start is refused; a walk's progress
 (below) resumes as before, and progress from another start is walked again.
 
---method gwbse: G0W0-BSE on the --reference mean field (scheme B in the loop,
-src.gradients.gwbse.state_model), on the --grid-accuracy level (no
-default grid), the Casida step by --bse-solver, on the Tamm-Dancoff kernel
-(--bse-kernel tda, the default for walks: a full-BSE triplet on a Hartree-Fock
-reference turns (A - B)-unstable as a walk distorts the molecule; full is a
-comparison). A GW-BSE surface is fixed by
-the chain its first evaluation builds: a walk (and its saddle check) moves
-that one model to every geometry (GWBSEState.at), and each vertical energy
-builds its own at its geometry. --track index is the
-chain's index (bse.track None), overlap its state following.
-
-Refreeze (--refreeze 1; --refreeze 0 switches it off; required with --method
-gwbse, no default): a GW-BSE
-S1 / T1 walk freezes the chain's conventions at its start, so each minimum
-is refrozen as the gas walks are (properties.optimize.relax(refreeze=1)):
-the surface is rebuilt at the minimum (SolvatedSurface.refreeze: a fresh
-chain there, as a vertical's), the drift E_new(R*) - E_old(R*) is measured
-at that one geometry and the state walks again on the rebuilt surface while
-|drift| > REFREEZE_TOL_MEV, at most REFREEZE_MAX_PASSES passes. The minimum
-records refreeze ('measured', 'not measured', 'nothing frozen' or 'not converged'),
-refreeze_drift_meV, refreeze_shift_bohr, refreeze_converged and
-refreeze_passes (each pass's drift, shift and walk convergence); the saddle
-check and G are taken on the last rebuilt surface. A drift still above the
-tolerance after the last pass is warned about, the minimum kept and flagged
-(`flags`: 'refreeze_not_converged'; the policy: refuse inputs, warn numerics).
-ADC(2), and the GW-BSE reference (S0), freeze nothing: their
-walks are not refrozen and are what they were.
+An ADC(2) surface freezes nothing at its first geometry, so no walk is
+refrozen and every minimum's record says so (refreeze: 'nothing frozen').
 walk_vs_vertical_G_Ha in the record is G_eq of the state at its minimum on
-the walk's surface minus the same on the vertical's (for ADC(2) a
-loop-tolerance number). On a refrozen GW-BSE walk it is the drift a further
-pass would measure (the last surface was built at the previous pass's
-minimum): flagged (walk_vs_vertical_flag) and warned about above
-REFREEZE_TOL_MEV, the bar of the refreeze loop; on a walk that was not
-refrozen above WALK_VERTICAL_G_FLAG_FACTOR loop tolerances.
+the walk's surface minus the same on the vertical's, a number of the loop
+tolerance's size: flagged (walk_vs_vertical_flag) and warned about above
+WALK_VERTICAL_G_FLAG_FACTOR loop tolerances.
+
 Restartable: each finished piece is written to the record as it ends, and a
 rerun skips what the record holds. A rerun on a record made with other
 settings (RESUME_KEY: geometry -- the sha256 of the xyz file's content, not
@@ -170,16 +142,12 @@ minimum again (e.g. with a larger --maxiter) and drops what was built on it.
 A walk interrupted part way (a job's time limit) is not lost: every accepted
 step writes the walk's state to the store `<out>.walks/` (`store.Store.at`),
 one progress record per medium and state (`gas_S1_progress`,
-`solvent_T1_progress`, ...), and a rerun starts that walk again from its
-last accepted geometry, on its optimizer Hessian, not nudged, on a surface
-built there (`walks.restart_from`, as the photophysics stages restart a
-scheme-B walk; a GW-BSE surface freezes its conventions there, so the
-restarted walk stands on another surface than the first; the refreeze loop
-at its minimum measures and removes that, as for any walk). The minimum
-records `restarted_from` (the pass, the accepted steps and G at the restart
-geometry); the progress is set aside into `<out>.walks/finished/` once the
-minimum is in the record. Progress of another calculation (settings, medium
-or state: the record's settings, the code apart, and the state are its
+`solvent_T1_progress`, ...), and a rerun goes on with that walk where it
+stood, on its optimizer Hessian and trust radius and on the surface its
+progress keeps (`walks.resumed`). The minimum records `resume` (the pass, the
+length of the history taken over and G where it was taken up); the progress is set
+aside into `<out>.walks/finished/` once the minimum is in the record. Progress
+of another calculation (settings, medium or state: the record's settings, the code apart, and the state are its
 stamp) is refused (`store.StoreRefused`); progress from another start is
 walked again from this one. A checkpoint of the earlier form beside the
 record (`<out>.walk.<medium>.<state>.json`) is refused: remove it, and that
@@ -194,35 +162,15 @@ names it (`device`: 'cpu', or the GPU, its CUDA runtime, cuBLAS and CuPy), and
 so does each progress record. A walk's progress written on another device is
 resumed only where it holds nothing in an orbital gauge (an ADC(2) walk's
 geometry, Hessian and history: `walks.device_resume_check`); its
-`restarted_from` then names that device.
+`resume` then names that device.
 
-A Kohn-Sham reference is integrated on --xc-grid (pyscf's grid level; omitted
-is the Numerics default, XC_GRID_LEVEL). GW-BSE reads the frozen shift
-beyond the explicit quasiparticle set (--outside-scissor) and the residue
-route (--residues) from the command line, each the Numerics default when
-omitted. Every molecule's memory budget (MB per rank, its max_memory, which
-pyscf and the tiled forces' memory check read) is --max-memory, else this
-rank's share of the SLURM allocation (allocation_max_memory_mb), else
+The mean field is density-fitted Hartree-Fock (--jk-auxbasis). Every
+molecule's memory budget (MB per rank, its max_memory, which pyscf and the
+tiled forces' memory check read) is --max-memory, else this rank's share of the SLURM allocation (allocation_max_memory_mb), else
 PYSCF_MAX_MEMORY; with none of them the budget is unknown: pyscf's default is
 kept, warned about and flagged 'memory_budget_unknown' (the record's
 `run_flags`), since a tiled force above it is then refused.
 
-GW-BSE takes the AO-product fit, which keeps the diffuse products of an
-augmented basis, on points pivoted from the --grid-accuracy level's parent grid:
---pivot-points of them, else the default count (`ao_product_fit.pivot_count`).
-The Duchemin-Blase fit on the tabulated points is --isdf-test-set
-duchemin_blase:
-
-    python -m src.photophysics solvated --method gwbse --reference lrc-wpbeh \
-        --basis aug-cc-pvdz --jk-auxbasis aug-cc-pvdz-jkfit --grid-accuracy G3 \
-        --pivot-points 3500 \
-        --refreeze 1 --saddle-check 1 --xyz mol.xyz --environment toluene \
-        --out record.json
-
-The mean field stays density-fitted (--jk-auxbasis); only the GW-BSE factors
-are interpolated. The points are pivoted where a surface is built, so a walk
-keeps them (they move with their atoms) and a refreeze pivots again at the
-minimum.
 --distribute runs the calculation over the ranks of the launch (rank 0
 writes the record and the walks' progress, every rank holds rank 0's
 numbers).
@@ -236,20 +184,18 @@ import platform
 import time
 
 import numpy as np
-from pyscf import dft, gto, lib, scf
+from pyscf import gto, lib, scf
 
 from src.Base.orbital_spaces import frozen_core
 from src.Base.basis.basis_map import atom_basis_names, molecule_basis, parse_basis_for
 from src.Base.basis.ri_fallback import paired_auxbasis, paired_jk_auxbasis
 from src.Base.numerics.constants import (ADC2_SPIN_SCALING, BOHR_TO_ANGSTROM,
-                                         HARTREE_TO_EV,
-                                         ISDF_DEFAULT_TEST_SET, ISDF_TEST_SETS,
-                                         LOOP_FORCE_FRACTION,
+                                         HARTREE_TO_EV, LOOP_FORCE_FRACTION,
                                          PHOTOPHYSICS_LOOP_TOL_ENERGY,
                                          PHOTOPHYSICS_LOOP_TOL_Q,
                                          SCF_MAX_CYCLE, SCF_OPTIMIZATION_CONV_TOL,
                                          STATE_MODEL_SCF_GRAD_TOL,
-                                         START_NUDGE_BOHR, XC_GRID_LEVEL)
+                                         START_NUDGE_BOHR)
 from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import Numerics
 from src.Base.utils.device import DEVICES, DeviceUnavailable, device_of
@@ -258,9 +204,9 @@ from src.Base.utils.parallel.mpi_grid import distributed, grid_comm, is_root
 from src.environments import solvation_loop as sl
 from src.environments.reaction_field import ContinuumField, NoMedium
 from src.environments.solvent_vocabulary import GAS
-from src.Base.utils.record_compat import SOLVATED_ABSENT, same_code, solvated_absent
+from src.Base.utils.record_compat import (SOLVATED_ABSENT, SOLVATED_GWBSE,
+                                          same_code, solvated_absent)
 from src.Base.utils.record_io import code_id
-from src.Base.factorization.separable_ri import resolve_isdf_grid
 from src.environments.medium import (CAVITY_CONVENTIONS, DEFAULT_CAVITY,
                                      parse as parse_medium)
 from src.gradients.state_models import HFState, MP2State
@@ -268,14 +214,12 @@ from src.gradients.adc.ee_state_model import ADC2State
 from src.properties.excitations import relaxation_fields, relaxation_flags
 from src.properties.optimize import derived_walk, relax, resolved_conv
 from src.gradients.solvated_surface import SolvatedSurface
-from src.Base.geometry.geometry import elements_of, molecule_at
+from src.Base.geometry.geometry import molecule_at
 from src.photophysics import cli
-from src.photophysics.declaration import GROUND_DEFAULT, GROUNDS
 from src.photophysics.store import Store, on_root
 from src.photophysics.walks import (checked_minimum, progress_writer,
-                                    restart_from, walk_progress)
-from src.photophysics.state_specific import (gwbse_states, vertical,
-                                             walk_vs_vertical)
+                                    resume_record, resumed, walk_progress)
+from src.photophysics.state_specific import vertical, walk_vs_vertical
 
 #: How an ADC(2) state meets the continuum: the state-specific loop with the
 #: singlet's LR term, or alone (module docstring).
@@ -283,14 +227,21 @@ SOLVENT_ARMS = ('ss', 'ss+lr')
 #: The walks' convergence bar on the force (`relax`'s default), below which a
 #: loop tied to the gradient runs to its tolerances (module docstring).
 WALK_GRAD_MAX = resolved_conv(None)['opt_grad_max']
-#: The ADC(2) options' values when not given (GW-BSE takes none of them).
+#: The options' values when not given.
 ADC2_DEFAULTS = dict(auxbasis='cc-pvdz-ri', nroots=3, solvent_arm=SOLVENT_ARMS[0],
                      device='cpu')
-#: The options of one method only, refused with the other.
-ADC2_ONLY = ('auxbasis', 'nroots', 'frozen', 'spin_scaling', 'solvent_arm', 'device')
-GWBSE_ONLY = ('reference', 'ground', 'grid_accuracy', 'bse_solver', 'bse_kernel', 'refreeze',
-              'outside_scissor', 'residues', 'xc_grid', 'isdf_test_set',
-              'pivot_points', 'pivot_points_per_atom', 'pivot_threshold')
+
+
+def _method(name):
+    """--method's value; GW-BSE is refused with the command that walks it."""
+    if name == 'gwbse':
+        raise argparse.ArgumentTypeError(
+            'GW-BSE states in the gas phase and in a continuum are walked by '
+            'the photophysics stages: python -m src.photophysics --environment '
+            'toluene --solvent-scheme scheme-b-eq --tda ... '
+            '(the whole command: docs/methods/photophysics.md, "Energies in a '
+            'solvent")')
+    return name
 
 
 def _parse_args(argv=None):
@@ -304,23 +255,8 @@ def _parse_args(argv=None):
     p = argparse.ArgumentParser(prog='python -m src.photophysics solvated',
                                 description=__doc__.split('\n')[0], allow_abbrev=False)
     p.add_argument('--xyz', required=True)
-    p.add_argument('--method', choices=('adc2', 'gwbse'), default='adc2')
-    p.add_argument('--reference', default=None,
-                   help='gwbse: the mean field (default hf, or a functional)')
-    p.add_argument('--ground', choices=GROUNDS, default=None,
-                   help="gwbse: E_0 under every state, the reference's own "
-                        "energy ('dft') or E_HF + E_c^dRPA on it ('rpa'), in "
-                        f"the loop's charges (default {GROUND_DEFAULT!r})")
-    cli.add_factor_options(p, required=False)
-    p.add_argument('--bse-solver', default=None, help="gwbse: the chain's Casida solver")
-    p.add_argument('--bse-kernel', choices=('tda', 'full'), default=None,
-                   help='gwbse: the BSE kernel (default tda: walks run on the Tamm-Dancoff '
-                        'BSE, whose triplets have no (A - B) instability; full is a comparison)')
-    p.add_argument('--outside-scissor', default=None,
-                   help='gwbse: the frozen shift beyond the explicit set')
-    p.add_argument('--residues', default=None,
-                   help="gwbse: the route of Sigma's real-axis residues")
-    cli.add_xc_grid_option(p)
+    p.add_argument('--method', type=_method, choices=('adc2',), default='adc2',
+                   help='the state models: ADC(2)')
     p.add_argument('--distribute', action='store_true',
                    help='run over the ranks of the launch')
     p.add_argument('--max-memory', type=int, default=None,
@@ -328,7 +264,7 @@ def _parse_args(argv=None):
                         'the SLURM allocation, else PYSCF_MAX_MEMORY)')
     cli.add_basis_options(p)
     p.add_argument('--auxbasis', default=None,
-                   help="adc2: default cc-pvdz-ri; with --basis-for each element's -ri")
+                   help="default cc-pvdz-ri; with --basis-for each element's -ri")
     p.add_argument('--jk-auxbasis', default=None,
                    help="default cc-pvdz-jkfit; with --basis-for each element's -jkfit")
     cli.add_environment_option(p)
@@ -336,16 +272,16 @@ def _parse_args(argv=None):
                    help='the cavity convention, radius set and scale (default '
                         'the one --environment names, else DEFAULT_CAVITY)')
     p.add_argument('--frozen', type=int, default=None,
-                   help='adc2: default the core shells')
-    p.add_argument('--nroots', type=int, default=None, help='adc2: default 3')
+                   help='default the core shells')
+    p.add_argument('--nroots', type=int, default=None, help='default 3')
     p.add_argument('--spin-scaling', choices=tuple(ADC2_SPIN_SCALING), default=None,
-                   help='adc2: spin-component scaled ADC(2) on the same-scaled MP2 '
+                   help='spin-component scaled ADC(2) on the same-scaled MP2 '
                         '(default none: ADC(2))')
     p.add_argument('--solvent-arm', choices=SOLVENT_ARMS, default=None,
-                   help="adc2: 'ss' (default) the state-specific loop alone, "
+                   help="'ss' (default) the state-specific loop alone, "
                         "'ss+lr' the loop with the singlet's LR term")
     p.add_argument('--device', choices=DEVICES, default=None,
-                   help="adc2: where the folded operator's doubles run, 'cpu' "
+                   help="where the folded operator's doubles run, 'cpu' "
                         "(default) or 'gpu' (CuPy, one GPU per rank); the whole run "
                         'stays on it')
     p.add_argument('--maxiter', type=int, default=100)
@@ -360,8 +296,9 @@ def _parse_args(argv=None):
                    default=['gas', 'solvent'],
                    help='which of gas and the --environment continuum to run (one '
                         'record file each when they run in separate processes)')
-    cli.add_walk_policies(p, refreeze_required=False)
-    cli.add_loop_options(p)
+    cli.add_saddle_check_option(p)
+    # every run walks, and a walk's loop takes neither energy-only choice
+    cli.add_loop_options(p, energy_only=False)
     p.add_argument('--out', required=True)
     args = p.parse_args(argv)
     environment = cli.environment_of(args)
@@ -394,17 +331,11 @@ def _settings(args):
                 solvent=args.solvent, frozen=args.frozen, nroots=args.nroots,
                 follow=args.track, saddle_check=args.saddle_check,
                 tol_q=args.loop_tol_q, tol_energy=args.loop_tol_energy, code=code_id(),
-                state_method=args.method, xc=args.reference, isdf_grid=args.grid_accuracy,
-                bse_kernel=args.bse_kernel,
-                bse_solver=args.bse_solver, refreeze=args.refreeze,
+                state_method='adc2', **SOLVATED_GWBSE,
                 **{k: getattr(args, k, SOLVATED_ABSENT[k]) for k in SOLVATED_ABSENT
-                   if k not in ('cavity', 'solvent_arm', 'walk_start', 'ground')},
+                   if k not in ('cavity', 'solvent_arm', 'walk_start')},
                 cavity=_cavity(args), walk_start=_walk_start_setting(args),
-                solvent_arm=None if args.solvent is None else getattr(args, 'solvent_arm', None),
-                # None: the reference's own energy, as every record before
-                # the option was written with
-                ground=None if getattr(args, 'ground', None) in (None, 'dft')
-                else args.ground)
+                solvent_arm=None if args.solvent is None else getattr(args, 'solvent_arm', None))
 
 
 #: The states whose walk --walk-start can start elsewhere, by the spin
@@ -503,31 +434,18 @@ def _start_record(args):
         if differ:
             raise SystemExit(f'{args.out} was made with other settings (record, this '
                              f'run): {differ}; write to another --out')
-    # an unnamed test set is the AO-product fit (ISDF_DEFAULT_TEST_SET)
-    test_set = getattr(args, 'isdf_test_set', None) or ISDF_DEFAULT_TEST_SET
-    threshold = getattr(args, 'pivot_threshold', None)
-    fit = (f', {test_set} fit'
-           + ('' if test_set != 'ao_products' else
-              f' on the points pivoted down to {threshold:g} of the largest '
-              'diagonal (the count is chosen at the reference and at each '
-              'refreeze)' if threshold is not None else
-              ' on the default count of pivoted points'
-              if getattr(args, 'pivot_points', None) is None else
-              f' on {args.pivot_points} pivoted points'))
     scaled = getattr(args, 'spin_scaling', None)
     adc = ('ADC(2) (folded, DF) on DF-MP2' if scaled is None else
            f'{scaled.upper()}-ADC(2) (folded, DF) on DF-{scaled.upper()}-MP2, '
            f'(c_os, c_ss) = {tuple(ADC2_SPIN_SCALING[scaled])}')
-    if args.method == 'adc2' and args.solvent is not None:
+    if args.solvent is not None:
         adc += ('; singlets with the LR term at eps_inf'
                 if (getattr(args, 'solvent_arm', None) or SOLVENT_ARMS[0]) == 'ss+lr'
                 else '; no LR term (state-specific loop only)')
-    what = (adc if args.method == 'adc2' else
-            f'G0W0-BSE (scheme B, ISDF {args.grid_accuracy}{fit}) on {args.reference}')
     medium = None if args.solvent is None else parse_medium(args.solvent, getattr(args, 'cavity', None))
     rec.update(settings, host=platform.node(),
                medium=None if medium is None else medium.record(),
-               method=f'{what}, '
+               method=f'{adc}, '
                'equilibrium/non-equilibrium state-specific PCM with relaxed '
                'densities (src.environments.solvation_loop)')
     return rec
@@ -551,14 +469,11 @@ def _save(rec, out):
     on_root(act)
 
 
-def _make_scf(m, jk_auxbasis, converged, xc='hf', xc_grid=None):
-    """The density-fitted RHF (or RKS of xc on pyscf's XC grid level xc_grid)
-    of m, converged as `converged`, the scf section of the run's Numerics
-    (conv_tol, conv_tol_grad, max_cycle), the one the record states."""
-    mf = (scf.RHF(m) if xc == 'hf' else dft.RKS(m, xc=xc)).density_fit(
-        auxbasis=jk_auxbasis)
-    if xc != 'hf':
-        mf.grids.level = xc_grid
+def _make_scf(m, jk_auxbasis, converged):
+    """The density-fitted RHF of m, converged as `converged`, the scf section
+    of the run's Numerics (conv_tol, conv_tol_grad, max_cycle), the one the
+    record states."""
+    mf = scf.RHF(m).density_fit(auxbasis=jk_auxbasis)
     mf.conv_tol, mf.conv_tol_grad = converged.conv_tol, converged.conv_tol_grad
     mf.max_cycle = converged.max_cycle
     mf.verbose = 0
@@ -576,8 +491,8 @@ def _loop_settings(args):
 
 
 def adc2_numerics(args):
-    """The one Numerics of an ADC(2) run: the loop's tolerances and the mean
-    field's convergence of a walk (the GW-BSE walk route's energy test
+    """The one Numerics of a run: the loop's tolerances and the mean field's
+    convergence of a walk (the photophysics stages' energy test
     SCF_OPTIMIZATION_CONV_TOL, the orbital gradient a state model needs at
     most, STATE_MODEL_SCF_GRAD_TOL, SCF_MAX_CYCLE cycles; a cap reached is
     warned about and flagged by the state model); the ADC roots converged
@@ -604,7 +519,7 @@ def _resolve_basis(args):
     atom's -jkfit and -ri set follow its own basis, and one named set for
     every atom is refused, since it is matched to none of them. Without
     --basis-for the sets are the named ones, else cc-pvdz-jkfit (and
-    ADC(2)'s default -ri)."""
+    `ADC2_DEFAULTS`' -ri)."""
     args.atom = args.xyz
     if getattr(args, 'basis_for', None):
         with open(args.xyz) as fh:
@@ -624,75 +539,23 @@ def _resolve_basis(args):
                              f'a per-element basis; omit it to pair each element\'s '
                              f'auxiliary set with its own basis')
         args.jk_auxbasis = paired_jk_auxbasis(args.basis)
-        if args.method == 'adc2':
-            args.auxbasis = paired_auxbasis(args.basis)
+        args.auxbasis = paired_auxbasis(args.basis)
     elif args.jk_auxbasis is None:
         args.jk_auxbasis = 'cc-pvdz-jkfit'
 
 
 def _check_args(args, mol0):
-    """Refuse the other method's options; fill this method's defaults."""
+    """Refuse a medium --environment cannot name; fill the defaults."""
     if args.solvent is not None:
         try:
             parse_medium(args.solvent, getattr(args, 'cavity', None))
         except ValueError as err:
             raise SystemExit(f'--environment {args.solvent}: {err}') from err
-    other = GWBSE_ONLY if args.method == 'adc2' else ADC2_ONLY
-    given = [name for name in other if getattr(args, name, None) is not None]
-    if given:
-        raise SystemExit(f'--method {args.method} takes no '
-                         + ', '.join('--' + g.replace('_', '-') for g in given))
-    if args.method == 'adc2':
-        for name, value in ADC2_DEFAULTS.items():
-            if getattr(args, name, None) is None:
-                setattr(args, name, value)
-        if args.frozen is None:
-            args.frozen = frozen_core(mol0)
-        return
-    if args.grid_accuracy is None:
-        raise SystemExit('--method gwbse needs --grid-accuracy (no default grid)')
-    if args.reference is None:
-        args.reference = 'hf'
-    if args.ground is None:
-        args.ground = GROUND_DEFAULT
-    if args.reference == 'hf' and getattr(args, 'xc_grid', None) is not None:
-        raise SystemExit('--xc-grid sets the grid of a Kohn-Sham reference; '
-                         'the Hartree-Fock reference has none')
-    if args.reference != 'hf' and getattr(args, 'xc_grid', None) is None:
-        args.xc_grid = XC_GRID_LEVEL
-    if args.bse_kernel is None:
-        args.bse_kernel = 'tda'
-    if args.refreeze is None:
-        raise SystemExit('--method gwbse needs --refreeze 0 or 1 (no default)')
-    args.refreeze = bool(args.refreeze)
-
-
-def gwbse_numerics(args, mol0):
-    """The one Numerics of a GW-BSE run: the chain's grid (refused here,
-    before the first walk, when the radii table lacks a row for an element,
-    or an atom of its own basis, on the factors' paired -ri set) and its fit's test set and pivoted
-    points, the quasiparticle options and solver, the reference's XC grid, the loop's
-    tolerances; an option not given is the Numerics default (a pivot without
-    the AO-product test set is refused there)."""
-    bse = {'track': 'overlap' if args.track == 'overlap' else None}
-    if args.bse_solver is not None:
-        bse['solver'] = args.bse_solver
-    counts = resolve_isdf_grid(args.grid_accuracy, mol0.basis,
-                               elements=elements_of(mol0),
-                               auxbasis=paired_auxbasis(mol0.basis))[0]
-    qp = {key: getattr(args, name) for key, name in
-          (('outside_scissor', 'outside_scissor'), ('residue_route', 'residues'))
-          if getattr(args, name, None) is not None}
-    scf_ = {} if getattr(args, 'xc_grid', None) is None else {'xc_grid': args.xc_grid}
-    isdf = {'counts': counts}
-    isdf.update({key: getattr(args, key) for key in ('isdf_test_set', 'pivot_points',
-                                                'pivot_points_per_atom',
-                                                'pivot_threshold')
-                 if getattr(args, key, None) is not None})
-    if 'isdf_test_set' in isdf:
-        isdf['test_set'] = isdf.pop('isdf_test_set')
-    return Numerics(isdf=isdf, bse=bse, qp=qp, scf=scf_,
-                    solvent=_loop_settings(args)).solved_for_the_loop('bse')
+    for name, value in ADC2_DEFAULTS.items():
+        if getattr(args, name, None) is None:
+            setattr(args, name, value)
+    if args.frozen is None:
+        args.frozen = frozen_core(mol0)
 
 
 def _factories(args, medium, loop_kw):
@@ -704,22 +567,13 @@ def _factories(args, medium, loop_kw):
         make_field = lambda m: ContinuumField.from_environment(continuum.screening(m))
 
     def make_scf(m):
-        return _make_scf(m, args.jk_auxbasis, loop_kw['numerics'].scf,
-                         args.reference or 'hf', getattr(args, 'xc_grid', None))
-
-    if args.method == 'gwbse':
-        return make_field, gwbse_states(make_scf, loop_kw['numerics'],
-                                        args.bse_kernel == 'tda',
-                                        ground=args.ground)
-
-    def make_adc2_scf(m):
         return _make_scf(m, args.jk_auxbasis, loop_kw['numerics'].scf)
 
     arm = getattr(args, 'solvent_arm', None) or SOLVENT_ARMS[0]
 
     def make_state(kind):
         def build(m, field):
-            mp2 = MP2State(HFState(m, make_adc2_scf), args.frozen, args.auxbasis,
+            mp2 = MP2State(HFState(m, make_scf), args.frozen, args.auxbasis,
                            numerics=loop_kw['numerics'],
                            spin_scaling=getattr(args, 'spin_scaling', None))
             if kind == 'S0':
@@ -762,24 +616,11 @@ def memory_budget(asked=None, flags=None):
     return int(lib.param.MAX_MEMORY)
 
 
-def _refreezes(args, kind):
-    """1 when a walk of `kind` runs the refreeze loop (module docstring): a
-    GW-BSE excited state's surface freezes its chain's conventions; ADC(2)
-    and the GW-BSE reference freeze nothing."""
-    return int(bool(args.refreeze) and args.method == 'gwbse' and kind != 'S0')
-
-
-def _walk_record(info, asked):
+def _walk_record(info):
     """A walk's entries in the record: the optimizer's fields under their one
-    naming (`excitations.relaxation_fields`) and the refreeze passes, or
-    'nothing frozen' where the surface freezes nothing (module docstring)."""
-    out = relaxation_fields(info)
-    if asked is None:
-        out['refreeze'] = 'nothing frozen'
-    elif asked:
-        out['refreeze_passes'] = [dict(p, shift=float(p['shift']))
-                                  for p in info.get('refreeze_passes') or []]
-    return out
+    naming (`excitations.relaxation_fields`); the surface freezes nothing
+    (module docstring)."""
+    return dict(relaxation_fields(info), refreeze='nothing frozen')
 
 
 def _walk_store(args):
@@ -824,45 +665,35 @@ def _refuse_retired_checkpoints(args):
 
 
 def _minimum(args, surf, start, nudge, kind, progress=None):
-    """(mol, the record) of a walk on surf from start, refrozen where its
-    surface freezes conventions (`_refreezes`) and saddle-checked when it
+    """(mol, the record) of a walk on surf from start, saddle-checked when it
     converged (`excitations.saddle_check`, the photophysics stages' check);
     `flags` the names flagged at its last geometry (module docstring): the
-    surface's, and the walk's own 'walk_not_converged',
-    'refreeze_not_converged', 'saddle_check' and 'hessian_asymmetric', each warned about
-    (`excitations.relaxation_flags`, `saddle_verdict`). The saddle check, its
-    escape walk (refrozen as the first) and G are taken on the surface the
-    last walk ran on.
+    surface's, and the walk's own 'walk_not_converged', 'saddle_check' and
+    'hessian_asymmetric', each warned about (`excitations.relaxation_flags`,
+    `saddle_verdict`). The saddle check, its escape walk and G are taken on
+    the surface the last walk ran on.
     progress: (store, name) of the progress record the first walk writes
-    after every accepted step and restarts from (module docstring); None
+    after every accepted step and goes on from (module docstring); None
     keeps none."""
     t = time.time()
-    refreeze = _refreezes(args, kind)
-    asked = None if (args.method == 'adc2' or kind == 'S0') else refreeze
-    first, restarted = {}, None
+    first, state = {'nudge': nudge}, None
     if progress is not None:
         store, name = progress
         stamp = _walk_stamp(args, kind)
         device = getattr(args, 'device', None) or 'cpu'
-        first['checkpoint'] = progress_writer(store, name, stamp, start, device)
         state = walk_progress(store, name, stamp, start, device)
-        if state is not None:
-            template = start
-            start, first['hess_init'], restarted = restart_from(
-                state, lambda coords: molecule_at(template, coords))
-            if 'resumed_from_device' in state:
-                restarted['device'] = state['resumed_from_device']
-            nudge = 0
+        first.update(resumed(state), checkpoint=progress_writer(
+            store, name, stamp, start, device))
 
     def walk(s, at, nudge=0, **kw):
-        return relax(s, at, nudge=nudge, refreeze=refreeze,
+        return relax(s, at, nudge=nudge, refreeze=0,
                      numerics=derived_walk(s, 'the command line caps the walk',
                                            max_cycle=args.maxiter), **kw)
-    m, info = walk(surf, start, nudge, **first)
+    m, info = walk(surf, start, **first)
     final = info.get('final_surface', surf)
-    out = _walk_record(info, asked)
-    if restarted is not None:
-        out['restarted_from'] = restarted
+    out = _walk_record(info)
+    if state is not None:
+        out['resume'] = resume_record(state, info)
     flags = relaxation_flags(kind, info)
     if args.saddle_check and out['converged']:
         m, again, chk, checked = checked_minimum(final, m, walk, kind)
@@ -880,13 +711,15 @@ def _minimum(args, surf, start, nudge, kind, progress=None):
             flags = dict(flags, **checked)
         else:
             out['first_walk'] = dict(out)
-            out.update(_walk_record(again, asked))
+            out.update(_walk_record(again))
             final = again.get('final_surface', final)
             flags = checked
     out.update(geometry=_geom(m), G=final.total_energy(m), wall_s=time.time() - t)
-    # one log for the walk, its refreezes, the Hessian's twin and an escape walk
+    if getattr(final, 'kept_start', False) and final.last is not None:
+        # a branch S0's charges do not lead to: a start of the emission's loop
+        out['loop_charges'] = np.asarray(final.last['result'].q, float).tolist()
+    # one log for the walk, the Hessian's twin and an escape walk
     out['loop_log'] = getattr(final, 'loop_log', [])
-    # a refrozen surface shares the walk's flag log (SolvatedSurface.refreeze)
     out['flags'] = sorted(set(final.flags_at(m)) | set(flags))
     out['flagged_evaluations'] = len(final.flags)
     return m, out
@@ -941,9 +774,12 @@ def _ground_state(args, rec, R, medium, mol0, make_field, make_state, loop_kw,
     """S0 minimum of one medium into R, unless the record holds it; its
     walk's progress in `store`."""
     if 'S0' not in R:
-        surf = SolvatedSurface(mol0, make_field, make_state('S0'),
-                               label=f'S0 {medium}', final_grad_max=WALK_GRAD_MAX,
-                               **loop_kw)
+        def surface():
+            return SolvatedSurface(mol0, make_field, make_state('S0'),
+                                   label=f'S0 {medium}',
+                                   final_grad_max=WALK_GRAD_MAX,
+                                   rebuild=surface, **loop_kw)
+        surf = surface()
         name = _progress_name(medium, 'S0')
         _store_minimum(rec, args.out, R, 'S0',
                        _minimum(args, surf, mol0, 0, 'S0', progress=(store, name))[1])
@@ -977,11 +813,11 @@ def _absorption(args, rec, R, X, kind, mS0, make_field, make_state, loop_kw,
         multi = getattr(args, 'loop_starts', 'single') == 'multi'
         r = vertical(make_field, make_state, kind, mS0, loop_kw,
                      starts=None if other is None else {'partner': other},
-                     partner=_partner(kind) if args.method == 'adc2' else None,
+                     partner=_partner(kind),
                      settle=not multi)
         eq = r['loops']['eq_state']
         eq_q[kind] = eq.q
-        if getattr(eq, 'start', 'default') != 'default':
+        if sl.on_other_solution(eq, loop_kw['numerics'].solvent.loop_start_spread):
             # the walk from here starts on the branch this loop kept
             X.update(absorption_eq_start=eq.start, absorption_eq_q=eq.q.tolist())
         X.update(absorption_eV=r['absorption'] * HARTREE_TO_EV,
@@ -1019,22 +855,29 @@ def _excited_minimum(args, rec, X, key, kind, medium, mS0, make_field, make_stat
         loops = None
         if given is None:
             start, nudge = mS0, START_NUDGE_BOHR
-            # a vertical that kept another start than S0's: the walk starts
-            # from its charges, on that branch, and its minimum says so
+            # a vertical that kept another solution than S0's charges lead
+            # to: the walk starts from its charges, on that branch, and its
+            # minimum says so
             kept = X.get('absorption_eq_start')
             charges = X.get('absorption_eq_q')
+            chosen = kept is not None
         else:
             start, nudge = molecule_at(mS0, given['coords_bohr']), 0
             loops = _start_loops(args, kind, medium, start, make_field, make_state,
                                  loop_kw)
             kept = None if loops is None else loops.start
             charges = None if loops is None else loops.q
-        chosen = kept not in (None, 'default')
-        surf = SolvatedSurface(start, make_field, make_state(kind),
-                               label=f'{key} {medium}', final_grad_max=WALK_GRAD_MAX,
-                               make_ground=make_state('S0'),
-                               start_charges=(charges if chosen else None),
-                               **loop_kw)
+            chosen = loops is not None and sl.on_other_solution(
+                loops, loop_kw['numerics'].solvent.loop_start_spread)
+
+        def surface(start=start, kind=kind, key=key,
+                    charges=charges if chosen else None):
+            return SolvatedSurface(
+                start, make_field, make_state(kind), label=f'{key} {medium}',
+                final_grad_max=WALK_GRAD_MAX, make_ground=make_state('S0'),
+                start_charges=charges,
+                rebuild=lambda: surface(start, kind, key, charges), **loop_kw)
+        surf = surface()
         name = _progress_name(medium, key)
         entry = _minimum(args, surf, start, nudge, kind,
                          progress=(store, name))[1]
@@ -1055,23 +898,28 @@ def _emission(args, rec, R, X, kind, make_field, make_state, loop_kw):
     if 'emission_eV' not in X:
         t = time.time()
         mX = _mol_of(X['minimum']['geometry'], args.basis, args.max_memory)
+        walked = X['minimum'].get('loop_charges')
         r = vertical(make_field, make_state, kind, mX, loop_kw,
-                     partner=_partner(kind) if args.method == 'adc2' else None)
+                     starts=None if walked is None else {'walk': walked},
+                     partner=_partner(kind))
         X.update(emission_eV=r['emission'] * HARTREE_TO_EV,
                  emission_G=r['G'], emission_wall_s=time.time() - t,
                  emission_flags=_flag_names(X['minimum'].get('flags'), r['flags']))
         if _loop_starts(r) is not None:
             X['emission_loop_starts'] = _loop_starts(r)
         X['adiabatic_eV'] = (X['minimum']['G'] - R['S0']['G']) * HARTREE_TO_EV
-        # a lower solution than the walk's at its minimum: the walk followed
-        # the upper one, so the adiabatic energy carries the caveat
+        # a lower solution than the one the walk's start leads to at its
+        # minimum: the walk followed the upper one, so the adiabatic energy
+        # carries the caveat
         X['adiabatic_flags'] = _flag_names(
             X['minimum'].get('flags'), R['S0'].get('flags'),
             [n for n in r['flags'].get('eq_state', [])
-             if n == 'solvation_starts_disagree'])
-        refrozen = X['minimum'].get('refreeze') in ('measured', 'not converged')
+             if n == 'solvation_starts_disagree' and sl.on_other_solution(
+                 r['loops']['eq_state'],
+                 loop_kw['numerics'].solvent.loop_start_spread,
+                 than='default' if walked is None else 'walk')])
         X['walk_vs_vertical_G_Ha'], X['walk_vs_vertical_flag'] = walk_vs_vertical(
-            kind, X['minimum']['G'], r['G']['eq_state'], refrozen, args.loop_tol_energy)
+            kind, X['minimum']['G'], r['G']['eq_state'], False, args.loop_tol_energy)
         _save(rec, args.out)
 
 
@@ -1118,11 +966,8 @@ def main(argv=None):
     mol0 = gto.M(atom=args.atom, basis=args.basis, verbose=0, max_memory=args.max_memory)
     _check_args(args, mol0)
     args.walk_starts = _walk_starts(args, mol0)
-    if args.method == 'gwbse':
-        # one object: every GW-BSE model holds it, the loops are handed the same
-        loop_kw = dict(numerics=gwbse_numerics(args, mol0))
-    else:
-        loop_kw = dict(numerics=adc2_numerics(args))
+    # one object: every state model holds it, the loops are handed the same
+    loop_kw = dict(numerics=adc2_numerics(args))
     comm = None
     if args.distribute:
         world, _, size = grid_comm()

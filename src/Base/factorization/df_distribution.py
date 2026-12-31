@@ -133,6 +133,15 @@ class InstalledWithDF:
         return self
 
 
+def own_with_df(mf):
+    """The mean field's own `with_df`, also while a distributed handle stands
+    in its place (`InstalledWithDF.install`); None without a fit."""
+    with_df = getattr(mf, 'with_df', None)
+    pair = (with_df._replaced if isinstance(with_df, InstalledWithDF)
+            else None)
+    return with_df if pair is None else pair[1]
+
+
 def distributed_handles(mf, comm=None):
     """`mf`'s (J/K, quadrature, comm) handles under `comm`, or None.
 

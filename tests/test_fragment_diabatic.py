@@ -479,7 +479,16 @@ def test_an_unconverged_pole_guard_decides_or_says_it_cannot(
         short = FragmentPartition.build(isdf, orbitals, SITES, omega0=OMEGA0_GUARD)
     # the guard decides; Sigma never depended on it
     assert np.abs(short.a_eff - converged.a_eff).max() < 1e-12
-    assert abs(short.q_lowest - full_partition.q_lowest) < 1e-4
+    # The value it reports is one Newton step from the lowest Ritz pair (mu, x)
+    # of H(om) = K - om S on Q + (a term >= 0 on P): om + mu / x^T S x, with x
+    # on Q. That is the quotient x^T K x / x^T S x plus a term >= 0. K is
+    # symmetric and positive definite, so for x^T S x > 0 (the step is taken
+    # only then) the quotient is never below the lowest positive eigenvalue of
+    # the pencil, however short the Davidson. Above it the guard promises no
+    # more than the residual it reports, which its verdict subtracts. The
+    # iterative and the dense value of that eigenvalue agree to 1e-6.
+    above = short.q_lowest - full_partition.q_lowest
+    assert -1e-6 < above < short.guard_flags['q_lowest_unconverged']['residual']
     monkeypatch.setattr(fragment_partition, 'FRAGMENT_GUARD_MAX_CYCLE', 2)
     with pytest.raises(ValueError, match='not below the lowest positive'):
         FragmentPartition.build(isdf, orbitals, SITES,

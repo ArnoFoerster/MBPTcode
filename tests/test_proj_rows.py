@@ -73,6 +73,7 @@ from src.gradients.gwbse.qp_space_time import qp_gradient_space_time, qp_set_gra
 from src.gradients.rpa.space_time_adjoint import polarizability_tau
 from tests.isdf_test_grid import g1
 from tests.pins import RECORDING_BLAS, assert_same, matches
+from tests.threads_helper import one_blas_thread
 from tests.molecules import WATER
 
 SIZES = [2, 3, 8]
@@ -548,8 +549,12 @@ def test_shape_sensitive_blas_moves_no_rank(water, shape_sensitive, size):
     serial = rows_routes(water, FIVE_PER_BLOCK_GB)
     assert same_as_serial(serial, distributed_rows(
         water, FIVE_PER_BLOCK_GB, size)) == []
-    roots = solves(water)
-    for got in run_simulated(lambda comm: solves(water, comm), size):
+    # the simulated ranks are threads and would fit their poles at the pool's
+    # count, the serial solve at one: `one_blas_thread`
+    with one_blas_thread():
+        roots = solves(water)
+        ranks = run_simulated(lambda comm: solves(water, comm), size)
+    for got in ranks:
         for name, value in roots.items():
             assert_same(got[name], value, label=(size, name))
 

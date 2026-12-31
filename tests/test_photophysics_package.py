@@ -71,13 +71,13 @@ def test_a_declaration_without_a_policy_is_refused():
 
 def test_a_choice_the_chain_cannot_read_is_refused():
     d = declaration()
-    numerics = d.numerics.derive('a tau target the chain does not read',
-                                 quadrature={'tau_target': 1e-9})
+    numerics = d.numerics.derive('a quadrature of a route the chain is not',
+                                 imagfreq={'nfreq': 40})
     spec = stages.chain.chain_spec(replace(d, numerics=numerics), None)
     assert spec.numerics is numerics
     mol = gto.M(atom=d.system.atom, basis=d.system.basis, verbose=0)
     # refused by the entry point before any mean field is built
-    with pytest.raises(TypeError, match='quadrature.tau_target'):
+    with pytest.raises(TypeError, match='imagfreq.nfreq'):
         surface_of(spec, Excitation('singlet'), mol, None)
 
 
@@ -254,10 +254,12 @@ def test_python_m_runs_both_command_lines():
     assert 'python -m src.photophysics solvated' in solvated
     assert '--solvent-arm' in solvated and '--rate-model' not in solvated
     # the options both take have one name and type (`cli`'s groups)
-    for option in ('--environment ENVIRONMENT', '--grid-accuracy GRID_ACCURACY',
-                   '--refreeze {0,1}', '--saddle-check {0,1}',
+    for option in ('--environment ENVIRONMENT', '--saddle-check {0,1}',
                    '--loop-tol-q LOOP_TOL_Q'):
         assert option in staged and option in solvated
+    # the GW-BSE states' options, which an ADC(2) run has no use for
+    for option in ('--grid-accuracy', '--refreeze', '--residues', '--reference'):
+        assert option in staged and option not in solvated
 
 
 def test_the_default_stages_are_the_rate_model_s(tmp_path):

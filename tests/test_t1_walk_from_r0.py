@@ -58,8 +58,9 @@ def test_t1_walks_the_declared_triplet_from_r0(tmp_path, monkeypatch):
             return surface
 
     monkeypatch.setattr(run, 'reference',
-                        lambda gradients=(): (asked.update(gradients=gradients)
-                                              or (Manifold(), 'ev')))
+                        lambda gradients=(): (
+                            asked.update(gradients=gradients)
+                            or (Manifold(), 'ev')))
 
     def walked(run_, stage, surface, start, resume, hess_init=None):
         asked.update(stage=stage, surface_walked=surface, resume=resume,

@@ -35,42 +35,161 @@ excited normal coordinates that move them alike are
 
 which is the Wilson GF route's L_e^-1 L_g (with each state's own G matrix)
 where the primitives span every vibration; what they do not span at the
-ground minimum (an out-of-plane wag of a planar molecule, a bend through a
-linear angle) keeps its Cartesian displacement. A torsion stays a torsion in both
-states instead of turning into the stretches its chord shortens. J is not
-orthogonal: the two G matrices differ, and the deviation measures how far
-the two linearizations disagree. At one geometry J is the Cartesian overlap
-L_e^T L_g.
+ground minimum (a bend through a linear angle) keeps its Cartesian
+displacement. A torsion stays a torsion in both states instead of turning into
+the stretches its chord shortens. J is not orthogonal: the two G matrices
+differ, and the deviation measures how far the two linearizations disagree. At
+one geometry J is the Cartesian overlap L_e^T L_g.
+
+The internals are those every geometry of a comparison defines (`primitives`),
+so displacements between three minima add up exactly only where no angle is
+linear, and no atom planar, at some of them alone.
 """
 import itertools
+from collections import Counter
+from typing import NamedTuple, Sequence
 
 import numpy as np
 
 from src.Base.numerics.constants import (CURVILINEAR_LINEAR_ANGLE_DEG,
-                                         CURVILINEAR_PINV_RCOND)
+                                         CURVILINEAR_PINV_RCOND,
+                                         CURVILINEAR_PLANAR_CENTRE)
 from src.properties.conformers import dihedral_frame, dihedral_radians, molecular_graph
 from src.properties.vibronic import huang_rhys_of
 
 
-def primitives(mol):
-    """The redundant valence internals of `mol`: (bonds, angles, dihedrals),
-    tuples of atom indices; angles above CURVILINEAR_LINEAR_ANGLE_DEG and the
-    dihedrals through them are left out."""
+class Primitives(NamedTuple):
+    """Valence internals as tuples of atom indices.
+
+    umbrellas: (c, i, j, k, ...), an atom c and all its neighbours in their
+    order around it. The axis is the normal of the polygon (its vector area)
+    that the ends of the unit bond vectors span. The values are the signed
+    elevation of every bond over the plane normal to the axis, and the angle
+    about the axis from every bond to the next, whose sum is 2 pi. Three bonds
+    have one common elevation and four have two, each shared by two opposite
+    bonds, so these values never contradict each other. They take the place of
+    the valence angles at c, which change only to second order when c leaves
+    the plane of its neighbours and are the same for a pyramid and its inverse.
+    """
+    bonds: Sequence = ()
+    angles: Sequence = ()
+    dihedrals: Sequence = ()
+    umbrellas: Sequence = ()
+
+
+def primitives(mol, *others):
+    """The redundant `Primitives` on the bonds of `mol`, fit to measure the
+    differences of the geometries `mol` and `others`.
+
+    Angles above CURVILINEAR_LINEAR_ANGLE_DEG at `mol` are left out, and so are
+    dihedrals through an angle that is linear at any of the geometries, where
+    they have no value. An umbrella takes the place of the valence angles at
+      - an atom with three bonds, unless two dihedrals i-c-k-l and j-c-k-l hold
+        its out-of-plane motion (they do in most molecules; not in
+        formaldehyde, ammonia or the CH2 of ketene);
+      - an atom with four or more bonds that is planar
+        (CURVILINEAR_PLANAR_CENTRE) at any of the geometries.
+    """
     adj = molecular_graph(mol)
-    x = np.asarray(mol.atom_coords())
+    xs = [np.asarray(g.atom_coords()) for g in (mol, *others)]
     bonds = sorted((i, j) for i in range(len(adj)) for j in adj[i] if i < j)
-    linear = np.radians(CURVILINEAR_LINEAR_ANGLE_DEG)
 
-    def bent(i, j, k):
-        return _angle(x[i], x[j], x[k]) < linear
+    def bent(*atoms):
+        return not any(_is_linear(x, *atoms) for x in xs)
 
-    angles = [(i, j, k) for j in range(len(adj))
-              for i, k in itertools.combinations(sorted(adj[j]), 2)
-              if bent(i, j, k)]
     dihedrals = [(i, j, k, l) for j, k in bonds
                  for i in sorted(adj[j] - {k}) for l in sorted(adj[k] - {j})
                  if i != l and bent(i, j, k) and bent(j, k, l)]
-    return bonds, angles, dihedrals
+    ends = Counter(end for i, j, k, l in dihedrals
+                   for end in ((j, k, l), (k, j, i)))
+    held = {c for (c, _, _), n in ends.items() if n > 1}
+    umbrellas = []
+    for c, near in enumerate(adj):
+        if len(near) < 3 or (len(near) == 3 and c in held):
+            continue
+        flattest = min(xs, key=lambda x: _out_of_plane(x, c, near))
+        if len(near) == 3 or (_out_of_plane(flattest, c, near)
+                              < CURVILINEAR_PLANAR_CENTRE):
+            umbrellas.append((c, *_around(flattest, c, near)))
+    without = {u[0] for u in umbrellas}
+    angles = [(i, j, k) for j in range(len(adj)) if j not in without
+              for i, k in itertools.combinations(sorted(adj[j]), 2)
+              if not _is_linear(xs[0], i, j, k)]
+    return Primitives(bonds, angles, dihedrals, umbrellas)
+
+
+def common_primitives(mol_a, mol_b):
+    """`primitives` of `mol_a` without the angles that are linear at `mol_b`:
+    one list with a derivative at both geometries."""
+    prims = primitives(mol_a, mol_b)
+    x = np.asarray(mol_b.atom_coords())
+    return prims._replace(
+        angles=[a for a in prims.angles if not _is_linear(x, *a)])
+
+
+def _is_linear(x, i, j, k):
+    return (_angle(x[i], x[j], x[k])
+            >= np.radians(CURVILINEAR_LINEAR_ANGLE_DEG))
+
+
+def _unit_bonds(x, c, neighbours):
+    d = x[list(neighbours)] - x[c]
+    r = np.linalg.norm(d, axis=1)
+    return d / r[:, None], r
+
+
+def _out_of_plane(x, c, neighbours):
+    """The largest component of a unit bond vector along the direction the
+    bonds have least of: 0 for a planar atom, 0.58 or more for a tetrahedral
+    one."""
+    u, _ = _unit_bonds(x, c, neighbours)
+    _, _, axes = np.linalg.svd(u)
+    return np.abs(u @ axes[2]).max()
+
+
+def _around(x, c, neighbours):
+    """The neighbours of c in their order around it, from the first in the
+    direction of the lower of the two next to it."""
+    near = sorted(neighbours)
+    u, _ = _unit_bonds(x, c, near)
+    _, _, (e, f, _) = np.linalg.svd(u)
+    turn = np.arctan2(u @ f, u @ e)
+    ring = [near[p] for p in np.argsort((turn - turn[0]) % (2.0 * np.pi))]
+    return ring if ring[1] < ring[-1] else ring[:1] + ring[:0:-1]
+
+
+def _umbrella(x, c, *ring):
+    """The values of an umbrella of n bonds (`Primitives`), n elevations and n
+    angles about the axis, and their derivatives with respect to c and the
+    ring: (2 n,), (2 n, n + 1, 3)."""
+    u, r = _unit_bonds(x, c, ring)
+    n = len(u)
+    following = np.roll(np.arange(n), -1)
+    v = u[following]
+    area = np.cross(u, v).sum(axis=0)
+    size = np.linalg.norm(area)
+    axis = area / size
+    sine = u @ axis
+    ys = np.cross(u, v) @ axis
+    xs = (u * v).sum(axis=1) - sine * sine[following]
+    out = np.concatenate([np.arcsin(sine),
+                          np.arctan2(ys, xs) % (2.0 * np.pi)])
+    grad = np.zeros((2 * n, n + 1, 3))
+    for p, e in itertools.product(range(n), range(3)):
+        du = np.zeros((n, 3))
+        du[p] = (np.eye(3)[e] - u[p] * u[p, e]) / r[p]
+        dv = du[following]
+        d_cross = np.cross(du, v) + np.cross(u, dv)
+        d_area = d_cross.sum(axis=0)
+        d_axis = (d_area - axis * (axis @ d_area)) / size
+        d_sine = du @ axis + u @ d_axis
+        dy = d_cross @ axis + np.cross(u, v) @ d_axis
+        dx = ((du * v + u * dv).sum(axis=1) - d_sine * sine[following]
+              - sine * d_sine[following])
+        grad[:n, p + 1, e] = d_sine / np.sqrt(1.0 - sine ** 2)
+        grad[n:, p + 1, e] = (xs * dy - ys * dx) / (xs ** 2 + ys ** 2)
+    grad[:, 0] = -grad[:, 1:].sum(axis=1)
+    return out, grad
 
 
 def _angle(a, b, c):
@@ -81,20 +200,24 @@ def _angle(a, b, c):
 
 
 def values(coords, prims):
-    """Every primitive at `coords` (natm, 3) Bohr: lengths in Bohr, angles and
-    dihedrals in radians."""
+    """Every one of the `Primitives` at `coords` (natm, 3) Bohr: lengths in
+    Bohr, everything else in radians, two values for each bond of an
+    umbrella."""
     x = np.asarray(coords, float)
-    bonds, angles, dihedrals = prims
+    bonds, angles, dihedrals, umbrellas = prims
     out = [np.linalg.norm(x[i] - x[j]) for i, j in bonds]
     out += [_angle(x[i], x[j], x[k]) for i, j, k in angles]
     out += [dihedral_radians(x, *q) for q in dihedrals]
+    out += [v for q in umbrellas for v in _umbrella(x, *q)[0]]
     return np.array(out)
 
 
 def difference(s_b, s_a, prims):
-    """s_b - s_a with every dihedral change wrapped into [-pi, pi)."""
+    """s_b - s_a with every change of a dihedral and of an umbrella's values
+    wrapped into [-pi, pi): two bonds one above the other (the carbons of an
+    ethene bound side-on) pass each other about the axis when they turn."""
     d = np.asarray(s_b, float) - np.asarray(s_a, float)
-    first = len(prims[0]) + len(prims[1])
+    first = len(prims.bonds) + len(prims.angles)
     d[first:] = (d[first:] + np.pi) % (2.0 * np.pi) - np.pi
     return d
 
@@ -102,7 +225,7 @@ def difference(s_b, s_a, prims):
 def wilson_b(coords, prims):
     """B = ds/dx at `coords`, (n_primitives, 3 natm), analytic."""
     x = np.asarray(coords, float)
-    bonds, angles, dihedrals = prims
+    bonds, angles, dihedrals, umbrellas = prims
     rows = []
 
     def row(parts):
@@ -128,6 +251,9 @@ def wilson_b(coords, prims):
         di, dl = -lg / a2 * a, lg / b2 * b
         cross = (f @ g) / (a2 * lg) * a - (h @ g) / (b2 * lg) * b
         row([(i, di), (l, dl), (j, -di + cross), (k, -dl - cross)])
+    for q in umbrellas:
+        for g in _umbrella(x, *q)[1]:
+            row(zip(q, g))
     return np.array(rows)
 
 
@@ -139,7 +265,7 @@ def curvilinear_displacement(mol_ref, mol_a, mol_b, masses):
     Returns (dq, record): record gives the primitive counts and the largest
     dihedral change in degrees.
     """
-    prims = primitives(mol_ref)
+    prims = primitives(mol_ref, mol_a, mol_b)
     w = np.repeat(np.asarray(masses, float), 3) ** -0.5
     bm = wilson_b(mol_ref.atom_coords(), prims) * w[None, :]
     bm_pinv = np.linalg.pinv(bm, rcond=CURVILINEAR_PINV_RCOND)
@@ -149,11 +275,13 @@ def curvilinear_displacement(mol_ref, mol_a, mol_b, masses):
                 - np.asarray(mol_a.atom_coords())).ravel() / w)
     # what the primitives span comes from them, the rest stays Cartesian
     dq = bm_pinv @ ds + dq_cart - bm_pinv @ (bm @ dq_cart)
-    first = len(prims[0]) + len(prims[1])
-    record = {'n_bonds': len(prims[0]), 'n_angles': len(prims[1]),
-              'n_dihedrals': len(prims[2]),
-              'max_dihedral_change_deg': (float(np.degrees(
-                  np.abs(ds[first:]).max())) if prims[2] else 0.0)}
+    first = len(prims.bonds) + len(prims.angles)
+    turns = ds[first:first + len(prims.dihedrals)]
+    record = {'n_bonds': len(prims.bonds), 'n_angles': len(prims.angles),
+              'n_dihedrals': len(prims.dihedrals),
+              'n_umbrellas': len(prims.umbrellas),
+              'max_dihedral_change_deg': float(np.degrees(
+                  np.abs(turns).max(initial=0.0)))}
     return dq, record
 
 
@@ -165,20 +293,6 @@ def huang_rhys_curvilinear(mol_ref, mol_a, mol_b, omega, modes, masses):
     dq, _ = curvilinear_displacement(mol_ref, mol_a, mol_b, masses)
     return huang_rhys_of(np.asarray(modes).T @ dq, omega,
                          'huang_rhys_curvilinear')
-
-
-def common_primitives(mol_a, mol_b):
-    """`primitives` of `mol_a` less every angle (and the dihedrals through
-    it) that is linear at `mol_b`: one list both geometries define."""
-    bonds, angles, dihedrals = primitives(mol_a)
-    x = np.asarray(mol_b.atom_coords())
-    linear = np.radians(CURVILINEAR_LINEAR_ANGLE_DEG)
-
-    def bent(i, j, k):
-        return _angle(x[i], x[j], x[k]) < linear
-
-    return (bonds, [a for a in angles if bent(*a)],
-            [d for d in dihedrals if bent(*d[:3]) and bent(*d[1:])])
 
 
 def curvilinear_duschinsky(mol_g, modes_g, mol_e, modes_e, masses):

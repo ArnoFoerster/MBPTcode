@@ -62,7 +62,7 @@ per reference on the whole AO collocation.
 On a distributed ISDF-K SCF the mean field's handle holds this fit's M^T tiles
 wherever the frozen points are its grid (the reference geometry), and the rows
 are read from them (`separable_ri.FitTiles`). A force's row exchange skeletons
-hand their fit-adjoint seeds to the assembly (`one_fit_adjoint`), which
+leave their requests to the assembly (`one_fit_adjoint`), which
 contracts them with its own in one `fit_rows_adjoints` call. The chain's point
 adjoint closes on the frozen frames and the skeletons' on the SCF's turning
 frames, so the two share one pass but not one seed.
@@ -113,6 +113,7 @@ from src.Base.step_failed import StepFailed
 from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
 from src.Base.utils.parallel.mpi_grid import current_comm, lockstep
 from src.Base.utils.record_compat import FACTORIZATION_ABSENT
+from src.Base.utils.record_io import record_hash
 from src.Base.utils.timing import stage
 from src.SingleReference.LinearResponse.rpa_energy import reference_energy
 from src.gradients.isdf_derivatives import (collocation_adjoint, dfactor_adjoint_gauges,
@@ -137,6 +138,19 @@ FACTORIZATION_RECORD = ('basis', 'auxbasis', 'counts', 'n_start', 'radii_tag',
                         'fit_block', 'test_set', 'pivot_points',
                         'pivots_grown', 'runtime_radii', 'pivot_points_per_atom',
                         'pivot_threshold')
+
+
+def same_factorization(one, other):
+    """Whether two factorizations give the same factors at every geometry: one
+    object, or two of one class whose records hold the same conventions (the
+    wall seconds of their construction aside)."""
+    if one is other:
+        return True
+    if type(one) is not type(other):
+        return False
+    held = [{k: v for k, v in f.to_record().items() if k != 'seconds'}
+            for f in (one, other)]
+    return record_hash(held[0]) == record_hash(held[1])
 
 
 class _PointsGrown(Exception):
@@ -182,6 +196,8 @@ class GaugeRows:
     formed from `source`, the row fit's M^T tiles kept for that, with no
     second fit; on the replicated fit `source` is None and the whole fit is
     re-run for it. The X_mo and X_ao rows are the first gauge's, shared.
+    Every gauge is held as a chain reading it takes it (`cached_rows`):
+    `SlicedFactors`, on one rank the whole (X_mo, D, X_ao).
     `layout` is the communicator the rows were cut over (`slice_comm`), the
     entry's key beside the geometry, never one to reach the ranks through.
     `eigensystems`: the `separable_ri.MetricEigensystems` the row fit's
@@ -530,6 +546,13 @@ class FrozenFactorization:
             self._fit_cache.pop(mol, None)
         for mf in [m for m in self._rows_cache.keys() if m is not mf0]:
             self._rows_cache.pop(mf, None)
+
+    def release_rows(self, mf):
+        """Drop the rows held for the mean field `mf` (`keep_rows`), every
+        rank at the same point; the fits stay. For a caller done with `mf`:
+        an abandoned mean field is a reference cycle, so the rows would stand
+        until the cyclic collector runs. Asked again, they are built again."""
+        self._rows_cache.pop(mf, None)
 
     def _open_growth(self):
         """No factors served yet (`served`), no larger count asked of the
@@ -1298,7 +1321,7 @@ class FactorChain(ReferenceMeanField):
                              'them first (factors_at)')
         hit = entry.get(gauge)
         if hit is not None:
-            return hit
+            return hit if is_sliced(hit) else hit[1]
         comm = self.factorization.slice_comm()
         base = entry.first()
         if entry.source is not None:
@@ -1313,14 +1336,14 @@ class FactorChain(ReferenceMeanField):
                 r0, r1 = base.rows
                 d = d[r0:r1].copy()
         if comm is None:
-            rows = d
+            rows = base[0], d, base[2]
         elif entry.source is not None:
             rows = SlicedFactors.from_rows(base.X_mo, d, base.X_ao, crd, comm,
                                            fit_held=entry.source.held)
         else:
             rows = SlicedFactors(base.X_mo, d, base.X_ao, crd, comm)
         entry.put(gauge, rows)
-        return rows
+        return rows if is_sliced(rows) else d
 
     @staticmethod
     def zero_adjoint(factor, block=None):
@@ -1430,9 +1453,11 @@ class FactorChain(ReferenceMeanField):
             # the count can grow no further and factors were served: these
             # carry on, flagged (`FrozenFactorization.refused`)
             rel = exc.residuals
-        self._orbital_residuals = ([(weakref.ref(mf), rel)] + [
-            (held, r) for held, r in self._orbital_residuals
-            if held() is not None])[:EVALUATION_CACHE_SIZE + 1]
+        # the last few by number, the collected ones counted: the measurement
+        # is made on every rank together, and collection is not
+        self._orbital_residuals = ([(weakref.ref(mf), rel)]
+                                   + self._orbital_residuals
+                                   )[:EVALUATION_CACHE_SIZE + 1]
         return rel
 
     def sliced_factors_at(self, mol, mf, auxmol, crd):
@@ -1584,10 +1609,10 @@ class FactorChain(ReferenceMeanField):
         ONE FIT ADJOINT. The assembly is a `one_fit_adjoint` window on `mf`
         (the caller's, where it opened one around the skeletons it hands in
         as g_extra): every row exchange skeleton inside it -- the relaxed
-        density's here, the caller's Sigma_x - v_xc -- leaves its seeds to
-        the row fit's adjoint the branches run, one `fit_rows_adjoints`
-        call per fit, and their share joins the orbital branch they belong
-        to.
+        density's here, the caller's Sigma_x - v_xc -- is left to the row
+        fit's adjoint the branches run, one sweep for the seeds of all and
+        one `fit_rows_adjoints` call per fit, and their share joins the
+        orbital branch they belong to.
         """
         with one_fit_adjoint(mf) as pending:
             if self.factorization.fit != 'rows':

@@ -42,4 +42,14 @@ basis size sets.
 
 The fully self-consistent GW of [GW](gw.md#fully-self-consistent-gw-on-finite-temperature-grids)
 runs on these grids, and so does the periodic self-energy of metals
-(`sigma_c_matsubara_thc`, [Periodic systems](periodic.md)).
+(`sigma_c_matsubara_thc`,
+[Metals, slabs and molecules on surfaces](periodic-metals-and-slabs.md)).
+
+## Which calculations have a temperature
+
+| calculation | where the temperature comes from | page |
+|---|---|---|
+| levels, H(k) and excitations of a metal | the Fermi smearing of the mean field, `smearing_(mf, sigma, method='fermi')`; sigma is kT in Hartree | [Metals](periodic-metals-and-slabs.md) |
+| the RPA part of the grand potential of a crystal | the same, with `rpa_ecorr_thc(route='time')` | [Crystals](periodic.md#two-factorizations) |
+| self-consistent GW of a molecule | `beta` = 1/kT in 1/Hartree | [GW](gw.md#fully-self-consistent-gw-on-finite-temperature-grids) |
+| self-consistent GW of a crystal | `Numerics(pbc_scgw=...)` | [Self-consistent GW for crystals](periodic-scgw.md) |

@@ -132,7 +132,7 @@ def test_water_j_is_the_wilson_gf_route(water_hessians):
     sg, se, j, dev = mode_sets(hg, he, 'curvilinear')
     assert dev > 1e-3                          # two G matrices, not orthogonal
     prims = cv.common_primitives(sg.mol, se.mol)
-    assert [len(p) for p in prims] == [2, 1, 0]   # 3 internals, 3 modes
+    assert [len(p) for p in prims] == [2, 1, 0, 0]   # 3 internals, 3 modes
     wg, lsg = gf_modes(sg.mol, hg.hessian, sg.masses, prims)
     rot = align_to(hg.mol, he.mol, return_rotation=True)[1]
     from src.properties.duschinsky import rotated_hessian

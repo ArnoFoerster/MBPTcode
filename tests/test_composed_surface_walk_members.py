@@ -21,18 +21,31 @@ demotions, no refusal, the walk stalled).
      surface's state was passed beside it and refused (ozone T1 followed on
      root 2, whose index at the minimum was 0: the walk converged and its
      refreeze raised).
+  5. an ion's surface answers the same way, on the dRPA ground state and on
+     the mean field's energy. On the latter all five members were the base
+     class's, and a walk of an ion kept a step across a jump of its
+     quasiparticle root. A switch planted in the chain of a surface the factory
+     built is pinned there and reaches the walk.
 """
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from pyscf import gto, scf
 
+from src.Base.declaration import ChargedExcitation, GroundState
 from src.Base.numerical_flags import flag
+from src.Base.numerics.numerics import numerics_of
 from src.gradients.gwbse import rpa_bse_surface
-from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
+from src.gradients.evaluation import geometry_hash
+from src.gradients.gwbse.rpa_bse_surface import (MeanFieldQPSurface,
+                                                 RPABSESurface, RPAQPSurface)
+from src.gradients.gwbse.surface_factory import potential_energy_surface
 from src.gradients.surface import protocol_member
 from src.properties import optimize
 from src.properties.optimize import QPBranchLost, QPRootSwitched
+from tests.isdf_test_grid import g1
+from tests.molecules import WATER_ROUNDED_LOW
 
 
 class Half:
@@ -59,34 +72,44 @@ class Half:
         return ['qp_group_unconverged_demoted']
 
 
-def composed():
-    surface = object.__new__(RPABSESurface)
+SURFACES = [RPABSESurface, RPAQPSurface, MeanFieldQPSurface]
+
+
+def composed(cls=RPABSESurface):
+    surface = object.__new__(cls)
     surface.excited = Half()
     return surface
 
 
-def test_the_walk_members_are_the_excited_halfs():
-    surface, half = composed(), Half()
+@pytest.mark.parametrize('cls', SURFACES)
+def test_the_walk_members_are_the_excited_halfs(cls):
+    surface, half = composed(cls), Half()
     for name in ('pin_qp_switches', 'lose_qp_branches', 'qp_switches_at',
                  'confirm', 'flags_at'):
         assert protocol_member(surface, name)(None) == getattr(half, name)(None), name
+    if cls is not RPABSESurface:
+        return                      # an ion logs the orbital it follows itself
     assert protocol_member(surface, 'follow_log') == half.follow_log
     assert protocol_member(surface, 'follow_coords') == half.follow_coords
 
 
+@pytest.mark.parametrize('cls', SURFACES)
 @pytest.mark.parametrize('name,raised', [
     ('qp_group_unconverged_demoted', QPBranchLost),
     ('qp_root_switched', QPRootSwitched)])
-def test_a_trial_event_is_refused_on_the_composed_surface(monkeypatch, name, raised):
+def test_a_trial_event_is_refused_on_the_composed_surface(monkeypatch, name, raised,
+                                                           cls):
     def evaluate(surface, mol):
         flag(name, 'an event of the evaluation at this trial', RuntimeWarning)
         return np.zeros((2, 3)), -1.0, {}
     monkeypatch.setattr(optimize, 'evaluate', evaluate)
     with pytest.warns(RuntimeWarning), pytest.raises(raised):
-        optimize.walk_evaluate(composed(), object(), trial=True)
+        optimize.walk_evaluate(composed(cls), object(), trial=True)
 
 
-def test_a_switch_at_the_rebuilt_geometry_stands_on_the_composed_surface(monkeypatch):
+@pytest.mark.parametrize('cls', SURFACES)
+def test_a_switch_at_the_rebuilt_geometry_stands_on_the_composed_surface(
+        monkeypatch, cls):
     def evaluate(surface, mol):
         flag('qp_root_switched', 'a switch in the rebuilt evaluation',
              RuntimeWarning)
@@ -94,10 +117,39 @@ def test_a_switch_at_the_rebuilt_geometry_stands_on_the_composed_surface(monkeyp
     monkeypatch.setattr(optimize, 'evaluate', evaluate)
     stood = []
     with pytest.warns(RuntimeWarning):
-        g, e, d = optimize.walk_evaluate(composed(), object(), trial=True,
+        g, e, d = optimize.walk_evaluate(composed(cls), object(), trial=True,
                                          stood=stood)
     assert e == -1.0
     assert stood == Half().qp_switches_at(None)
+
+
+@pytest.mark.parametrize('ground', ['dft', 'rpa'])
+def test_a_switch_in_the_chain_of_an_ion_reaches_the_walk(monkeypatch, ground):
+    """The chain's own log and pins: the walk refuses the trial, and the chain
+    follows the new root from there."""
+    mol = gto.M(atom=WATER_ROUNDED_LOW, basis='cc-pvdz', verbose=0)
+    homo = mol.nelectron // 2 - 1
+    surface = potential_energy_surface(
+        mol, lambda m: scf.RHF(m).run(conv_tol=1e-12),
+        ground_state=GroundState(ground, 'hf'),
+        excitation=ChargedExcitation(homo, -1),
+        numerics=numerics_of({'counts': g1(mol)}))
+    trial = mol.copy()
+    trial.set_geom_(mol.atom_coords() * 1.02, unit='Bohr')
+    chain, here = surface.excited, geometry_hash(trial)
+    chain.conventions._held_branch[here] = {homo: (-0.45, None)}
+    entry = {'orbital': homo, 'geometry': here, 'switched': True}
+    chain.qp_branch_log.append(entry)
+
+    def evaluate(surface, mol):
+        flag('qp_root_switched', 'the switch planted at this trial',
+             RuntimeWarning)
+        return np.zeros((3, 3)), -76.0, {}
+    monkeypatch.setattr(optimize, 'evaluate', evaluate)
+    with pytest.warns(RuntimeWarning), pytest.raises(QPRootSwitched) as caught:
+        optimize.walk_evaluate(surface, trial, trial=True)
+    assert caught.value.switches == [entry]
+    assert homo in chain.conventions.qp_pinned
 
 
 class Refrozen:

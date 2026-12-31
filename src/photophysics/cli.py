@@ -50,7 +50,9 @@ al.; 'scheme-b-eq' or 'scheme-b-noneq' (each also '-bare', without the
 singlets' linear response), every state self-consistent with its
 own relaxed density in the state-specific loop, the excited minima's
 energies in their own equilibrium or in S0's slow charges (`stages` module
-docstring), whose loops converge to --loop-tol-q / --loop-tol-energy. A
+docstring), whose loops converge to --loop-tol-q / --loop-tol-energy; or
+'one-shot-ss', S0 in its loop and an excited state solved once in S0's
+charges with the reaction field of its density added (stages s0, s1, t1). A
 scheme-B run of the AO-product route:
 
     srun --mpi=pmi2 -n 8 python -m src.photophysics --xyz emitter.xyz \\
@@ -93,8 +95,8 @@ benchmark walk, every option as given):
         ... --out tadf --distribute
 
 --hessian analytic is the second derivative of the declared ground state
-itself, on the surface R0 was relaxed on (gas phase; an LDA, GGA or global
-hybrid reference; one rank). With it the stages hess_s1 and hess_t1, taken only
+itself, on the surface R0 was relaxed on (gas phase or a scheme-B solvent; an
+LDA, GGA or hybrid reference). With it the stages hess_s1 and hess_t1, taken only
 where named, add the same for S1 and T1 at their minima, and the TADF table
 carries the rates on their Duschinsky baths beside its own:
 
@@ -229,8 +231,9 @@ def add_system(ap):
                     choices=tuple(s for s in SOLVENT_SCHEMES if s != GAS),
                     help='in a continuum, required: how every state stands '
                          "in it ('scheme-a', 'scheme-b-eq' or "
-                         "'scheme-b-noneq', each also '-bare'); the gas phase "
-                         "takes none")
+                         "'scheme-b-noneq', each also '-bare', or "
+                         "'one-shot-ss', stages s0, s1 and t1 alone); the gas "
+                         "phase takes none")
 
 
 def add_policies(ap):
@@ -267,7 +270,12 @@ def add_policies(ap):
                           '(its t1.xyz), where the T1 single point is taken '
                           'when the full kernel\'s triplet walk stops at the '
                           'instability')
-    add_walk_policies(pol, refreeze_required=False)
+    # required too, unless the walk recipe sets it (`parser`)
+    pol.add_argument('--refreeze', type=int, choices=(0, 1), default=None,
+                     help='rebuild the frozen conventions at each excited '
+                          'minimum and walk again while the drift exceeds '
+                          'REFREEZE_TOL_MEV')
+    add_saddle_check_option(pol)
     pol.add_argument('--df-check', type=int, choices=(0, 1), required=True)
     pol.add_argument('--hessian', choices=HESSIAN_ROUTES, required=True)
     pol.add_argument('--hessian-file', metavar='HESS', default=None,
@@ -293,6 +301,11 @@ def add_policies(ap):
                          "state (the s0 stage), 'input' takes the input "
                          'geometry as it is (a film or trajectory frame); '
                          'the s0 stage then only records it')
+    ap.add_argument('--s0-saddle-check', action='store_true',
+                    help='the Hessian of the ground state at the minimum the '
+                         's0 stage reaches (6N forces), and a saddle left '
+                         'along its negative mode, before any stage is built '
+                         "on it; not with --r0 input")
     ap.add_argument('--t1-start', default=None,
                     choices=[t for t in T1_STARTS if t != 'far'],
                     help="where the T1 walk starts: 's1' the S1 minimum on "
@@ -367,7 +380,12 @@ def add_physics(ap):
                     help='how Sigma reaches the real axis: the pole model, '
                          'the explicit residues, or the analytic (Pade) '
                          'continuation, which has no adjoint and serves the '
-                         'stages s0, hess and vert alone')
+                         'stages s0, hess and vert alone; or not at all: '
+                         'linearized (and static) build the whole '
+                         'quasiparticle Hamiltonian from the self-energy at '
+                         'zero imaginary frequency, with (without) its '
+                         'slope there, and take --recipe none and '
+                         '--no-qp-hamiltonian')
     ap.add_argument('--rate-model', default='tadf', choices=('tadf', 'uisc'))
     ap.add_argument('--uisc-modes', type=int, default=UISC_N_MODES)
     ap.add_argument('--uisc-dq', type=float, default=UISC_DQ)
@@ -471,6 +489,21 @@ def add_numerics(ap):
                      metavar='HA',
                      help='the broadening of those elements; omitted is '
                           'QP_OFFDIAGONAL_ETA (0.1 eV)')
+    num.add_argument('--qp-continued-points', type=int, default=None,
+                     metavar='N',
+                     help='the scheme A_sw, the diagonal one '
+                          '(--no-qp-hamiltonian) or the off-diagonal window '
+                          '(--qp-offdiagonal), with its self-energy '
+                          'continued from N points of the imaginary axis in '
+                          'place of the pole model. A root of '
+                          'pole strength up to 2 is accepted, each above 1 '
+                          'flagged z_outside. In a solvent the window is '
+                          'refused, the other two run')
+    num.add_argument('--qp-exact-poles', action='store_true',
+                     help='the same schemes with their self-energy on every '
+                          'pole of the direct RPA: the reference for the '
+                          'explicit set on small molecules, density-fitted '
+                          'factors in the gas phase (--realization df_tau)')
     num.add_argument('--outside-scissor', default=TADF_OUTSIDE_SCISSOR)
     num.add_argument('--qp-curve-core', type=curve_core_arg, default=None,
                      metavar='HA',
@@ -521,10 +554,11 @@ def add_launch(ap):
                          'such a resume is refused')
 
 
-# ------------------------------------------- options the drivers share
-# One name, one type and one meaning on both command lines: this one and the
-# solvated driver's (`solvated`). An option the declaration requires has no
-# default; `ap` is a parser or one of its groups.
+# ------------------------------------------------------- groups of options
+# --basis, --basis-for, --environment, --saddle-check and the loop's options
+# have one name, one type and one meaning on two command lines: this one and
+# the solvated driver's (`solvated`). An option the declaration requires has
+# no default; `ap` is a parser or one of its groups.
 def add_basis_options(ap):
     """--basis (required) and --basis-for."""
     ap.add_argument('--basis', required=True,
@@ -600,24 +634,19 @@ def add_xc_grid_option(ap):
                          'field; omitted is XC_GRID_LEVEL')
 
 
-def add_walk_policies(ap, refreeze_required=True):
-    """--refreeze and --saddle-check, each 0 or 1 with no default; the
-    refreeze is required where every run declares it (`refreeze_required`),
-    else refused where the run needs it."""
-    ap.add_argument('--refreeze', type=int, choices=(0, 1),
-                    required=refreeze_required, default=None,
-                    help='rebuild the frozen conventions at each excited '
-                         'minimum and walk again while the drift exceeds '
-                         'REFREEZE_TOL_MEV')
+def add_saddle_check_option(ap):
+    """--saddle-check, 0 or 1 with no default."""
     ap.add_argument('--saddle-check', type=int, choices=(0, 1), required=True,
                     help='the Hessian at each minimum, and a saddle left '
                          'along its negative mode')
 
 
-def add_loop_options(ap):
+def add_loop_options(ap, energy_only=True):
     """The state-specific loop's tolerances and starts: --loop-tol-q,
-    --loop-tol-energy, --loop-tolerance and --loop-starts, each omitted for
-    the run's default."""
+    --loop-tol-energy, --loop-tolerance and --loop-starts, and with
+    `energy_only` the choices of a run whose stages take energies alone,
+    --loop-density and --loop-qp-branch; each omitted for the run's
+    default."""
     ap.add_argument('--loop-tol-q', type=float, default=None,
                     help='the loop\'s largest charge change (e) at '
                          'convergence; omitted is PHOTOPHYSICS_LOOP_TOL_Q')
@@ -633,20 +662,23 @@ def add_loop_options(ap):
                          'error is LOOP_FORCE_FRACTION of the walk\'s '
                          'gradient (the first gradient of each surface and '
                          'the converged one at the tolerances above)')
-    ap.add_argument('--loop-density', default=None,
-                    choices=('relaxed', 'unrelaxed'),
-                    help='the density an excited state\'s solvation loop builds '
-                         'its charges on: relaxed dOmega/dh (the default) or the '
-                         'unrelaxed amplitude density, for energy-only stages '
-                         '(vert) alone; a walk\'s or force\'s loop refuses it')
-    ap.add_argument('--loop-qp-branch', default=None,
-                    choices=('refit', 'carried'),
-                    help='the quasiparticle roots of a chain an excited '
-                         'state\'s solvation loop rebuilds at the same nuclei: '
-                         'picked again by the largest pole strength (refit, '
-                         'the default) or following the roots the chain '
-                         'before kept (carried), for energy-only stages (vert) '
-                         'alone; a walk\'s or force\'s loop refuses it')
+    if energy_only:
+        ap.add_argument('--loop-density', default=None,
+                        choices=('relaxed', 'unrelaxed'),
+                        help='the density an excited state\'s solvation loop '
+                             'builds its charges on: relaxed dOmega/dh (the '
+                             'default) or the unrelaxed amplitude density, for '
+                             'energy-only stages (vert) alone; a walk\'s or '
+                             'force\'s loop refuses it')
+        ap.add_argument('--loop-qp-branch', default=None,
+                        choices=('refit', 'carried'),
+                        help='the quasiparticle roots of a chain an excited '
+                             'state\'s solvation loop rebuilds at the same '
+                             'nuclei: picked again by the largest pole '
+                             'strength (refit, the default) or following the '
+                             'roots the chain before kept (carried), for '
+                             'energy-only stages (vert) alone; a walk\'s or '
+                             'force\'s loop refuses it')
     ap.add_argument('--loop-starts', default=None, choices=('multi', 'single'),
                     help='a vertical\'s equilibrium loop in a solvent from '
                          'S0\'s charges and the other spin\'s equilibrium '
@@ -698,7 +730,11 @@ def production_numerics(args):
             'offdiagonal': args.qp_offdiagonal,
             **qp_scheme_of(args),
             **({} if args.qp_offdiagonal_eta is None
-               else {'offdiagonal_eta': args.qp_offdiagonal_eta})},
+               else {'offdiagonal_eta': args.qp_offdiagonal_eta}),
+            **({} if getattr(args, 'qp_continued_points', None) is None
+               else {'continued_points': args.qp_continued_points}),
+            **({'exact_poles': True}
+               if getattr(args, 'qp_exact_poles', False) else {})},
         bse=bse, **loop)
     return numerics.solved_for_the_loop('bse') if loop else numerics
 
@@ -739,6 +775,7 @@ def scf_grid_of(args):
 
 def loop_numerics_of(args):
     """{'solvent': the loop's tolerances} under a scheme-b-* --solvent-scheme
+    or one-shot-ss, whose S0 runs that loop
     (omitted: PHOTOPHYSICS_LOOP_TOL_Q, and the larger of
     PHOTOPHYSICS_LOOP_TOL_ENERGY and the SCF's conv_tol; a walk's loop tied
     to its gradient by --loop-tolerance gradient-tied; several starts unless
@@ -751,7 +788,8 @@ def loop_numerics_of(args):
         if given:
             raise SystemExit(', '.join('--' + o.replace('_', '-')
                                        for o in given)
-                             + ' set the loop of a scheme-b-* solvent scheme')
+                             + ' set the loop of a scheme-b-* or one-shot-ss '
+                             'solvent scheme')
         return {}
     return {'solvent': {
         'loop_tol_q': (PHOTOPHYSICS_LOOP_TOL_Q if args.loop_tol_q is None
@@ -783,7 +821,7 @@ def solvent_scheme_of(args, environment):
         return GAS
     if args.solvent_scheme is None:
         raise SystemExit(f'--environment {environment} needs --solvent-scheme '
-                         f'(scheme-a or a scheme-b-* one)')
+                         f'(scheme-a, a scheme-b-* one or one-shot-ss)')
     return args.solvent_scheme
 
 
@@ -992,7 +1030,8 @@ def policies_of(args):
         vert_derivatives=args.vert_derivatives,
         restart_from=restart_record_of(getattr(args, 'restart_from', None)),
         point_states=point_states_of(getattr(args, 'point_states', None)),
-        span_kept=getattr(args, 'span_kept', None))
+        span_kept=getattr(args, 'span_kept', None),
+        s0_saddle_check=getattr(args, 's0_saddle_check', False))
 
 
 def point_states_of(text):

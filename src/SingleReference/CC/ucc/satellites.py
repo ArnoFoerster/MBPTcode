@@ -34,7 +34,8 @@ The harmonic Davidson can converge true eigenpairs that are not the ones nearest
 Dyson irrep is therefore checked, without changing a root: a short probe on the operator deflated by the converged
 vectors (harmonic_gap_probe) and, for an irrep of at most ucc.satellite_dense_limit elements, a dense diagonalization
 of its doublet block. A root left out of the covered window is named in the record's 'irrep_checks' and flagged
-'ucc_satellite_missed_root'.
+'ucc_satellite_missed_root'. An irrep with fewer cation roots below the shift than asked for gives those it has,
+flagged 'ucc_satellite_fewer_roots', and the check then covers everything below the shift.
 """
 import time
 
@@ -64,6 +65,11 @@ class SatelliteRootMissed(RuntimeWarning):
     """A converged harmonic set of a satellite irrep left out an exact eigenvalue of the window it covers (seen by the
     gap probe or the dense check of a small irrep): the roots are kept, the irrep's check in the record names the
     missed eigenvalues, and the named flag 'ucc_satellite_missed_root' is raised."""
+
+
+class SatelliteRootsFewer(RuntimeWarning):
+    """The harmonic Davidson of a satellite irrep found fewer roots below the shift than it was asked for: the record
+    holds the ones found, and the named flag 'ucc_satellite_fewer_roots' is raised."""
 
 
 class SatelliteRootNotConverged(RuntimeWarning):
@@ -493,8 +499,9 @@ class SatelliteSearch:
 
     def converge_irrep(self, space, ir, count, x0, vectors=False):
         """The count cation roots of the method in irrep ir from start vectors x0 (method space): the lowest IPs
-        (IPUCC Davidson; Dyson: the eigenvalues just below the gap middle, harmonic Davidson). Returns the root
-        records (and the eigenvectors)."""
+        (IPUCC Davidson; Dyson: the eigenvalues just below the gap middle, harmonic Davidson; an irrep with fewer
+        than count of them gives fewer, flagged 'ucc_satellite_fewer_roots'). Returns the root records (and the
+        eigenvectors)."""
         ucc = self.numerics.ucc
         idx = np.flatnonzero(space.irreps == ir)
 
@@ -525,9 +532,15 @@ class SatelliteSearch:
                                                           ucc.satellite_space_per_root * count),
                                          warn_unconverged=False, label='UCC satellites', complete_lowest=False)
             xs, res = list(np.asarray(X).T), [None] * len(e)
+        short = isinstance(space, _DysonSpace) and len(e) < count
+        if short:
+            flag('ucc_satellite_fewer_roots',
+                 f'satellite irrep {ir}: {len(e)} roots found below the shift {space.shift:.6f} Ha where {count} were '
+                 'asked for. The record holds the ones found; a label whose state is not among them is not found.',
+                 SatelliteRootsFewer, into=self.numerical_flags)
         if isinstance(space, _DysonSpace) and np.all(conv):
             self.checks[int(ir)] = self._gap_check(mv, project, space.diag[idx], space.shift, np.asarray(e), xs, res,
-                                                   ir)
+                                                   ir, whole=short)
         xs = [full(np.asarray(x)) for x in xs]
         out = [dict(self._root(space, x, en, c, rn), irrep=int(ir))
                for c, en, x, rn in zip(np.atleast_1d(conv), np.atleast_1d(e), xs, res)]
@@ -543,13 +556,14 @@ class SatelliteSearch:
                  f'({time.time() - t0:.0f} s)')
         return (out, xs) if vectors else out
 
-    def _gap_check(self, mv, project, diag, shift, rho, xs, res, ir):
+    def _gap_check(self, mv, project, diag, shift, rho, xs, res, ir, whole=False):
         """Whether the converged harmonic set rho of irrep ir left out an exact eigenvalue of the window it covers,
-        [min(rho), shift): harmonic_gap_probe, and, for an irrep of at most ucc.satellite_dense_limit elements, the
+        [min(rho), shift), or everything below shift where the irrep gave fewer roots than asked for (whole):
+        harmonic_gap_probe, and, for an irrep of at most ucc.satellite_dense_limit elements, the
         doublet block diagonalized densely (its eigenvalues in the window must each be a converged root within
         ucc.satellite_certify_tol, Ha). Changes no root; a missed one is flagged 'ucc_satellite_missed_root'."""
         ucc = self.numerics.ucc
-        probe = harmonic_gap_probe(mv, diag, shift, rho, xs, res, ucc, project=project)
+        probe = harmonic_gap_probe(mv, diag, shift, rho, xs, res, ucc, project=project, whole=whole)
         check = dict(probe=probe, dense=None)
         missed = [probe['value']] if probe['missed'] else []
         if 0 < len(diag) <= ucc.satellite_dense_limit:
@@ -559,8 +573,10 @@ class SatelliteSearch:
             Q = u[:, sv > HARMONIC_DAVIDSON_DROP * sv.max()]
             AQ = np.column_stack([mv(q) for q in Q.T])
             w = np.linalg.eigvalsh(0.5 * (Q.T @ AQ + AQ.T @ Q))
-            window = w[(w < shift) & (w > rho.min() - ucc.satellite_certify_tol)]
-            lost = [float(v) for v in window if np.min(np.abs(rho - v)) > ucc.satellite_certify_tol]
+            window = w[w < shift]
+            if not whole and len(rho):
+                window = window[window > rho.min() - ucc.satellite_certify_tol]
+            lost = [float(v) for v in window if not np.any(np.abs(rho - v) <= ucc.satellite_certify_tol)]
             check['dense'] = dict(size=int(Q.shape[1]), window=window.tolist(), missed=lost)
             missed += lost
         check['missed'] = missed
@@ -631,8 +647,8 @@ class SatelliteSearch:
         save = save if save is not None else (lambda r: None)
 
         def solved(ir):
-            # an irrep with an unconverged root is solved again
-            return str(ir) in stored and all(r['converged'] for r in stored[str(ir)])
+            # an irrep with an unconverged root, or none at all, is solved again
+            return bool(stored.get(str(ir))) and all(r['converged'] for r in stored[str(ir)])
 
         solve, copy = [], []
         for ir in sorted(self.nroots):

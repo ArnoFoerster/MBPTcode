@@ -189,28 +189,31 @@ def separate_exchange_derivatives(mf):
     of the exchange `pyscf_reference` leaves out, with its channels' weights
     and at the mean field's own density: its share of the skeleton Fock
     derivative (times -1/2) and of the mean field's Hessian (times -1/4).
-    None where nothing is left out. Held while `mf` lives."""
-    if mf in _DERIVATIVES:
-        return _DERIVATIVES[mf]
+    None where nothing is left out. Held while `mf` lives, for its last
+    density: a state model converges one mean field again in other charges."""
     realization, D = exchange_realization(mf), mf.make_rdm1()
+    kept = _DERIVATIVES.get(mf)
+    if kept is not None and np.array_equal(kept[0], D):
+        return kept[1]
     natm, nao = mf.mol.natm, mf.mol.nao
     channels = exchange_channels(mf)
     if realization == 'isdf' and any(w for _, w in channels):
         exchange = InterpolatedExchange(mf, channels)
-        first = np.empty((natm, 3, nao, nao))
-        second = np.empty((natm, natm, 3, 3))
-        for a in range(natm):
-            for x in range(3):
-                v = np.zeros((natm, 3))
-                v[a, x] = 1.0
-                first[a, x] = exchange.matrix(v, D)
-                second[a, :, x, :] = exchange.second(v, D, D)
-        held = (first, second)
+        directions = np.eye(3 * natm).reshape(-1, natm, 3)
+        exchange.expect(directions)
+        fixed = exchange.fixed_second(D, D)
+        first, columns = zip(*((exchange.matrix(v, D),
+                                exchange.columns(v, (D, D), []))
+                               for v in directions))
+        columns = np.array(columns) + exchange.rest()
+        held = (np.array(first).reshape(natm, 3, nao, nao),
+                fixed + columns.reshape(natm, 3, natm, 3).transpose(
+                    0, 2, 1, 3))
     elif realization == 'df' and len(channels) > 1:
         weight, exchange = long_range_exchange(mf)
         held = (weight * exchange.matrices(D),
                 weight * exchange.fixed_second(D, D))
     else:
         held = None
-    _DERIVATIVES[mf] = held
+    _DERIVATIVES[mf] = np.array(D), held
     return held

@@ -16,6 +16,28 @@
 - [Source layout](layout.md) — the layers and where each part of the code
   lives
 
+## Which feature for which question
+
+| question | read | example |
+|---|---|---|
+| What does it cost to remove or add an electron? | [ADC](methods/adc.md), [GW](methods/gw.md) | `01`, `04` |
+| Where does the molecule absorb? | [BSE](methods/bse.md), [ADC](methods/adc.md) | `11`, `19` |
+| What does the excited molecule look like? | [Geometry optimization](methods/geometry-optimization.md) | `15`, `29` |
+| Which treatment of the quasiparticles should I take, and how much depends on it? | [Quasiparticle schemes](methods/quasiparticle-schemes.md) | `27` |
+| What does a solvent do to absorption and emission? | [Excited states in a solvent](methods/solvated-excited-states.md) | `28`, `29` |
+| Is my geometry a minimum? What are its frequencies? | [Vibrations](methods/vibrations.md) | `16`, `30` |
+| Which hand of a chiral molecule do I have? | [Vibrations](methods/vibrations.md#vibrational-circular-dichroism) | `31` |
+| How fast are crossing, emission and decay in an emitter? | [Photophysics of an emitter](methods/photophysics.md) | command line |
+| How fast do two triplets annihilate, or does a triplet hop? | [Triplet transfer and annihilation](methods/triplet-transfer-and-annihilation.md) | `33` |
+| Can I avoid choosing a quasiparticle root? | [STEOM-GW-BSE](methods/steom.md), [the linearized scheme](methods/quasiparticle-schemes.md) | `32`, `27` |
+| What are the gap and the excitons of a crystal? | [Crystals](methods/periodic.md) | `34` |
+| Where are the levels of a metal, a slab or a molecule on a surface? | [Metals, slabs and molecules on surfaces](methods/periodic-metals-and-slabs.md) | `35`, `36` |
+| Does my result depend on the mean field I started from? | [Self-consistent GW](methods/gw.md#fully-self-consistent-gw-on-finite-temperature-grids), [for crystals](methods/periodic-scgw.md) | `37` |
+| How do I treat a strongly correlated active space? | [Downfolding](methods/downfolding.md) | `22`, `23` |
+| How do I run on several nodes? | [Threads, MPI and GPUs](parallel.md) | `24` |
+
+The numbers are the files in `examples/`.
+
 ## Methods
 
 - [ADC](methods/adc.md) — Dyson IP/EA-ADC(2) to ADC(5) and excitation-energy
@@ -29,16 +51,27 @@
 - [Low-scaling factorization](methods/isdf-low-scaling.md) — the separable RI
   (ISDF) behind the O(N³) routes and ISDF-J/K for the SCF
 - [Environments](methods/environments.md) — polarizable-continuum screening,
-  equilibrium solvation of charged states, state-specific solvation of excited
-  states, an explicit polarizable shell, QM/MMPol embedding, empirical
+  equilibrium solvation of charged states, an explicit polarizable shell, QM/MMPol embedding, empirical
   dispersion
 - [Analytic nuclear gradients](methods/gradients.md) — dRPA, BSE@GW and
   ADC(2) gradients, with an adjoint for every continuation and environment
+- [Quasiparticle schemes for excited states](methods/quasiparticle-schemes.md) — diagonal,
+  switched, full and linearized schemes, the routes to the self-energy, the explicit set
+- [Geometry optimization](methods/geometry-optimization.md) — relaxing any state, storing
+  and resuming a walk, testing the minimum
+- [Excited states in a solvent](methods/solvated-excited-states.md) — the self-consistent
+  loop, the one-shot scheme, their forces
+- [Vibrations](methods/vibrations.md) — Hessians in the gas phase and in a solvent,
+  infrared intensities, vibrational circular dichroism
+- [STEOM-GW-BSE](methods/steom.md) — excitation energies and forces from a similarity
+  transformation
 - [Potential-energy surfaces and properties](methods/properties.md) — geometry
   optimization, vibronic analysis, couplings, band shapes, rates and the
   photophysics command lines
 - [Photophysics of an emitter](methods/photophysics.md) — the stages of a
   run, geometry walks, solvation schemes and the rate table
+- [Triplet transfer and annihilation](methods/triplet-transfer-and-annihilation.md) —
+  couplings and rates between molecules
 - [Density matrices](methods/density-matrices.md) — MPn, GW and CC correlated
   1-RDMs
 - [Coupled cluster](methods/coupled-cluster.md) — density-fitted CC2, EOM-CCSD,
@@ -50,5 +83,7 @@
   with the static environment self-energy Sigma^E, with the constant E_0;
   restricted and unrestricted (UHF/UKS) references
 - [Finite temperature](methods/finite-temperature.md) — Matsubara-axis grids, the thermal cutoff and the intermediate representation
-- [Periodic systems](methods/periodic.md) — k-point RPA, BSE and GW for
-  crystals, metals and slabs
+- [Crystals](methods/periodic.md) — k-point RPA, GW and BSE
+- [Metals, slabs and molecules on surfaces](methods/periodic-metals-and-slabs.md) — Fermi
+  level, quasiparticle Hamiltonian, screening of a layer, excitations of an adsorbate
+- [Self-consistent GW for crystals](methods/periodic-scgw.md) — scGW, vertex corrections

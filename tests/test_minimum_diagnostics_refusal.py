@@ -20,6 +20,8 @@ stored with no properties at all.
      T1 loop surface, handed to `finish_minimum` as a walk that relaxed and as
      one that did not, with T2's loop forced to raise ConventionsLost: in both
      the record has its G_eq, its properties and emission, T3, and the flag.
+  3. a flag that several of a minimum's loops carry names each of them in the
+     record's numerical flags.
 """
 import time
 import warnings
@@ -88,6 +90,15 @@ def test_a_loop_with_no_energy_is_not_evaluated(monkeypatch):
                                   'triplet_above_not_evaluated']
     assert out['T2']['refreezes'] == [{'cycle': 1}]
     assert out['T3']['evaluated'] is True
+
+
+def test_a_flag_of_several_loops_names_each():
+    flags = {'eq_state': ['refrozen'], 'neq_state': ['refrozen', 'stopped']}
+    assert stages.merged_flags(
+        {'refrozen': ['the walk']}, *stages.flagged_loops('vertical', flags)
+    ) == {'refrozen': ['the walk', 'vertical eq_state loop',
+                       'vertical neq_state loop'],
+          'stopped': ['vertical neq_state loop']}
 
 
 def test_the_states_above_ask_for_the_refreeze(monkeypatch):

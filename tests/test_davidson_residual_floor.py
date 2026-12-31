@@ -64,7 +64,7 @@ def model(monkeypatch):
     apply_AB.screened_diagonal = lambda: diag
 
     def block_action(lr_solver, nocc, polarizability, W_aux, isdf_factors,
-                     spin='singlet', comm=None, tda=False):
+                     spin='singlet', comm=None, tda=False, kernel=None):
         calls.append(nocc)
         return apply_AB, diag
 

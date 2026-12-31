@@ -26,7 +26,7 @@ split equilibrium (its static gauge a third factor on the one fit):
       total force within FIT_REALIZATION_FORCE_TOL. The two realizations
       hand the pole fit wc 1e-12 apart (relative), which the vector fit's
       relocation turns into poles up to 1e-2 apart (SOP_POLE_MERGE_TOL), so
-      the row chain takes the whole chain's frozen poles (`shared_poles`)
+      the row chain takes the whole chain's frozen poles (`frozen_poles`)
       and only the fit's realization is measured: the roots agree to ~1e-12
       and the energy to ~1e-12 Ha;
   (c) 2 AND 3 SIMULATED RANKS, every rank's own SCF: the ranks agree to a
@@ -40,7 +40,10 @@ split equilibrium (its static gauge a third factor on the one fit):
       line by line, forms no grid-by-width array beyond the adjoints handed
       in, its ledger at this rank's tiles;
   (d) the row-fit force against a central difference of its own energy
-      (ISDF-K G3, step 1e-3 Bohr, within 1e-6 Ha/Bohr).
+      (ISDF-K G3, step 1e-3 Bohr, within 1e-6 Ha/Bohr);
+  (f) ONE RANK, a gas-phase chain on the solvated chain's factorization and
+      mean field: its D is the solvated chain's bare one, the same array
+      beside the same X_mo and X_ao, whichever of the two is built first.
 
 What breaks the census of (e): `gauge_factor` also keeping the bare gauge's D
 whole on its rows (gathered) fails it at 2 ranks on every scan after the
@@ -69,6 +72,7 @@ from src.environments.split_equilibrium import SplitEquilibrium
 from src.Base.utils.parallel.mpi_grid import current_comm, distributed
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.rpa.factor_chain import FrozenFactorization
+from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.gradients.isdf_derivatives import dfactor_adjoint_gauges, product_pairs
 from src.gradients.isdf_adjoint_pieces import GaugeAdjoint, point_chain
 from src.properties.excitations import SurfaceSpec, surface_of
@@ -78,6 +82,7 @@ from tests.test_chain_row_fit import (TILE, adjoint_ledger_faults,
                                       relative, traced, whole_fit_arrays)
 from tests.test_chain_sliced_factors import H2O
 from tests.test_solvated_scf_ranks import built, water
+from tests.frozen_poles import frozen_poles, hold_poles, same_poles
 from tests.isdf_test_grid import DUCHEMIN_BLASE_FIT, g1
 from tests.pins import assert_same
 
@@ -122,15 +127,6 @@ def production(mol, equilibrium, layout, mf=None):
         numerics=numerics_of(dict(grid_accuracy='G1', bse_adjoint='grid', test_set=DUCHEMIN_BLASE_FIT,
                                   nroots=5,
                                   **(ROWS if layout == 'rows' else {}))))
-
-
-def shared_poles(chain, source):
-    """`chain` with the pole positions `source` froze (the explicit set's
-    and the groups'), so its first forward reads them instead of fitting its
-    own; both on one mean field."""
-    chain.conventions.sop_poles.update(source.conventions.sop_poles)
-    chain.conventions.group_poles.update(source.conventions.group_poles)
-    return chain
 
 
 def observed(chain):
@@ -243,9 +239,11 @@ def test_row_fit_is_the_replicated_chain_at_one_rank(mode):
     with distributed(None):
         whole_chain = production(water(), MODES[mode], 'whole')
         whole = observed(whole_chain)
-        rows = observed(shared_poles(production(water(), MODES[mode], 'rows',
-                                                mf=whole_chain.mf0),
-                                     whole_chain))
+        poles = frozen_poles(whole_chain)
+        row_chain = hold_poles(production(water(), MODES[mode], 'rows',
+                                          mf=whole_chain.mf0), poles)
+        rows = observed(row_chain)
+    assert same_poles(frozen_poles(row_chain), poles), 'the row chain fitted its own'
     roots = relative(rows[0], whole[0])
     force = float(np.abs(rows[1] - whole[1]).max())
     energy = abs(rows[2] - whole[2])
@@ -254,6 +252,32 @@ def test_row_fit_is_the_replicated_chain_at_one_rank(mode):
     assert roots <= FIT_REALIZATION_OBSERVABLE_REL_TOL
     assert force <= FIT_REALIZATION_FORCE_TOL
     assert energy <= FIT_REALIZATION_ENERGY_TOL
+
+
+# ------------------------------------------------------------------- (f)
+@pytest.mark.parametrize('first', ['solvated', 'gas'])
+def test_one_rank_holds_one_bare_factor_whoever_builds_it(first):
+    """The bare gauge of a solvated chain and the factors of a gas-phase chain
+    on one factorization and mean field are one entry on one rank."""
+    mol = water()
+    numerics = numerics_of(dict(grid_accuracy='G1',
+                                test_set=DUCHEMIN_BLASE_FIT, **ROWS))
+    with distributed(None):
+        gas = RPAGroundStateChain(mol, factory, numerics=numerics)
+        solvated = RPAGroundStateChain(
+            mol, factory, numerics=numerics, environment=environment(mol),
+            factorization=gas.factorization)
+        mf = gas.mf0
+        if first == 'gas':
+            gas.factors_at(mol, mf)
+        x_mo, dressed, _, auxmol, crd, x_ao = solvated.factors_at(mol, mf)
+        bare = solvated.bare_factor(mol, auxmol, crd)
+        got = gas.factors_at(mol, mf)
+        assert got[1] is bare and got[1] is solvated.bare_factor(
+            mol, auxmol, crd)
+    assert bare.shape == dressed.shape == (len(crd), auxmol.nao_nr())
+    assert relative(got[0], x_mo) < 1e-12 and relative(got[5], x_ao) < 1e-12
+    assert relative(bare, dressed) > 1e-6
 
 
 # ------------------------------------------------------------ (c) and (e)

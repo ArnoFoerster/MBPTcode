@@ -37,6 +37,9 @@ before and flagged 'qp_switched_pair_grouped_unavailable'.
     tied pair one of whose orbitals the window already couples (11 with 12
     of the window's group (12, 13)) is not coupled and is flagged
     'qp_switched_pair_grouped_unavailable', the window's group unchanged;
+  * the same planted tie on conventions of the continued self-energy, which
+    solves no group: matched, flagged 'qp_tied_pair_diagonal', nothing
+    raised for a rebuild;
   * planted conventions with a window group holding one slot of a tie: the
     matching raises nothing, warns 'qp_switch_mixed' and flags
     'qp_switched_pair_grouped_unavailable'.
@@ -133,6 +136,26 @@ def test_with_no_caller_to_rebuild_a_tie_is_matched_and_flagged():
     assert names == ['qp_switch_mixed', 'qp_switched_pair_grouped_unavailable']
     assert 'slots 3 and 4' in flags[1]['message']
     assert conv.absorbed == ()
+
+
+def test_a_self_energy_that_solves_no_group_goes_on_through_a_tie():
+    """On the continued self-energy a rebuild has no group to give the pair:
+    also where a caller would answer the event the tie is matched, flagged
+    'qp_tied_pair_diagonal' with the slots and weights at every matching, and
+    nothing is raised or kept for a rebuild."""
+    conv, t = turned(np.pi / 4)
+    conv.qp_continued = object()
+    assert conv.solves_no_group
+    for _ in range(2):
+        flags = []
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            with collecting(flags), convention_events_handled():
+                perm = conv._matched(t)
+        assert sorted(perm[[3, 4]]) == [3, 4]
+        assert [f['flag'] for f in flags] == ['qp_tied_pair_diagonal']
+        assert 'slots 3 and 4' in flags[0]['message']
+    assert not conv.tied and conv.absorbed == ()
 
 
 def test_a_pair_off_its_tie_is_matched_as_before():

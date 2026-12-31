@@ -22,9 +22,13 @@ Gates:
     mode and, its SCF solved again, the same total energy to SAME_SURFACE_BAR
     (two solves agree to rounding, not bitwise), while the other chi0 mode,
     a real difference, lies beyond that bar;
+  * a continuum is refused with the choice that works, on the excited and
+    the ground surface, with chi0 on the time grid or summed in frequency;
   * the separable chain on the same mean field (G1) is within 2e-5 Ha of the
     time-grid surface's Omega, the ISDF fit's error on this state.
 """
+import re
+
 import numpy as np
 import pytest
 from pyscf import dft, gto
@@ -32,6 +36,7 @@ from pyscf import dft, gto
 from src.Base.declaration import Excitation, GroundState
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM, QP_SWITCH
 from src.Base.numerics.numerics import Numerics
+from src.environments.solvent_screening import SolventScreening
 from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.surface_factory import potential_energy_surface
 from tests.isdf_test_grid import g1
@@ -124,3 +129,23 @@ def test_identity_names_the_realization_and_a_record_reads_back():
     print(f'\nOmega DF (time grid) {om_df:.8f}, ISDF G1 {om_isdf:.8f}: '
           f'{om_isdf - om_df:+.2e} Ha')
     assert abs(om_isdf - om_df) <= 2e-5
+
+
+@pytest.mark.parametrize('chi0', ['space-time', 'imagfrequency'])
+@pytest.mark.parametrize('ground, excitation', (
+    ('rpa', None), ('dft', Excitation('singlet'))))
+def test_a_continuum_is_refused_by_name(ground, excitation, chi0):
+    mol = molecule(WATER)
+
+    def build(numerics, **choice):
+        return potential_energy_surface(
+            mol, factory, ground_state=GroundState(ground, 'pbe0'),
+            excitation=excitation, numerics=numerics,
+            environment=SolventScreening(mol, solvent='water'), **choice)
+    with pytest.raises(ValueError, match='is the gas phase') as refused:
+        build(Numerics(), chi0=chi0, factorization='df')
+    # the choice it names is one the table takes
+    named = dict(re.findall(r"(\w+)='([\w-]+)'", str(refused.value)))
+    assert set(named) == {'chi0', 'factorization'}
+    assert np.isfinite(build(Numerics(isdf={'counts': g1(mol)}),
+                             **named).total_energy(mol))

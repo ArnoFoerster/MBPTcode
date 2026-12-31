@@ -12,14 +12,18 @@ cc-pvdz-jkfit, toluene IEF-PCM.
      S1 absorption and emission (vertical_energies: two equilibrium and two
      non-equilibrium loops, the slow charges handed between them): every
      rank holds rank 0's numbers to a few ulp, and 2 ranks give 3 ranks' to
-     round-off (ROUNDOFF, the same cycles): each rank count divides the
-     SCF over its ranks and sums its partials in its own pieces.
+     round-off (ROUNDOFF) where the two loops end in the same cycle: each
+     rank count divides the SCF over its ranks and sums its partials in its
+     own pieces. That round-off can end one of them a cycle earlier (S1: in 10
+     of 271 pairs, 8 against 9 cycles, density 1.2e-9, force 1.0e-10, charges
+     1.7e-11, G 1.4e-12); such a pair agrees at the loop's tolerance, as in 2.
   2. MP2 S0 and ADC(2) equal the serial run at the loop's tolerance
      (SERIAL_BARS): the SCF is divided over the ranks and the distributed
      fold sums the auxiliary index in chunks (ee_ri_fold.bare_factors), so
      each cycle's answer differs from serial at round-off, which can end the
-     loop in another cycle (measured on a cluster node: S1 6 serial vs 9 cycles,
-     G 7.3e-12, q 1.0e-10, force 5.5e-10, density 6.9e-9; T1 8 vs 6 cycles).
+     loop in another cycle (measured: S1 6 serial vs 9 cycles and 11 vs 9, at
+     most G 7.3e-12, q 1.5e-10, force 9.0e-10, density 1.1e-8; T1 8 vs 6
+     cycles).
 
 Run: python tests/test_solvation_loop_ranks.py
 """
@@ -42,11 +46,12 @@ from tests.adc_common import (ADC_TIGHT, ADC_NUMERICS, ATOMS, AUX, NF, check, ma
 from tests.pins import RECORDING_BLAS, matches
 
 KINDS = ('S0', 'S1', 'T1')
-ROUNDOFF = 1e-10    # Ha, Ha/Bohr, e: two ranks vs three
-#: ranks vs serial, per quantity, at the loop's tolerance (loop_tol_q 1e-10 e,
+ROUNDOFF = 1e-10    # Ha, Ha/Bohr, e: two ranks vs three, loops of equal length
+#: ranks vs serial, and two ranks vs three where their loops end in different
+#: cycles, per quantity, at the loop's tolerance (loop_tol_q 1e-10 e,
 #: loop_tol_energy 1e-12 Ha): G (Ha), the charges at 10 loop_tol_q (e), the
 #: force (Ha/Bohr) and the relaxed density, which follow the charges
-#: (measured on S1: 7.3e-12, 1.0e-10, 5.5e-10, 6.9e-9)
+#: (at most on S1: 7.3e-12, 1.5e-10, 9.0e-10, 1.1e-8)
 SERIAL_BARS = {'G': 1e-10, 'E': 1e-10, 'q': 1e-9, 'F': 5e-9, 'dm': 5e-8}
 
 
@@ -95,15 +100,16 @@ def same(a, b):
     return matches(x, y, RECORDING_BLAS)
 
 
-def largest_difference(a, b):
-    worst = 0.0
-    for k in a:
-        if k in ('cycles', 'converged'):
-            continue
-        x, y = (a[k], b[k]) if not isinstance(a[k], dict) else (
-            list(a[k].values()), list(b[k].values()))
-        worst = max(worst, float(np.max(np.abs(np.asarray(x) - np.asarray(y)))))
-    return worst
+def differences(a, b, keys):
+    """{key: the largest difference of two runs' entry, a number, an array or
+    a dict of numbers} of `keys`."""
+    def values(x):
+        return np.asarray(list(x.values()) if isinstance(x, dict) else x)
+    return {k: float(np.max(np.abs(values(a[k]) - values(b[k])))) for k in keys}
+
+
+def told(worst):
+    return ', '.join(f'{k} {v:.1e}' for k, v in worst.items())
 
 
 def run():
@@ -125,27 +131,31 @@ def run():
             for kind in KINDS + ('vertical',):
                 all_ok &= check(all(same(o[kind], outs[0][kind]) for o in outs),
                                 f'{size} ranks, {kind}: every rank holds rank 0\'s numbers')
+                all_ok &= check(outs[0][kind]['converged'],
+                                f'{size} ranks, {kind}: converged')
         for kind in KINDS + ('vertical',):
+            two, three = first[2][kind], first[3][kind]
+            bars = SERIAL_BARS if kind != 'vertical' else dict.fromkeys(
+                ('absorption', 'emission', 'G'), SERIAL_BARS['G'])
             # each rank count divides the SCF over its ranks
             # (`distributed_mean_field`) and sums its partials in its own
-            # pieces: two ranks give three ranks' and the serial numbers to
-            # round-off, in the same cycles
-            d23 = largest_difference(first[2][kind], first[3][kind])
-            all_ok &= check(d23 < ROUNDOFF and first[2][kind].get(
-                'cycles') == first[3][kind].get('cycles'),
-                            f'{kind}: 2 ranks = 3 ranks to round-off (same cycles)',
-                            f'largest difference {d23:.1e}')
+            # pieces: round-off apart, unless that round-off ends the two
+            # loops in different cycles
+            cycles = two.get('cycles'), three.get('cycles')
+            alike = cycles[0] == cycles[1]
+            worst = differences(two, three, bars)
+            all_ok &= check(all(v < (ROUNDOFF if alike else bars[k])
+                                for k, v in worst.items()),
+                            f'{kind}: 2 ranks = 3 ranks '
+                            + ('to round-off' if alike else 'to the loop tolerance'),
+                            ('' if cycles[0] is None else
+                             f'{cycles[0]} and {cycles[1]} cycles, ') + told(worst))
             # against serial at the loop's own tolerance: round-off in each
             # cycle's SCF can end the loop in another cycle, within
             # loop_tol_q of the fixed point (cycle counts not compared)
-            bars = SERIAL_BARS if kind != 'vertical' else {'absorption': SERIAL_BARS['G'],
-                                                          'emission': SERIAL_BARS['G'],
-                                                          'G': SERIAL_BARS['G']}
-            worst = {k: largest_difference({k: first[2][kind][k]}, {k: ref[kind][k]})
-                     for k in bars if k in ref[kind]}
-            all_ok &= check(all(worst[k] < bars[k] for k in worst),
-                            f'{kind}: ranks = serial to the loop tolerance',
-                            ', '.join(f'{k} {v:.1e}' for k, v in worst.items()))
+            worst = differences(two, ref[kind], bars)
+            all_ok &= check(all(v < bars[k] for k, v in worst.items()),
+                            f'{kind}: ranks = serial to the loop tolerance', told(worst))
     print('ALL PASSED' if all_ok else 'FAILURES DETECTED')
     return all_ok
 

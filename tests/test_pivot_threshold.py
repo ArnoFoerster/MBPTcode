@@ -11,6 +11,11 @@ the points it kept are the count. Water/cc-pVDZ on the G1 grid. Gated:
     calculation;
   * the threshold run's points are the first points of a count run of that
     many, in the same order and bits, and a smaller threshold keeps more;
+  * a threshold's points are read off a count run already made on the same
+    parent and regularization (the mean field's, on the grid both resolve),
+    the same points as its own pivot's; where that run ended above the
+    threshold, on another regularization, for a linear molecule (its points
+    come in orbits), or where one rank no longer holds it, it pivots itself;
   * a factorization decides the count at its reference geometry and keeps
     it, with its points, at every other geometry; a rebuild decides it again
     (the refreeze); the record names the mode, the threshold and the count;
@@ -27,6 +32,7 @@ Run: python -m pytest tests/test_pivot_threshold.py
 """
 import os
 import sys
+import threading
 import warnings
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -35,21 +41,34 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.factorization import ao_product_fit
 from src.Base.factorization.ao_product_fit import (column_pivots,
-                                                   pivoted_points)
+                                                   pivoted_points,
+                                                   release_geometries)
 from src.Base.numerical_flags import collecting
 from src.Base.numerics.constants import ISDF_PIVOT_GROWTH
 from src.Base.numerics.numerics import Numerics, default_pivot_rule
+from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.rpa.factor_chain import FrozenFactorization
-from src.photophysics import cli, solvated
+from src.photophysics import chain, cli
+from src.photophysics.store import StoreRefused
 from src.SingleReference.GW.space_time import separable_factors
 from tests.isdf_test_grid import g1_numerics
 from tests.molecules import WATER
+from tests.photophysics_cases import run_of
 from tests.test_isdf_pivot_growth import AUXBASIS, BASIS, rhf
 
 #: The thresholds of the tests: a coarse one whose count misses an orbital
 #: density (and grows), and a fine one that passes at once.
 COARSE, FINE = 0.3, 1e-3
+
+
+@pytest.fixture(autouse=True)
+def no_runs_held():
+    """Every test starts with no pivot held, so none reads another's."""
+    release_geometries(())
+    yield
+    release_geometries(())
 
 
 @pytest.fixture(scope='module')
@@ -167,6 +186,139 @@ def test_a_threshold_beside_a_count_is_refused_where_points_are_pivoted(water):
         pivoted_points(*args, per_atom=200, stop_fraction=FINE)
 
 
+# ------------------------------------------------------ one pivot for both
+@pytest.fixture
+def pivot_runs(monkeypatch):
+    """The (thread, count, stop_fraction) of every `column_pivots` run a
+    selection makes, in order."""
+    runs, pivot = [], ao_product_fit.column_pivots
+
+    def recorded(mol, coords, count, *args, stop_fraction=None, **kwargs):
+        runs.append((threading.get_ident(), count, stop_fraction))
+        return pivot(mol, coords, count, *args, stop_fraction=stop_fraction,
+                     **kwargs)
+    monkeypatch.setattr(ao_product_fit, 'column_pivots', recorded)
+    return runs
+
+
+def _select(mol, fz, count=None, **rule):
+    """The kept clouds of `fz`'s parent, laid end to end: `count` pivots, or
+    the threshold `rule` asks for."""
+    return np.concatenate(pivoted_points(mol, fz.radii, {}, fz.frames, count,
+                                         **rule)[0])
+
+
+def test_a_threshold_reads_its_points_off_a_count_run_already_made(
+        water, pivot_runs):
+    mol, _ = water
+    fz = FrozenFactorization(mol, _numerics(mol, pivot_threshold=FINE))
+    M = fz.M
+
+    def after_a_count(count, **rule):
+        """(own runs, points) of the threshold asked after a count run."""
+        release_geometries(())
+        _select(mol, fz, count)
+        pivot_runs.clear()
+        points = _select(mol, fz, stop_fraction=FINE, **rule)
+        return len(pivot_runs), points
+
+    def alone(**rule):
+        release_geometries(())
+        return _select(mol, fz, stop_fraction=FINE, **rule)
+
+    want = alone()
+    assert len(want) == M
+    # one point past the threshold's last is enough to see it reached; a run
+    # of M points ended above it
+    for count, own in ((M + 1, 0), (M + 60, 0), (M, 1), (M - 1, 1)):
+        runs, points = after_a_count(count)
+        assert runs == own and np.array_equal(points, want), count
+    # a count grown before is the least it takes
+    for count, own in ((M + 60, 0), (M + 25, 1), (M + 10, 1)):
+        runs, points = after_a_count(count, floor=M + 25)
+        assert runs == own and len(points) == M + 25, count
+        assert np.array_equal(points, alone(floor=M + 25)), count
+    # another regularization is another matrix
+    other = _numerics(mol, regularization=1e-6)
+    assert other.isdf.regularization != Numerics().isdf.regularization
+    runs, points = after_a_count(M + 60, numerics=other)
+    assert runs == 1 and np.array_equal(points, alone(numerics=other))
+
+
+def test_a_linear_molecule_pivots_its_threshold_itself(pivot_runs):
+    """Its points come in orbits, whose images are taken whatever their
+    residual, so where the threshold ends is not read off a count run."""
+    mol = gto.M(atom='H 0 0 0; F 0 0 0.92', basis=BASIS, verbose=0)
+    fz = FrozenFactorization(mol, _numerics(mol, pivot_threshold=FINE))
+    release_geometries(())
+    want = _select(mol, fz, stop_fraction=FINE)
+    release_geometries(())
+    _select(mol, fz, len(want) + 60)
+    pivot_runs.clear()
+    assert np.array_equal(_select(mol, fz, stop_fraction=FINE), want)
+    assert len(pivot_runs) == 1
+
+
+@pytest.mark.parametrize('dropped', [None, 1])
+def test_the_ranks_read_a_held_run_together_or_not_at_all(water, pivot_runs,
+                                                          dropped):
+    """Three ranks after a count run each: no second pivot, and with one
+    rank's run dropped a pivot on every rank; the points of one process. The
+    group runs under a time limit: a rank that pivots alone waits for the
+    others for good."""
+    mol, _ = water
+    fz = FrozenFactorization(mol, _numerics(mol, pivot_threshold=FINE))
+    release_geometries(())
+    want = _select(mol, fz, stop_fraction=FINE)
+    release_geometries(())
+    pivot_runs.clear()
+
+    def rank(comm):
+        _select(mol, fz, fz.M + 60)
+        if comm.Get_rank() == dropped:
+            with ao_product_fit._MADE_LOCK:
+                for key in [k for k in ao_product_fit._MADE
+                            if k[1][0] == dropped]:
+                    del ao_product_fit._MADE[key]
+        points = _select(mol, fz, stop_fraction=FINE)
+        me = threading.get_ident()
+        return points, sum(who == me for who, _, _ in pivot_runs)
+
+    out = []
+    group = threading.Thread(target=lambda: out.append(run_simulated(rank, 3)),
+                             daemon=True)
+    group.start()
+    group.join(300)
+    assert not group.is_alive(), 'the ranks entered different collectives'
+    for points, runs in out[0]:
+        assert np.array_equal(points, want)
+        assert runs == (1 if dropped is None else 2)
+
+
+def test_the_factors_stand_on_the_mean_fields_pivot(water, pivot_runs):
+    """The ISDF-K mean field and the factors of one run resolve one parent on
+    a named level, each through its own route (`chain.mean_field_factory`,
+    `FrozenFactorization`): the count run places the mean field, and the
+    factors' threshold is read off it."""
+    mol, _ = water
+    n = Numerics(isdf={'level': 'G3', 'pivot_threshold': FINE},
+                 scf={'route': 'isdf', 'grid_level': 'G3',
+                      'test_set': 'ao_products'})
+    handle = chain.mean_field_factory(
+        'pbe0', n, mol.max_memory, [], 'diis', None, (None, None),
+        converge=False)(mol).with_df
+    handle.place_grid()
+    held = len(handle.selection[1])
+    fz = FrozenFactorization(mol, n)
+    assert [run[1:] for run in pivot_runs] == [(held, None)]
+    assert fz.M < held
+    release_geometries(())
+    alone = FrozenFactorization(mol, n)
+    assert pivot_runs[-1][2] == FINE and np.array_equal(fz.owner, alone.owner)
+    for a, b in zip(fz.pts_local, alone.pts_local):
+        assert np.array_equal(a, b)
+
+
 # ------------------------------------------------------------------- walk
 def test_a_walk_keeps_the_count_decided_at_its_reference(water):
     """The count is the threshold's at the reference and frozen with the
@@ -262,34 +414,23 @@ def test_a_factorization_grows_and_the_grown_count_is_carried(water):
 
 
 # ----------------------------------------------------------------- resume
-def _gwbse_args(tmp_path, *extra, out='r.json'):
-    xyz = tmp_path / 'w.xyz'
-    xyz.write_text('3\n\nO 0 0 0.119\nH 0 0.763 -0.477\nH 0 -0.763 -0.477\n')
-    return solvated._parse_args(
-        ['--xyz', str(xyz), '--basis', 'cc-pvdz', '--method', 'gwbse',
-         '--environment', 'none', '--grid-accuracy', 'G1', '--saddle-check',
-         '0', '--out', str(tmp_path / out), *extra])
+def test_a_record_of_the_other_rule_or_threshold_is_refused_on_resume(tmp_path):
+    """A stored vertical of the photophysics stages is read by a run of its
+    own rule and threshold alone."""
+    def run(where, *extra):
+        return run_of(tmp_path / where, *extra)
 
+    def stored(where, *extra):
+        made = run(where, *extra)
+        made.write('s0', {'coords_bohr': made.mol_in.atom_coords()})
+        made.write('vert', {'x': 1})
+        return run(where, *extra)
 
-def test_a_record_of_the_other_mode_or_threshold_is_refused_on_resume(tmp_path):
-    assert 'pivot_threshold' in solvated.RESUME_KEY
-    made = _gwbse_args(tmp_path, '--pivot-threshold', '1e-3')
-    rec = solvated._start_record(made)
-    assert rec['pivot_threshold'] == 1e-3
-    solvated._save(rec, made.out)
-    assert solvated._start_record(
-        _gwbse_args(tmp_path, '--pivot-threshold', '1e-3'))
-    for extra in (('--pivot-threshold', '1e-4'), (),
+    assert stored('threshold', '--pivot-threshold', '1e-3').reusable('vert')
+    for other in (('--pivot-threshold', '1e-4'), (),
                   ('--pivot-points-per-atom', '200')):
-        with pytest.raises(SystemExit, match='other settings'):
-            solvated._start_record(_gwbse_args(tmp_path, *extra))
-    # a record of the count rule, and one from before the option existed
-    plain = _gwbse_args(tmp_path, out='count.json')
-    older = solvated._start_record(plain)
-    assert older['pivot_threshold'] is None
-    older.pop('pivot_threshold')
-    solvated._save(older, plain.out)
-    assert solvated._start_record(plain)['pivot_threshold'] is None
-    with pytest.raises(SystemExit, match='other settings'):
-        solvated._start_record(_gwbse_args(
-            tmp_path, '--pivot-threshold', '1e-3', out='count.json'))
+        with pytest.raises(StoreRefused, match='numerics'):
+            run('threshold', *other).reusable('vert')
+    assert stored('count').reusable('vert')
+    with pytest.raises(StoreRefused, match='numerics'):
+        run('count', '--pivot-threshold', '1e-3').reusable('vert')

@@ -13,6 +13,7 @@ import numpy as np
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.environments.environment import dresses_interaction
 from src.gradients.df_second_derivative import FittedIntegrals
+from src.gradients.rpa.chain_hessian import whole_adjoint
 from src.gradients.rpa.df_correlation import (FactorCorrelation,
                                               refuse_truncated_metric)
 from src.gradients.rpa.df_factorization import (DFFactorization,
@@ -43,8 +44,10 @@ class DensityFittedChain:
         return factorization
 
     def require_gas_phase(self):
-        if dresses_interaction(self.environment, None):
-            raise ValueError('the density-fitted surface is the gas phase')
+        if dresses_interaction(self.environment, self.auxmol(self.mol0)):
+            raise ValueError('the density-fitted surface is the gas phase: '
+                             'in a continuum take the separable factors '
+                             "(chi0='space-time', factorization='isdf')")
 
     # ------------------------------------------------------------ factors
     def df_factors_at(self, mol, mf):
@@ -119,7 +122,13 @@ class DensityFittedChain:
     def hessian_factor(self, mol, mf):
         return self.df_factors_at(mol, mf).B
 
-    def hessian_correlation(self, mol, mf, target, whole):
+    def factor_force(self, eps_bar, B_ov_bar, mol, mf):
+        factors = self.df_factors_at(mol, mf)
+        return self.nuclear_gradient(mol, mf, factors.auxmol, None, factors,
+                                     eps_bar, whole_adjoint(B_ov_bar),
+                                     None)[0]
+
+    def hessian_correlation(self, mol, mf, target):
         """The target's half on the density-fitted factor."""
         factors = self.df_factors_at(mol, mf)
         return FactorCorrelation(FittedIntegrals(mol, factors.auxmol),

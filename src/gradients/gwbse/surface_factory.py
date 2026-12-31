@@ -32,6 +32,7 @@ import numpy as np
 from src.Base.basis.ri_fallback import paired_auxbasis
 from src.Base.numerics.constants import (BSE_SOLVERS, CONTINUATION_ROUTE,
                                          RESIDUE_ROUTES_ALL,
+                                         ZERO_FREQUENCY_ROUTES,
                                          ISDF_AO_PRODUCTS,
                                          ISDF_DEFAULT_TEST_SET,
                                          OUTSIDE_TREATMENTS,
@@ -109,15 +110,23 @@ GRID_READS = frozenset({'isdf', 'layout.sliced', 'layout.fit_block',
 WALK_READS = frozenset({'walk'})
 
 #: What `ExcitedStateChain` reads beyond the grid: the two imaginary-time
-#: grids and the contour-deformation quadrature, the quasiparticle set and
+#: grids, the accuracy the ones left to size themselves are sized at and the
+#: contour-deformation quadrature, the quasiparticle set and
 #: its pole model (the set, its residues and its scissor are this entry
 #: point's to resolve, `ROUTE_FIELDS`), the Casida step and its (A - B)
 #: `probe`, and `bse.adjoint`, how the root's adjoint is realized (the same
 #: surface either way; 'grid' forms no three-index block).
 EXCITED_READS = frozenset({'quadrature.ntau_gw', 'quadrature.ntau_w',
-                           'quadrature.nfreq_cd',
+                           'quadrature.tau_target', 'quadrature.nfreq_cd',
                            'quadrature.e_min_below_gap', 'qp', 'bse.nroots',
                            'bse.conv_tol', 'bse.probe', 'bse.adjoint'})
+
+#: What a chain reads besides where it takes a self-energy on the space-time
+#: grids of the imaginary axis (`space_time_reads`): the size of their two
+#: axes, the accuracy an open one is sized at and the scale of the frequency
+#: nodes.
+AXIS_READS = frozenset({'quadrature.ntau_st', 'quadrature.nfreq_st',
+                        'quadrature.tau_target', 'quadrature.w0_gl'})
 
 #: What the rows with a Casida eigenproblem read besides: the eigensolver
 #: (resolved here from the `solver` axis), the Davidson's cycle cap, guess
@@ -135,8 +144,10 @@ DENSE_BSE_READS = frozenset({'bse.track'})
 #: What `RPAGroundStateChain` reads beyond the grid. Its imaginary-time count
 #: and its frequency quadrature are named apart from the GW ones: they
 #: integrate different integrands and a single `ntau` would silently tie them
-#: together.
-RPA_GROUND_READS = frozenset({'quadrature.ntau_rpa', 'quadrature.nfreq_rpa'})
+#: together. The accuracy a count left open is sized at is the one of every
+#: time grid.
+RPA_GROUND_READS = frozenset({'quadrature.ntau_rpa', 'quadrature.nfreq_rpa',
+                              'quadrature.tau_target'})
 
 #: What the cubic rows read: a charged state's (no Casida eigenproblem), and
 #: a neutral excitation's.
@@ -153,6 +164,11 @@ DF_RPA_GROUND_READS = (RPA_GROUND_READS | WALK_READS
 #: The density-fitted excited-state rows' chi0 axis, by the chain's mode:
 #: chi0 on the separable chain's time grid, or summed in frequency.
 DF_CHI0_MODES = {'space-time': 'time_grid', 'imagfrequency': 'frequency'}
+#: What a row with chi0 summed in frequency does not read of those: it has no
+#: time grid to size or to count the points of, but a self-energy's
+#: (`space_time_reads`).
+TIME_GRID_READS = frozenset({'quadrature.tau_target', 'quadrature.ntau_gw',
+                             'quadrature.ntau_w', 'quadrature.ntau_rpa'})
 
 #: The fields this entry point resolves for the chain from its own axes
 #: (`residues`, `solver`, `qp_states`): a caller's object may hold them at
@@ -338,19 +354,56 @@ def resolve_grid(mol, numerics):
     return counts, n_start, _grid_label(level, counts, n_start, radii)
 
 
-def numerics_read_by(row, numerics):
-    """`numerics` with every part `row` does not read at its default, the
-    mean field's sections (MEAN_FIELD_SECTIONS) included: what the realizing
-    class stands on, and what E_0 of a `SurfaceSpec` reads of the object its
-    excited state is declared on. Built once, as a request (no provenance)."""
+def space_time_reads(qp, route=None):
+    """The quadrature fields the choices `qp` (`QPNumerics`) make a chain read
+    for a self-energy on the space-time grids of the imaginary axis; none on
+    the pole model with the tiers beyond its set.
+
+    AXIS_READS: the continued self-energy and the one at zero frequency, and
+    the conventional Pade solves the surface's energy stands on
+    (`QuasiparticleSet.continuation_shifts`, `continued_set_solve`): the
+    set's own on CONTINUATION_ROUTE, the outside curve's knots unless they
+    are read off the continued self-energy, the adaptive selection's. The
+    conventional solve reads its node count `npade` too; a continued
+    self-energy has its own (`qp.continued_points`), and a vertical arm that
+    solves every orbital again on such a surface (`StateManifold.ac_shifts`)
+    takes the default count. route: {'section.name': value}, what an entry
+    point was asked for in place of the field of `qp`."""
+    route = route or {}
+    residues = route.get('qp.residue_route', qp.residue_route)
+    if (residues == CONTINUATION_ROUTE
+            or (qp.outside_scissor != 'tiers' and qp.continued_points is None)
+            or route.get('qp.select', qp.select) is not None):
+        return AXIS_READS | {'quadrature.npade'}
+    if qp.continued_points is not None or residues in ZERO_FREQUENCY_ROUTES:
+        return AXIS_READS
+    return frozenset()
+
+
+def row_reads(row, numerics, route=None):
+    """The parts of `numerics` `row` reads: `Row.reads`, and of a row that
+    solves quasiparticles what their route reads (`space_time_reads`)."""
+    if 'qp' in row.reads:
+        return row.reads | space_time_reads(numerics.qp, route)
+    return row.reads
+
+
+def numerics_read_by(row, numerics, route=None):
+    """`numerics` with every part `row` does not read (`row_reads`) at its
+    default, the mean field's sections (MEAN_FIELD_SECTIONS) included: what
+    the realizing class stands on, and what E_0 of a `SurfaceSpec` reads of
+    the object its excited state is declared on. Built once, as a request (no
+    provenance). route: the fields the entry point resolved
+    (`space_time_reads`)."""
     default = Numerics()
+    reads = row_reads(row, numerics, route)
     sections = {}
     for section, cls in SECTIONS.items():
-        if section in row.reads:
+        if section in reads:
             sections[section] = getattr(numerics, section)
             continue
         kept = {f.name: getattr(getattr(numerics, section), f.name)
-                for f in fields(cls) if f'{section}.{f.name}' in row.reads}
+                for f in fields(cls) if f'{section}.{f.name}' in reads}
         sections[section] = replace(getattr(default, section), **kept)
     return Numerics(**sections)
 
@@ -379,7 +432,7 @@ def chain_numerics(setup, row, route=None):
                 f'numerics {where}={held!r}, and this entry point resolved '
                 f'{resolved!r} from its axes (residues, solver, qp_states): '
                 f'declare it there and leave {where} at its default')
-    numerics = numerics_read_by(row, given)
+    numerics = numerics_read_by(row, given, route)
     sections = {}
     if row.isdf_grid:
         sections['isdf'] = {'level': None, 'counts': setup.counts,
@@ -538,23 +591,26 @@ def build_rpa_bse(row, setup):
 
 
 def build_rpa_qp(row, setup):
-    """E_HF + E_c^dRPA -/+ eps^QP_p, the charged state on the dRPA ground state."""
+    """E_HF + E_c^dRPA -/+ eps^QP_p, the charged state on the dRPA ground state.
+    It follows its orbital by character (`_FollowsOrbital`): a walk on the
+    declared index goes over to another ion where two orbitals swap."""
     nocc = setup.mol.nelectron // 2
     surface = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
                       environment=setup.environment,
                       state=setup.excitation.orbital - (nocc - 1),
-                      equilibrium=setup.excitation.equilibrium,
+                      equilibrium=setup.excitation.equilibrium, track=True,
                       **excited_kwargs(setup, row))
     return surface, excited_numerics(surface.excited)
 
 
 def build_dft_qp(row, setup):
-    """E_KS -/+ eps^QP_p, the charged state on the mean field's own energy."""
+    """E_KS -/+ eps^QP_p, the charged state on the mean field's own energy,
+    following its orbital as `build_rpa_qp`'s."""
     nocc = setup.mol.nelectron // 2
     surface = row.cls(setup.mol, setup.scf_factory, mf=setup.mf,
                       environment=setup.environment,
                       state=setup.excitation.orbital - (nocc - 1),
-                      equilibrium=setup.excitation.equilibrium,
+                      equilibrium=setup.excitation.equilibrium, track=True,
                       **excited_kwargs(setup, row))
     return surface, excited_numerics(surface.excited)
 
@@ -681,7 +737,8 @@ def dispatch_table():
             cls['DFRPAGroundStateChain'], DF_RPA_GROUND_READS,
             build_rpa_ground, reads_settings=True),
         Row('rpa', NO_EXCITATION, 'imagfrequency', 'df',
-            cls['DFRPAGroundStateChain'], DF_RPA_GROUND_READS,
+            cls['DFRPAGroundStateChain'],
+            DF_RPA_GROUND_READS - TIME_GRID_READS,
             build_rpa_ground, reads_settings=True),
         Row('rpa', NO_EXCITATION, 'dense-qb', 'four-index',
             cls['DenseRPASurface'], frozenset(), build_dense_rpa),
@@ -699,7 +756,7 @@ def dispatch_table():
             qp_keyword='qp_window', outside_treatment='scissor',
             reads_solver=True, reads_residues=True),
         Row('rpa', 'Excitation', 'imagfrequency', 'df',
-            cls['RPABSESurface'], DF_CHAIN_BSE_READS,
+            cls['RPABSESurface'], DF_CHAIN_BSE_READS - TIME_GRID_READS,
             build_rpa_bse, options=frozenset({'qp_partition'}),
             qp_keyword='qp_window', outside_treatment='scissor',
             reads_solver=True, reads_residues=True),
@@ -751,7 +808,7 @@ def dispatch_table():
             qp_keyword='qp_window', outside_treatment='scissor',
             reads_solver=True, reads_residues=True),
         Row('dft', 'Excitation', 'imagfrequency', 'df',
-            cls['DFExcitedStateChain'], DF_CHAIN_BSE_READS,
+            cls['DFExcitedStateChain'], DF_CHAIN_BSE_READS - TIME_GRID_READS,
             build_df_excited_chain, options=frozenset({'qp_partition'}),
             qp_keyword='qp_window', outside_treatment='scissor',
             reads_solver=True, reads_residues=True),
@@ -852,30 +909,33 @@ def refuse_residues_outside_validity(residues, states, eps, nocc):
         f"residues='explicit', or declare a state the model covers.")
 
 
-def unread_fields(row, numerics):
+def unread_fields(row, numerics, route=None):
     """['section.name', ...]: the fields `numerics` holds away from their
-    defaults that `row` does not read, the mean field's sections aside."""
+    defaults that `row` does not read (`row_reads`), the mean field's sections
+    aside."""
     default = Numerics()
+    reads = row_reads(row, numerics, route)
     out = []
     for section, cls in SECTIONS.items():
-        if section in MEAN_FIELD_SECTIONS or section in row.reads:
+        if section in MEAN_FIELD_SECTIONS or section in reads:
             continue
         for f in fields(cls):
             where = f'{section}.{f.name}'
-            if where not in row.reads and getattr(
+            if where not in reads and getattr(
                     getattr(numerics, section), f.name) != getattr(
                     getattr(default, section), f.name):
                 out.append(where)
     return out
 
 
-def refuse_unread_numerics(row, numerics, options):
+def refuse_unread_numerics(row, numerics, options, route=None):
     """A choice the realizing class does not read is a TypeError naming
     both: a field of `numerics` away from its default in a part the row does
-    not read, or an option it does not take."""
-    unread = unread_fields(row, numerics)
+    not read, or an option it does not take. route: the fields asked
+    for by the entry point's own axes (`space_time_reads`)."""
+    unread = unread_fields(row, numerics, route)
     if unread:
-        accepted = ', '.join(sorted(row.reads)) or 'none'
+        accepted = ', '.join(sorted(row_reads(row, numerics, route))) or 'none'
         raise TypeError(
             f'{row.cls.__name__} does not read numerics '
             f'{", ".join(unread)}: the realization for {row.key()} reads '
@@ -890,6 +950,18 @@ def refuse_unread_numerics(row, numerics, options):
             f'realization for {row.key()} takes the options {accepted}. A '
             f'keyword a realization ignores is a setting the caller believes '
             f'is in force and is not.')
+
+
+def refuse_exact_poles(factorization, environment):
+    """The self-energy on the exact RPA poles (qp exact_poles) is built on the
+    density-fitted factor in the gas phase alone."""
+    if factorization != 'df':
+        raise ValueError(f'qp exact_poles with factorization={factorization!r}: '
+                         f"it needs the density-fitted factor "
+                         f"(factorization='df')")
+    if not isinstance(resolve_environment(environment), NoEnvironment):
+        raise NotImplementedError('qp exact_poles in an environment: it is '
+                                  'implemented in the gas phase alone')
 
 
 def refuse_undeclared_state(excitation, mol):
@@ -972,6 +1044,12 @@ def resolve_residues(residues, row):
             f'{row.cls.__name__} does not read residues={residues!r}: the '
             'analytic continuation solves the quasiparticle set of a neutral '
             "excitation's chain; a charged state's root is the contour's "
+            "(residues 'sop', 'explicit' or 'laplace').")
+    if residues in ZERO_FREQUENCY_ROUTES and row.excitation != 'Excitation':
+        raise TypeError(
+            f'{row.cls.__name__} does not read residues={residues!r}: the '
+            'Hamiltonian at zero imaginary frequency is built by the chain of '
+            "a neutral excitation; a charged state's root is the contour's "
             "(residues 'sop', 'explicit' or 'laplace').")
     if row.reads_residues:
         return residues
@@ -1180,7 +1258,13 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         raise TypeError(f'numerics is one Numerics, not a '
                         f'{type(numerics).__name__}: build it with Numerics(...) '
                         f'or numerics_of({{...}})')
-    refuse_unread_numerics(row, numerics, options)
+    asked = {} if residues is None else {'qp.residue_route': residues}
+    if qp_states is not None and qp_states.kind == 'adaptive':
+        asked['qp.select'] = qp_states
+    refuse_unread_numerics(row, numerics, options, asked)
+    if numerics.qp.exact_poles:
+        refuse_exact_poles(resolved_factorization(row, factorization),
+                           environment)
     if settings is not None and not row.reads_settings:
         raise TypeError(f'{row.cls.__name__} does not stand on a given '
                         f'Numerics: only the dRPA ground chain does')
@@ -1194,8 +1278,9 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
     used_residues = resolve_residues(residues, row)
     spec, explicit = resolve_states(qp_states, row, mol, mf, numerics, excitation,
                                     carried=qp_explicit)
-    if qp_explicit is None:
-        # a declared set is refused beyond the pole model's reach; a carried
+    if qp_explicit is None and not numerics.qp.replaces_pole_model:
+        # a declared set is refused beyond the pole model's reach (what
+        # replaces the model has no such condition); a carried
         # one is the set of another surface of the calculation, and a member
         # the model no longer admits here takes the fallback route, as on a
         # refreeze (`qp_space_time.pole_model_route`)
@@ -1215,6 +1300,20 @@ def potential_energy_surface(mol, scf_factory, *, ground_state, excitation=None,
         held = driven_chain(surface)
         if hasattr(held, 'qp_low_weight_outside'):
             held.qp_low_weight_outside = True
+    if spec is not None and spec.kind == 'admitted':
+        # an admitted set that holds every orbital keeps its own rules: it
+        # may lose members at the reference, an every-orbital set never does
+        frozen = getattr(driven_chain(surface), 'conventions', None)
+        if getattr(frozen, 'qp_every', None):
+            frozen.set_up(qp_every=None)
+    if (spec is not None and spec.kind not in ('admitted', 'adaptive')
+            and numerics.qp.replaces_pole_model):
+        # the pole condition defines the admitted set and the candidates of
+        # an adaptive one; it says nothing of a set declared by name on a
+        # self-energy without poles to admit
+        frozen = getattr(driven_chain(surface), 'conventions', None)
+        if frozen is not None:
+            frozen.set_up(qp_as_named=True)
     declare_physics(surface, physics)
     surface.realization = Realization(
         chi0=chi0 if row.post_scf else None, residues=used_residues,

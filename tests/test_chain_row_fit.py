@@ -495,10 +495,18 @@ ENERGY_KEYS = ('energy', 'walk_energy')
 def anchored(ref, bar, got, keys, floored=()):
     """(lines, {key: ratio}): each key's distance from `ref` in units of the
     bar's; the bar of a key in `floored` at least FIT_REALIZATION_ENERGY_TOL
-    over FIT_REASSOCIATION_K."""
+    over FIT_REASSOCIATION_K.
+
+    One root's bar is at least that of all the roots together. A reordering
+    can leave a single root in place by accident: over twelve of them
+    ethylene's first root moves by 1.3e-13 to 3.4e-12 relative, the same at a
+    hundredth of the Davidson tolerance, and its five roots by 2.0e-12 to
+    5.5e-12. The screened-Gram estimator moves the root by 6e-9."""
     lines, ratios = [], {}
     for key in keys:
-        anchor = max(relative(bar[key], ref[key]), FIT_REASSOCIATION_FLOOR)
+        moved = [relative(bar[k], ref[k])
+                 for k in ((key, 'bse_roots') if key == 'root' else (key,))]
+        anchor = max(*moved, FIT_REASSOCIATION_FLOOR)
         dist = relative(got[key], ref[key])
         ratios[key] = (dist / anchor if anchor
                        else (0.0 if dist == 0 else np.inf))

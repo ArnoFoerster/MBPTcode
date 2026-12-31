@@ -103,7 +103,8 @@ def stretched(mol, s):
 
 def declared(cut=None):
     return types.SimpleNamespace(
-        numerics=types.SimpleNamespace(span=types.SimpleNamespace(cut=cut)))
+        numerics=types.SimpleNamespace(span=types.SimpleNamespace(cut=cut)),
+        policies=types.SimpleNamespace(span_kept=None))
 
 
 def factory_of(span):

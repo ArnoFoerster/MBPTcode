@@ -38,7 +38,9 @@ undefined: refused, or NaN and flagged (coupling_gap.gap_rule). The roots the
 spectrum holds are checked before the solve; a root it does not hold (above
 the highest held one, T3 under n_states=2) is seen by the solve itself, as a
 Ritz value of A_eff(omega) - omega on the complement of y near zero
-(`solve_response`, 'near_gap'). A solve that
+(`solve_response`, 'near_gap'). The solve runs on rank 0 alone, every product
+taken by all ranks (ee_ri_fold.drive), so its stop test, its columns and that
+check are one decision of every rank. A solve that
 stops above ELEMENT_RESPONSE_TOL is kept and flagged
 'element_response_not_converged'. In a continuum the field is held fixed, as
 for the couplings.
@@ -51,6 +53,7 @@ from src.Base.numerics.constants import (ELEMENT_RESPONSE_MAX_ITER,
                                          ELEMENT_RESPONSE_PRECONDITIONER_FLOOR,
                                          ELEMENT_RESPONSE_TOL)
 from src.Base.utils.parallel.mpi_grid import lockstep
+from src.SingleReference.ADC.eeADC import ee_ri_fold
 from src.SingleReference.ADC.eeADC.ee_pair_density import pair_pieces
 from src.SingleReference.ADC.eeADC.ee_vector_adjoint import vector_adjoint
 from src.gradients import df_correlation_force_tiled as tcf
@@ -90,14 +93,19 @@ def solve_response(op, y, omega, rhs, start=None):
     other roots' singles). info: 'iterations', 'residual' (k,) relative to
     |rhs|, 'converged' (k,), 'near_gap': an estimate, from above, of the gap
     to the root nearest omega other than y's own, from the Ritz value of the
-    final subspace nearest zero (inf where the subspace is empty)."""
-    z, scalars, res = _galerkin(op, np.asarray(op.delta, float), y, omega, rhs, start)
+    final subspace nearest zero (inf where the subspace is empty). Rank 0
+    iterates, every rank takes the products (ee_ri_fold.drive): the same
+    result on every rank."""
+    delta = np.asarray(op.delta, float)    # the stand-in of drive has no delta
+    z, scalars, res = ee_ri_fold.drive(
+        op, lambda o: _galerkin(o, delta, y, omega, rhs, start))
     return z, {'iterations': int(scalars[0]), 'residual': res,
                'converged': res <= ELEMENT_RESPONSE_TOL, 'near_gap': float(scalars[1])}
 
 
 def _galerkin(op, delta, y, omega, rhs, start):
-    """[z, [iterations, near_gap], residual] of solve_response (arrays only)."""
+    """[z, [iterations, near_gap], residual] of solve_response (arrays only:
+    drive pickles rank 0's return)."""
     b = -(rhs - np.outer(y, y @ rhs))
     norm_b = np.linalg.norm(b, axis=0)
     scale = np.where(norm_b > 0.0, norm_b, 1.0)

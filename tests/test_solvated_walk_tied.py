@@ -4,9 +4,8 @@ tie). Water 6-31G (bent, non-symmetric), toluene IEF-PCM, frozen 1,
 cc-pvdz-ri / cc-pvdz-jkfit; the ADC(2) route's ground state (MP2).
 
   1. the option: 'fixed' (the default) leaves SolventNumerics.loop_force_fraction
-     unset, 'gradient-tied' sets it to LOOP_FORCE_FRACTION, for ADC(2) and
-     GW-BSE alike; it is a setting of the record and its resume key (a record
-     of the other choice is refused, one made before the option existed
+     unset, 'gradient-tied' sets it to LOOP_FORCE_FRACTION; it is a setting
+     of the record and its resume key (a record of the other choice is refused, one made before the option existed
      resumes as 'fixed' only).
   2. a tied S0 walk through the driver (`_minimum`): its record's loop log
      starts with the calibration loop, holds tied loops and ends on a full
@@ -50,16 +49,6 @@ def test_the_option_sets_the_tie_and_is_a_resume_setting(tmp_path):
     assert fixed.loop_tolerance == 'fixed'
     assert solvated.adc2_numerics(fixed).solvent.loop_force_fraction is None
     assert solvated.adc2_numerics(tied).solvent.loop_force_fraction == LOOP_FORCE_FRACTION
-    gw = solvated._parse_args(['--xyz', _xyz(tmp_path), '--basis', 'cc-pvdz',
-                               '--environment', 'gas', '--saddle-check', '1',
-                               '--refreeze', '1',
-                               '--method', 'gwbse', '--grid-accuracy', 'G1', '--out',
-                               str(tmp_path / 'gw.json'), '--loop-tolerance',
-                               'gradient-tied'])
-    solvated._resolve_basis(gw)
-    solvated._check_args(gw, molecule(ATOMS, basis='cc-pvdz'))
-    assert (solvated.gwbse_numerics(gw, molecule(ATOMS, basis='cc-pvdz')).solvent.loop_force_fraction
-            == LOOP_FORCE_FRACTION)
     assert 'loop_tolerance' in solvated.RESUME_KEY
     solvated._save(solvated._start_record(fixed), fixed.out)
     with pytest.raises(SystemExit, match='other settings'):

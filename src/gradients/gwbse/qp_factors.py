@@ -19,23 +19,30 @@ or as (B_bar, None) on the density-fitted factor.
 """
 import numpy as np
 
+from src.Base.numerics.constants import FIT_CHOLESKY_BLOCK
 from src.Base.factorization.factor_storage import (audit_view, is_sliced,
                                                    whole_shape)
 from src.Base.factorization.sliced_factors import GridTileRows, whole_factor
 from src.Base.utils.parallel.mpi_grid import (OwnedSlices, contiguous_block,
-                                              reduce_sum)
+                                              partition, reduce_sum)
+from src.SingleReference.GW.imaginary_time import (density_fitted_tau_points,
+                                                   screened_interaction_rows,
+                                                   self_energy_tau_points)
 from src.SingleReference.LinearResponse.df_space_time import (
-    df_chi0_direct, df_polarizability_tau, particle_hole_factor)
+    df_chi0_direct, df_chi0_frequency, df_polarizability_tau,
+    particle_hole_factor)
 from src.SingleReference.LinearResponse.space_time import (
-    ProjRows, grid_factor_tiles, layout_numerics, polarizability_projected_rows,
+    ProjRows, chi0_frequency_rows, dyson_screening, grid_factor_tiles,
+    layout_numerics, layout_tile_gb, polarizability_projected_rows,
     polarizability_tile_rows, three_index_ov)
 from src.Base.utils.grids.time_frequency import (DIRECT_FREQUENCY_METHOD,
                                                  TimeFrequencyGrid)
 from src.gradients.rpa.df_space_time_adjoint import (
-    df_chi0_direct_backward, df_polarizability_backward_slabs)
+    df_chi0_backward, df_chi0_direct_backward,
+    df_polarizability_backward_slabs, df_self_energy_backward)
 from src.gradients.rpa.space_time_adjoint import (
     factor_tiles, polarizability_backward, polarizability_backward_rows,
-    three_index_ov_backward, three_index_ov_backward_tiles,
+    self_energy_backward_tiles, three_index_ov_backward, three_index_ov_backward_tiles,
     three_index_slice_backward, three_index_slice_backward_rows)
 
 
@@ -61,10 +68,13 @@ class SeparableFactors:
     alone and whole and sliced factors give the serial bits at every rank
     count. Off, the whole-factor kernels run: their sums are associated
     otherwise, a few ulp apart, which the pole model's fit carries into its
-    roots and adjoints some thousand times larger."""
+    roots and adjoints some thousand times larger. `half_pairs`: the
+    self-energy is built from half of the tile pairs
+    (`self_energy_tau_points`), the same matrices to rounding."""
 
     tile_gb = None
     on_tiles = False
+    half_pairs = False
 
     def __init__(self, X, D):
         self.X_in, self.D_in = X, D
@@ -205,6 +215,56 @@ class SeparableFactors:
         bars[1] += Ds
         return e2
 
+    def grid_tiles(self, eps, nocc, mu, comm=None, block=None):
+        """`TiledFactors` of the pair, its energies measured from mu."""
+        return grid_factor_tiles(
+            self.X_in, None if self.D_in is self.X_in else self.D_in, eps,
+            nocc, mu, comm, layout_numerics(self.tile_gb), block=block)
+
+    def chi0_rows(self, eps, nocc, grid, comm=None):
+        """chi0(i.omega) on the grid's frequencies, `ProjRows` over them."""
+        return chi0_frequency_rows(
+            self.X_in, self.D_in, eps, nocc, grid, comm=comm,
+            tile_memory_gb=self.tile_gb,
+            tiles=self.grid_tiles(eps, nocc, None, comm))
+
+    def chi0_backward(self, bars, chi0_bar, eps, nocc, grid, rows_block,
+                      comm=None):
+        """eps_bar of an adjoint on `chi0_rows`, {frequency: whole matrix}
+        of this rank's frequencies; the factors' adjoints into `bars`."""
+        nranks = 1 if comm is None else comm.Get_size()
+        proj_bar = screened_interaction_rows(
+            chi0_bar, np.asarray(grid.cosft_wt).T, whole_shape(self.D_in, 'D')[1],
+            comm)
+        return self.proj_backward(bars, proj_bar, eps, nocc, grid, None, None,
+                                  rows_block, nranks, comm)
+
+    def self_energy_points(self, Wt, eps, nocc, tau_points, mu, comm=None):
+        """This rank's (k, Sigma^<, Sigma^>), whole MO matrices: the one
+        self-energy build per tau point."""
+        return self_energy_tau_points(self.grid_tiles(eps, nocc, mu, comm),
+                                      Wt, tau_points, half=self.half_pairs)
+
+    def self_energy_backward(self, bars, Wt, eps, nocc, tau_points, mu, seeds,
+                             rows_block, comm=None):
+        """(eps_bar, Wt_bar) of the seeds on `self_energy_points`; the
+        factors' adjoints added into `bars`."""
+        if self.tiles is None:
+            tiled = self.grid_tiles(
+                eps, nocc, mu, comm,
+                FIT_CHOLESKY_BLOCK if rows_block is None else rows_block)
+        else:
+            tiled = self.tiles._replace(e_o=eps[:nocc] - mu,
+                                        e_v=eps[nocc:] - mu)
+        e2, Xs, Ds, Wt_bar = self_energy_backward_tiles(tiled, Wt, tau_points,
+                                                        seeds, comm)
+        if rows_block is None:
+            # serially the tiles' rows are the whole array
+            Xs, Ds = Xs.rows, Ds.rows
+        bars[0] += Xs
+        bars[1] += Ds
+        return e2, Wt_bar
+
     def zero_result(self):
         """Read-only broadcasts of one zero in the factors' whole shapes:
         a forward solve returns no adjoint pair."""
@@ -329,9 +389,95 @@ class DensityFittedFactors:
         bars[0] += B_bar
         return e2
 
+    def chi0_rows(self, eps, nocc, grid, comm=None):
+        self.require_one_rank('self-energy at zero frequency', comm)
+        chi0 = (df_chi0_direct(self.B, eps, nocc, grid.omega_points)
+                if self.direct else
+                df_chi0_frequency(self.B, eps, nocc, grid))
+        return ProjRows(chi0, self.B.shape[0])
+
+    def chi0_backward(self, bars, chi0_bar, eps, nocc, grid, rows_block,
+                      comm=None):
+        whole = np.stack([chi0_bar[k] for k in range(len(chi0_bar))])
+        e2, B_bar = (
+            df_chi0_direct_backward(whole, self.B, eps, nocc,
+                                    grid.omega_points)
+            if self.direct else
+            df_chi0_backward(whole, self.B, eps, nocc, grid))
+        bars[0] += B_bar
+        return e2
+
+    def self_energy_points(self, Wt, eps, nocc, tau_points, mu, comm=None):
+        return density_fitted_tau_points(self.B, Wt.rows, eps, nocc,
+                                         tau_points, mu)
+
+    def self_energy_backward(self, bars, Wt, eps, nocc, tau_points, mu, seeds,
+                             rows_block, comm=None):
+        e2, B_bar, Wt_bar = df_self_energy_backward(
+            self.B, Wt.rows, eps, nocc, tau_points, mu, seeds)
+        bars[0] += B_bar
+        return e2, ProjRows(Wt_bar, self.B.shape[0])
+
     def zero_result(self):
         return np.broadcast_to(np.zeros(()), self.B.shape), None
 
     @staticmethod
     def result(bars):
         return bars[0], None
+
+
+def read_on_tiles(factors, numerics, half_pairs=False):
+    """The separable factors read in the grid tiles of the run's `numerics`,
+    on every rank count (`SeparableFactors.on_tiles`, `half_pairs`); the
+    density-fitted factor has none. A continued self-energy keeps every
+    pair: its fit magnifies the rounding the half sum moves."""
+    if isinstance(factors, SeparableFactors):
+        factors.tile_gb = layout_tile_gb(numerics)
+        factors.on_tiles = True
+        factors.half_pairs = half_pairs
+
+
+def axis_screening(factors, eps, nocc, grid, comm=None):
+    """(W - 1 at this rank's frequencies {k: matrix}, W(tau) by rows), what a
+    self-energy on the imaginary axis is built from. grid: the quadratures,
+    chi0 the time-frequency grid of chi0 and to_tau (ntau, nfreq) the
+    transform of W - 1 to the time points."""
+    rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
+    chi0 = factors.chi0_rows(eps, nocc, grid.chi0, comm)
+    naux = chi0.naux
+    screened = {k: dyson_screening(c, None, correlation=True)
+                for k, c in chi0.gather_slices(
+                    partition(chi0.shape[0], rank, size))}
+    del chi0
+    return screened, screened_interaction_rows(screened, grid.to_tau, naux,
+                                               comm)
+
+
+def self_energy_adjoint(factors, screened, w_tau, eps, nocc, grid, mu, seeds,
+                        rows_block=None, comm=None):
+    """(eps_bar, e_sigma, bars) of the adjoints seeds(k) on Sigma^< and
+    Sigma^> at the time points grid.tau: through the one self-energy build
+    onto the factors and W(tau), and through W onto chi0. screened, w_tau:
+    `axis_screening`. e_sigma is the self-energy's own part of eps_bar, whose
+    propagators read eps - mu; bars the factors' adjoints, in tiles of
+    `rows_block` grid points over ranks."""
+    rank, size = (0, 1) if comm is None else (comm.Get_rank(), comm.Get_size())
+    naux = w_tau.naux
+    bars = factors.zero_adjoints(naux, rows_block, eps, nocc, comm)
+    e_sigma, w_bar = factors.self_energy_backward(
+        bars, w_tau, eps, nocc, grid.tau, mu, seeds, rows_block, comm)
+    # W(tau) = sum_nu c [W(nu) - 1]: back to each frequency's whole adjoint
+    # on its owner, and through the inversion, W W_bar W
+    w_nu = screened_interaction_rows(
+        {k: a.copy() for k, a in w_bar.gather_slices(
+            partition(len(grid.tau), rank, size))}, grid.to_tau.T, naux, comm)
+    chi0_bar = {}
+    for k, a in w_nu.gather_slices(
+            partition(grid.to_tau.shape[1], rank, size)):
+        w = screened[k] + np.eye(naux)
+        a = w @ (0.5 * (a + a.T)) @ w
+        chi0_bar[k] = 0.5 * (a + a.T)
+    del w_nu, w_bar
+    return (e_sigma + factors.chi0_backward(bars, chi0_bar, eps, nocc,
+                                            grid.chi0, rows_block, comm),
+            e_sigma, bars)

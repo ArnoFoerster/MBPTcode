@@ -74,6 +74,13 @@ jobs:
           pip install cppe pyscf-dispersion || true
           pip list
       - name: Slow tier, shard ${{ matrix.shard }} of 6
+        env:   # one thread, as in the fast tier
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          VECLIB_MAXIMUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          NUMBA_NUM_THREADS: '1'
         run: python tools/ci/run_tier.py slow --shard ${{ matrix.shard }}/6 --timeout 3000
 
   runtime:
@@ -151,4 +158,11 @@ jobs:
           pip install networkx==3.4.2   # the Goldstone-diagram engine of the generator tests
           pip install ~/pdaggerq-wheel/*.whl
       - name: Generated-runtime files of the fast and slow tiers, shard ${{ matrix.shard }} of 4
+        env:   # one thread, as in the fast tier
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          VECLIB_MAXIMUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          NUMBA_NUM_THREADS: '1'
         run: python tools/ci/run_tier.py fast slow --generated --shard ${{ matrix.shard }}/4 --timeout 3000

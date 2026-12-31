@@ -22,7 +22,8 @@ from src.Base.numerics.constants import (QP_KS_BLOCK_SWITCH, ROOT_FOLLOW_MARGIN_
                                          HOLD_IRREP_PURITY_MIN,
                                          ROOT_FOLLOW_RESOLVE_FACTOR,
                                          ROOT_FOLLOW_WEIGHT_MIN, BSE_FORCE_RESIDUAL_TOL,
-                                         CASIDA_PHASE_TIE_TOL, CONTINUATION_ROUTE)
+                                         CASIDA_PHASE_TIE_TOL, CONTINUATION_ROUTE,
+                                         ZERO_FREQUENCY_ROUTES)
 from src.Base.numerical_flags import collecting, gathered
 from src.Base.utils.parallel.mpi_grid import current_comm
 from src.SingleReference.GW.qp_solve import add_reaction_field
@@ -37,7 +38,8 @@ from src.SingleReference.LinearResponse.linear_response import (
 from src.gradients.gwbse.bse_isdf import (bse_backward, bse_blocks, bse_cache,
                                           bse_solve, interstate_backward)
 from src.gradients.evaluation import Evaluation
-from src.gradients.gwbse.reaction_field_adjoint import static_screening
+from src.gradients.gwbse.reaction_field_adjoint import (static_screening,
+                                                        static_screenings)
 from src.gradients.gwbse.bse_df import (df_bse_backward, df_bse_blocks,
                                         df_interstate_backward,
                                         df_static_screening)
@@ -129,15 +131,22 @@ class StateFollower:
     def __init__(self, chain):
         self.chain = chain
 
-    def _casida(self, x_mo, d, eps_qp, w_aux, qp_h=None, at=None):
+    def _casida(self, x_mo, d, eps_qp, w_aux, qp_h=None, at=None,
+                kernel=None):
         """(Omega, X, Y, cache): every root densely, or the lowest `nroots`
         matrix-free on the SAME static W, sorted.
 
         at: (mol, mf) of the geometry solved. The matrix-free solve then
         starts from the roots of the last geometry a walk accepted, carried
         into these orbitals through the MO overlap (`davidson_warm_start`, a
-        `DavidsonWarmStart`; None: always cold), and offers its own roots for
-        `commit` to hold. A single point, which commits nothing, is cold.
+        `DavidsonWarmStart`; None: always cold), and offers its own roots,
+        where all are converged and confirmed, for `commit` to hold. A single
+        point, which commits nothing, is cold. A cold solve checks that its roots are the lowest (`run_davidson`'s
+        complete_lowest): its unit vectors may miss a whole symmetry block,
+        and every later step follows what the first one found.
+
+        kernel: a `ScreenedKernel` the matrix-free grid route takes its
+        screened kernel from (`solve_casida`).
 
         The cache is what the explicit adjoint reads. The dense route's blocks
         are the ones its Casida matrices were built from and ride along on the
@@ -205,8 +214,11 @@ class StateFollower:
             stats=solve['stats'], timings=solve['timings'],
             refuse_unconverged=False, read_roots=read, read_tol=read_tol,
             tda=self.chain.bse_tda, one_body=one_body, probe=self.chain.probe,
-            guess=guess, tracked=tracked)
-        if warm:
+            guess=guess, tracked=tracked, kernel=kernel,
+            complete_lowest=guess is None)
+        if warm and all(solve['timings'].get('davidson_converged') or ()):
+            # a warm solve is not checked: roots left unconverged or
+            # unconfirmed start none
             holder.offer(at[0], at[1].mo_coeff, self.chain.nocc, self.chain.spin,
                          tracked.get('X', xn), tracked.get('Y', yn))
         self._flag_casida(solve['timings'], read, read_tol)
@@ -220,9 +232,10 @@ class StateFollower:
         Davidson left unusable for a force, from the flags and residuals it
         recorded in `timings`: 'not_converged', a read root above `read_tol`
         (its |r| recomputed from the returned vectors), or 'unconfirmed', a
-        read root an unsettled extra Ritz pair may lie below (Tamm-Dancoff;
-        its residual within conv_tol). Once per kind, roots, spin, state and
-        geometry; the roots and vectors are kept as solved."""
+        read root an unsettled extra Ritz pair may lie below or whose check
+        for a lower root failed (Tamm-Dancoff; its residual within
+        conv_tol). Once per kind, roots, spin, state and geometry; the
+        roots and vectors are kept as solved."""
         flags = timings.get('davidson_converged')
         if flags is None or all(flags):
             return
@@ -265,8 +278,9 @@ class StateFollower:
                 'left above read_tol = %g at |r| = %s' % (
                     read_tol, ', '.join(f'{r:.2e}' for _, r in hit))
                 if kind == 'not_converged' else
-                'not confirmed as the lowest (an extra Ritz pair was still '
-                'unsettled)')
+                'not confirmed as the lowest (' + (
+                    timings.get('davidson_lowest_check_why')
+                    or 'an extra Ritz pair was still unsettled') + ')')
             text = (f'excited-state chain ({self.chain.spin}, state {self.chain.state}): the '
                     f'Casida roots {entry["roots"]} the force reads were {detail}; '
                     'kept as solved, so the energy and force carry their error, '
@@ -295,11 +309,7 @@ class StateFollower:
                 and (held.read is None or (read is not None
                                            and read <= held.read))):
             return held.shared, held.solution
-        # the held forwards go before the new pass, and with them the
-        # relaxed densities' reverse passes, finished on their own forward only
-        for other in self.chain.evaluations.values():
-            other.shared = None
-            other.reverse.clear()
+        self.release_forwards()
         raised = []
         with collecting(raised):
             shared, solution = self._forward_pass(mol, mf)
@@ -308,6 +318,13 @@ class StateFollower:
             held = self.chain.evaluations.put(mol, Evaluation(mf))
         held.shared, held.solution, held.read = shared, solution, read
         return shared, solution
+
+    def release_forwards(self):
+        """Drop the forward passes held, and with them the relaxed densities'
+        reverse passes, finished on their own forward only."""
+        for held in self.chain.evaluations.values():
+            held.shared = None
+            held.reverse.clear()
 
     def _log_flags(self, raised):
         """Log in `numerical_flag_log` the named flags (`numerical_flags`)
@@ -341,8 +358,12 @@ class StateFollower:
             solved = solve(shared)
         return shared, solved
 
-    def solve_casida(self, shared, warm=True):
+    def solve_casida(self, shared, warm=True, kernel=None):
         """The `CasidaSolution` of this chain's spin on `shared`.
+
+        kernel: a `ScreenedKernel` the caller keeps while it solves both
+        spins on `shared`, whose screened grid kernel is one; None forms it
+        for this solve alone.
 
         warm: the matrix-free solve starts from the roots of the last
         geometry a walk committed (`_casida(at=)`); False solves cold, as a
@@ -350,10 +371,10 @@ class StateFollower:
         """
         with self.chain.phase('t_casida'), progress.stage(
                 'bse', f'{self.chain.nroots} roots'):
+            x_mo, d, w_aux = self.chain.kernel_factors(shared)
             om, xn, yn, cache = self._casida(
-                shared.x_mo, shared.d, shared.eps_qp, shared.w_aux,
-                **coupled(shared.qp_h),
-                at=(shared.mol, shared.mf) if warm else None)
+                x_mo, d, shared.eps_qp, w_aux, **coupled(shared.qp_h),
+                at=(shared.mol, shared.mf) if warm else None, kernel=kernel)
         return CasidaSolution(om, xn, yn, cache)
 
     def pair_action(self, shared):
@@ -364,22 +385,66 @@ class StateFollower:
         same factors, W_aux and one-body blocks), solving nothing. Under
         ranks the matrix-free action is collective and returns the same bits
         on every rank. Full BSE is refused: its response needs the (A, B)
-        pair, not A."""
+        pair, not A (`full_pair_action`)."""
         if not self.chain.bse_tda:
             raise ValueError('the pair action is the Tamm-Dancoff A; this '
                              'chain solves the full BSE')
-        x_mo, d, eps_qp, w_aux = shared.x_mo, shared.d, shared.eps_qp, shared.w_aux
+        blocks, apply_ab, diag = self._pair_operator(shared)
+        if blocks is not None:
+            a = blocks[0]
+            return (lambda v: a @ v), diag
+        no = self.chain.nocc
+
+        def apply(v):
+            k = v.shape[1]
+            out = apply_ab(_as_trials(v, no))[0]
+            return np.asarray(out).reshape(k, -1).T
+        return apply, diag
+
+    def full_pair_action(self, shared):
+        """(apply, diag): `pair_action` for a chain that solves the full BSE,
+        apply(X, Y) = (A X + B Y, B X + A Y) on (n_ov, k) columns each and the
+        diagonal of A (n_ov,)."""
+        if self.chain.bse_tda:
+            raise ValueError('the full pair action has the coupling block B; '
+                             'this chain solves the Tamm-Dancoff form')
+        blocks, apply_ab, diag = self._pair_operator(shared)
+        if blocks is not None:
+            a, b = blocks
+            return (lambda x, y: (a @ x + b @ y, b @ x + a @ y)), diag
+        no = self.chain.nocc
+
+        def apply(x, y):
+            k = x.shape[1]
+            xs, ys = _as_trials(x, no), _as_trials(y, no)
+            if hasattr(apply_ab, 'pair'):
+                out = apply_ab.pair(xs, ys)
+            else:
+                (ax, bx), (ay, by) = apply_ab(xs), apply_ab(ys)
+                out = ax + by, bx + ay
+            return tuple(np.asarray(u).reshape(k, -1).T for u in out)
+        return apply, diag
+
+    def _pair_operator(self, shared):
+        """((A, B) or None, the matrix-free block action or None, A's
+        diagonal (n_ov,)) of the operator `_casida` solves on `shared`: the
+        dense blocks where the chain solves densely, else the Davidson's
+        action; B is None on a Tamm-Dancoff chain."""
+        tda = self.chain.bse_tda
+        x_mo, d, w_aux = self.chain.kernel_factors(shared)
+        eps_qp = shared.eps_qp
         no = self.chain.nocc
         nv = len(eps_qp) - no
         one_body = None if shared.qp_h is None else shared.qp_h.one_body(no)
         if self.chain.solver_used(no * nv) == 'dense':
-            a = (df_bse_blocks(x_mo.B, eps_qp, w_aux, no, spin=self.chain.spin,
-                               bse_tda=True)[0] if is_density_fitted(x_mo)
-                 else bse_blocks(x_mo, d, eps_qp, w_aux, no,
-                                 spin=self.chain.spin, bse_tda=True)[0])
+            a, b = (df_bse_blocks(x_mo.B, eps_qp, w_aux, no,
+                                  spin=self.chain.spin, bse_tda=tda)[:2]
+                    if is_density_fitted(x_mo)
+                    else bse_blocks(x_mo, d, eps_qp, w_aux, no,
+                                    spin=self.chain.spin, bse_tda=tda)[:2])
             if one_body is not None:
                 a = dense_one_body(a, one_body, no, nv)
-            return (lambda v: a @ v), np.diag(a).copy()
+            return (a, b), None, np.diag(a).copy()
         comm = current_comm()
         if is_density_fitted(x_mo):
             lr = LinearResponseSolver(np.asarray(eps_qp, float),
@@ -391,14 +456,9 @@ class StateFollower:
             pair = paired_factors(x_mo, d)
         apply_ab, diag = casida_action(lr, no, 'BSE', w_aux, pair,
                                        self.chain.bse_conv_tol, spin=self.chain.spin,
-                                       comm=comm, tda=True)
-        apply_ab = with_one_body(apply_ab, one_body, comm)
-
-        def apply(v):
-            k = v.shape[1]
-            out = apply_ab(np.ascontiguousarray(np.asarray(v, float).T).reshape(k, no, nv))[0]
-            return np.asarray(out).reshape(k, no * nv).T
-        return apply, np.asarray(diag, float).ravel()
+                                       comm=comm, tda=tda)
+        return (None, with_one_body(apply_ab, one_body, comm),
+                np.asarray(diag, float).ravel())
 
     @clocked('forward')
     def shared_forward(self, mol, mf):
@@ -426,19 +486,22 @@ class StateFollower:
         # ONE STATIC SCREENING. The BSE kernel's W and the dressed half of
         # Eq. (18) are the same [1 - chi0(0)]^-1 on the same axis; the orbital
         # densities are Eq. (18)'s alone.
+        pair = None
         with self.chain.phase('t_screening'):
             if is_density_fitted(x_mo):
                 # the gas phase: no orbital densities for Eq. (18)
                 dressed = (None, df_static_screening(
                     x_mo.B, eps, self.chain.nocc, self.chain.static_grid))
-            else:
+            elif d_bare is None:
                 dressed = static_screening(x_mo, d_w, eps, self.chain.nocc,
-                                           self.chain.w_grid,
-                                           densities=d_bare is not None)
+                                           self.chain.w_grid, densities=False)
+            else:
+                # both gauges off the one grid polarizability
+                pair = tuple(static_screenings(x_mo, (d_w, d_bare), eps,
+                                               self.chain.nocc,
+                                               self.chain.w_grid))
+                dressed = pair[0]
             w_aux = dressed[1]
-            pair = (None if d_bare is None else
-                    (dressed, static_screening(x_mo, d_bare, eps, self.chain.nocc,
-                                               self.chain.w_grid)))
         if split is not None:
             split.w = w_aux
             w_aux = split.t @ w_aux @ split.t.T
@@ -448,6 +511,17 @@ class StateFollower:
         shift, screening = self.chain.reaction_field(x_mo, d_w, d_bare, eps,
                                                 screening=pair)
         d_sigma = d if d_bare is None else d_bare
+        if self.chain.residue_route in ZERO_FREQUENCY_ROUTES:
+            with self.chain.phase('t_qp'):
+                eps_qp, qp_h, tape = (
+                    self.chain.quasiparticles.zero_frequency_solve(
+                        mf, x_mo, d_sigma, eps,
+                        None if shift is None
+                        else (x_mo, d_w, d_bare, screening, shift)))
+            self.chain.conventions.anchor(mol)
+            return SharedForward(mol, mf, auxmol, crd, x_mo, d, eps, eps_qp,
+                                 w_aux, mu, d_bare, shift, screening, tape,
+                                 None, split, qp_h, resolved)
         qp_h = None
         self.chain.qp_ks_block_pairs = None
         self.chain.qp_ks_diagonal_pairs = None
@@ -546,7 +620,7 @@ class StateFollower:
         with timed_stage(None, 'outside_scissor'):
             if self.chain.outside_scissor != 'tiers':
                 self.chain.quasiparticles.freeze_outside_curve(
-                    mol, mf, x_mo, d_sigma, eps, eps_qp, shift)
+                    mol, mf, x_mo, d_sigma, eps, eps_qp, shift, qp_tape)
             self.chain.quasiparticles.freeze_outside_shift(eps, ws, shift)
             for p in np.flatnonzero(self.chain.quasiparticles.outside_window(len(eps))):
                 scissor_p = frozen_scissor(self.chain.resolved.outside_shift, p)
@@ -1045,9 +1119,28 @@ class StateFollower:
         """The `CasidaSolution` of the same forward's Casida step solved for
         ROOT_FOLLOW_RESOLVE_FACTOR times the roots of `solution`, at most
         all (cold, as before)."""
-        solved = solution.x.shape[1]
-        nroots, self.chain.nroots = self.chain.nroots, min(
-            ROOT_FOLLOW_RESOLVE_FACTOR * solved, solution.x.shape[0])
+        return self._solve_roots(shared, min(
+            ROOT_FOLLOW_RESOLVE_FACTOR * solution.x.shape[1],
+            solution.x.shape[0]))
+
+    def with_the_next_root(self, shared, solution, root):
+        """(root, `CasidaSolution`) holding the root above `root` as well,
+        whose distance a second derivative divides by: `solution` itself
+        where it already does, or where `root` is the last there is; else
+        the same forward's Casida step solved (cold) for one root more, in
+        which the root is found again by its overlap."""
+        if root + 1 < solution.x.shape[1] or (
+                solution.x.shape[1] == solution.x.shape[0]):
+            return root, solution
+        wider = self._solve_roots(shared, solution.x.shape[1] + 1)
+        overlap = solution.x[:, root] @ wider.x
+        if not self.chain.bse_tda:
+            overlap = overlap - solution.y[:, root] @ wider.y
+        return int(np.argmax(np.abs(overlap))), wider
+
+    def _solve_roots(self, shared, count):
+        """The `CasidaSolution` on `shared` solved cold for `count` roots."""
+        nroots, self.chain.nroots = self.chain.nroots, count
         try:
             return self.chain.follower.solve_casida(shared, warm=False)
         finally:
@@ -1102,6 +1195,12 @@ class StateFollower:
                                 **self.chain.quasiparticles.tile_kw())
         return interstate_backward(m, n, x_mo, d, eps_qp, w_aux, nocc, cache,
                                    xn, yn, **self.chain.quasiparticles.tile_kw())
+
+
+def _as_trials(v, nocc):
+    """Columns (n_ov, k) as the block action's trial vectors (k, nocc, nvir)."""
+    k = v.shape[1]
+    return np.ascontiguousarray(np.asarray(v, float).T).reshape(k, nocc, -1)
 
 
 def transition_character(x, y, nocc, leading=3):

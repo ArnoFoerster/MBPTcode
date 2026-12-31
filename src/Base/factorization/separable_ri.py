@@ -2519,21 +2519,6 @@ def shell_tuple(per_shell):
     return tuple(int(per_shell[sh]) for sh in SHELL_ORDER)
 
 
-def radii_from_flat(x, counts):
-    out, i = {}, 0
-    for name in SHELL_ORDER:
-        n = counts.get(name, 0)
-        if n:
-            out[name] = np.exp(x[i:i + n])
-            i += n
-    return out
-
-
-def flat_from_radii(radii):
-    return np.concatenate([np.log(radii[n]) for n in SHELL_ORDER
-                           if n in radii and len(np.atleast_1d(radii[n]))])
-
-
 def collapsed_shells(shell_radii, floor=ISDF_RADII_MIN_GAP):
     """[(sub-shell, r_lo, r_hi)] for every pair of neighbouring radii of one
     sub-shell closer than `floor` (relative, r_hi / r_lo - 1): shells the fit

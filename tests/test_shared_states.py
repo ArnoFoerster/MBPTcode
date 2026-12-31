@@ -24,8 +24,8 @@ simulated ranks, where every rank also holds rank 0's bits.
 
 The quasiparticle tape is held from the forward to the last reverse pass:
 proj(tau) is swept ONCE per evaluation, counted at
-`qp_factors.polarizability_projected_rows`, the separable factors'
-sweep the quasiparticle pass runs through its factor interface. A pinned forward that
+`SeparableFactors.proj_rows`, the call the quasiparticle pass sweeps
+through on whole factors and on grid tiles alike. A pinned forward that
 released the tape in the first reverse pass would sweep it again for every
 further root, and the root-only check fails on it.
 
@@ -186,8 +186,8 @@ def watched(chain):
     seen = {'spectra': [], 'g0': []}
     casida, g0 = chain.follower.solve_casida, chain.mean_field_gradient
 
-    def kept_casida(shared, warm=True):
-        solution = casida(shared, warm=warm)
+    def kept_casida(shared, **kwargs):
+        solution = casida(shared, **kwargs)
         seen['spectra'].append((solution.omega, solution.x, solution.y))
         return solution
 
@@ -365,14 +365,13 @@ def test_the_composed_surface_takes_its_ground_state_once():
 @pytest.fixture
 def sweeps(monkeypatch):
     """The proj(tau) sweeps of the quasiparticle set solve, counted."""
-    calls, sweep = [], qp_factors.polarizability_projected_rows
+    calls, sweep = [], qp_factors.SeparableFactors.proj_rows
 
-    def counted(*args, **kwargs):
+    def counted(self, *args, **kwargs):
         calls.append(1)
-        return sweep(*args, **kwargs)
+        return sweep(self, *args, **kwargs)
 
-    monkeypatch.setattr(qp_factors, 'polarizability_projected_rows',
-                        counted)
+    monkeypatch.setattr(qp_factors.SeparableFactors, 'proj_rows', counted)
     return calls
 
 

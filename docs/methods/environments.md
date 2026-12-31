@@ -95,36 +95,10 @@ E_SS = ½ ΔV·Q·ΔV of the excitation's orbital-relaxed density difference, on
 top of the bare-interaction response, vertical or at equilibrium; every
 vertical and emission record carries omega, E_SS and their sum.
 
-The full self-consistent treatment is the solvation loop
-(`src/environments/solvation_loop.py`). It knows two objects and nothing
-else: a medium (`reaction_field.ContinuumField`, a PCM cavity answering at
-ε_static and ε∞) and a state model, which gives the state's energy in a
-given external potential and its orbital-relaxed density. The loop
-equilibrates the surface charges with that density and reports the free
-energy G; with the slow charges of another state held, it gives the
-non-equilibrium energy of an absorption or emission. State models exist for
-Hartree-Fock and Kohn-Sham (`HFState`), MP2 (`MP2State`), ADC(2)
-(`ADC2State`) and GW-BSE (`GWBSEState`), so the same loop serves every
-method. A loop writes a checkpoint after every cycle and resumes from it,
-also after its state model rebuilt its surface in the loop; the photophysics
-driver keeps one per loop of a stage, so a run stopped inside its vertical
-energies resumes the loop it stopped in. A loop that runs out of cycles
-keeps its last cycle, warns (`SolvationNotConverged`) and is flagged.
-
-Each state model also gives its nuclear force in the fixed field, so
-`SolvatedSurface` (`src/gradients/solvated_surface.py`) makes an
-equilibrium-solvated state a surface that `optimize.relax` can walk: the
-solvated S1 and T1 minima of an emitter, and with them solvated emission and
-adiabatic energies. A GW-BSE state keeps one excited-state chain along the
-whole walk and refreezes at the minimum as the gas-phase walks do
-([properties](properties.md)). Each chain, a vertical energy's too, is built
-on the mean field converged in the ground state's equilibrium charges at its
-geometry: the chain fixes its orbital conventions there, and diffuse frontier
-orbitals that rotate in the reaction field stay matched to them. The force reads the relaxed density the loop
-already converged, and a GW-BSE state model asked again at the same geometry
-and field returns its stored answer instead of solving again. `python -m
-src.photophysics solvated` runs all of this for one molecule
-([properties](properties.md)).
+Where the charges of the excited state's own density have to be consistent with
+the state, use the self-consistent solvation loop or the one-shot scheme. Both,
+their nuclear forces, and how to relax an excited state in a solvent are on the
+page [Excited states in a solvent](solvated-excited-states.md).
 
 An explicit polarizable first shell inside the continuum is
 `ContinuumWithSites(SolventScreening(mol, ..., cavity_atoms=shell),
@@ -210,13 +184,9 @@ print(mf.e_tot)
 |---|---|---|
 | `cavity_scale`, `discretization`, `reaction_field` | `None` | take the environment's own |
 | `fold` | `False` | fold the reaction field into the correlation energy |
-| `loop_tol_q` | 1e-7 e | the loop stops when the largest change of an induced charge is below this |
-| `loop_tol_energy` | 1e-8 Ha | and the change of the free energy G is below this |
-| `loop_max_cycle` | 30 | cycles of a state-specific loop; a loop that runs out warns and is flagged |
-| `loop_force_fraction` | `None` | a walk's loop stops at the first cycle whose estimated force error is below this fraction of the gradient |
-| `loop_multi_start` | `False` | run an equilibrium loop from every start the caller has and keep the lowest converged G |
-| `loop_density` | `'relaxed'` | the density an excited state's charges are built on; `'unrelaxed'` serves energy-only loops and is refused for a loop that feeds a force |
-| `loop_qp_branch` | `'refit'` | the quasiparticle roots after a refreeze: `'refit'` picks each by pole strength, `'carried'` follows the previous root by energy (energy-only loops) |
+
+The settings of the solvation loop (`loop_...`) are listed on the page
+[Excited states in a solvent](solvated-excited-states.md#settings-of-the-loop).
 
 **Scheme names in Python.** `solvent_scheme(env, scheme, ss_density=...,
 ss_equilibrium=False)` in `src.environments.environment` has no default for

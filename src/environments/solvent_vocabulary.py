@@ -29,6 +29,9 @@ SS_DENSITY_DEFAULT = 'relaxed'
 #: energy of scheme B (`ClassicalStateSpecific`).
 CONSTRUCTION_SCHEMES = ('duchemin', 'classical-ss')
 
+#: The one-shot state-specific scheme, among SOLVENT_SCHEMES.
+ONE_SHOT = 'one-shot-ss'
+
 #: How the states of a run stand in the environment, each by name. 'gas': no
 #: medium. 'scheme-a': the solvated BSE of Duchemin et al. (Chem. Sci. 9, 4430
 #: (2018)): the ground state in PCM at eps_static, the response screened by
@@ -43,14 +46,20 @@ CONSTRUCTION_SCHEMES = ('duchemin', 'classical-ss')
 #: had it, walked on that non-equilibrium surface). 'scheme-b-eq-bare' and
 #: 'scheme-b-noneq-bare': the same without the singlets' linear response (the
 #: BSE exchange on the bare interaction, the medium in the loop alone).
+#: 'one-shot-ss' (ONE_SHOT): the ground state in its own equilibrium loop as in
+#: 'scheme-b-eq', an excited state solved once in those charges, with the
+#: reaction field of its unrelaxed density difference in the solute's screened
+#: response and no loop of its own (`gradients.gwbse.one_shot_solvation`).
 SOLVENT_SCHEMES = (GAS, 'scheme-a', 'scheme-b-eq', 'scheme-b-noneq',
-                   'scheme-b-eq-bare', 'scheme-b-noneq-bare')
+                   'scheme-b-eq-bare', 'scheme-b-noneq-bare', ONE_SHOT)
 
-#: The schemes of the state-specific loop, and the relaxed states' solvation
-#: each declares.
+#: The schemes whose states stand in surface charges that a loop outside the
+#: chain holds (`gradients.solvated_surface`), and the relaxed states'
+#: solvation each declares.
 SCHEME_B = {'scheme-b-eq': 'equilibrium', 'scheme-b-noneq': 'nonequilibrium',
             'scheme-b-eq-bare': 'equilibrium',
-            'scheme-b-noneq-bare': 'nonequilibrium'}
+            'scheme-b-noneq-bare': 'nonequilibrium',
+            ONE_SHOT: 'equilibrium'}
 
 #: The scheme-B arms without the singlets' linear-response term.
 SCHEME_B_BARE = ('scheme-b-eq-bare', 'scheme-b-noneq-bare')

@@ -13,6 +13,7 @@ density-fitted surface:
   * the Hessian against the Richardson difference of the same chain's force,
     its symmetry and translational invariance, its product with vectors;
   * the matrix-free solve's Hessian against the dense solve's;
+  * the Hessian without the multiplier's own solves against the one with them;
   * E_0^dRPA + Omega against the difference of its own force;
   * the outside curve's second derivative;
   * the refusal of explicit residues;
@@ -25,25 +26,33 @@ import numpy as np
 import pytest
 from pyscf import gto
 
+from src.Base.numerics.constants import (BSE_HESSIAN_DEGENERATE_ROOT_TOL,
+                                         BSE_HESSIAN_NEAR_DEGENERATE_ROOT_TOL)
 from src.Base.numerics.numerics import Numerics
 from src.SingleReference.GW.qp_states import OutsideCurve
 from src.gradients.dual import lift
+from src.gradients.gwbse import quasi_boson_hamiltonian_tangent
 from src.gradients.gwbse.dense_surfaces import DenseBSESurface
 from src.gradients.gwbse.df_excited_state import DFExcitedStateChain
 from src.gradients.gwbse.df_omega_tangent import CasidaKernel
 from src.gradients.gwbse.rpa_bse_surface import RPABSESurface
+from src.gradients.orbital_tangents import MOTangents
 from src.gradients.rpa.df_factorization import DFFactorization
 from tests.test_df_drpa_hessian import MO_STEP, RI, richardson
 from tests.test_drpa_hessian import (AUX, STEP, central, df_rhf, kohn_sham,
                                      water)
 
 PBE0 = kohn_sham('pbe0', fitted=True)
-#: Wide enough that the switched pairs and the pair rule are on for water.
+#: Wide enough that the switched pairs are on for water. The Kohn-Sham pair
+#: rule reads `ks_block`, whose default range (a few mHa) holds no pair of
+#: water's; PAIR_RULE is wide enough that it does.
 WIDE = (0.2, 0.9)
+PAIR_RULE = (0.05, 0.2)
 DIAGONAL = {'hamiltonian': False, 'switch': None}
 A_SW = {'hamiltonian': True, 'switch': WIDE, 'outside_scissor': 'curve'}
 F1 = {'hamiltonian': True, 'switch': None, 'offdiagonal': True,
       'outside_scissor': 'curve'}
+A_SW_PAIRS = dict(A_SW, ks_block=PAIR_RULE)
 
 #: name: (mean field, qp settings, chi0, spin, Tamm-Dancoff)
 CASES = {
@@ -53,6 +62,7 @@ CASES = {
                                'frequency', 'singlet', False),
     'pbe0-asw-full': (PBE0, A_SW, 'frequency', 'singlet', False),
     'pbe0-asw-triplet-time': (PBE0, A_SW, 'time_grid', 'triplet', True),
+    'pbe0-asw-pair-rule': (PBE0, A_SW_PAIRS, 'frequency', 'singlet', True),
     'pbe0-f1-full': (PBE0, F1, 'frequency', 'singlet', False),
 }
 
@@ -156,6 +166,27 @@ def test_target_tangent_is_its_finite_difference(case):
     assert np.abs(got - fd).max() < 1e-6 * np.abs(got).max()
 
 
+def test_a_case_forms_the_pair_rules_blocks(monkeypatch):
+    """The gates of this file reach the pair rule only where a coupled pair
+    lies in its range and its pole gate lets the block through."""
+    formed = []
+    grouped = quasi_boson_hamiltonian_tangent.jet_components
+
+    def recorded(pairs):
+        groups = grouped(pairs)
+        formed.append([[(pr['p'], pr['q'], round(pr['beta'].v, 3))
+                        for pr in g] for g in groups])
+        return groups
+    monkeypatch.setattr(quasi_boson_hamiltonian_tangent, 'jet_components',
+                        recorded)
+    target_of(chain('pbe0-asw-pair-rule')).partials()
+    print(f'\npairs taken at one energy, with their weights: {formed[0]}')
+    assert formed[0]
+    formed.clear()
+    target_of(chain('pbe0-asw-full')).partials()
+    assert not any(formed)
+
+
 def test_hessian_is_the_derivative_of_the_gradient(case):
     name, c, hess, _, record = case
     mol, worst = c.mol0, 0.0
@@ -202,6 +233,51 @@ def test_matrix_free_solve_gives_the_dense_hessian(name):
     got = c.hessian_vectors(v)[0]
     print(f'\n{name}: matrix-free - dense {np.abs(got - ref).max():.2e}')
     assert np.abs(got - ref).max() < 1e-6
+
+
+def two_hydrogens(**bse):
+    """The lowest triplet's Hessian record on two H2 molecules 15 Angstrom
+    apart, their bonds 1e-3 Angstrom different: two local triplets a
+    fraction of a mHa apart."""
+    mol = gto.M(atom='H 0 0 0; H 0 0 0.740; H 15 0 0; H 15 0 0.741',
+                basis='6-31g', verbose=0)
+    c = DFExcitedStateChain(mol, df_rhf, spin='triplet', bse_tda=True,
+                            numerics=Numerics(
+                                isdf={'auxbasis': RI}, bse=bse,
+                                qp=dict(DIAGONAL, residue_route='sop')))
+    record = c.hessian()[2]
+    return (record['root_gap'],
+            {f['flag'] for f in record['numerical_flags']})
+
+
+def test_the_gap_to_the_root_above_the_last_one_asked_for():
+    """A matrix-free solve for the followed root alone still reports how far
+    the next one is, and flags it where it is close."""
+    gap, flags = two_hydrogens(solver='dense')
+    assert (BSE_HESSIAN_DEGENERATE_ROOT_TOL < gap
+            < BSE_HESSIAN_NEAR_DEGENERATE_ROOT_TOL)
+    assert 'hessian_near_degenerate_state' in flags
+    got, flags = two_hydrogens(solver='davidson', nroots=1, conv_tol=1e-9)
+    print(f'\nroot gap: dense {gap:.3e}, matrix-free {got:.3e} Ha')
+    assert abs(got - gap) < 1e-6
+    assert 'hessian_near_degenerate_state' in flags
+
+
+def test_the_multipliers_tangent_needs_no_solve(monkeypatch):
+    """In the canonical gauge the trace with the orbital rotations stands for
+    the multiplier's tangent: the same Hessian as one solve per direction."""
+    free = chain('pbe0-asw-full').hessian()[0]
+    canonical = MOTangents.canonical
+
+    def solved_for(self, what):
+        out = canonical(self, what)
+        out.is_canonical = False
+        return out
+    monkeypatch.setattr(MOTangents, 'canonical', solved_for)
+    solved = chain('pbe0-asw-full').hessian()[0]
+    miss = np.abs(free - solved).max()
+    print(f'\nwithout and with the solve: {miss:.1e} Ha/Bohr^2')
+    assert miss < 1e-8
 
 
 def test_on_the_drpa_ground_state():

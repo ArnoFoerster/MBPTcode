@@ -170,7 +170,8 @@ A model that rebuilt its surface in its loop (`refreeze_here`) holds what
 the chain in force was built from instead: the operator of the call that
 built it, the reference's warm start before that call, and what the rebuild
 carried (the root, the followed state handed over, the absorbed groups,
-ties and links, the pivot floor, the surface's frames, the rebuild count),
+ties and links, the pivot floor, the time points of a continued self-energy,
+the surface's frames, the rebuild count),
 so `restore` builds that chain again where the first one would have been
 built, and a resumed loop goes on on the surface the stopped one stood on.
 
@@ -179,6 +180,8 @@ the density and the force are rank 0's on every rank (`lockstep`), so the
 charges the loop derives from them, and every decision it takes, agree on all
 ranks.
 """
+import gc
+
 import numpy as np
 
 from src.Base.numerical_flags import flag
@@ -187,11 +190,17 @@ from src.Base.numerics.numerics import numerics_of
 from src.environments.split_equilibrium import LinearResponseOnly
 from src.Base.utils.parallel.mpi_grid import lockstep
 from src.gradients.mean_field_surface import mean_field_force
+from src.gradients.reference_mean_field import held_scf_fit
 from src.gradients.state_models import HFState, StateResult, SurfaceFrames
 from src.Base.step_failed import QuasiparticleModelLost
 from src.gradients.gwbse.conventions import ConventionsLost
-from src.gradients.rpa.factor_chain import FrozenFactorization, PivotsShort
+from src.gradients.rpa.factor_chain import (FrozenFactorization, PivotsShort,
+                                            same_factorization)
 from src.gradients.gwbse.excited_state import ExcitedStateChain, dipole_change
+from src.gradients.gwbse import one_shot_force
+from src.gradients.gwbse.one_shot_solvation import one_shot, one_shot_ground
+from src.gradients.rpa.df_factorization import DFFactorization
+from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
 from src.gradients.rpa.ground_state import RPAGroundStateChain
 from src.SingleReference.LinearResponse.rpa_energy import (declared_ground_state,
                                                            ground_state_energy)
@@ -199,6 +208,9 @@ from src.gradients.evaluation import geometry_hash
 from src.Base.geometry.geometry import molecule_at
 from src.gradients.surface import composed_force, followed_root
 from src.gradients.gwbse.rpa_bse_surface import drpa_state_force
+from src.gradients.rpa.df_correlation import SummedTarget
+from src.gradients.rpa.exchange_double_counting import exx_double_counting_Y
+from src.gradients.solvated_hessian import HeldOperatorResponse
 
 
 
@@ -352,6 +364,10 @@ class GWBSEState:
     #: solvent.loop_qp_branch 'carried' (`_carry_branch`): {'roots': (n,),
     #: 'mo': (nao, n) key orbitals}, or None.
     _carried = None
+    #: The time points the continued self-energy of the chain before stood on,
+    #: which the chain built next takes at least
+    #: (`ExcitedStateChain.keep_time_points`), or None.
+    _time_floor = None
 
     def __init__(self, mol, make_scf, spin=None, state=0, bse_tda=False,
                  lr_environment=None, numerics=None, chain=None,
@@ -387,9 +403,9 @@ class GWBSEState:
         # a followed state handed over by `refrozen`, for the chain built first
         self._handover = None
         # a named transition the first chain is anchored on instead of the
-        # root index (`transition_anchor`): the state of that character
-        self._transition = (None if transition is None
-                            else parse_transition(transition))
+        # root index (`transition_anchor`), in the parsed form ((k, l, w), ...):
+        # the state of that character
+        self._transition = transition
         self._absorbed = tuple(tuple(int(p) for p in g) for g in absorbed)
         # the default pivot count a chain this model replaces grew to, which
         # the chain built next starts from (`FrozenFactorization.carried_floor`)
@@ -404,6 +420,8 @@ class GWBSEState:
         self.mf = None
         # (h, e, result) of the last call, read back for the same operator
         self._last = None
+        # (q, mean field) of the last `ground_correction_in`
+        self.moved = None
 
     def _scf(self, h, e):
         r = self.reference(h, e)
@@ -432,6 +450,19 @@ class GWBSEState:
         if self.spin is None:
             return self.ground_chain
         return self.chain
+
+    @property
+    def ground_half(self):
+        """The dRPA ground chain an excited state stands on beside its
+        `surface_key`; None for the reference, on E_ref, and before the
+        first call."""
+        return None if self.spin is None else self.ground_chain
+
+    @property
+    def lacks_ground_chain(self):
+        """True for a model on the dRPA ground state that has no ground
+        chain yet: its next call freezes one."""
+        return self.ground == 'rpa' and self.ground_chain is None
 
     def at(self, mol, make_scf, lr_environment=None):
         """This state on the same surface at the nuclei of `mol`: a fresh
@@ -485,10 +516,39 @@ class GWBSEState:
         fresh._absorbed = chain.conventions.absorbed_at_keys()
         # and the pivot count the walk grew to, or a refreeze asked for
         fresh._pivot_floor = carried_floor(chain)
+        fresh._time_floor = time_floor(chain)
         fresh._served_before = True
         fresh._tied = tied_at_keys(chain.conventions)
         fresh._links = links_at_keys(chain.conventions)
         return fresh
+
+    def release_work(self):
+        """Drop the arrays this model's chains keep of the geometries
+        evaluated (`ExcitedStateChain.release_work`), and the mean field in
+        the moved charges (`ground_correction_in`)."""
+        self.moved = None
+        if self.chain is not None:
+            self.chain.release_work()
+        if self.ground_chain is not None:
+            self.ground_chain.factorization.release_displaced(
+                self.ground_chain.mol0, None)
+
+    def _release_last_call(self):
+        """Drop what the chains keep of the last call's mean field, before a
+        call in another operator converges its own: the forward pass with the
+        reverse pass its relaxed density left for a force in that operator,
+        and the factor rows (`ExcitedStateChain.release_mean_field`). Each
+        cycle of a loop would otherwise run its SCF beside the last cycle's
+        pass, and add its rows to those of every cycle before."""
+        if self.mf is None:
+            return
+        if self.chain is not None:
+            self.chain.release_mean_field(self.mf)
+        if self.ground_chain is not None:
+            self.ground_chain.factorization.release_rows(self.mf)
+        # an abandoned mean field is a reference cycle, and numpy-sized
+        # garbage never wakes the cyclic collector
+        gc.collect()
 
     def followed_index(self):
         """The zero-based root this model's chain follows at its nuclei
@@ -522,6 +582,7 @@ class GWBSEState:
             exc.mixing, getattr(exc, 'links', ())))
         chain = self.chain
         self._carried = self._carry_branch(chain)
+        self._time_floor = time_floor(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -553,6 +614,7 @@ class GWBSEState:
                 'whole parent grid')}
         chain = self.chain
         self._carried = self._carry_branch(chain)
+        self._time_floor = time_floor(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -581,6 +643,7 @@ class GWBSEState:
         chain = self.chain
         self._carried = self._carry_branch(
             chain, lost={int(e['orbital']) for e in exc.entries})
+        self._time_floor = time_floor(chain)
         following = chain.follower.following()
         if following is not None:
             self.state = followed_root(chain, self.mol)
@@ -703,8 +766,11 @@ class GWBSEState:
                 numerics=self.numerics,
                 factorization=(None if floor is None else FrozenFactorization(
                     self.mol, self.numerics, pivot_floor=floor)))
-            if self._handover is not None:
-                self.chain.follower.hand_over(self._handover)
+        if self._time_floor is not None:
+            self.chain.keep_time_points(self._time_floor)
+        if self._handover is not None:
+            # by overlap whoever built the chain: a builder is given the index
+            self.chain.follower.hand_over(self._handover)
         # a chain after served factors: where its count can grow no further
         # a miss warns and carries on (`FrozenFactorization.refused`)
         factorization = getattr(self.chain, 'factorization', None)
@@ -746,20 +812,24 @@ class GWBSEState:
             r.energy, np.array(r.dm_eff), dict(r.info)))
         return r
 
-    def _ground_chain(self, mf):
+    def _ground_chain(self, mol, mf):
         """The dRPA ground chain (module docstring, The ground state): built
-        on the first call's mean field, by the chain builder where it builds
-        one (`build_ground`, a declared ground row), else on the excited
-        chain's factorization where there is one."""
+        on the first call's mean field `mf` at `mol`, by the chain builder
+        where it builds one (`build_ground`, a declared ground row), else on
+        the excited chain's factorization where there is one, separable or
+        density fitted."""
         if self.ground_chain is None:
             build = getattr(self.build_chain, 'build_ground', None)
             if build is not None:
-                self.ground_chain = build(self.mol, mf)
+                self.ground_chain = build(mol, mf)
             else:
                 factorization = (None if self.chain is None else
                                  getattr(self.chain, 'factorization', None))
-                self.ground_chain = RPAGroundStateChain(
-                    self.mol, self._no_factory, numerics=self.numerics, mf=mf,
+                kind = (DFRPAGroundStateChain
+                        if isinstance(factorization, DFFactorization)
+                        else RPAGroundStateChain)
+                self.ground_chain = kind(
+                    mol, self._no_factory, numerics=self.numerics, mf=mf,
                     factorization=factorization)
         return self.ground_chain
 
@@ -771,7 +841,7 @@ class GWBSEState:
         if self.ground == 'dft':
             return r.energy, r.dm_eff, info
         mf = self.mf
-        chain = self._ground_chain(mf)
+        chain = self._ground_chain(self.mol, mf)
         d_c, e_c = chain.correlation_density(self.mol, mf)
         e0 = ground_state_energy(declared_ground_state(mf, 'rpa'), mf,
                                  self.mol, e_corr=e_c)
@@ -779,6 +849,7 @@ class GWBSEState:
         return e_0, r.dm_eff + d_c, dict(info, e_0=e_0, e_c=e_c)
 
     def _evaluate(self, h, e):
+        self._release_last_call()
         r = self._scf(h, e)
         if self.spin is None:
             e_0, d_0, info = self._ground_state(r, e)
@@ -787,10 +858,7 @@ class GWBSEState:
         chain = self._chain(mf)
         # the excited chain first: the ground chain reads its factorization
         e_0, d_0, info = self._ground_state(r, e)
-        omega = float(lockstep(np.array([chain.excitation(self.mol, mf)]))[0])
-        if self._transition is not None and self.picked is None:
-            # the root the named transition chose at the first evaluation
-            self.picked = int(followed_root(chain, self.mol))
+        omega = self._omega(chain)
         drho = lockstep(chain.excitation_density(
             self.mol, mf, relaxed=self.loop_density == 'relaxed',
             frozen_field=True))
@@ -800,6 +868,71 @@ class GWBSEState:
         return StateResult(e_0 + omega, d_0 + drho, dict(info, **{
             'omega': omega, 'delta_density': drho,
             'delta_dipole': dip, 'flags': flags}))
+
+    def _omega(self, chain):
+        """Omega of the followed root on this call's mean field, rank 0's."""
+        omega = float(lockstep(np.array([chain.excitation(self.mol,
+                                                          self.mf)]))[0])
+        if self._transition is not None and self.picked is None:
+            # the root the named transition chose at the first evaluation
+            self.picked = int(followed_root(chain, self.mol))
+        return omega
+
+    def excitation_in(self, h, e):
+        """(Omega, flags) of the excited state in the operator (h, e): this
+        model's call without the ground state's energy and without a density,
+        so no reverse pass runs. The chain and the mean field it was taken on
+        are `chain` and `mf`."""
+        if self.spin is None:
+            raise ValueError('the reference (spin None) has no excitation')
+        r = self._scf(np.asarray(h, float), e)
+        # the answer held for a repeated operator is another mean field's
+        self._last = None
+        return self._omega(self._chain(self.mf)), list(r.info['flags'])
+
+    def reference_in(self, h, e):
+        """The flags of the reference's mean field (`mf`) converged in the
+        operator (h, e): this model's call without a state and without the
+        ground state's energy."""
+        r = self._scf(np.asarray(h, float), e)
+        # as in `excitation_in`
+        self._last = None
+        return list(r.info['flags'])
+
+    def ground_correction(self):
+        """{'correction', 'e_c'}: E_0 - E_ref of the dRPA ground state and its
+        E_c^dRPA on the mean field of the last call
+        (`RPAGroundStateChain.correction`), rank 0's."""
+        if self.ground != 'rpa':
+            raise ValueError(f'E_0 is {self.ground!r}, the reference\'s own '
+                             'energy: it has no correction')
+        return self._correction_on(self.mf)
+
+    def ground_correction_in(self, field, q):
+        """(`ground_correction`'s record, flags) with the reference's mean
+        field converged in the charges `q` of `field` beside the last call's:
+        `mf` stays that call's, and the next SCF starts from its density.
+        (q, the mean field) is held as `moved`, what the force of it reads."""
+        warm = self.reference.checkpoint()
+        r = self.reference(*field.operator(q))
+        mf = self.reference.mf.copy()
+        self.reference.restore(warm)
+        self.moved = (np.array(q, float), mf)
+        return self._correction_on(mf), list(r.info['flags'])
+
+    def _correction_on(self, mf):
+        """`ground_correction`'s record on the mean field `mf`."""
+        value, e_c = lockstep(self._ground_chain(self.mol, mf).correction(
+            self.mol, mf))
+        return {'correction': float(value), 'e_c': float(e_c)}
+
+    def ground_correction_force(self, field):
+        """(natm, 3) d(E_0 - E_ref)/dR on the mean field of the last call,
+        taken in the reference's equilibrium charges in `field`, which follow
+        its density (`RPAGroundStateChain.correction_gradient`)."""
+        return np.asarray(self.ground_chain.correction_gradient(
+            self.mol, self.mf,
+            lambda mf: self.equilibrated_mean_field(mf, field))[0], float)
 
     @property
     def loop_density(self):
@@ -811,22 +944,27 @@ class GWBSEState:
         solvent = getattr(getattr(self, 'numerics', None), 'solvent', None)
         return getattr(solvent, 'loop_density', 'relaxed')
 
+    def _require_stationary(self, what):
+        """Refuse `what`, a derivative of G, where the loop's settings leave G
+        non-stationary in the charges or its surface not one function."""
+        if self.loop_density != 'relaxed':
+            raise ValueError(
+                f"solvent.loop_density={self.loop_density!r}: {what} on a loop "
+                'built on the unrelaxed density is not dG/dR (G is not stationary '
+                "in the charges); 'unrelaxed' serves energy-only loops alone")
+        if self.loop_qp_branch != 'refit':
+            raise ValueError(
+                f"solvent.loop_qp_branch={self.loop_qp_branch!r}: {what} on "
+                "a loop whose rebuilt chains carry their roots; 'carried' "
+                'serves energy-only loops alone')
+
     def force(self, h, e):
         """(F, info) in the fixed charges (module docstring): the reference's
         force (`mean_field_force`) on the mean field this call handed the chain
         (`HFState.force` would converge it once more), plus dOmega/dR.
         Refused under solvent.loop_density 'unrelaxed': the loop's G is then
         not stationary in the charges, and this force assumes it is."""
-        if self.loop_density != 'relaxed':
-            raise ValueError(
-                f"solvent.loop_density={self.loop_density!r}: a force on a loop "
-                'built on the unrelaxed density is not dG/dR (G is not stationary '
-                "in the charges); 'unrelaxed' serves energy-only loops alone")
-        if self.loop_qp_branch != 'refit':
-            raise ValueError(
-                f"solvent.loop_qp_branch={self.loop_qp_branch!r}: a force on "
-                "a loop whose rebuilt chains carry their roots; 'carried' "
-                'serves energy-only loops alone')
+        self._require_stationary('a force')
         r = self(h, e)
         if self.ground == 'rpa' and self.spin is not None:
             # E_0 + Omega in the charges held, as one Lagrangian where it is
@@ -848,6 +986,37 @@ class GWBSEState:
                                                               self.mf))[0]
         return lockstep(F), dict(dm_eff=r.dm_eff, lr=[], flags=r.info['flags'])
 
+    def held_operator_response(self, numerics, what):
+        """`solvated_hessian.HeldOperatorResponse` of the last call, a
+        singlet's linear-response term included
+        (`rpa.dressed_exchange`)."""
+        self._require_stationary('a Hessian')
+        rpa, excited = self.ground == 'rpa', self.spin is not None
+        if not rpa and not excited:
+            return self.reference.held_operator_response(numerics, what)
+        mol, mf = self.mol, self.mf
+        chain = (self.ground_chain if rpa
+                 else self.chain.bare_chain(mol, what))
+        raw = chain.hessian_tangents(mol, mf, what, held_operator=True)
+        targets, y_extra, weights, record = [], 0.0, None, {}
+        if rpa:
+            targets.append(chain.hessian_target(mol, mf))
+            y_extra = exx_double_counting_Y(mf, chain.nocc)
+        if excited:
+            # a declared ground row builds its own (`_ground_chain`)
+            if rpa and not same_factorization(self.chain.factorization,
+                                              chain.factorization):
+                raise NotImplementedError(f'{what}: the ground and the excited '
+                                          'chain stand on two factorizations')
+            omega, record = self.chain.hessian_target(mol, mf, what)
+            targets.append(omega)
+            y_extra = y_extra + self.chain.static_shift_response(mf, omega)
+            weights = omega.partials()[2]
+        held, tangents = chain.lagrangian_columns(
+            mol, mf, what, raw, SummedTarget(*targets), y_extra,
+            shift_weights=weights, double_counting=rpa)
+        return HeldOperatorResponse(mf, raw, tangents, held, record)
+
     def loop_response(self, h, field, numerics):
         """The reference's `HFState.loop_response`, on the mean field of its
         last call (this model's); an excited state has none."""
@@ -857,6 +1026,25 @@ class GWBSEState:
         if self.ground == 'rpa':
             return self._drpa_loop_response(h, field, numerics)
         return self.reference.loop_response(h, field, numerics)
+
+    def one_shot(self, ground, field, ground_loop, flags=None):
+        """`one_shot_solvation.one_shot` of this state on the reference's
+        model `ground` and its loop `ground_loop` in `field`; of the dRPA
+        ground state itself `one_shot_ground`."""
+        scheme = one_shot_ground if self.spin is None else one_shot
+        return scheme(ground, self, field, ground_loop=ground_loop,
+                      flags=flags)
+
+    def one_shot_force(self, ground, field, ground_loop, flags=None):
+        """`one_shot_force.force` of this state after `one_shot` with the
+        same arguments."""
+        return one_shot_force.force(ground, self, field, ground_loop, flags)
+
+    def equilibrated_mean_field(self, mf, field):
+        """`mf`, the mean field the chain read in this model's last call, made
+        in the ground state's equilibrium charges in `field`, as the
+        self-consistent field of the continuum (`HFState.in_continuum`)."""
+        return self.reference.in_continuum(mf, field)
 
     def _drpa_loop_response(self, h, field, numerics):
         """Tr[h dD_0/dR] of the dRPA ground state's loop in `field`, this
@@ -890,11 +1078,39 @@ class GWBSEState:
             out['chain'] = builder()
         return out
 
-    def adopt_chain(self, chain):
+    def adopt_chain(self, chain, ground=None):
         """Take `chain`, one rebuilt from a record, as the chain every later
-        geometry moves. This model does not own it: it builds no chain of its
-        own and discards none."""
+        geometry moves (`surface_key`: the reference's is its ground chain),
+        and `ground` as the dRPA ground chain beside it (`ground_half`). This
+        model does not own them: it builds no chain of its own and discards
+        none."""
+        if self.spin is None:
+            self.ground_chain, self._owns_ground = chain, False
+            return
         self.chain, self._owns_chain = chain, False
+        if ground is not None:
+            self.ground_chain, self._owns_ground = ground, False
+
+    def rebuild_ground_half(self):
+        """The dRPA ground chain beside an adopted chain whose record does
+        not hold it: built again where the first call built it, at the
+        chain's reference geometry, on its mean field and that one's fit,
+        and its factors taken there once, since a default pivot count grows
+        at the reference alone (`FrozenFactorization.refused`)."""
+        chain = self.chain
+        with held_scf_fit(chain.scf_frames, chain.scf_layout()):
+            self._ground_chain(chain.mol0, chain.mf0).factors_at(
+                chain.mol0, chain.mf0)
+        self._owns_ground = False
+
+    def ground_chain_frozen_at(self, mol, h, e):
+        """The ground chain a reference on this one's SCF frames freezes on
+        a first call in (h, e) at the nuclei of `mol`."""
+        first = GWBSEState(mol, self.make_scf, numerics=self.numerics,
+                           build_chain=self.build_chain,
+                           scf_frames=self.scf_frames, ground=self.ground)
+        first(h, e)
+        return first.ground_chain
 
     def checkpoint(self):
         """The arrays `restore` needs (module docstring)."""
@@ -919,6 +1135,7 @@ class GWBSEState:
             links=tuple(getattr(self, '_links', ())),
             pivot_floor=(None if self._pivot_floor is None
                          else int(self._pivot_floor)),
+            time_floor=self._time_floor,
             handover=(None if self._handover is None else
                       tuple(_held_record(held) for held in self._handover)),
             warm=self._rebuilt_warm,
@@ -938,6 +1155,7 @@ class GWBSEState:
         self._tied = tuple(record['tied'])
         self._links = tuple(record['links'])
         self._pivot_floor = record['pivot_floor']
+        self._time_floor = record.get('time_floor')
         self._handover = (None if record['handover'] is None else
                           tuple(self._held_state(held)
                                 for held in record['handover']))
@@ -1002,3 +1220,10 @@ def carried_floor(chain):
     factorization of its own, or one that never grew."""
     factorization = getattr(chain, 'factorization', None)
     return None if factorization is None else factorization.carried_floor()
+
+
+def time_floor(chain):
+    """The time points the continued self-energy of `chain` stands on, which a
+    chain built after it takes at least; None on every other route."""
+    grid = getattr(chain, 'qp_continued', None)
+    return None if grid is None else len(grid.tau)

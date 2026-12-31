@@ -53,7 +53,10 @@ for a finite difference); `mode_hessian` the force constants along a few chosen
 normal modes only, which gives the frequency of one local vibration on an
 excited state for a handful of gradients. `low_modes` takes the softest modes, or
 a whole Hessian exact on them, from products of an analytic Hessian with a few
-directions and a cheap Hessian of the same molecule. See
+directions and a cheap Hessian of the same molecule. The optimizer and its restart are
+explained in [Geometry optimization](geometry-optimization.md), Hessians, infrared spectra
+and circular dichroism in [Vibrations](vibrations.md), and the rates of triplet transfer
+and annihilation in [Triplet transfer](triplet-transfer-and-annihilation.md). See
 `examples/15_excited_state_geometry_optimization.py` for `calc_adiabatic_gap`
 relaxing S1 and T1 each to its own minimum, and
 `examples/17_spin_orbit_coupling.py` for `spin_orbit` read at the two minima
@@ -282,7 +285,11 @@ Marcus-Levich-Jortner and spin-vibronic rates, `photoluminescence`, and
 minima a run relaxed. The Huang-Rhys factors of the rate tables are taken in
 valence internal coordinates (`properties.curvilinear`), so a rotated methyl
 or amino group does not show up as a fake displacement along the C-H
-stretches.
+stretches. An atom with three bonds whose out-of-plane motion no torsion holds
+(the carbon of formaldehyde, the nitrogen of ammonia) is described like an
+umbrella: how far its bonds stand out of the plane of its neighbours, and the
+angles between them about the axis. So is a planar atom with four bonds,
+such as the platinum of a square-planar complex.
 
 **ISC and RISC of any method** — `src/photophysics/rate_chain.py` computes
 intersystem crossing S1 -> T1 and its reverse from one method's S1 and T1
@@ -408,15 +415,15 @@ python -m src.photophysics --system formaldehyde \
 ```
 
 `--hessian analytic` takes the analytic Hessian of the declared ground state
-(the dRPA energy by default), in the gas phase. In a solvent, and for a
-basis the analytic Hessian does not cover, use `--hessian numerical`
+(the dRPA energy by default), in the gas phase or in a solvent under `scheme-b-eq`
+and `scheme-b-noneq`. Where the analytic Hessian is not offered, use `--hessian numerical`
 (central differences of the force, with `--hessian-grid` naming the grid level of
 the displaced forces); [Photophysics of an
 emitter](photophysics.md#the-s0-hessian) lists the four routes.
 
 The run uses the quasiparticle scheme A_sw unless told otherwise, in the gas
 phase and in every solvent alike (see [the quasiparticle
-scheme](gradients.md#the-quasiparticle-scheme)). Add `--no-qp-hamiltonian` to
+schemes](quasiparticle-schemes.md)). Add `--no-qp-hamiltonian` to
 use the diagonal scheme D instead.
 
 The records land in `tadf/formaldehyde/gas/`. `--rate-model uisc` runs the
@@ -472,9 +479,10 @@ ground state, dRPA included, on the surface `s0` relaxed. The stages `hess_s1`
 and `hess_t1`, which run only when named in `--stages`, do the same for the
 BSE@GW S1 and T1 surfaces at their minima; the rate table then carries the
 Duschinsky block described next on the run's own three Hessians. This covers
-the gas phase, LDA, GGA and hybrid references (range-separated ones
-included), and one MPI rank; a meta-GGA or a solvent is refused, and takes
-`--hessian numerical` or a Hessian file.
+the gas phase and a `scheme-b` solvent, with LDA, GGA and hybrid references
+(range-separated ones included). A meta-GGA, a VV10 functional or another solvent
+scheme is refused, and takes `--hessian numerical` or a Hessian file
+([Vibrations](vibrations.md)).
 
 With `--duschinsky-hessians s0.hess s1.hess t1.hess` (ORCA Hessians of S0, S1
 and T1, each at that program's own minimum, in the run's medium) and
@@ -501,8 +509,7 @@ excited minimum its energy with the solvent relaxed around it (adiabatic
 gaps in equilibrium); `scheme-b-noneq` with the solvent left as the ground
 state had it. The S0 Hessian can come from another program (`--hessian
 external --hessian-file s0.hess`, an ORCA .hess file computed at the geometry
-in `s0.xyz`). The example takes the numerical route, because the analytic
-Hessian is a gas-phase one:
+in `s0.xyz`). The example takes the numerical route:
 
 ```bash
 python -m src.photophysics --system formaldehyde \
@@ -547,10 +554,10 @@ aug-cc-pVDZ on C and O only. `solvated` below takes `--basis-for` the same
 way; there `--auxbasis` and `--jk-auxbasis` are left out under a map, which
 pairs them atom by atom.
 
-`python -m src.photophysics solvated` gives the absorption, emission and
-adiabatic S1 and T1 energies of one molecule in the gas phase and in a
-continuum, with ADC(2) (the default) or GW-BSE (`--method gwbse`), as one
-JSON record that a rerun continues:
+`python -m src.photophysics solvated` gives the ADC(2) absorption, emission
+and adiabatic S1 and T1 energies of one molecule in the gas phase and in a
+continuum, as one JSON record that a rerun continues. The same energies with
+GW-BSE come from the stages ([Photophysics](photophysics.md#energies-in-a-solvent)):
 
 ```bash
 python -m src.photophysics solvated --xyz formaldehyde.xyz --basis cc-pvdz \
@@ -613,9 +620,11 @@ print(record['omega_eV'])
 method, into electric transition dipoles and oscillator strengths in the
 length gauge,
 
-    mu^n = sum_pq <p|r|q> gamma^0n_pq,    f_n = (2/3) omega_n |mu^n|^2,
+```math
+\mu^n = \sum_{pq} \langle p | \mathbf r | q \rangle\, \gamma^{0n}_{pq} , \qquad f_n = \tfrac{2}{3}\, \omega_n\, |\mu^n|^2 ,
+```
 
-with gamma^0n the charge transition density (alpha plus beta) in the
+with $\gamma^{0n}$ the charge transition density (alpha plus beta) in the
 molecular orbitals. `spectrum_properties(spectrum, n_states, numerics=...)`
 also builds the spin-orbit table. `state_moments.excited_transition_dipoles`
 gives the dipoles between two excited states of one singles solve, which

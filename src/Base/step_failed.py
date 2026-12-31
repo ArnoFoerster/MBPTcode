@@ -46,6 +46,28 @@ class StepFailed(RuntimeError):
     the last accepted one; the only exception a walk catches."""
 
 
+def event_content(exc):
+    """What a caller decides by when it answers `exc`, as plain integers: the
+    orbitals a convention event mixed, linked, tied, switched or lost; None for
+    an error that names none. Two ranks with the same class and another content
+    would rebuild different surfaces (`mpi_grid.agreed`)."""
+    def plain(x):
+        if isinstance(x, (list, tuple, set, frozenset)):
+            return tuple(plain(y) for y in (sorted(x) if isinstance(
+                x, (set, frozenset)) else x))
+        return int(x)
+    content = []
+    for name in ('mixing', 'links', 'ties', 'diagonal_swap'):
+        if getattr(exc, name, None):
+            content.append((name, plain(getattr(exc, name))))
+    for name in ('lost', 'switches', 'entries'):
+        held = getattr(exc, name, None)
+        if held:
+            content.append((name, tuple(sorted(
+                int(e.get('orbital', -1)) for e in held))))
+    return tuple(content) or None
+
+
 class DavidsonRefusal(StepFailed):
     """Roots a caller differentiates left above the residual it needs: their
     eigenvectors, and every derivative read off them, are wrong by it."""
@@ -71,7 +93,8 @@ class QuasiparticleModelLost(StepFailed):
     frozen, has lost the quasiparticle there (an exact G0W0 self-energy's
     roots carry weights summing to one). `entries`: per orbital, the branch
     log's record (`QuasiparticleSet._log_qp_branches`). A walk refreezes at
-    its last accepted geometry, where the pole model is fitted afresh
+    its last accepted geometry, or at its start where nothing is accepted yet
+    (`start_refreeze`), where the pole model is fitted afresh
     (`convention_refreeze`); a solvation loop rebuilds its state model at
     these nuclei (`refreeze_here`); anything else refuses by this name."""
 

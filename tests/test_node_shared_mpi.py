@@ -12,7 +12,7 @@ that limit, each filled by the node's first rank and read on every rank; the
 node communicator is split once per parent communicator; the windows held stay
 as few as the arrays alive; a window whose array (or only a view of it) is
 still held on some rank of the node is kept, with its values, until no rank
-holds it; the same on a sub-communicator. Every rank's verdict is gathered.
+holds it; `release` frees its window at once; the same on a sub-communicator. Every rank's verdict is gathered.
 Run it on at least two nodes with several ranks per node.
 """
 import gc
@@ -92,6 +92,10 @@ def kept(gate, comm):
     del mine
     filled((3,), comm, 0.0).ready()
     gate.check(held(comm) == 1, 'and freed once that rank drops it', f'{held(comm)} held')
+    big = filled((8,), comm, 1.5)
+    big.release()
+    gate.check(big.array is None and held(comm) == 0,
+               'release frees the window at once', f'{held(comm)} held')
 
 
 def main(comm):

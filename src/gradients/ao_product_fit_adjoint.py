@@ -51,7 +51,14 @@ E_bar^T = d W V^-1 and Z = G^-1 d F^T (M^T = d Z):
              + 2 sum_nP (P|mn) X_gn E_bar[P, g]       riding the forward pass
     V_bar  = (V^1/2)'^T (M D_bar) - E_bar F^T         on rank 0, tile by tile
     (mn|P)_bar = sum_g E_bar[P, g] X_gm X_gn           by each run's owner,
-                                                       E_bar streamed by tile
+                                                       E_bar streamed by tile,
+                                                       the pairs n <= m's run
+
+Both passes over the integrals multiply a tile with its live pairs alone, as
+the fit does (`ao_product_fit.live_pairs`). X_bar[g, m] then lacks the partners n
+with X_gm X_gn below the floor on the tile, though X_gn alone may be large:
+X_bar is read against m's gradient there, which is small with X_gm. It is zero
+for a function that no pair of its run brings in.
 
 The seeds are `isdf_fit_adjoint.AdjointSeeds` and the result its
 `RowFitAdjoint`, so a force pools the exchange skeletons' seeds into one call
@@ -63,12 +70,14 @@ import scipy.linalg
 
 from src.Base.factorization.ao_product_fit import (ao_product_projection,
                                                    balanced_gram,
+                                                   every_pair,
                                                    fit_shell_runs,
                                                    half_transform_operand,
                                                    half_transformed,
-                                                   own_runs,
+                                                   live_on, live_pairs,
+                                                   own_runs, pair_order,
+                                                   pair_products,
                                                    product_gram_tiles,
-                                                   projection_rows,
                                                    three_centre_block)
 from src.Base.factorization.separable_ri import (Held, ao_values,
                                                  aux_metric_sqrt,
@@ -77,11 +86,17 @@ from src.Base.factorization.separable_ri import (Held, ao_values,
                                                  forward_tiles, point_tiles,
                                                  row_layout, tile_collocation,
                                                  tile_edge, total_bytes)
-from src.Base.numerics.constants import BYTES_PER_GB
-from src.Base.utils.parallel.mpi_grid import (allgather_ranges, broadcast_rows,
-                                              current_comm, lockstep,
-                                              ordered_sum,
+from src.Base.numerics.constants import (AO_PRODUCT_BLOCK_SHARE,
+                                         AO_PRODUCT_TRANSPOSED_AUX,
+                                         BYTES_PER_GB)
+from src.Base.utils.parallel.memory import fits
+from src.Base.utils.threaded_copies import add_rows_threaded, take_threaded
+from src.Base.utils.parallel.mpi_grid import (NodeShared, allgather_ranges,
+                                              broadcast_rows, current_comm,
+                                              exchange_blocks, lockstep,
+                                              node_comm, ordered_sum,
                                               reduce_sum)
+from src.Base.utils.parallel.threads import openmp_threads, row_map
 from src.Base.factorization.test_sets import is_ao_products
 from src.Base.factorization.df_distribution import distributed_handles
 from src.Base.factorization.distributed_isdf_jk import DistributedISDFJK
@@ -313,7 +328,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
     call. Per rank it holds its tiles of the Gram rows and then the factor,
     and per target of MT_bar, W, E_bar and X_bar, (rows, naux) or
     (rows, nao) each, beside the forward's F^T, Z and M^T; one run's
-    integrals and the one it receives; and the metric's sums on rank 0.
+    integrals; and the metric's sums on rank 0. Each node holds the E_bar
+    rows of its tiles once more while the forward pass runs.
     The metric roots and their eigensystems are those `eigensystems` (a
     `separable_ri.MetricEigensystems`) holds where it holds them.
     """
@@ -325,7 +341,7 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
     if nranks > 1:
         coords = lockstep(coords, comm)
     block = tile_edge(block)
-    nao, naux, natm = mol.nao_nr(), auxmol.nao_nr(), mol.natm
+    naux, natm = auxmol.nao_nr(), mol.natm
     nk = len(coords)
     tiles, owners, _ = row_layout(nk, block, comm)
     ntiles = len(tiles)
@@ -337,8 +353,10 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
         'metric_lu', 'X_rows', 'X_ext', 'stream_tile', 'S_rows', 'panel',
         'metric_root', 'metric_slab', 'MT_bar_rows', 'W_rows', 'E_bar_rows',
         'X_bar_rows', 'E_rows', 'run_block', 'root_gather', 'MT_rows',
-        'G3_batch', 'derivative_block', 'column_tile', 'root_adjoint',
-        'two_centre_slab'))
+        'pair_products',
+        'E_bar_node', 'E_bar_window', 'node_tiles', 'half_transform',
+        'run_products', 'run_received', 'G3_batch', 'derivative_block',
+        'column_tile', 'root_adjoint', 'two_centre_slab'))
 
     def total(per_target):
         return sum(total_bytes(a.values()) for a in per_target)
@@ -350,8 +368,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
     if nranks > 1:
         lu = lockstep(lu, comm, check=True)
     hold('metric_lu', lu[0].nbytes)
-    S, d, X_own, _ = product_gram_tiles(mol, coords, tiles, owners, rank,
-                                        numerics, (0, 0), hold)
+    S, d, X_own, _, live = product_gram_tiles(
+        mol, coords, tiles, owners, rank, numerics, (0, 0), hold, comm)
     d_tiles, x_tiles, g_tiles, rooted, MTb = adjoint_inputs(
         targets, tiles, mine, block, nk, naux, auxmol, rank, comm, hold,
         eigensystems)
@@ -371,15 +389,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
 
     # the forward pass: E^T, and the projection's collocation adjoint
     # 2 sum_nP (P|mn) X_gn E_bar[P, g] from the same half-transformed runs
-    aob = [{t: np.zeros((len(X_own[t]), nao)) for t in mine}
-           for _ in range(ntargets)]
-    hold('X_bar_rows', total(aob))
-
-    def also(t, T, a0, a1):
-        for ub, ob in zip(Ub, aob):
-            ob[t][:, a0:a1] += 2.0 * np.einsum('mPg,gP->gm', T, ub[t])
-
-    FT = projection_rows(mol, auxmol, X_own, numerics, comm, hold, also=also)
+    FT, aob = projection_with_collocation(mol, auxmol, X_own, Ub, numerics,
+                                          comm, hold, live=live)
     for t in mine:
         FT[t] = np.ascontiguousarray(scipy.linalg.lu_solve(lu, FT[t].T).T)
     del lu
@@ -413,7 +424,8 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
     # the (mn|P) adjoints, by each run's owner over E_bar streamed by tile
     three = _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles,
                                      owners, rank, comm, numerics,
-                                     block_memory_gb * BYTES_PER_GB, hold)
+                                     block_memory_gb * BYTES_PER_GB, hold,
+                                     live)
     del Ub
 
     # the Gram matrix's adjoint by row tile, [Z_k | W_k] streamed in order
@@ -488,34 +500,265 @@ def ao_product_fit_rows_adjoints(mol, auxmol, coords, targets, numerics=None,
                            eigensystems)
 
 
+def tile_windows(count, tile_bytes, budget_gb):
+    """The positions 0..count - 1 of a list of tiles in windows whose tiles,
+    `tile_bytes` each, stay within `budget_gb` (one tile where a single one
+    takes more). The ranks meet once a window, each with one shell run or a
+    few. A window takes every k-th tile, k the number of windows, so it
+    samples the whole molecule, and runs that are live in different places
+    have about the same work in it."""
+    step = -(-count // fits(budget_gb, tile_bytes))
+    return [range(w, count, step) for w in range(step)]
+
+
+def _window_pieces(tiles, live, a0, a1, sizes):
+    """[(tile, collocation, `LivePairs`, rows)] of the run a0:a1 on `tiles`,
+    [(tile, collocation)]: what `_run_contractions` makes and its receiver
+    unpacks, tile by tile, (rows, points) each. sizes: (nao, naux, targets)."""
+    nao, naux, ntargets = sizes
+    return [(t, X_t, pairs, naux + ntargets * len(pairs.m))
+            for t, X_t, pairs in live_on(tiles, live, a0, a1, nao)]
+
+
+def projection_with_collocation(mol, auxmol, X_own, Ub, numerics=None,
+                                comm=None, hold=None, node=None, live=None):
+    """(E^T, [X_bar per target]) by tile, one pass over every AO pair:
+    `ao_product_fit.projection_rows`' E^T = sum_mn (P|mn) X_gm X_gn, and each
+    target's collocation adjoint 2 sum_nP (P|mn) X_gn E_bar[P, g], (rows, nao),
+    from the same half-transformed runs. Ub: per target, {tile: rows of
+    E_bar^T}.
+
+    The runs go largest first in rounds of one per rank of the node, and the
+    rank that evaluates a run does all of its work: for every tile of the
+    node the half transform T[P, m, g] = sum_n (n m|P) X[g, n], one matrix
+    product on the integrals in the order they come, and the tile's two
+    contractions of T, cut over threads. What travels is the contracted rows,
+    naux + (run's AOs) per target for each point, where T has naux times the
+    run's AOs; each tile's owner adds them in run order: the same bits at
+    every rank and node count. The tiles are exchanged in windows
+    (`tile_windows`). For this every rank reads the node's collocations and
+    E_bar rows; the latter are in one array per node (`NodeShared`).
+    node, live: as in `projection_rows`, with n over every function; X_bar is
+    exact only against the gradient of its function (module docstring).
+    """
+    comm = current_comm() if comm is None else comm
+    hold = Held() if hold is None else hold
+    split = node is None
+    if split:
+        node = node_comm(comm)
+    rank, nranks = (0, 1) if node is None else (node.Get_rank(),
+                                                node.Get_size())
+    sizes = nao, naux, ntargets = mol.nao_nr(), auxmol.nao_nr(), len(Ub)
+    runs = fit_shell_runs(mol, auxmol, numerics)
+    order = pair_order(runs, live, lower=False)
+    mine = sorted(X_own)
+    Et = {t: np.zeros((len(X_own[t]), naux)) for t in mine}
+    bars = [{t: np.zeros((len(X_own[t]), nao)) for t in mine} for _ in Ub]
+    hold('E_rows', total_bytes(Et.values()))
+    hold('X_bar_rows', sum(total_bytes(b.values()) for b in bars))
+    # every rank names them, one without tiles or a run too, so the ledgers
+    # have the same keys on every rank
+    for name in ('half_transform', 'run_products', 'run_received',
+                 'run_block'):
+        hold(name, 0)
+    try:
+        parts = [sorted(part.items()) for part in
+                 ([X_own] if nranks == 1 else node.allgather(X_own))]
+        hold('node_tiles', 0 if nranks == 1 else
+             sum(X_t.nbytes for part in parts for _, X_t in part))
+        shared, node_bars = _node_e_bar(parts, Ub, naux, rank, comm, node)
+        hold('E_bar_node', shared.array.nbytes)
+        block_memory_gb, = fit_settings(numerics, 'block_memory_gb')
+        points = max((len(X_t) for part in parts for _, X_t in part),
+                     default=0)
+        widest = max(a1 - a0 for _, _, a0, a1 in runs)
+        windows = tile_windows(
+            max(len(part) for part in parts),
+            nranks * points * (naux + ntargets * widest) * 8,
+            AO_PRODUCT_BLOCK_SHARE * block_memory_gb)
+        for c0 in range(0, len(order), nranks):
+            batch = order[c0:c0 + nranks]
+            spans = [runs[ib][2:] for ib in batch]
+            operand = None
+            if rank < len(batch):
+                sh0, sh1, a0, a1 = runs[batch[rank]]
+                # (n m|P) with every n first: its transpose is the matrix
+                # ((P, m), n) as it stands
+                operand = three_centre_block(
+                    mol, auxmol, (0, mol.nbas, 0, nao),
+                    nu_shells=(sh0, sh1)).T.reshape(naux * (a1 - a0), nao)
+                hold('run_block', operand.nbytes)
+            for window in windows:
+                send = [np.empty(0)] * nranks
+                if operand is not None:
+                    send = [_run_window(operand, part, bar_rows, window, live,
+                                        a0, a1, sizes, hold)
+                            for part, bar_rows in zip(parts, node_bars)]
+                hold('run_products', sum(b.nbytes for b in send))
+                # what each of the round's runs sends to this rank's tiles
+                own = [(t, X_own[t]) for t in
+                       (mine[j] for j in window if j < len(mine))]
+                coming = [_window_pieces(own, live, *span, sizes)
+                          for span in spans]
+                recv = [(sum(n * len(X_t) for _, X_t, _, n in coming[pos])
+                         if pos < len(batch) else 0,) for pos in range(nranks)]
+                got = exchange_blocks(send, recv, node)
+                hold('run_received', 0 if nranks == 1 else
+                     sum(b.nbytes for b in got))
+                for pieces, flat in zip(coming, got):
+                    for (t, _, pairs, _), rows in zip(
+                            pieces, _unpacked(flat, pieces)):
+                        Et[t] += rows[:naux].T
+                        m = pairs.m
+                        for k, bar in enumerate(bars):
+                            r0 = naux + k * len(m)
+                            bar[t][:, m] += rows[r0:r0 + len(m)].T
+                del got, send
+            del operand
+        del node_bars
+        shared.release()
+    finally:
+        if split and node is not None and node is not comm:
+            node.Free()
+    return Et, bars
+
+
+def _run_window(operand, part, bar_rows, window, live, a0, a1, sizes, hold):
+    """The run a0:a1's rows for the tiles of one rank in `window`, one after
+    the other in one buffer (`_run_contractions`, `_unpacked`). part: that
+    rank's [(tile, collocation)]; bar_rows: its tiles' E_bar rows
+    (`_node_e_bar`)."""
+    at = [j for j in window if j < len(part)]
+    e_bar = {part[j][0]: bar_rows[j] for j in at}
+    pieces = _window_pieces([part[j] for j in at], live, a0, a1, sizes)
+    flat = np.empty(sum(n * len(X_t) for _, X_t, _, n in pieces))
+    for (t, X_t, pairs, _), out in zip(pieces, _unpacked(flat, pieces)):
+        _run_contractions(operand, X_t, e_bar[t], a0, a1, hold, pairs, out)
+    return flat
+
+
+def _unpacked(flat, pieces):
+    """The (rows, points) blocks of `pieces` (`_window_pieces`), views of the
+    buffer `flat` that holds them one after the other."""
+    out, at = [], 0
+    for _, X_t, _, n in pieces:
+        out.append(flat[at:at + n * len(X_t)].reshape(n, len(X_t)))
+        at += n * len(X_t)
+    return out
+
+
+def _node_e_bar(parts, Ub, naux, rank, comm, node):
+    """(NodeShared, bars): every target's E_bar rows of the node's tiles
+    `parts` ([(tile, collocation)] per rank) in one array a node, each tile's
+    as E_bar[P, g] so that a contraction runs along its points;
+    bars[peer][j][k] is target k's of the j-th tile of the node's rank
+    `peer`."""
+    bars, spans, size = [], [], 0
+    for part in parts:
+        first = size
+        size += sum(len(X_t) for _, X_t in part) * naux * len(Ub)
+        spans.append((first, size))
+    shared = NodeShared((max(size, 1),), comm)
+    for (at, _), part in zip(spans, parts):
+        held = []
+        for _, X_t in part:
+            n = naux * len(X_t)
+            held.append([shared.array[at + k * n:at + (k + 1) * n].reshape(
+                naux, len(X_t)) for k in range(len(Ub))])
+            at += n * len(Ub)
+        bars.append(held)
+    for (t, _), held in zip(parts[rank], bars[rank]):
+        for ub, u in zip(Ub, held):
+            u[...] = ub[t].T
+    if shared.node is None:             # one rank, or simulated ranks
+        allgather_ranges(shared.array, [[span] for span in spans], node)
+    shared.ready()
+    return shared, bars
+
+
+def _run_contractions(operand, X_t, bars, a0, a1, hold, pairs=None, out=None):
+    """One run's rows for one tile, (naux + targets * (functions m), points):
+    sum_m T[P, m, g] X[g, m], then per target 2 sum_P T[P, m, g] E_bar[P, g],
+    with T = operand X^T the half-transformed run, made block by block of the
+    `LivePairs` `pairs` of the run and the tile over every partner (None: every
+    pair). out: the array the rows are written into, or None for a new one. The
+    contractions are cut over threads along an index they do not sum, so each
+    element is the same additions in the same order at every thread count."""
+    g, naux, nao = len(X_t), len(operand) // (a1 - a0), operand.shape[1]
+    pairs = every_pair(a0, a1, nao) if pairs is None else pairs
+    nm = len(pairs.m)
+    out = np.empty((naux + len(bars) * nm, g)) if out is None else out
+    threads = openmp_threads()
+    for block in pairs.blocks:
+        nb = len(block.m)
+        if pairs.whole:
+            T = (operand @ X_t.T).reshape(naux, nb, g)
+        else:
+            part = take_threaded(operand.reshape(naux, -1), block.rows(a0, nao),
+                                 axis=1).reshape(naux * nb, -1)
+            T = (part @ np.take(X_t, block.n, axis=1).T).reshape(naux, nb, g)
+            del part
+        x = np.ascontiguousarray(X_t[:, block.m].T)
+        hold('half_transform', T.nbytes)
+
+        def e_rows(p0, p1):
+            if block.at.start == 0:
+                np.einsum('Pmg,mg->Pg', T[p0:p1], x, out=out[p0:p1])
+            else:
+                out[p0:p1] += np.einsum('Pmg,mg->Pg', T[p0:p1], x)
+
+        row_map(e_rows, naux, threads)
+        for k, u in enumerate(bars):
+            x_rows = out[naux + k * nm:naux + (k + 1) * nm][block.at]
+
+            def x_bar_rows(m0, m1):
+                np.einsum('Pmg,Pg->mg', T[:, m0:m1], u, out=x_rows[m0:m1])
+
+            row_map(x_bar_rows, nb, threads)
+            x_rows *= 2.0
+        del T, x
+    return out
+
+
+def add_product(out, A, B):
+    """out += A^T B in place, the addition made inside BLAS (dgemm, beta = 1):
+    A (r, p), B (r, q) and out (p, q), all C-contiguous."""
+    got = scipy.linalg.blas.dgemm(1.0, B.T, A.T, beta=1.0, c=out.T, trans_b=1,
+                                  overwrite_c=1)
+    if not np.may_share_memory(got, out):
+        out[...] = got.T
+
+
 def _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles, owners,
-                             rank, comm, numerics, budget, hold):
+                             rank, comm, numerics, budget, hold, live=None):
     """[(natm * 3,)] per target of sum_{mnP} (mn|P)_bar d(mn|P)/dR with
     (mn|P)_bar = sum_g E_bar[P, g] X_gm X_gn, Ub each target's tiles of
     E_bar^T.
 
-    The shell runs (`fit_shell_runs` sized for the three derivative components)
-    go largest first, run order[c] to rank c % size. Its owner accumulates
-    every target's (mn|P)_bar over E_bar streamed tile by tile in grid
-    order, in batches of consecutive rounds whose accumulators stay within
-    `budget` bytes on every rank, then evaluates the run's int3c2e_ip1 and
-    _ip2 once and contracts them with each target's sum: the first AO's
-    centre counted twice ((mn|P)_bar and (mn|P) are both symmetric in m, n)
-    and the auxiliary centre once. Each run's (natm, 3) is gathered and the
-    runs are added in their order."""
+    (mn|P)_bar and (mn|P) are both symmetric in m, n, so a run of AOs m takes
+    n up to its end, as the fit does, a pair of two runs with weight 2
+    (`pair_products`). The runs (`fit_shell_runs` sized for the three
+    derivative components) go most pairs first, run order[c] to rank
+    c % size. Its owner accumulates every target's weighted (mn|P)_bar over
+    E_bar streamed in windows of tiles (`tile_windows`), one matrix product a
+    tile over the pairs live there (live: every tile's `LiveShells`, None
+    for every pair), in batches of consecutive rounds whose accumulators stay
+    within `budget` bytes on every rank, then evaluates the run's int3c2e_ip1
+    and _ip2 once and contracts them with each target's sum (`_run_force`).
+    Each run's (natm, 3) is gathered and the runs are added in their order."""
     nranks = len(owners)
-    nao, naux, natm = mol.nao_nr(), auxmol.nao_nr(), mol.natm
+    naux, natm = auxmol.nao_nr(), mol.natm
     ntargets = len(Ub)
     runs = fit_shell_runs(mol, auxmol, numerics, comp=3)
-    width = [a1 - a0 for _, _, a0, a1 in runs]
-    order = sorted(range(len(runs)), key=lambda ib: (-width[ib], ib))
+    pairs = [(a1 - a0) * a1 for _, _, a0, a1 in runs]
+    order = pair_order(runs, live)
     owner_of = {ib: c % nranks for c, ib in enumerate(order)}
     ao_atom, aux_atom = function_atoms(mol), function_atoms(auxmol)
     batches, current, load = [], [], np.zeros(nranks)
     for c0 in range(0, len(order), nranks):
         add = np.zeros(nranks)
         for pos, ib in enumerate(order[c0:c0 + nranks]):
-            add[pos] = width[ib] * nao * naux * 8 * ntargets
+            add[pos] = pairs[ib] * naux * 8 * ntargets
         if current and np.any(load + add > budget):
             batches.append(current)
             current, load = [], np.zeros(nranks)
@@ -524,53 +767,58 @@ def _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles, owners,
     if current:
         batches.append(current)
     forces = [np.zeros((len(runs), natm * 3)) for _ in range(ntargets)]
+    windows = tile_windows(
+        len(tiles), max(t1 - t0 for t0, t1 in tiles) * naux * 8 * ntargets,
+        AO_PRODUCT_BLOCK_SHARE * budget / BYTES_PER_GB)
     for batch in batches:
         own = [ib for ib in batch if owner_of[ib] == rank]
-        acc = [{ib: np.zeros((width[ib], nao, naux)) for ib in own}
+        # ((n, m), P): the rows of a tile's live pairs are stretches of memory
+        acc = [{ib: np.zeros((pairs[ib], naux)) for ib in own}
                for _ in range(ntargets)]
         hold('G3_batch', sum(total_bytes(a.values()) for a in acc))
-        for t, (t0, t1) in enumerate(tiles):
-            owner = t % nranks
-            U_t = []
-            for ub in Ub:
-                u_t = ub[t] if rank == owner else np.empty((t1 - t0, naux))
-                broadcast_rows(u_t, owner, comm)
-                U_t.append(u_t)
-            if not own:
-                continue
-            if t in X_own:
-                X_t = X_own[t]
-            else:
-                X_t = tile_collocation(mol, coords[t0:t1])
-                hold('stream_tile', X_t.nbytes)
-            for ib in own:
-                a0 = runs[ib][2]
-                for m in range(a0, runs[ib][3]):
-                    pair = (X_t * X_t[:, m:m + 1]).T          # (nao, rows)
-                    for a, u_t in zip(acc, U_t):
-                        a[ib][m - a0] += pair @ u_t
-                    del pair
-            del X_t, U_t
+        for window in windows:
+            U = {t: [_streamed_rows(ub, t, tiles[t], naux, rank, nranks, comm)
+                     for ub in Ub] for t in window}
+            hold('E_bar_window', sum(u.nbytes for t in window if t not in X_own
+                                     for u in U[t]))
+            for t in window if own else ():
+                if t in X_own:
+                    X_t = X_own[t]
+                else:
+                    X_t = tile_collocation(mol, coords[slice(*tiles[t])])
+                    hold('stream_tile', X_t.nbytes)
+                live_t = None if live is None else live[t]
+                for ib in own:
+                    _, _, a0, a1 = runs[ib]
+                    chosen = live_pairs(live_t, a0, a1)
+                    for block in chosen.blocks:
+                        K = pair_products(X_t, a0, block, m_fastest=True)
+                        hold('pair_products', K.nbytes)
+                        for a, u_t in zip(acc, U[t]):
+                            if chosen.whole:
+                                add_product(a[ib], K, u_t)
+                                continue
+                            part = K.T @ u_t
+                            hold('pair_products', K.nbytes + part.nbytes)
+                            add_rows_threaded(
+                                a[ib],
+                                block.rows(a0, a1 - a0, m_fastest=True), part)
+                            del part
+                        del K
+                del X_t
+            del U
         for ib in own:
-            a0, a1 = runs[ib][2], runs[ib][3]
-            # AO-major, so each AO's slab is contiguous
-            d1 = np.ascontiguousarray(three_centre_block(
-                mol, auxmol, runs[ib], 'int3c2e_ip1', 3).transpose(1, 0, 2, 3))
-            d2 = np.ascontiguousarray(three_centre_block(
-                mol, auxmol, runs[ib], 'int3c2e_ip2', 3).transpose(1, 0, 2, 3))
+            sh0, sh1, a0, a1 = runs[ib]
+            d1, d2 = (three_centre_block(mol, auxmol, runs[ib], intor, 3,
+                                         nu_shells=(0, sh1))
+                      for intor in ('int3c2e_ip1', 'int3c2e_ip2'))
             hold('derivative_block', d1.nbytes + d2.nbytes)
             for g in range(ntargets):
-                G3 = acc[g].pop(ib)
-                t_ao = np.zeros((3, a1 - a0))
-                t_aux = np.zeros((3, naux))
-                for m in range(a0, a1):
-                    # +(grad .) integrals: each nuclear derivative a minus
-                    t_ao[:, m - a0] = -2.0 * np.einsum('xnP,nP->x',
-                                                       d1[m - a0], G3[m - a0])
-                    t_aux -= np.einsum('xnP,nP->xP', d2[m - a0], G3[m - a0])
-                del G3
+                t_m, t_n, t_aux = _run_force(
+                    d1, d2, acc[g].pop(ib).reshape(a1, a1 - a0, naux))
                 f = np.zeros((natm, 3))
-                np.add.at(f, ao_atom[a0:a1], t_ao.T)
+                np.add.at(f, ao_atom[a0:a1], t_m.T)
+                np.add.at(f, ao_atom[:a1], t_n.T)
                 np.add.at(f, aux_atom, t_aux.T)
                 forces[g][ib] = f.ravel()
             del d1, d2
@@ -585,6 +833,49 @@ def _projection_rows_adjoint(mol, auxmol, coords, Ub, X_own, tiles, owners,
             total += out[ib]
         totals.append(total)
     return totals
+
+
+def _streamed_rows(ub, t, span, naux, rank, nranks, comm):
+    """Tile t's rows `span` of E_bar^T, `ub` = {tile: rows} its owner's, on
+    every rank."""
+    owner = t % nranks
+    u_t = ub[t] if rank == owner else np.empty((span[1] - span[0], naux))
+    broadcast_rows(u_t, owner, comm)
+    return u_t
+
+
+def _run_force(d1, d2, G):
+    """(t_m, t_n, t_P), (3, functions) each: the derivatives of
+    sum G[n, m, P] (mn|P) for the centres of the run's AOs m, of the AOs n
+    and of the auxiliary functions P, from d1 = int3c2e_ip1 and
+    d2 = int3c2e_ip2, (3, m, n, P) in pyscf's memory order.
+
+    Both are +(grad .) of an electron coordinate, so a nuclear derivative is
+    a minus. An integral does not move when its three centres move together,
+    so n's derivative is minus the sum of the other two. The sums over m or
+    n are cut over threads along P and those over P made here, so the result
+    is the same bits at every thread count."""
+    nn, nm, naux = G.shape
+    by_m, by_n = np.empty((3, naux, nm)), np.empty((3, naux, nn))
+    aux_n = np.empty((3, naux, nn))
+    by_aux = G.transpose(2, 0, 1)
+
+    def block(p0, p1):
+        # the integrals' own order, (P, n, m)
+        g = np.ascontiguousarray(by_aux[p0:p1])
+        for x in range(3):
+            first, aux = d1[x].T[p0:p1], d2[x].T[p0:p1]
+            np.einsum('Pnm,Pnm->Pm', first, g, out=by_m[x, p0:p1])
+            np.einsum('Pnm,Pnm->Pn', first, g, out=by_n[x, p0:p1])
+            np.einsum('Pnm,Pnm->Pn', aux, g, out=aux_n[x, p0:p1])
+
+    def part(p0, p1):
+        for p in range(p0, p1, AO_PRODUCT_TRANSPOSED_AUX):
+            block(p, min(p + AO_PRODUCT_TRANSPOSED_AUX, p1))
+
+    row_map(part, naux, openmp_threads())
+    by_n += aux_n
+    return -by_m.sum(axis=1), by_n.sum(axis=1), -aux_n.sum(axis=2)
 
 
 def exchange_skeleton(mf, dm, dm_other, prefactor, channels):

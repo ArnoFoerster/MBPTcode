@@ -25,19 +25,28 @@ the fit it was asked for:
     at 2 and 3 ranks) makes ONE fit-adjoint call of two targets where the
     separate path makes one per skeleton and one for the chain, and every
     target of that call is to a few ulp the one-target call on the seeds it must
-    carry -- the chain's own with the excitation skeletons' seeds as they
-    made them summed behind it in their order (the mean field's points stand
+    carry -- the chain's own with the excitation skeletons' seeds summed
+    behind it (the mean field's points stand
     on the chain's frozen frames, so their point chains close the same way);
-    the mean field's -- which proves each seed counted once and joined to
-    the right ones. The sum itself re-rounds what the fit adjoint amplifies
+    the mean field's. The seeds themselves come out of one sweep over the
+    grid, and are those of every skeleton that was asked for, each swept alone
+    and added, to SWEEP_BAR: which proves each skeleton counted once and
+    joined to the right ones. The sum itself re-rounds what the fit adjoint amplifies
     by the balanced Gram matrix's conditioning, so the pooled force sits
     2e-12 to 6e-12 relative from the separate
     calls' (printed); the physics of the pooled default is the difference
-    gate below. With every deposit its own target the force is within 1e-12
-    relative of the separate path's (measured 4e-16). Every rank holds rank
+    gate below. With the skeletons a target apart from the chain's the force is
+    to a few ulp the separate path's on Hartree-Fock, which has one skeleton
+    beside the mean field's. With Sigma_x - v_xc there are two: the sweep adds
+    their densities and forms a shared interaction once, sums in another order
+    again (measured 3.4e-12 relative, bar RESUMMED_BAR). Every rank holds rank
     0's;
-  * planted, a deposit dropped or counted twice fails the few-ulp target
-    check and moves the force, and seeds no assembly contracted raise;
+  * the mean field's fitted Coulomb skeleton comes out of the relaxed
+    density's pass: the force makes no second pass for it, and is the force
+    that does;
+  * planted, a deposit dropped or counted twice fails the check of the
+    sweep's seeds and moves the force; a deposit no assembly contracted
+    raises, and so does a share of the force no assembly read;
   * the total force against a 4-point central difference of its own total
     energy on C1-distorted ethylene and formaldehyde, ISDF-K HF, PBE0 and
     LRC-wPBEh, within `ISDF_GRADIENT_FLOOR`; the ISDF-K SCF's points follow
@@ -71,9 +80,10 @@ from src.Base.factorization.sliced_factors import GridTileRows, SlicedFactors
 from src.Base.utils.parallel.mpi_grid import current_comm, distributed, partition
 from src.Base.utils.parallel.simulated_comm import run_simulated
 from src.gradients.rpa import factor_chain
-from src.gradients import isdf_derivatives
+from src.gradients import isdf_derivatives, isdf_mean_field
 from src.gradients.gwbse.excited_state import ExcitedStateChain
 from src.gradients.isdf_adjoint_pieces import PointChain
+from src.gradients.skeleton_tiles import _operator_weights, isdf_exchange_seeds
 from src.gradients.isdf_derivatives import (PendingFitAdjoint,
                                             isdf_fock_partial_exchange,
                                             one_fit_adjoint)
@@ -109,6 +119,12 @@ FD = {'ethylene': (1e-3, ((2, 1), (0, 2))),
       'formaldehyde': (2.5e-4, ((0, 2), (2, 1)))}
 #: The Davidson residual of the FD chain, below the fit's response.
 BSE_CONV_TOL = 1e-9
+#: What the seeds of one sweep may miss the requests' own sweeps by, relative
+#: to the largest: the same sums over the grid in another order.
+SWEEP_BAR = 1e-11
+#: What the force may move by, relative, when seeds are summed in another
+#: order before the fit's adjoint amplifies their last digits.
+RESUMMED_BAR = 1e-10
 MAX_MEMORY = 4000
 _SEPARATE = threading.local()
 _MADE = threading.local()
@@ -229,6 +245,25 @@ def added_by_hand(seeds):
     return out
 
 
+def same_seeds(seeds, centre, want, want_centre):
+    """Whether one target's seeds and centre term are `want`
+    (`added_by_hand`) and `want_centre` within SWEEP_BAR of the largest
+    element, each kind present on both sides or on neither."""
+    pairs = [(centre, want_centre)]
+    for kind, theirs in want.items():
+        mine = getattr(seeds, kind)
+        if (mine is None) != (theirs is None):
+            return False
+        if isinstance(mine, dict):
+            if sorted(mine) != sorted(theirs):
+                return False
+            pairs += [(mine[t], theirs[t]) for t in mine]
+        elif mine is not None:
+            pairs.append((mine, theirs))
+    return all(np.abs(a - b).max() <= SWEEP_BAR * max(np.abs(b).max(), 1e-3)
+               for a, b in pairs)
+
+
 def one_target(key, seeds):
     """`fit_rows_adjoint` of one `AdjointSeeds` on the fit of `key`."""
     return fit_rows_adjoint(key.mol, key.auxmol, key.coords, seeds.d_bar,
@@ -243,14 +278,17 @@ def one_target(key, seeds):
 def switches(monkeypatch):
     """`_SEPARATE.on` (per thread) runs every skeleton's own fit adjoint,
     with no pooling window; returns a log per thread of each fit-adjoint
-    call's target count, each tile hand-in, and, for a call of several
-    targets, whether each target is to a few ulp `fit_rows_adjoint` of the seeds
-    it should carry: the chain's own as handed in, the excitation skeletons'
-    seeds summed by hand in their order, the mean field's as produced."""
+    call's target count, each tile hand-in, for every sweep the number of
+    requests per target and whether each target's seeds are those of the
+    skeletons asked for, each swept alone and added by hand, and, for a call
+    of several targets, whether each target is to a few ulp `fit_rows_adjoint`
+    of the seeds it should carry: the chain's own as handed in with the
+    excitation skeletons' behind it, the mean field's."""
     log = {}
     lock = threading.Lock()
-    pending, seeds_of = (isdf_derivatives.pending_fit_adjoint,
-                         isdf_derivatives.isdf_exchange_seeds)
+    pending, sweep, skeleton = (isdf_derivatives.pending_fit_adjoint,
+                                isdf_derivatives.isdf_exchange_sweep,
+                                isdf_derivatives._exchange_skeleton_rows)
     contract, row_fit = (isdf_derivatives.FitKey.contract,
                          separable_ri.FitTiles.row_fit)
     def note(kind, value):
@@ -260,10 +298,27 @@ def switches(monkeypatch):
     def maybe_pending(mf):
         return None if getattr(_SEPARATE, 'on', False) else pending(mf)
 
-    def recorded_seeds(*args, **kwargs):
-        out = seeds_of(*args, **kwargs)
-        role = 'mean field' if kwargs.get('dm_other') is None else 'excitation'
-        _MADE.__dict__.setdefault('seeds', []).append((role, out[0]))
+    def asked(mf, *request):
+        if _operator_weights(request[-1]):      # else nothing is swept
+            _MADE.__dict__.setdefault('asked', []).append(request)
+        return skeleton(mf, *request)
+
+    def checked_sweep(mol, auxmol, coords, layout, targets, **kwargs):
+        out = sweep(mol, auxmol, coords, layout, targets, **kwargs)
+        note('requests', [len(t) for t in targets])
+        excitation = [r for r in _MADE.__dict__.pop('asked', [])
+                      if r[1] is not None]
+        flags = []
+        for target, (seeds, centre) in zip(targets, out[0]):
+            role = 'mean field' if target[0][1] is None else 'excitation'
+            _MADE.__dict__.setdefault('seeds', []).append((role, seeds))
+            alone = [isdf_exchange_seeds(mol, auxmol, coords, layout, *r,
+                                         **kwargs)
+                     for r in (target if role == 'mean field' else excitation)]
+            flags.append(same_seeds(seeds, centre,
+                                    added_by_hand([s for s, _, _ in alone]),
+                                    sum(c for _, c, _ in alone)))
+        note('swept', flags)
         return out
 
     def checked(self, targets):
@@ -303,8 +358,9 @@ def switches(monkeypatch):
     monkeypatch.setattr(isdf_derivatives, 'pending_fit_adjoint',
                         maybe_pending)
     monkeypatch.setattr(factor_chain, 'pending_fit_adjoint', maybe_pending)
-    monkeypatch.setattr(isdf_derivatives, 'isdf_exchange_seeds',
-                        recorded_seeds)
+    monkeypatch.setattr(isdf_derivatives, '_exchange_skeleton_rows', asked)
+    monkeypatch.setattr(isdf_derivatives, 'isdf_exchange_sweep',
+                        checked_sweep)
     monkeypatch.setattr(isdf_derivatives.FitKey, 'contract', checked)
     monkeypatch.setattr(separable_ri.FitTiles, 'row_fit', handed)
     return log
@@ -314,7 +370,7 @@ def force(chain, separate=False):
     """The chain's total force, the window's (default) or the separate
     path's."""
     _SEPARATE.on = separate
-    _MADE.seeds = []
+    _MADE.seeds, _MADE.asked = [], []
     try:
         return np.asarray(chain.total_gradient()[0])
     finally:
@@ -497,28 +553,39 @@ def test_a_pool_is_its_summed_seeds():
 
 
 def test_seeds_left_uncontracted_raise():
-    """A window left with a skeleton's seeds no assembly read raises."""
+    """A window left with a skeleton no assembly contracted raises, and so
+    does one whose assembly never read the skeletons' share."""
     mol = molecule('water')
     mf = isdf_factory('pbe0')(mol)
     gamma = np.diag(np.linspace(0.1, 1.0, mf.mo_coeff.shape[1]))
     with pytest.raises(RuntimeError, match='no nuclear assembly contracted'):
         with one_fit_adjoint(mf):
             isdf_fock_partial_exchange(mf, gamma)
-    # outside a window the skeleton contracts its own seeds
+    with pytest.raises(RuntimeError, match='share of the force was never'):
+        with one_fit_adjoint(mf) as pending:
+            isdf_fock_partial_exchange(mf, gamma)
+            pending.contract()
+    # outside a window the skeleton contracts its own seeds, and the share of
+    # an assembly without a chain target is that skeleton
     g = isdf_fock_partial_exchange(mf, gamma)
     assert np.abs(g).max() > 0.0
+    with one_fit_adjoint(mf) as pending:
+        assert not isdf_fock_partial_exchange(mf, gamma).any()
+        assert_same(pending.settle(), g, quantity='gradient', label='share')
 
 
 @pytest.mark.parametrize('xc', XCS)
 def test_the_force_makes_one_fit_adjoint_call(xc, switches, monkeypatch):
-    """Serially and at 2 and 3 ranks: one call of two targets where the
+    """Serially and at 2 and 3 ranks: one sweep over the grid for every
+    exchange skeleton and one call of two targets where the
     separate path makes one per skeleton and one for the chain -- the
     excitation skeletons' seeds pool into the chain's own target, since the
     mean field's points stand on the chain's frozen frames, and the mean
     field's ride apart -- each target of it to a few ulp the one-target call on
-    the seeds it should carry; with
-    every deposit a target of its own the force is within 1e-12 relative of
-    the separate path's; every rank holds rank 0's."""
+    the seeds it should carry; with the skeletons a target apart from the
+    chain's the force is the separate path's, to a few ulp where one skeleton
+    is swept and to RESUMMED_BAR where the sweep adds two; every rank holds
+    rank 0's."""
     # each arm on a fresh chain: a second force on one chain starts its
     # Davidson from the first one's roots and lands 1e-12 away
     def rank(comm):
@@ -548,6 +615,12 @@ def test_the_force_makes_one_fit_adjoint_call(xc, switches, monkeypatch):
         targets = [n for kind, n in log_p if kind == 'targets']
         separate_calls = [n for kind, n in log_s if kind == 'targets']
         assert targets == [2], log_p
+        # Sigma_x - v_xc vanishes on Hartree-Fock
+        assert [v for kind, v in log_p if kind == 'requests'] == [
+            [1 if xc == 'hf' else 2, 1]], log_p
+        for o in out:
+            assert [v for kind, v in o[2] if kind == 'swept'] == [
+                [True] * 2], o[2]
         assert separate_calls == [1] * len(separate_calls)
         assert len(separate_calls) == (3 if xc == 'hf' else 4), log_s
         if size > 1:
@@ -560,45 +633,83 @@ def test_the_force_makes_one_fit_adjoint_call(xc, switches, monkeypatch):
         out = run_simulated(unpooled, size)
         whole, separate = out[0]
         scale = np.abs(separate).max()
-        lines.append(f'{size} ranks unpooled: '
-                     f'{np.abs(whole - separate).max() / scale:.1e} rel')
-        # a few ulp where the BLAS is the recording one; elsewhere the two
-        # arms' orbital-response solves (ORBITAL_MULTIPLIER_TOL = 1e-11) may
-        # stop at different iterations, so the force differs by that scale
-        assert_same_within(whole / scale, separate / scale, 1e-10,
-                           label=f'unpooled, {size} ranks: {lines}')
+        gap = np.abs(whole - separate).max() / scale
+        lines.append(f'{size} ranks unpooled: {gap:.1e} rel')
+        if xc == 'hf':
+            # one swept skeleton: a few ulp where the BLAS is the recording
+            # one; elsewhere the two arms' orbital-response solves
+            # (ORBITAL_MULTIPLIER_TOL = 1e-11) may stop at different
+            # iterations, so the force differs by that scale
+            assert_same_within(whole / scale, separate / scale, RESUMMED_BAR,
+                               label=f'unpooled, {size} ranks: {lines}')
+        else:
+            # the sweep adds Sigma_x - v_xc's skeleton and the relaxed
+            # density's before the fit's adjoint reads them
+            assert gap <= RESUMMED_BAR, lines
         for o in out:
             assert_same(o[0], whole, quantity='gradient', label='unpooled')
     print(f'\n{xc}: ' + '; '.join(lines))
 
 
+@pytest.mark.parametrize('size', (1, 2))
+def test_the_mean_fields_coulomb_skeleton_rides_the_relaxed_densitys_pass(
+        size, monkeypatch):
+    """The total force makes no pass of the mean field's own for its fitted
+    Coulomb skeleton; with what the window kept refused it makes one, and
+    force and ground-state part are the same numbers."""
+    passes = []
+    own = isdf_mean_field.fitted_energy_skeleton
+
+    def counted(*args, **kwargs):
+        passes.append(1)
+        return own(*args, **kwargs)
+
+    monkeypatch.setattr(isdf_mean_field, 'fitted_energy_skeleton', counted)
+
+    def rank(comm):
+        warnings.simplefilter('ignore')
+        grad, _, diags = ladder_chain('pbe0').total_gradient()
+        return np.asarray(grad), diags['grad_ground_max']
+
+    shared = run_simulated(rank, size)
+    assert passes == []
+    monkeypatch.setattr(PendingFitAdjoint, 'take_coulomb',
+                        lambda self, auxmol, D: None)
+    apart = run_simulated(rank, size)
+    assert len(passes) == size
+    # each arm converges its own multiplier, as in the test above
+    for (g, ground), (g_apart, ground_apart) in zip(shared, apart):
+        assert np.abs(g - g_apart).max() <= 1e-10 * np.abs(g_apart).max()
+        assert abs(ground - ground_apart) <= 1e-10 * ground_apart
+
+
 @pytest.mark.parametrize('plant', ('dropped', 'twice'))
 def test_a_planted_seed_breaks_the_call(plant, switches, monkeypatch):
-    """A skeleton's deposit dropped from the call, or deposited twice: the
-    pooled target then differs from the one-target call on the skeletons'
-    own seeds summed, and the force moves."""
+    """A skeleton's deposit dropped from the sweep, or deposited twice: the
+    sweep's seeds then differ from those of the skeletons asked for, each
+    swept alone and added, and the force moves."""
     deposit = PendingFitAdjoint.deposit
     seen = []
 
-    def planted(self, key, chain, seeds):
+    def planted(self, request):
         seen.append(1)
         if len(seen) == 1:
             if plant == 'twice':
-                deposit(self, key, chain, seeds)
+                deposit(self, request)
             else:
                 return
-        deposit(self, key, chain, seeds)
+        deposit(self, request)
 
     with distributed(None):
         calls(switches)
         right = force(ladder_chain('lrc-wpbeh'))
-        assert [v for k, v in calls(switches) if k == 'same'] == [
+        assert [v for k, v in calls(switches) if k == 'swept'] == [
             [True] * 2]
         monkeypatch.setattr(PendingFitAdjoint, 'deposit', planted)
         wrong = force(ladder_chain('lrc-wpbeh'))
-        flags = [v for k, v in calls(switches) if k == 'same']
+        flags = [v for k, v in calls(switches) if k == 'swept']
     d = np.abs(wrong - right).max()
-    print(f'\n{plant}: target checks {flags}, |d| {d:.2e}')
+    print(f'\n{plant}: sweep checks {flags}, |d| {d:.2e}')
     assert flags and False in flags[0]
     assert d > 1e-6
 

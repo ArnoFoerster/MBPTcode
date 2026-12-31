@@ -29,8 +29,18 @@ import numpy as np
 from pyscf import lib
 from pyscf.ao2mo import _ao2mo
 from pyscf.ao2mo.incore import _conc_mos
-from pyscf.pbc.df.df import _load3c
+from pyscf.data import elements
+from pyscf.gto.ecp import core_configuration
+from pyscf.pbc.df import GDF, MDF
+from pyscf.pbc.df.df import _load3c, make_modrho_basis
 from pyscf.pbc.lib.kpts_helper import is_zero
+
+from src.Base.numerical_flags import collecting, flag
+from src.Base.pyscf.kpoint_mean_field import without_placeholders
+
+
+class FitLacksFunctions(RuntimeWarning):
+    """The Gaussian fit of a mean field has no function of an angular momentum that its orbital products need."""
 
 
 def kpoint_matches(kscaled, target, tol=1e-8):
@@ -69,6 +79,85 @@ def get_momentum_transfer_map(cell, kpts, tol=1e-8):
                     f"k-points (expected 1) -- is the mesh Gamma-centered?")
             kconserv_pair[q, ki] = match[0]
     return kconserv_pair
+
+
+def zero_transfer(dfints):
+    """The index of the transfer that leaves every k-point where it is."""
+    here = np.arange(dfints.nkpts)
+    return int(np.flatnonzero((dfints.kconserv_pair == here).all(axis=1))[0])
+
+
+def highest_occupied_l(cell, atom):
+    """The largest angular momentum of the occupied shells of the neutral atom that the pseudopotential leaves."""
+    electrons = elements.CONFIGURATION[cell.atom_charge(atom) + cell.atom_nelec_core(atom)]
+    try:
+        core = core_configuration(cell.atom_nelec_core(atom), cell.atom_pure_symbol(atom))
+    except RuntimeError:                         # a core pyscf has no table for: every shell counts
+        core = [0] * 4
+    return max((l for l in range(4) if electrons[l] > core[l] * (4 * l + 2)), default=0)
+
+
+def shell_momenta(cell, atom):
+    """The angular momenta of the shells that `cell` has on an atom, whatever name its basis was given under."""
+    return {int(cell.bas_angular(shell)) for shell in cell.atom_shell_ids(atom)}
+
+
+def missing_fit_functions(cell, auxcell):
+    """{atom symbol: angular momenta} that the fitting basis `auxcell` lacks for the orbital basis of `cell`.
+
+    An atom needs those of the products of its highest orbital shell with its occupied ones, up to l_max + max(1, l_occ):
+    p always counts as occupied, since the tails of the neighbours have p character on every atom. Of these the ones that
+    products of its shells have, as in `pbc_rpa.even_tempered_fitting_basis`. Functions of still higher l, which belong to
+    products of two empty shells, matter less and are not asked for; nor is the number of exponents."""
+    missing = {}
+    for atom in range(cell.natm):
+        own = shell_momenta(cell, atom)
+        top = max(own, default=0) + max(1, highest_occupied_l(cell, atom))
+        lacks = {a + b for a in own for b in own if a + b <= top} - shell_momenta(auxcell, atom)
+        if lacks:
+            missing[cell.atom_symbol(atom)] = sorted(lacks)
+    return missing
+
+
+def warn_of_small_fit(mydf):
+    """Raises the flag 'pbc_fit_lacks_functions' if the Gaussian fit `mydf` of a mean field has no function of an angular
+    momentum that the products of its orbitals need (`missing_fit_functions`). pyscf's own rule stops at d for H to Be.
+    Changes nothing in the fit. Silence is no statement on its error: too few exponents go unnoticed.
+
+    Looked at once per fit, and warned then; a later call hands the entry to the `collecting` block it runs in.
+    Integrals already made do not look again: their entry is in the record of the block that made them.
+    It judges `mydf.auxbasis`: a cderi file made elsewhere with another basis is not opened to find out. Other density fits,
+    and MDF, whose plane waves complete the Gaussians, are left alone."""
+    if not isinstance(mydf, GDF) or isinstance(mydf, MDF):
+        return
+    cell, basis, text = getattr(mydf, '_lacks_functions', (None, None, None))
+    known = cell is mydf.cell and basis == mydf.auxbasis
+    if not known:
+        auxcell = make_modrho_basis(mydf.cell, mydf.auxbasis, mydf.exp_to_discard) if mydf.auxcell is None else mydf.auxcell
+        missing = missing_fit_functions(mydf.cell, auxcell)
+        named = ', '.join(f"{' and '.join(lib.param.ANGULAR[l] for l in ls)} on {symbol}" for symbol, ls in sorted(missing.items()))
+        text = (f"The Gaussian density fit of this mean field lacks functions: {named}. Empty levels, and singlets, can be off "
+                "by tens of meV or more. A mean field with a larger fit, to be converged again:\n"
+                "    from src.SingleReference.Periodic.pbc_rpa import even_tempered_fitting_basis\n"
+                "    mf = mf.density_fit(auxbasis=even_tempered_fitting_basis(mf.cell))") if missing else None
+        mydf._lacks_functions = mydf.cell, mydf.auxbasis, text
+    if text is None:
+        return
+    if known:
+        with collecting([]) as again:            # reaches the record of this caller, without a second warning
+            again.append({'flag': 'pbc_fit_lacks_functions', 'message': text})
+    else:
+        flag('pbc_fit_lacks_functions', text, FitLacksFunctions, stacklevel=3)
+
+
+def build_every_pair(mydf):
+    """Build the cderi file of the GDF object `mydf` if it has none, or one with the pairs (k, k) alone: pyscf makes such a
+    file for a functional without exact exchange (`_j_only`). Flags a fit that lacks functions (`warn_of_small_fit`)."""
+    warn_of_small_fit(mydf)
+    diagonal = getattr(mydf, '_j_only', False) and len(np.reshape(mydf.kpts, (-1, 3))) > 1
+    if getattr(mydf, '_cderi', None) is None or diagonal:
+        mydf._cderi = None
+        mydf.build(j_only=False)
 
 
 def gdf_pair_factors(mydf, kpts, pairs):
@@ -121,6 +210,9 @@ class PBCDFIntegrals:
     mo_occ : ndarray (nkpts, nmo)
     nocc : ndarray (nkpts,) int
         Occupied count per k-point.
+    norb : ndarray (nkpts,) int
+        Orbitals per k-point: nmo, or fewer where the mean field kept fewer than at
+        another k-point. The places behind them have the level NaN and factors of zero.
     kpts : ndarray (nkpts, 3)
     nkpts, nmo : int
     """
@@ -134,6 +226,11 @@ class PBCDFIntegrals:
         self.nkpts = len(kpts)
         self.nmo = self.mo_energy.shape[1]
         self.nocc = (self.mo_occ > 1e-8).sum(axis=1).astype(int)
+        none = np.isnan(self.mo_energy)
+        self.norb = np.count_nonzero(~none, axis=1)
+        if none.any() and (np.any(none != (np.arange(self.nmo) >= self.norb[:, None])) or np.any(self.mo_occ[none])
+                           or any(np.any(L[0][k][:, none[k]]) for k in range(self.nkpts))):
+            raise ValueError('a level that has an orbital is no number (NaN)')
         self.cell = cell
         self.mf = mf
 
@@ -146,9 +243,11 @@ class PBCDFIntegrals:
         by momentum transfer. `factors` is a source of the AO factors
         (`pbc_gdf_build`: FileGDF, or DistributedGDF to build them over the
         ranks without a cderi file); by default each pair is read with
-        mf.with_df.sr_loop, which also takes the negative-metric blocks of a
-        low-dimensional cell.
+        mf.with_df.sr_loop, from a file built again if it holds the pairs
+        (k, k) alone (`build_every_pair`). Three-dimensional cells only: negative-metric
+        blocks are refused, as in `gdf_pair_factors`.
         """
+        mf = without_placeholders(mf)
         mydf = getattr(mf, 'with_df', None)
         if mydf is None:
             raise ValueError("mf has no with_df -- periodic path is DF-only "
@@ -169,6 +268,7 @@ class PBCDFIntegrals:
                            for ki in range(nkpts)]) for q in range(nkpts)]
             return cls(L, kconserv_pair, mo_energy, mo_occ, kpts, cell=cell, mf=mf)
 
+        build_every_pair(mydf)
         L = []
         for q in range(nkpts):
             Lq = None
@@ -192,10 +292,15 @@ class PBCDFIntegrals:
         """MO 3-center factor L^{ki,kj}_{L,ij}, shape (naux, nmo, nmo), complex.
 
         Same construction as krgw_ac.get_sigma_diag: read the AO short-range
-        3-center integrals for the k-pair, then r_e2 MO-transform them.
+        3-center integrals for the k-pair, then r_e2 MO-transform them. The
+        negative part of the metric, which a truncated 2D kernel has, enters
+        (pq|rs) = sum_L L L with a minus sign that L cannot carry: refused.
         """
         Lpq = []
         for LpqR, LpqI, sign in mydf.sr_loop([kpts[ki], kpts[kj]], compact=False):
+            if sign < 0:
+                raise NotImplementedError('PBCDFIntegrals.from_scf: negative-metric GDF blocks '
+                                          '(low-dimensional cell); three-dimensional only.')
             Lpq.append(LpqR + LpqI * 1.0j)
         return PBCDFIntegrals._mo_transform(np.vstack(Lpq).reshape(-1, nao * nao),
                                             mo_coeff, ki, kj, nmo)

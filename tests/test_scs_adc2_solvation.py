@@ -27,7 +27,7 @@ cc-pvdz-ri / cc-pvdz-jkfit; the singlet carries its LR term.
      None; the unrelaxed density is refused with a scaling.
   6. the driver (`python -m src.photophysics solvated --spin-scaling scs`):
      every state model of the run is scaled (MP2 and ADC(2), identity and
-     resume key); --method gwbse refuses the option.
+     resume key).
 
 Run: python -m pytest -s tests/test_scs_adc2_solvation.py
 """
@@ -230,11 +230,6 @@ def test_driver(tmp_path):
     solvated._resolve_basis(plain)
     solvated._check_args(plain, mol)
     assert solvated._settings(plain)['spin_scaling'] is None
-    gw = solvated._parse_args(argv + ['--method', 'gwbse', '--grid-accuracy', 'G1',
-                                      '--spin-scaling', SCS])
-    solvated._resolve_basis(gw)
-    with pytest.raises(SystemExit, match='takes no --spin-scaling'):
-        solvated._check_args(gw, mol)
 
 
 if __name__ == '__main__':

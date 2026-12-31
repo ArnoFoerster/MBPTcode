@@ -17,7 +17,10 @@ real optimization runs:
     evaluation, by a refused step, a numerical event or a state below the
     reference, in the Cartesian walk as well;
   - the refrozen walk starts from the Hessian the walk before it ENDED with
-    (not the first walk's starting guess) and writes under its own prefix.
+    (not the first walk's starting guess) and writes under its own prefix;
+  - an evaluation whose force was taken on a solvation loop that did not
+    converge is kept, and its step's history entry names the flag, in the
+    Cartesian walk as well.
 """
 import os
 from types import SimpleNamespace
@@ -27,13 +30,14 @@ import pytest
 from pyscf import gto
 
 from src.Base.numerics.constants import BOHR_TO_ANGSTROM
+from src.Base.numerical_flags import flag
 from src.Base.numerics.numerics import Numerics
 from src.Base.step_failed import StepFailed
 from src.SingleReference.GW.qp_states import CurveCrossesGap
 from src.SingleReference.GW.real_screening import ResidueRefused
 import src.properties.optimize as optimize_module
-from src.properties.optimize import (ReferenceCrossed, optimize,
-                                     optimize_geometric)
+from src.properties.optimize import (ReferenceCrossed, RefreezeNotConverged,
+                                     optimize, optimize_geometric)
 
 geometric_optimize = pytest.importorskip('geometric.optimize')
 from geometric.errors import GeomOptNotConvergedError  # noqa: E402
@@ -217,15 +221,22 @@ class FailsOnceRebuilt(Harmonic):
     ArithmeticError('diverged')], ids=lambda e: type(e).__name__)
 def test_the_first_minimum_survives_a_rebuilt_surface_that_fails(
         monkeypatch, water, error):
+    """The walk on the rebuilt surface raises at its start, so the refreeze
+    loop is told of the error itself: a walk that ended there with a status
+    instead would be warned about as one that gave no evaluation."""
     stub(monkeypatch, ['converge', 'converge'])
-    with pytest.warns(RuntimeWarning):
+    with pytest.warns(RefreezeNotConverged,
+                      match='pass 1 of the refreeze loop raised'):
         mol_opt, info = optimize_geometric(
             FailsOnceRebuilt(water, error), water, refreeze=1, verbose=False)
     assert np.allclose(mol_opt.atom_coords(), water.atom_coords() + MOVE,
                        atol=1e-10)
     assert info['converged'] is True
     assert info['refreeze_failed']['pass'] == 1
-    assert type(error).__name__ in info['refreeze_failed']['reason']
+    assert info['refreeze_failed']['reason'] == (
+        f'{type(error).__name__}: {error}')
+    assert info['refreeze_info'] == {
+        'converged': False, 'status': f'{type(error).__name__}: {error}'}
     assert 'refreeze_not_converged' in [f['flag'] for f in info['walk_flags']]
 
 
@@ -254,3 +265,49 @@ def test_the_first_minimum_survives_a_rebuilt_state_below_the_reference(
     assert info['refreeze_converged'] is False
     assert info['final_surface'] is surface
     assert 'refreeze_not_converged' in [f['flag'] for f in info['walk_flags']]
+
+
+class LoopStops(Harmonic):
+    """`Harmonic` whose second evaluation raises the flag of a force on an
+    unconverged solvation loop, and another that no step entry names; its
+    minimum is no rigid motion away, which a walk projects out."""
+    evaluations = 0
+
+    def __init__(self, mol):
+        super().__init__(mol)
+        self.minimum = mol.atom_coords() + MOVE
+
+    def identity(self):
+        return None
+
+    def total_gradient(self, mol=None, mf=None):
+        self.evaluations += 1
+        if self.evaluations == 2:
+            flag('solvation_force_on_unconverged_loop', 'planted', RuntimeWarning)
+            flag('isdf_fit_failed', 'planted', RuntimeWarning)
+        return super().total_gradient(mol, mf)
+
+
+@pytest.mark.filterwarnings('ignore:planted')
+def test_a_step_on_an_unconverged_loop_names_it(monkeypatch, water):
+    named = {'flags': ['solvation_force_on_unconverged_loop']}
+    stub(monkeypatch, ['cap'])
+    _, geometric = optimize_geometric(
+        LoopStops(water), water, numerics=Numerics(walk={'max_cycle': 7}),
+        verbose=False)
+    states = []
+    _, cartesian = optimize(LoopStops(water), water, verbose=False,
+                            hess_init=np.eye(3 * water.natm),
+                            checkpoint=states.append)
+    # stopped at the step it stands on, before that step has its entry
+    stopped = next(s for s in states if s.get('step_flags'))
+    assert 'flags' not in stopped['history'][-1]
+    again = LoopStops(water)
+    again.evaluations = 2           # the resumed walk raises no flag itself
+    _, resumed = optimize(again, water, verbose=False, resume=stopped)
+    for info in (geometric, cartesian, resumed):
+        entries = info['history']
+        assert len(entries) > 1
+        assert 'flags' not in entries[0]
+        assert {k: v for k, v in entries[1].items() if k == 'flags'} == named
+        assert all('flags' not in h for h in entries[2:])

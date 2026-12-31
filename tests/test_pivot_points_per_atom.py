@@ -8,7 +8,8 @@ fraction term, named-level floors and growth stay. 200 is the earlier default, s
   * the identity at None is the identity of 400, and at 200 that of the constant set to 200;
   * both fields refuse what has no meaning (zero, a fraction, beside an explicit total count);
   * an ISDF-K ground-state energy and force, and a GW-BSE excited-state energy and force, at 200
-    equal bit for bit those with the constant set to 200.
+    are those with the constant set to 200, to what two runs of one mean field may differ by
+    (`pins.assert_same`): over several threads its last bits change from run to run.
 
 Run: python tests/test_pivot_points_per_atom.py, or under pytest.
 """
@@ -41,6 +42,7 @@ from src.photophysics.rank_memory import excited_step_estimate
 from src.SingleReference.GW.space_time import separable_factors
 from tests.isdf_test_grid import g1_numerics
 from tests.molecules import WATER, WATER_C1
+from tests.pins import assert_same
 
 OLD = 200
 
@@ -283,7 +285,7 @@ def test_a_new_record_names_the_count_it_was_made_at():
         assert back.resolved_per_atom() == resolved
 
 
-# --------------------------------------------- 5d: ISDF-K ground state, bitwise
+# ------------------------------------------------------ 5d: ISDF-K ground state
 def _isdf_k(mol, numerics):
     mf = isdf_jk_with_force(dft.RKS(mol, xc='pbe0'), auxbasis='cc-pvdz-ri',
                             numerics=numerics)
@@ -293,7 +295,7 @@ def _isdf_k(mol, numerics):
     return mf.e_tot, np.asarray(isdf_mean_field_gradient(mf))
 
 
-def test_an_isdf_k_energy_and_force_at_200_are_the_constants_bit_for_bit(monkeypatch):
+def test_an_isdf_k_energy_and_force_at_200_are_the_constants(monkeypatch):
     warnings.simplefilter('ignore')
     mol = gto.M(atom=WATER_C1, basis='cc-pvdz', verbose=0)
     scf_ = {'grid_level': 'G1', 'test_set': 'ao_products'}
@@ -302,14 +304,14 @@ def test_an_isdf_k_energy_and_force_at_200_are_the_constants_bit_for_bit(monkeyp
                                                        pivot_points_per_atom=OLD)))
     monkeypatch.setattr(ao_product_fit, 'ISDF_PIVOT_POINTS_PER_ATOM', OLD)
     e_const, g_const = _isdf_k(mol, Numerics(scf=scf_, isdf={'test_set': 'ao_products'}))
-    assert e_field == e_const
-    assert np.array_equal(g_field, g_const)
+    assert_same(e_field, e_const)
+    assert_same(g_field, g_const, quantity='gradient')
     monkeypatch.undo()
     e_def, g_def = _isdf_k(mol, Numerics(scf=scf_, isdf={'test_set': 'ao_products'}))
-    assert e_def != e_const          # the counts differ: 1200 against 600 points
+    assert abs(e_def - e_const) > 1e-9      # the counts differ: 1200 against 600 points
 
 
-# ----------------------------------------- 5e: GW-BSE excited-state force, bitwise
+# -------------------------------------------------- 5e: GW-BSE excited-state force
 def _excited(numerics):
     def factory(m):
         mf = isdf_jk_with_force(scf.RHF(m), auxbasis='cc-pvdz-ri', numerics=numerics)
@@ -321,7 +323,7 @@ def _excited(numerics):
     return chain.energy(mol)[0], np.asarray(chain.total_gradient(mol)[0]), chain.factorization.M
 
 
-def test_a_gwbse_excited_state_force_at_200_is_the_constants_bit_for_bit(monkeypatch):
+def test_a_gwbse_excited_state_force_at_200_is_the_constants(monkeypatch):
     warnings.simplefilter('ignore')
     base = dict(level='G1', test_set='ao_products')
     scf_ = {'grid_level': 'G1'}
@@ -330,8 +332,8 @@ def test_a_gwbse_excited_state_force_at_200_is_the_constants_bit_for_bit(monkeyp
     monkeypatch.setattr(ao_product_fit, 'ISDF_PIVOT_POINTS_PER_ATOM', OLD)
     e_const, g_const, m_const = _excited(Numerics(isdf=base, scf=scf_))
     assert m_field == m_const
-    assert e_field == e_const
-    assert np.array_equal(g_field, g_const)
+    assert_same(e_field, e_const)
+    assert_same(g_field, g_const, quantity='gradient')
 
 
 if __name__ == '__main__':

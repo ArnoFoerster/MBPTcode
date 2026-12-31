@@ -224,23 +224,31 @@ def test_other_rungs_follow_the_moving_grid(xc):
 def over_ranks(size, plant=False):
     mf = mean_field('formaldehyde', 'pbe0')
     gamma = partial(mf)
-    original = skeleton_tiles._xc_tile_addend
+    original = skeleton_tiles._XCTile
+    done = []
 
-    def dropped(mol, *args):
-        out = original(mol, *args)
-        comm = current_comm()
-        if comm is not None and comm.Get_rank() == 1 and not dropped.done:
-            dropped.done = True
-            return 0.0 * out
-        return out
+    class Dropped(original):
+        """Made on the rank's own thread, which knows its rank; the addend
+        may come from a worker thread."""
 
-    dropped.done = False
+        def __init__(self, *args):
+            super().__init__(*args)
+            comm = current_comm()
+            self.drop = (comm is not None and comm.Get_rank() == 1
+                         and not done)
+            if self.drop:
+                done.append(True)
+
+        def addend(self):
+            out = super().addend()
+            return 0.0 * out if self.drop else out
+
     if plant:
-        skeleton_tiles._xc_tile_addend = dropped
+        skeleton_tiles._XCTile = Dropped
     try:
         return run_simulated(lambda comm: xc_skeleton(mf, gamma), size)
     finally:
-        skeleton_tiles._xc_tile_addend = original
+        skeleton_tiles._XCTile = original
 
 
 @pytest.mark.parametrize('size', SIZES)

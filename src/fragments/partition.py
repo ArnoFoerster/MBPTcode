@@ -95,11 +95,20 @@ all it reads:
                          K is taken at
     apply_domega(x)      dK/dOmega x at `omega` (read only when omega is set)
 
+THE ORBITALS. The partition reads `nocc`, `pair_labels()`, `to_local` and
+`to_canonical` of the localized orbitals. Three functions know how the pairs
+are laid out: `pair_count`, `diabat_phase` and `working_basis`. As written
+they take the pairs to be the product of one occupied and one virtual set, a
+molecule's; an orbital class with another layout registers its own
+(`functools.singledispatch`; `src.fragments.kpoint_pairs`, where the pairs are
+a sum over k-points of products).
+
 WHAT IS NOT HERE. No nuclear derivatives: those are
 `src.gradients.fragment_diabatic`, and their finite-difference reference is
 `tests/fragment_diabatic_fd.py`.
 """
 from dataclasses import dataclass, field
+from functools import singledispatch
 
 import numpy as np
 from scipy.linalg import eigh, null_space
@@ -134,9 +143,15 @@ def dense_limit(operator):
             else FRAGMENT_MATRIX_FREE_DENSE_MAX)
 
 
+@singledispatch
+def pair_count(orbitals):
+    """n_ov, the electron-hole pairs of the localized orbitals."""
+    return orbitals.nocc * orbitals.nvir
+
+
 def _halves(rotate, orbitals, v):
     v = np.asarray(v, float)
-    n_ov = orbitals.nocc * orbitals.nvir
+    n_ov = pair_count(orbitals)
     if v.shape[0] == n_ov:
         return rotate(v)
     if v.shape[0] != 2 * n_ov:
@@ -164,6 +179,7 @@ def split_xy(v, n_ov):
     return v[:n_ov], v[n_ov:]
 
 
+@singledispatch
 def diabat_phase(orbitals, v):
     """+1 or -1: the sign that makes a^T T b positive, where T = C_occ (X + Y)
     C_vir^T is the AO transition density of the local-basis vector `v` (X
@@ -263,6 +279,13 @@ class FragmentCanonical:
     def from_local(self, x):
         """(dim, k) local -> working; the transpose of `to_local`."""
         return self._pairs(np.asarray(x, float), self.r_occ.T, self.r_vir.T)
+
+
+@singledispatch
+def working_basis(orbitals, eps):
+    """The basis the partition is solved in, with the members of
+    `FragmentCanonical`: `to_local`, `from_local`, `diagonal`, `mo_vectors`."""
+    return FragmentCanonical(orbitals, eps)
 
 
 def flag_numerics(flags, name, text, **detail):
@@ -429,6 +452,28 @@ def _casida_davidson(apply, diag, n, m, tol,
     return om, np.vstack([x, y]), float(res.max())
 
 
+class DiabatProjector:
+    """The projector on Q, the complement of the diabats orthogonal in the
+    metric: Pi = 1 - P (S P)^+ projects on it along P, and P^+ S P = 1 makes
+    Pi idempotent.
+
+    p: (dim, n_p) vectors with P^+ S P = 1, of any origin and in any basis;
+    metric: (dim,) the diagonal of S in that basis. Real or complex.
+    """
+
+    def __init__(self, p, metric):
+        self.p = p
+        self.sp = metric[:, None] * p
+
+    def project(self, x):
+        """Pi x: the part of a vector in Q."""
+        return x - self.p @ (self.sp.conj().T @ x)
+
+    def project_t(self, x):
+        """Pi^+ x: the same for what K or S makes of a vector."""
+        return x - self.sp @ (self.p.conj().T @ x)
+
+
 @dataclass
 class FragmentPartition:
     """Diabats, A_eff(Omega_0), and the vectors its derivative needs.
@@ -510,7 +555,7 @@ class FragmentPartition:
 
         # every solve below runs in the fragment-canonical working basis
         # (`FragmentCanonical`); p and y return to the local basis at the end
-        work = FragmentCanonical(orbitals, operator.eps)
+        work = working_basis(orbitals, operator.eps)
 
         def k_loc(x):
             x = to_canonical(orbitals, work.to_local(x))
@@ -588,15 +633,9 @@ class FragmentPartition:
             omega0 = float(np.mean([e[0] for name, e in block_energies
                                     if name.startswith('site')]))
 
-        # Q is the complement orthogonal in the metric: Pi = 1 - p (S p)^T
-        # projects on it along P, and P^T S p = 1 makes Pi idempotent
-        sp = sig[:, None] * p
-
-        def proj(x):
-            return x - p @ (sp.T @ x)
-
-        def proj_t(x):
-            return x - sp @ (p.T @ x)
+        # Q is the complement of the diabats orthogonal in the metric
+        q_space = DiabatProjector(p, sig)
+        sp, proj, proj_t = q_space.sp, q_space.project, q_space.project_t
 
         def shifted(x, om):
             """Pi^T (K - om S) Pi x: the Q block of the pencil at om."""

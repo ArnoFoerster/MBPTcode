@@ -5,20 +5,29 @@ orbitals and the grid), and on to the nuclei.
 The forward is `LinearResponse.space_time_subspace` (RPA screening): the
 space-time vectors u_P(ia) = Xo_Pi Xv_Pa on the grid points of
 `subspace_points`, Xo = phi_i(r_P) e^{eo tau}, Xv = phi_a(r_P) e^{-ev tau} with
-tau = tau_k / (ev_LUMO - eo_HOMO), the metric S = (Xo Xo^T) o (Xv Xv^T), its
-orthonormal basis V = Q s^-1/2 on the kept eigenvectors, the projected blocks
-a = V^T A_u V, b = V^T B_u V of
+tau = tau_k / (ev_LUMO - eo_HOMO), the orthonormal basis W of the span of the
+kept vectors, and the projected blocks
 
-    A_u = Delta_u + 2 R^T R,   B_u = 2 R^T R,   R_KP = sum_ia B^K_ia u_P(ia),
+    a = W Delta W^T + 2 r^T r,   b = 2 r^T r,   r_Km = sum_ia B^K_ia W_m(ia),
 
 and their RPA bosons. Here the RPA of (a, b) is solved in the quasi-boson form
 (`quasi_boson_rpa.RPA`: Omega and U the eigenpairs of Abar, t the amplitudes),
 so that W^S_pq = sqrt(2) sum_K B^K_pq rho^S_K with
 
-    rho = (R V) e^t U,
+    rho = r e^t U,
 
 which is R (xi + eta) of `subspace_solution` up to the sign of each column
 (every consumer reads a boson's couplings in pairs).
+
+BASIS. W comes from the singular value decomposition of the kept vectors,
+u = L sigma W, its leading `dim` rows. The forward of `space_time_subspace`
+reaches the same span through the metric S = u u^T, V = Q s^-1/2. There the
+derivative carries 1/(s_i s_j), and the condition number of S is about the
+inverse of the pivoted-Cholesky cut, so the force loses digits as the cut
+tightens: formaldehyde PBE0/cc-pVDZ, S1, the largest part of the force on the
+vectors misses its central difference by 2e-8 Ha/bohr at cut 1e-10 and 9e-6 at
+1e-12, and moves by 1e-7 and 5e-5 when the inputs change in their last bit. With
+W and 1/sigma it is 1e-10 at every cut, and the last bit moves it by 1e-14.
 
 FROZEN SELECTION. Which grid points carry vectors (the sketch pivots), which
 of their rows the pivoted Cholesky keeps, and how many eigenvectors of the
@@ -26,8 +35,9 @@ kept metric span the subspace are discrete choices. They are decided once, at
 the reference geometry (`freeze_subspace`), and held: at every other geometry
 the same points of the same covariant grid (each atom's shells translated
 with it and turned with its local frame) carry the vectors, the same rows are
-kept, and the subspace is the span of that many leading eigenvectors of the
-kept metric. The grid itself is frozen the way every ISDF chain's is
+kept, and the subspace is the span of that many leading right singular vectors
+of the kept rows (the leading eigenvectors of their metric). The grid itself
+is frozen the way every ISDF chain's is
 (`isdf_jk.FrozenFrames`): each atom's shells sit on the reference's atomic
 frames F0_i turned by the body frame Q of the whole molecule, F_i = F0_i Q
 (`body_frame.BodyFrame`: Kabsch, or the axial frame of a nearly linear
@@ -44,13 +54,14 @@ Reverse, from (rho-bar, Omega-bar):
            (a, b): the dense chain's maps (`RPAAdjoint`, `solve_Z`) on the
            projected problem, with the eigenvector response T_mn =
            (C_mn - C_nm) / (2 (Omega_n - Omega_m)), C = rho^T rho-bar, as in
-           `steom_adjoint`; out come the adjoints on a, b and on R V;
-  basis    a, b and rho read V only through V V^T, the pseudo-inverse of the
-           kept metric on its leading eigenvectors; its adjoint goes to S by
-           the divided differences of 1/s (kept) and 0 (dropped),
-           -1/(s_i s_j) between kept eigenvalues, so a degenerate kept pair
-           needs nothing special;
-  blocks   Delta_u, S and R to (Xo, Xv, eps, B), N^4;
+           `steom_adjoint`; out come the adjoints on a, b and on r;
+  basis    a, b and rho read W only through the projector W^T W, so with
+           W-bar the adjoint on the rows of W, u-bar = L sigma^-1 W-bar
+           (1 - W^T W) outside the span of the kept rows, and between a kept
+           singular vector k and a dropped one d the divided differences
+           sigma_k / (sigma_k^2 - sigma_d^2) and sigma_d / (...); a
+           degenerate kept pair needs nothing special;
+  blocks   Delta and r to (W, eps, B), u to (Xo, Xv), N^4;
   times    the space-time factors to (Xo, Xv) on the points and eps, the
            gap in tau included;
   grid     Xv, Xo on the points are X_ao C: the orbital-rotation gradient
@@ -60,13 +71,10 @@ Reverse, from (rho-bar, Omega-bar):
 
 COMPLETE SPAN. Where the frozen subspace is the whole particle-hole space
 (dim = nocc nvir) the bosons are the dense RPA's and depend on neither the
-grid values nor the times: their adjoint is zero there, and set so, since the
-kept metric's conditioning (its condition number squares that of the vectors)
-would otherwise leave round-off of that size in it.
+grid values nor the times: their adjoint is zero there, and set so.
 
-No (ov, ov) array is formed; the largest objects are the (M, M) blocks of the
-forward, M the kept rows, and one (M, nocc, nvir) contraction of the Hartree
-rows' adjoint.
+No (ov, ov) array is formed; the largest objects are the vectors, their basis
+and their adjoint, (M, nocc nvir) each, M the kept rows.
 """
 from dataclasses import dataclass
 
@@ -80,8 +88,6 @@ from src.gradients.gwbse.quasi_boson_adjoint import RPAAdjoint
 from src.gradients.gwbse.targets import solve_Z
 from src.gradients.isdf_adjoint_pieces import point_layout
 from src.gradients.isdf_derivatives import collocation_adjoint
-from src.SingleReference.LinearResponse.space_time_subspace import (hartree_rows,
-                                                                    subspace_casida_matrices)
 
 #: boson energies closer than this (Ha) count as degenerate in the
 #: eigenvector response (`eigenvector_response`)
@@ -120,10 +126,11 @@ def freeze_subspace(mol, mo_coeff, mo_energy, nocc, isdf):
     if count < len(coords):
         sel = sketch_pivots(xo, xv, eo, ev, count)
         xo, xv = xo[sel], xv[sel]
+    points = xo.shape[0]
     xo, xv = space_time_orbitals(xo, xv, eo, ev, taus)
     keep, basis = independent_vectors(xo, xv, settings)
     return FrozenSubspace(sel, keep, int(basis.shape[1]),
-                          dict(grid_points=len(coords), points=min(count, len(coords)),
+                          dict(grid_points=len(coords), points=points,
                                vectors=xo.shape[0], kept=len(keep), dim=int(basis.shape[1])),
                           frames)
 
@@ -148,12 +155,12 @@ class SubspaceRPA:
 
     mo_coeff, eps, nocc: the reference; coeff_df (n_aux, n, n): the factors B;
     isdf: the `IsdfNumerics` naming the grid and the subspace settings;
-    frozen: a `FrozenSubspace`; numerics: the `Numerics` of the block builds.
+    frozen: a `FrozenSubspace`.
     omega (n_S,), rho (n_aux, n_S): the bosons."""
 
-    def __init__(self, mol, mo_coeff, eps, nocc, coeff_df, isdf, frozen, numerics):
+    def __init__(self, mol, mo_coeff, eps, nocc, coeff_df, isdf, frozen):
         self.mol, self.C, self.nocc = mol, np.asarray(mo_coeff), nocc
-        self.frozen, self.numerics = frozen, numerics
+        self.frozen = frozen
         coords = grid_points(mol, isdf, frames=frozen.frames.at(mol.atom_coords()))
         self.sel = np.arange(len(coords)) if frozen.sel is None else np.asarray(frozen.sel)
         self.coords = coords[self.sel]
@@ -174,21 +181,19 @@ class SubspaceRPA:
         self.taus = self.unit_taus / self.gap
         xo, xv = space_time_orbitals(x[:, :nocc], x[:, nocc:], eo, ev, self.taus)
         self.xo, self.xv = xo[self.keep], xv[self.keep]
-        self.So, self.Sv = self.xo @ self.xo.T, self.xv @ self.xv.T
-        s, Q = np.linalg.eigh(self.So * self.Sv)
-        order = np.argsort(s)[::-1]
-        self.s, self.Q = s[order], Q[:, order]
-        k = self.frozen.dim
-        self.V = self.Q[:, :k] / np.sqrt(self.s[:k])
-        self.Au, self.Bu = subspace_casida_matrices(e, nocc, coeff_df, self.xo, self.xv, None,
-                                                    self.numerics)
-        self.R = hartree_rows(coeff_df, nocc, self.xo, self.xv, self.numerics)
-        a, b = self.V.T @ self.Au @ self.V, self.V.T @ self.Bu @ self.V
+        u = (self.xo[:, :, None] * self.xv[:, None, :]).reshape(len(self.keep), -1)
+        # rows of W: the orthonormal basis of the vectors' span, largest
+        # singular value first; the leading `dim` span the subspace
+        self.L, self.sigma, self.W = np.linalg.svd(u, full_matrices=False)
+        W = self.W[:self.frozen.dim]
+        self.delta = (ev[None, :] - eo[:, None]).ravel()
+        self.r = coeff_df[:, :nocc, nocc:].reshape(coeff_df.shape[0], -1) @ W.T
+        b = 2.0 * self.r.T @ self.r
+        a = (W * self.delta) @ W.T + b
         self.rpa = RPAAdjoint(0.5 * (a + a.T), 0.5 * (b + b.T))
         self.omega, self.U = self.rpa.eigAbar
-        self.RV = self.R @ self.V
         self.EU = self.rpa.exp_t @ self.U
-        self.rho = self.RV @ self.EU
+        self.rho = self.r @ self.EU
         return self
 
     def backward(self, rho_bar, omega_bar):
@@ -200,61 +205,43 @@ class SubspaceRPA:
         rpa, U, Om = self.rpa, self.U, self.omega
         T = eigenvector_response(self.rho.T @ rho_bar, Om, omega_bar)
         Tf = U @ T @ U.T
-        K = self.RV.T @ rho_bar                                            # adjoint on e^t U
+        K = self.r.T @ rho_bar                                             # adjoint on e^t U
         XA, XB = rpa.abar_AB_adjoint(Tf)
         tg = rpa.abar_t_gradient(Tf) + rpa.linear_expt_t_gradient(K @ U.T)
         ZA, ZB = rpa.dJ_dAB_adjoint(solve_Z(rpa, tg))
         a_bar, b_bar = XA + ZA, XB + ZB
         a_bar, b_bar = 0.5 * (a_bar + a_bar.T), 0.5 * (b_bar + b_bar.T)
-        RV_bar = rho_bar @ self.EU.T
-        # a = V^T A_u V, b = V^T B_u V, RV = R V
-        V = self.V
-        Au_bar, Bu_bar = V @ a_bar @ V.T, V @ b_bar @ V.T
-        V_bar = 2.0 * (self.Au @ V @ a_bar + self.Bu @ V @ b_bar) + self.R.T @ RV_bar
-        R_bar = RV_bar @ V.T
-        # V V^T = pseudo-inverse of S on the kept eigenvectors
-        k = self.frozen.dim
-        s, Q = self.s, self.Q
-        G = np.zeros((s.size, s.size))
-        G[:, :k] = Q.T @ V_bar * np.sqrt(s[:k])[None, :]
-        G[:k, :k] = 0.5 * (G[:k, :k] + G[:k, :k].T)
-        G[:k, k:] = G[k:, :k].T
-        # divided differences of f(s) = 1/s (kept), 0 (dropped)
-        phi = np.zeros_like(G)
-        phi[:k, :k] = -1.0 / np.outer(s[:k], s[:k])
-        phi[:k, k:] = (1.0 / s[:k])[:, None] / (s[:k, None] - s[None, k:])
-        phi[k:, :k] = phi[:k, k:].T
-        S_bar = Q @ (0.5 * phi * G) @ Q.T
-        S_bar = 0.5 * (S_bar + S_bar.T)
-        # blocks: A_u = Delta_u + 2 R^T R, B_u = 2 R^T R; S = So o Sv
-        RR_bar = 2.0 * (Au_bar + Bu_bar)
-        R_bar = R_bar + self.R @ (RR_bar + RR_bar.T)
-        xo, xv = self.xo, self.xv
-        eo_bar, ev_bar = np.zeros(nocc), np.zeros(e.size - nocc)
-        Po = (xo * (-eo)) @ xo.T
-        Pv = (xv * ev) @ xv.T
-        H = 0.5 * (Au_bar + Au_bar.T)
-        Po_bar, Sv_bar = H * self.Sv, H * Po
-        So_bar, Pv_bar = H * Pv, H * self.So
-        Sv_bar = Sv_bar + S_bar * self.So
-        So_bar = So_bar + S_bar * self.Sv
-        xo_bar = 2.0 * (Po_bar @ xo) * (-eo) + 2.0 * So_bar @ xo
-        xv_bar = 2.0 * Sv_bar @ xv + 2.0 * (Pv_bar @ xv) * ev
-        eo_bar -= np.einsum('PQ,Pi,Qi->i', Po_bar, xo, xo, optimize=True)
-        ev_bar += np.einsum('PQ,Pa,Qa->a', Pv_bar, xv, xv, optimize=True)
-        # R_KP = sum_ia B^K_ia xo_Pi xv_Pa
-        Bov = self.B[:, :nocc, nocc:]
+        # a = W Delta W^T + 2 r^T r, b = 2 r^T r, r = B W^T
+        nv, k = e.size - nocc, self.frozen.dim
+        W, dropped = self.W[:k], self.W[k:]
+        r_bar = rho_bar @ self.EU.T + 4.0 * self.r @ (a_bar + b_bar)
+        aW = a_bar @ W
+        d_bar = np.einsum('mx,mx->x', aW, W).reshape(nocc, nv)
+        eo_bar, ev_bar = -d_bar.sum(axis=1), d_bar.sum(axis=0)
         B_bar = np.zeros_like(self.B)
-        B_bar[:, :nocc, nocc:] = np.einsum('KP,Pi,Pa->Kia', R_bar, xo, xv, optimize=True)
-        RB = np.einsum('KP,Kia->Pia', R_bar, Bov, optimize=True)
-        xo_bar += np.einsum('Pia,Pa->Pi', RB, xv, optimize=True)
-        xv_bar += np.einsum('Pia,Pi->Pa', RB, xo, optimize=True)
+        B_bar[:, :nocc, nocc:] = (r_bar @ W).reshape(-1, nocc, nv)
         if self.complete:
             # the span is the whole particle-hole space: the bosons read
             # neither the grid values nor the times, and what reaches them
-            # through xo, xv is round-off of the metric's conditioning
+            # through xo, xv is round-off
             return dict(eps_bar=np.concatenate([eo_bar, ev_bar]), B_bar=B_bar,
                         x_bar=np.zeros_like(self.x))
+        W_bar = 2.0 * aW * self.delta + r_bar.T @ self.B[:, :nocc, nocc:].reshape(len(self.B), -1)
+        # W^T W under u -> u + du: the part of W_bar outside the span of the
+        # kept rows through 1/sigma (projected twice, which leaves no
+        # round-off of the part inside), kept against dropped singular
+        # vectors through the divided differences
+        out = W_bar - (W_bar @ self.W.T) @ self.W
+        out -= (out @ self.W.T) @ self.W
+        sigma = self.sigma
+        u_bar = self.L[:, :k] @ (out / sigma[:k, None])
+        if len(dropped):
+            X = (W_bar @ dropped.T) / (sigma[:k, None] ** 2 - sigma[None, k:] ** 2)
+            u_bar += self.L[:, :k] @ ((sigma[:k, None] * X) @ dropped)
+            u_bar += self.L[:, k:] @ ((sigma[k:, None] * X.T) @ W)
+        u_bar = u_bar.reshape(-1, nocc, nv)
+        xo_bar = np.einsum('Pia,Pa->Pi', u_bar, self.xv, optimize=True)
+        xv_bar = np.einsum('Pia,Pi->Pa', u_bar, self.xo, optimize=True)
         # space-time factors on the kept rows of the stacked (tau, point) vectors
         npts = self.x.shape[0]
         ntau = self.taus.size

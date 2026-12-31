@@ -20,7 +20,8 @@ import pytest
 from src.Base.numerics.numerics import Numerics
 from src.gradients.df_second_derivative import FittedIntegrals
 from src.gradients.fitted_mean_field import FittedKohnShamPieces
-from src.gradients.gwbse.dense_surfaces import DenseRPASurface
+from src.gradients.gwbse.dense_surfaces import (DenseBSESurface,
+                                                  DenseRPASurface)
 from src.gradients.hessian_engine import KohnShamPieces
 from src.gradients.orbital_tangents import MOTangents
 from src.gradients.rpa.df_ground_state import DFRPAGroundStateChain
@@ -156,3 +157,22 @@ def test_an_exact_mean_field_is_refused():
     c = chain(mol, kohn_sham('pbe0'), 'frequency')
     with pytest.raises(NotImplementedError, match='density-fitted or ISDF-K'):
         c.hessian()
+
+
+def test_a_zero_direction_gives_a_zero_product():
+    """Beside another direction and alone, on the fitted and on the
+    four-index route."""
+    settings = Numerics(isdf={'auxbasis': RI})
+    v = np.zeros((9, 2))
+    v[2, 0] = 1.0
+    c = DFRPAGroundStateChain(water(), df_rhf, numerics=settings)
+    got = c.hessian_vectors(v)[0]
+    assert not np.any(got[:, 1])
+    assert np.abs(got[:, 0] - c.hessian_vectors(v[:, :1])[0][:, 0]).max() < 1e-9
+    assert not np.any(c.hessian_vectors(v[:, 1:])[0])
+    dense = DenseBSESurface(water(), 'BSEtda@GW', 0, qp_orbs=[3, 4, 5, 6],
+                            scf=df_rhf, auxbasis=AUX, ground='rpa',
+                            numerics=Numerics(bse={'solver': 'dense'}))
+    got = dense.hessian_vectors(v)[0]
+    assert not np.any(got[:, 1])
+    assert np.any(got[:, 0])
